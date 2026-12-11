@@ -1,0 +1,173 @@
+{
+  "description": "Locator 的共享正反例。Rust（chimera-locator 测试）、JSON Schema 校验与 TS 运行时校验都必须给出相同结论。",
+  "valid": [
+    {
+      "name": "minimal",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/index.htm"
+      }
+    },
+    {
+      "name": "full",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/玩家手册/法术.htm",
+        "fragment": "fireball",
+        "css": "body>p:nth-of-type(5)",
+        "quote": {
+          "prefix": "施放",
+          "exact": "火球术",
+          "suffix": "时"
+        },
+        "progress": 0.42
+      }
+    },
+    {
+      "name": "quote-exact-only",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": {
+          "exact": "x"
+        }
+      }
+    },
+    {
+      "name": "progress-bounds",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "progress": 1
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "name": "missing-book",
+      "value": {
+        "path": "/a.htm"
+      }
+    },
+    {
+      "name": "bad-book",
+      "value": {
+        "book": "ABC",
+        "path": "/a.htm"
+      }
+    },
+    {
+      "name": "relative-path",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "a.htm"
+      }
+    },
+    {
+      "name": "path-with-fragment",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm#x"
+      }
+    },
+    {
+      "name": "progress-too-large",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "progress": 2
+      }
+    },
+    {
+      "name": "progress-negative",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "progress": -0.1
+      }
+    },
+    {
+      "name": "quote-null",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": null
+      }
+    },
+    {
+      "name": "fragment-null",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "fragment": null
+      }
+    },
+    {
+      "name": "empty-exact",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": {
+          "exact": ""
+        }
+      }
+    },
+    {
+      "name": "quote-prefix-null",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": {
+          "exact": "x",
+          "prefix": null
+        }
+      }
+    },
+    {
+      "name": "unknown-field",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "extra": 1
+      }
+    },
+    {
+      "name": "unknown-quote-field",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": {
+          "exact": "x",
+          "extra": 1
+        }
+      }
+    },
+    {
+      "name": "array-form",
+      "value": [
+        "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "/a.htm"
+      ]
+    },
+    {
+      "name": "quote-array-form",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "quote": [
+          "",
+          "x",
+          ""
+        ]
+      }
+    },
+    {
+      "name": "progress-just-above-one",
+      "value": {
+        "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+        "path": "/a.htm",
+        "progress": 1.00000001
+      }
+    }
+  ]
+}

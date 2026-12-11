@@ -69,7 +69,13 @@
 | `3R手册-玩家手册.chm` | 26.9MB | 3R 版本 |
 | `3r三宝书.CHM` | 9.6MB | 扩展名为大写 |
 
-搜索金标存放在 `fixtures/corpus-c/gold/`（随书一起被 gitignore），格式见 §5。
+搜索金标存放在 `fixtures/corpus-c/gold/`（随书一起被 gitignore），格式见 §5。2026-12-12 已构建 78 条（基准书 30 条，其余每本 12 条），校验脚本为 `gold/validate_gold.py`，抽查清单为 `gold/REVIEW.md`。
+
+构建金标时发现的兼容性问题（应纳入 linkcheck 报告和 A 层样本设计）：
+
+- `PF2 不全书`：目录中有 47 条链接指向 34 个不存在的 `$$unsavedpage*.htm` 占位页（书本身的坏链，应在界面上友好提示，而不是显示空白）。
+- 五本书都有声明为 `GB2312`、但实际含 GBK/GB18030 字符的页面（依次 466、720、357、82、47 页）。必须按 GB18030 解码：encoding_rs 的 `GB2312`/`GBK` 标签映射到 GBK 编码，其解码器与 gb18030 相同，满足要求；WP1.2 需要为此补充测试。
+- `3R手册-玩家手册`：含 `.hhk` 文件，但关键词条目数为 0（索引应回退为空，而不是报错）。
 
 > **worktree 注意**：被 gitignore 的目录不会出现在新建的 worktree 中。在 worktree 里工作的 agent 必须设置 `CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c`（指向主仓库的绝对路径）。
 

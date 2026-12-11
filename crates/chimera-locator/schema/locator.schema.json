@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Rene-Zhou/Chimera/schema/locator.v1.json",
+  "title": "Locator",
+  "description": "书中的一个位置（v1）。见 docs/ARCHITECTURE.md §3.2。解析顺序：fragment → quote → css → progress。",
+  "type": "object",
+  "required": ["book", "path"],
+  "additionalProperties": false,
+  "properties": {
+    "book": {
+      "description": "书文件完整内容的 SHA-256（小写十六进制）",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "path": {
+      "description": "规范化后的内部路径，以 / 开头，不含 fragment",
+      "type": "string",
+      "pattern": "^/[^#]*$"
+    },
+    "fragment": { "description": "页内锚点（不含 #）", "type": "string" },
+    "css": { "description": "最近块级元素的结构路径", "type": "string" },
+    "quote": {
+      "type": "object",
+      "required": ["exact"],
+      "additionalProperties": false,
+      "properties": {
+        "prefix": { "type": "string" },
+        "exact": { "type": "string", "minLength": 1 },
+        "suffix": { "type": "string" }
+      }
+    },
+    "progress": {
+      "description": "偏移比例：有 css 时相对于该元素，否则相对于整页",
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1
+    }
+  },
+  "examples": [
+    {
+      "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+      "path": "/index.htm"
+    },
+    {
+      "book": "6f1ed002ab5595859014ebf0951522d9f1d2c1d3e6a2bd8e7c3e7f53e4cc8c0a",
+      "path": "/玩家手册/法术.htm",
+      "fragment": "fireball",
+      "css": "body>div:nth-of-type(2)>p:nth-of-type(5)",
+      "quote": { "prefix": "施放", "exact": "火球术", "suffix": "时" },
+      "progress": 0.42
+    }
+  ]
+}

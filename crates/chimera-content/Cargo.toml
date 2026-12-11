@@ -5,5 +5,12 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+chimera-chm.workspace = true
+chimera-locator.workspace = true
+encoding_rs.workspace = true
+lol_html.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

@@ -1,0 +1,131 @@
+/**
+ * 主界面 ⇄ 内容 iframe（bridge.js）之间的通信协议。见 docs/ARCHITECTURE.md §3.4。
+ *
+ * 契约文件：修改须经编排者同意；不兼容的修改必须递增 BRIDGE_PROTOCOL_VERSION。
+ * 实现归属：bridge 侧 WP2.3，主界面侧 WP2.4/2.5。
+ *
+ * ## 威胁模型
+ * 书页自身的脚本与 bridge.js 运行在同一个页面里，书页脚本是**不可信**的：它可以伪造任何消息、
+ * 调用 window.parent.postMessage，也能读到页面中的任何全局变量。在 Windows/Android 上，
+ * 所有书共享同一个内容 origin（http://chm.localhost）。握手发生在 iframe 的 load 之后，此时书页脚本
+ * 早已运行，可能已经改写了 MessagePort、addEventListener 等全局 API。因此：
+ * - **bridge.js 与 MessagePort 都视为书页可控**。握手和端口只用于把消息归属到"某个 iframe 元素的本次加载"，
+ *   以便多个标签各自对应；它**不是安全边界**，也不保证消息来自用户操作。
+ * - 安全边界只有一个：主界面把每条内容消息都当作**不可信请求**，按下面的授权规则处理。
+ * - bridge.js 仍应在初始化时尽早缓存需要用到的原生 API 引用（纵深防御），但任何安全判断都不能依赖它。
+ *
+ * ## 握手（每次 iframe 加载）
+ * 1. 主界面在 iframe 的 load 事件后创建 MessageChannel，把 port2 通过
+ *    `iframe.contentWindow.postMessage({chimera: "hello", v, session}, expectedOrigin, [port2])` 发出。
+ *    `expectedOrigin` 是当前书的内容 origin，`session` 是新的随机值。
+ * 2. bridge.js 作为 <head> 中第一个脚本，在页面任何脚本之前注册**捕获阶段**的 message 监听器；
+ *    只接受第一条 `event.source === window.parent` 且结构正确的 hello，取出端口后调用
+ *    `stopImmediatePropagation()`，之后忽略所有 hello。
+ * 3. 此后双方**只通过这个 MessagePort 通信**；主界面忽略 window 上的所有 message 事件。
+ * 4. 主界面把会话绑定到（iframe 元素、本次加载、当前书 BookId）；iframe 导航或重新加载后，
+ *    旧端口立即关闭，等待新的握手。会话值不出现在 URL 中，页面原有的 #anchor 不受影响。
+ *
+ * ## 主界面的授权规则（必须实现，WP2.4/2.5，评审时逐条核对）
+ * - 所有消息都要做运行时结构校验（字段类型、长度上限），不合法则丢弃。
+ * - `Locator.book` 一律由主界面按当前会话填写：内容侧只发送 {@link PageLocator}（没有 book 字段）。
+ * - `navigate`：先把 href 解析为结构化目标，**按以下顺序**判断（顺序重要：跨书请求必须先于普通同源规则匹配，
+ *   否则在共享 origin 的平台上会被当作普通页面导航放行）：
+ *   1. `<内容 origin>/_chimera/open-book?…`（跨书）→ 只能打开书库中已有的书，或与当前书同目录的文件；
+ *      目标书由主界面按文件名或 BookId 查找，不信任 href 中的其他参数；
+ *   2. 其他 `_chimera/` 地址 → 拒绝（应用保留地址只能由主界面自己生成）；
+ *   3. 内容 origin 内的地址 → 取出地址中的 **BookId 与规范化路径**，BookId 必须等于当前会话的书
+ *      （共享 origin 平台上不能只比较 origin），然后在当前标签或新标签打开；
+ *   4. 外部链接（http/https/mailto）→ 必须由主界面弹出确认，用户同意后才交给系统打开；
+ *   5. 其他一律拒绝。另外对 navigate 做频率限制（防止页面脚本刷出大量标签或确认框）。
+ * - `key`：只转发白名单内的组合键（历史前进/后退、查找、缩放、关闭/新建标签、命令面板）。
+ * - `position`、`selection`：只更新当前标签的状态，不触发任何其他动作。
+ * - 内容消息永远不能触发：打开文件、访问设置或钥匙串、调用 AI、发起网络请求。
+ */
+
+export const BRIDGE_PROTOCOL_VERSION = 1 as const;
+
+/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致；正反例见 locator.vectors.json。 */
+export interface TextQuote {
+  prefix?: string;
+  exact: string;
+  suffix?: string;
+}
+
+/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致；正反例见 locator.vectors.json。 */
+export interface Locator {
+  /** 书文件内容的 SHA-256（小写十六进制，64 字符）。 */
+  book: string;
+  /** 规范化内部路径，以 / 开头，不含 fragment。 */
+  path: string;
+  fragment?: string;
+  css?: string;
+  quote?: TextQuote;
+  /** 0..1 */
+  progress?: number;
+}
+
+/** 内容侧使用的位置：没有 book，由主界面按会话补全。 */
+export type PageLocator = Omit<Locator, "book">;
+
+/** 页面中的一个小标题（用于目录同步与页内大纲）。 */
+export interface Heading {
+  level: 1 | 2 | 3 | 4 | 5 | 6;
+  text: string;
+  /** 指向该标题的位置，css 必填。 */
+  locator: PageLocator & { css: string };
+}
+
+/** 握手消息（通过 window.postMessage 发送，携带 MessagePort）。 */
+export interface Hello {
+  chimera: "hello";
+  v: typeof BRIDGE_PROTOCOL_VERSION;
+  session: string;
+}
+
+// ───────────────────────── 内容 → 主界面（经 MessagePort）─────────────────────────
+
+export type ContentToHost =
+  /** 握手完成、页面 DOM 就绪（DOMContentLoaded 之后）。 */
+  | { type: "ready"; payload: { path: string; title: string; headings: Heading[] } }
+  /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
+  | { type: "navigate"; payload: { href: string; newTab: boolean } }
+  /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
+  | { type: "position"; payload: { locator: PageLocator } }
+  /** 选区变化（防抖）；选区为空时 text 为空字符串、locator 为 null。 */
+  | { type: "selection"; payload: { text: string; locator: PageLocator | null } }
+  /** 对 reveal 请求的回应。 */
+  | {
+      type: "revealResult";
+      payload: { requestId: number; found: boolean; resolvedBy: "fragment" | "quote" | "css" | "progress" | "none" };
+    }
+  /** 页内查找的状态（index 从 1 开始；无匹配时为 0）。 */
+  | { type: "findResult"; payload: { requestId: number; index: number; total: number } }
+  /** iframe 获得焦点时的键盘组合键（主界面只处理白名单内的）。 */
+  | { type: "key"; payload: { key: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean } }
+  /** 水平滑动手势（历史前进/后退；deltaX 为累计像素，end 表示手势结束）。 */
+  | { type: "swipe"; payload: { deltaX: number; end: boolean } };
+
+// ───────────────────────── 主界面 → 内容（经 MessagePort）─────────────────────────
+
+export type HostToContent =
+  /** 定位到 locator；highlight 为 true 时闪烁高亮目标（搜索命中、AI 引用回跳）。 */
+  | { type: "reveal"; payload: { requestId: number; locator: PageLocator; highlight: boolean } }
+  /** 页内查找。query 为空字符串表示清除高亮。 */
+  | { type: "find"; payload: { requestId: number; query: string; direction: "next" | "prev" } }
+  /** 应用主题与排版（完整 CSS 文本，替换上一次注入的主题）。 */
+  | { type: "theme"; payload: { css: string } }
+  /** 请求立即上报一次 position（例如切换标签前）。 */
+  | { type: "requestPosition"; payload: Record<string, never> };
+
+/** 运行时校验握手消息的结构（bridge 侧使用）。 */
+export function isHello(data: unknown): data is Hello {
+  if (typeof data !== "object" || data === null) return false;
+  const h = data as Record<string, unknown>;
+  return (
+    h.chimera === "hello" &&
+    h.v === BRIDGE_PROTOCOL_VERSION &&
+    typeof h.session === "string" &&
+    h.session.length >= 16 &&
+    h.session.length <= 128
+  );
+}
