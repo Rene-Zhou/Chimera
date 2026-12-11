@@ -1,0 +1,45 @@
+name: v2 CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'tools/**'
+      - 'fixtures/**'
+      - '.github/workflows/ci-v2.yml'
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'tools/**'
+      - 'fixtures/**'
+      - '.github/workflows/ci-v2.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 Rust 工具链
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: 检查格式
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: 运行 Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: 运行测试
+        run: cargo test --workspace
