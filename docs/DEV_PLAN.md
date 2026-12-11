@@ -53,7 +53,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 |---|---|---|---|---|
 | 0.1 | Cargo workspace、各 crate 空骨架、rustfmt/clippy 配置、`ci-v2.yml`（macOS/Windows/Ubuntu 三平台矩阵）；`.gitignore` 补充 `target/`、`node_modules/` | Sol / medium | `Cargo.toml`、`crates/*/Cargo.toml`、`.github/workflows/ci-v2.yml`、`rust-toolchain.toml` | 三平台 CI 全绿；v1 的 `ci.yml` 不受影响 |
 | 0.2 | 按 ARCHITECTURE §3 写出契约代码：`RandomAccess`、`Chm` 的公开 API（方法体先写 `todo!()`）、`Entry`、`ChmError`、`Locator` 及其 JSON Schema、内容管线 trait、检索 API、postMessage 协议的 TS 类型 | **Opus（编排者）/ high**；Astra / high 评审 | `crates/*/src/lib.rs` 中的公开类型、`app/bridge/protocol.ts` | 能编译；Astra 评审通过；文档注释完整 |
-| 0.3 | 测试集工具：`tools/build-fixtures`（调用 chmcmd；Windows CI job 调用 hhc.exe）、`chimera-testkit` 中的 `expected.json` 加载与比对；先完成 CHM_COMPAT §1.2 中的 8 个样本（basic、enc-gbk、enc-big5、path-tolerance、anchors、cross-book、activex、no-hhc） | Sol / high | `fixtures/`、`tools/build-fixtures/`、`crates/chimera-testkit/` | 两种编译器的产物都已入库；CI 重新编译后哈希一致 |
+| 0.3 | 测试集工具：`tools/build-fixtures`（调用 chmcmd；Windows CI job 调用 hhc.exe）、`chimera-testkit` 中的 `expected.json` 加载与比对；先完成 CHM_COMPAT §1.2 中的 8 个样本（basic、enc-gbk、enc-big5、path-tolerance、anchors、cross-book、activex、no-hhc）；**chmlib 参考读取器**（`chimera-testkit` 中用 `cc` 编译 vendored chmlib，实现 `chimera_chm::ContainerRead`），供 WP0.4 与 WP1.2～1.4 在 WP1.1 完成前使用 | Sol / high | `fixtures/`、`tools/build-fixtures/`、`crates/chimera-testkit/` | 两种编译器的产物都已入库；CI 重新编译后哈希一致 |
 | 0.4 | `fixtures/corpus-b.toml` 加下载脚本（含 SHA256 校验）；`tools/linkcheck` 骨架（先基于 chmlib 参考读取器跑通，后续切换到 chimera-chm） | Sol / medium | `fixtures/corpus-b.toml`、`tools/linkcheck/`、`tools/corpus/` | 能在 B 层上输出 `compat-report.json`，作为**基线** |
 
 👤 **G0**：~~评审 PRD~~ ✅（2026-12-12 通过）；~~确认 C 层目录~~ ✅（5 本书已放入 `fixtures/corpus-c/`）；搜索金标由子代理构建（Sol / high，格式见 CHM_COMPAT §5），首要用户抽查。
@@ -64,10 +64,10 @@ WP1.1～1.5 可以完全并行；WP1.2～1.4 在 WP1.1 完成之前，先基于 
 
 | WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
 |---|---|---|---|---|
-| 1.1 | 纯 Rust 容器：ITSF/ITSP/PMGL/PMGI、第 0/1 节、LZX（`lzxd`）及 reset table、块 LRU 缓存、`read_range`；`forbid(unsafe_code)`；fuzz 目标 | **Astra / xhigh** | `crates/chimera-chm/src/container/`、`fuzz/` | A 层全部通过；与 chmlib 在 A、B、基准书上逐 entry 字节一致；模糊测试 1 小时无 panic；基准书顺序读取全部页面 ≤ v1 用时 |
-| 1.2 | 元数据：#SYSTEM、#WINDOWS、#TOPICS、#URLTBL、#STRINGS、#TOCIDX；sitemap（.hhc/.hhk）容错解析（**移植 v1 的 `CHMSitemapParser`、`CHMSystemInfo`、`CHMTextDecoder` 及其测试**，包括 .hhk 双 Name 的处理）；编码检测 | Sol / high | `crates/chimera-chm/src/meta/`、`src/sitemap/`、`src/encoding/` | v1 的对应测试全部移植并通过；基准书目录 8514 项、索引 21 条与 v1 一致；`no-hhc`、`binary-toc` 样本通过 |
-| 1.3 | 内容管线：路径规范化与大小写不敏感索引、lol_html 改写（链接、OBJECT 降级、charset、注入）、CSP；HTML 快照测试 | **Astra / high** | `crates/chimera-content/` | `path-tolerance`、`cross-book`、`activex`、`anchors` 样本通过；linkcheck 的 B 层链接可解析率 ≥ 基线 |
-| 1.4 | 检索：tantivy schema、CJK 二元组与单字字段、繁简转换、子树 facet、原文校验、摘要、Locator 生成；`tools/search-eval` | **Astra / xhigh** | `crates/chimera-index/`、`tools/search-eval/` | 评测集 Top-3 命中率 ≥ 90% 且 ≥ v1 基线；基准书建索引 ≤ 5s、搜索 p95 < 100ms（M 系列芯片） |
+| 1.1 | 纯 Rust 容器：ITSF/ITSP/PMGL/PMGI、第 0/1 节、LZX（`lzxd`）及 reset table、块 LRU 缓存、`read_range`；`forbid(unsafe_code)`；fuzz 目标 | **Astra / xhigh** | `crates/chimera-chm/src/container/`（契约在 `container/mod.rs` 中，签名不可改）、`fuzz/` | A 层全部通过；与 chmlib 在 A、B、基准书上逐 entry 字节一致；模糊测试 1 小时无 panic；基准书顺序读取全部页面 ≤ v1 用时 |
+| 1.2 | 元数据：#SYSTEM、#WINDOWS、#TOPICS、#URLTBL、#STRINGS、#TOCIDX；sitemap（.hhc/.hhk）容错解析（**移植 v1 的 `CHMSitemapParser`、`CHMSystemInfo`、`CHMTextDecoder` 及其测试**，包括 .hhk 双 Name 的处理）；编码检测 | Sol / high | `crates/chimera-chm/src/meta/`、`src/sitemap/`、`src/encoding/`、`src/chm.rs` | v1 的对应测试全部移植并通过；基准书目录 8514 项、索引 21 条与 v1 一致；`no-hhc`、`binary-toc` 样本通过 |
+| 1.3 | 内容管线：路径规范化与大小写不敏感索引、lol_html 改写（链接、OBJECT 降级、charset、注入）、CSP；HTML 快照测试 | **Astra / high** | `crates/chimera-content/src/path/`、`src/serve/` | `path-tolerance`、`cross-book`、`activex`、`anchors` 样本通过；linkcheck 的 B 层链接可解析率 ≥ 基线 |
+| 1.4 | 检索：tantivy schema、CJK 二元组与单字字段、繁简转换、子树 facet、原文校验、摘要、Locator 生成；`tools/search-eval` | **Astra / xhigh** | `crates/chimera-index/`、`crates/chimera-content/src/text/`、`tools/search-eval/` | 评测集 Top-3 命中率 ≥ 90% 且 ≥ v1 基线；基准书建索引 ≤ 5s、搜索 p95 < 100ms（M 系列芯片） |
 | 1.5 | SQLite 存储与迁移；v1 数据导入（ARCHITECTURE §5） | Sol / medium | `crates/chimera-store/` | 用 v1 状态目录的样例完成导入测试；迁移可重复执行 |
 | 1.6 | CLI（全部子命令及 `--json` schema）、`skills/chimera/SKILL.md`、`chimera mcp`（rmcp） | Sol / high | `crates/chimera-cli/`、`skills/` | 在真实的 Claude Code 和 pi 中，用 Skill 完成 5 个查书任务并给出正确引用；MCP 通过 inspector 验证 |
 | 1.7 | linkcheck 切换到 chimera-chm 和内容管线；生成 A、B、C 三层兼容性报告 | Sol / medium | `tools/linkcheck/` | A 层 100%；B 层 ≥ 99% |
