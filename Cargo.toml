@@ -8,6 +8,7 @@ members = [
     "crates/chimera-store",
     "crates/chimera-testkit",
     "tools/build-fixtures",
+    "tools/linkcheck",
 ]
 resolver = "3"
 
