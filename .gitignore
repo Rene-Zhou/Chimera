@@ -10,3 +10,4 @@ dist/
 fixtures/corpus-c/
 target/
 node_modules/
+fixtures/corpus-b/
