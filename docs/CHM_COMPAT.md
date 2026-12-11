@@ -8,7 +8,7 @@
 |---|---|---|---|
 | **A 合成样本** | 自己编写的最小 HTML Help 工程，每个特性一个，用多种编译器编译 | ✅ 工程源文件、编译产物、`expected.json` 全部入库 | 主力回归测试，CI 必跑，目标 100% 通过 |
 | **B 公开真实文件** | 许可允许再分发或下载使用的真实 CHM | ❌ 只入库 `fixtures/corpus-b.toml`（URL + SHA256 + 许可说明），由脚本下载到本地缓存 | 真实世界的覆盖面；CI 每周跑一次（有缓存） |
-| **C 本地私有文件** | 首要用户的 TTRPG 书、各类产品说明书等 | ❌ 通过环境变量 `CHIMERA_CORPUS_C=<目录>` 指定，测试按目录是否存在门控 | 本地验收；报告只输出汇总统计，不输出书的内容 |
+| **C 本地私有文件** | 首要用户的 TTRPG 书、各类产品说明书等 | ❌ 默认位于 `fixtures/corpus-c/`（已加入 .gitignore），可用环境变量 `CHIMERA_CORPUS_C=<目录>` 覆盖；测试按文件是否存在门控 | 本地验收；报告只输出汇总统计，不输出书的内容 |
 
 ### 1.1 A 层：编译器
 
@@ -59,6 +59,20 @@
 }
 ```
 
+### 1.4 C 层现有书目（2026-12-12）
+
+| 文件 | 大小 | 备注 |
+|---|---|---|
+| `DND.26.09.13.chm` | 38.5MB | **验收基准书**（v1 起沿用），GBK，7028 页 |
+| `Pathfinder.v3.1.0.SC.chm` | 69.2MB | 最大的一本 |
+| `PF2 不全书 V1.4（修复版）.chm` | 21.8MB | 文件名含全角括号与空格 |
+| `3R手册-玩家手册.chm` | 26.9MB | 3R 版本 |
+| `3r三宝书.CHM` | 9.6MB | 扩展名为大写 |
+
+搜索金标存放在 `fixtures/corpus-c/gold/`（随书一起被 gitignore），格式见 §5。
+
+> **worktree 注意**：被 gitignore 的目录不会出现在新建的 worktree 中。在 worktree 里工作的 agent 必须设置 `CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c`（指向主仓库的绝对路径）。
+
 ## 2. B 层：候选清单（每一项都需在入清单前核实许可）
 
 | 候选 | 预期价值 | 许可（待核实） |
@@ -88,3 +102,30 @@
 ## 4. 与 v1 的差分
 
 第 1 阶段期间，`chimera-testkit` 用 vendored 的 chmlib 实现了一个参考读取器（仅作开发依赖），对 A、B、C 三层的每个 entry 比对字节是否一致；有差异时输出到报告。v1 的 Swift 实现保留到 v2 达到对等，必要时也可作为行为参照，例如 v1 的 .hhk 双 Name 处理。
+
+## 5. 搜索金标格式（`fixtures/corpus-c/gold/<书文件名>.gold.json`）
+
+```json
+{
+  "schema_version": 1,
+  "book": "DND.26.09.13.chm",
+  "book_sha256": "…",
+  "queries": [
+    {
+      "id": "dnd-001",
+      "q": "专长",
+      "kind": "term-cjk2",
+      "scope": null,
+      "intent": "查找专长规则的总述页",
+      "relevant": [
+        { "path": "/玩家手册/专长/专长.htm", "grade": 2 },
+        { "path": "/玩家手册/专长/警觉.htm", "grade": 1 }
+      ]
+    }
+  ]
+}
+```
+
+- `kind` 的取值：`term-cjk2`（二字词）、`term-cjk1`（单字）、`term-long`（长词或专名）、`phrase`（精确短语）、`latin`（英文或缩写）、`mixed`（中英混排）、`variant`（繁简或异体字）、`question`（自然语言提问，为 AI-2 混合检索预留）、`scoped`（限定在目录子树内，需填 `scope`）。
+- `grade`：2 表示最应该排在前面的权威页面，1 表示相关页面。没有列出的页面一律视为不相关。
+- 金标按"人想要找到哪些页面"来标注，**不参照任何现有搜索实现的输出**。

@@ -26,7 +26,7 @@
 3. **隔离**：每个工作包在独立 worktree 中开发，分支命名 `v2/wpX.Y-<slug>`，以 PR 合入 `main`。v2 代码都在新目录中，不影响 v1 的构建和发布流水线。
 4. **完成定义**：`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test` 全部通过（前端为 lint、typecheck、Vitest）；验收标准中列出的证据写进 PR 描述；新增的公共 API 有文档注释。
 5. **测试驱动**：解析与检索类工作包先写测试（A 层样本 + `expected.json`），再写实现。
-6. **基准书门控**：依赖 `~/Downloads/DND.26.09.13.chm` 的测试在文件不存在时跳过（沿用 v1 的做法）；涉及 C 层的测试由 `CHIMERA_CORPUS_C` 门控。
+6. **基准书门控**：基准书和 C 层的书都位于 `fixtures/corpus-c/`（不入库）。依赖它们的测试在文件不存在时跳过（沿用 v1 的做法）；在 worktree 中需要设置 `CHIMERA_CORPUS_C` 为主仓库该目录的绝对路径。
 7. **阶段关卡**：每个阶段结束时，由首要用户确认后才进入下一阶段（标记 👤 的项需要首要用户参与）。
 
 ## 3. 阶段与工作包
@@ -56,7 +56,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | 0.3 | 测试集工具：`tools/build-fixtures`（调用 chmcmd；Windows CI job 调用 hhc.exe）、`chimera-testkit` 中的 `expected.json` 加载与比对；先完成 CHM_COMPAT §1.2 中的 8 个样本（basic、enc-gbk、enc-big5、path-tolerance、anchors、cross-book、activex、no-hhc） | Sol / high | `fixtures/`、`tools/build-fixtures/`、`crates/chimera-testkit/` | 两种编译器的产物都已入库；CI 重新编译后哈希一致 |
 | 0.4 | `fixtures/corpus-b.toml` 加下载脚本（含 SHA256 校验）；`tools/linkcheck` 骨架（先基于 chmlib 参考读取器跑通，后续切换到 chimera-chm） | Sol / medium | `fixtures/corpus-b.toml`、`tools/linkcheck/`、`tools/corpus/` | 能在 B 层上输出 `compat-report.json`，作为**基线** |
 
-👤 **G0**：首要用户评审 PRD；提供搜索评测查询集（30～50 条）；确认 C 层目录。
+👤 **G0**：~~评审 PRD~~ ✅（2026-12-12 通过）；~~确认 C 层目录~~ ✅（5 本书已放入 `fixtures/corpus-c/`）；搜索金标由子代理构建（Sol / high，格式见 CHM_COMPAT §5），首要用户抽查。
 
 ### 第 1 阶段：Rust core + CLI/MCP
 
@@ -127,4 +127,4 @@ WP1.1～1.5 可以完全并行；WP1.2～1.4 在 WP1.1 完成之前，先基于 
 
 ## 5. 本地环境现状（2026-12-12）
 
-已有：rustc/cargo 1.98.1、Node 26、pnpm 11。缺少：Xcode（iOS 构建必需）、JDK 和 Android SDK（Android 构建必需）、fpc/chmcmd（WP0.3 需要，可以用 `brew install fpc` 安装）。详见 [`DEV_ENV.md`](DEV_ENV.md)。
+已有：rustc/cargo 1.98.1、Node 26、pnpm 11、fpc（含 chmcmd、chmls）、7zz。缺少：Xcode（iOS 构建必需）、JDK 和 Android SDK（Android 构建必需）。详见 [`DEV_ENV.md`](DEV_ENV.md)。

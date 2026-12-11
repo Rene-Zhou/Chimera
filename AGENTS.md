@@ -22,7 +22,7 @@
 - **chmlib** 只能在 `chimera-testkit`（开发依赖）中使用，不得进入任何会随产品分发的 crate。
 - **AI 工具只读**；API Key 只能放在系统钥匙串中，不得进入 WebView 或配置文件。
 - 调试包使用独立的 bundle id（如 `io.github.rene.chimera.debug`），且不声明 `.chm` 文档类型（原因见 DEV_ENV 中的 LaunchServices 卫生一节）。
-- 不得把真实书的内容（基准书、C 层文件）写入仓库、测试快照或日志。
+- 不得把真实书的内容（基准书、C 层文件）写入仓库、测试快照或日志。真实书统一放在 `fixtures/corpus-c/`（已 gitignore）；在 worktree 中请设置 `CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c`。
 
 ## 风格
 

@@ -4,13 +4,13 @@
 |---|---|
 | 产品名称 | Chimera |
 | 版本 | v2.0（草案） |
-| 状态 | 草案，待首要用户评审 |
+| 状态 | 已评审通过（2026-12-12） |
 | 日期 | 2026-12-12 |
 | 前代 | v1.0（macOS 原生 Swift，已发布）：[`docs/v1/PRD.md`](v1/PRD.md)、[`docs/v1/acceptance.md`](v1/acceptance.md) |
 | 首要用户 | 项目作者本人（TTRPG 规则书深度读者，跑团/备团查规则） |
 | 次要用户 | 各平台上需要阅读 CHM 技术文档、产品说明书、电子书的用户；希望让本地 AI agent 查阅 CHM 的开发者 |
 | 配套文档 | 架构 [`ARCHITECTURE.md`](ARCHITECTURE.md) · 兼容性规格与测试集 [`CHM_COMPAT.md`](CHM_COMPAT.md) · 开发计划 [`DEV_PLAN.md`](DEV_PLAN.md) |
-| 验收基准文件 | `~/Downloads/DND.26.09.13.chm`（36.7MB，zh-CN/GBK，7028 个 HTML 页，含 .hhc/.hhk/$FIftiMain，UTF-8 内部路径）；另加 CHM 兼容性测试集（见 CHM_COMPAT） |
+| 验收基准文件 | `fixtures/corpus-c/DND.26.09.13.chm`（不入库；36.7MB，zh-CN/GBK，7028 个 HTML 页，含 .hhc/.hhk/$FIftiMain，UTF-8 内部路径）；另有 C 层的 5 本私有书和 CHM 兼容性测试集（见 CHM_COMPAT） |
 
 ---
 
@@ -146,7 +146,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 |---|---|---|
 | AI-1 | 内置 Agent | 右栏对话（手机上为全屏会话页）；自带 API Key；只读工具（search、read、toc、open）；回答必须附带引用，点击回跳并闪烁高亮；可以把当前页或选中文字作为上下文；会话范围可选单本书或整个书库。**agent 运行时基于成熟框架，不自研循环**（选型见 §10） |
 | AI-2 | 混合检索 | BM25 加端侧向量模型（如 EmbeddingGemma 级别，模型可选下载），后台构建向量索引（移动端在充电时进行）。是否默认开启，取决于评测集上相对纯 BM25 的提升 |
-| AI-3 | AI 服务提供方 | 两类**通用自定义接口**：OpenAI 兼容（Chat Completions / Responses）和 Anthropic 兼容（Messages），用户自行填写 base URL、API Key 和模型名，因此可以接入任何服务，包括用户自己部署的本地模型。另外提供**主流服务的预设**（预填 base URL 与推荐模型）：OpenAI、Anthropic、OpenRouter、DeepSeek，以及 Google Gemini、Moonshot（Kimi）、智谱（GLM）、阿里云百炼（Qwen）等（候选，待确认）。**不对本地模型做专门适配** |
+| AI-3 | AI 服务提供方 | 两类**通用自定义接口**：OpenAI 兼容（Chat Completions / Responses）和 Anthropic 兼容（Messages），用户自行填写 base URL、API Key 和模型名，因此可以接入任何服务，包括用户自己部署的本地模型。另外提供**主流服务的预设**（预填 base URL 与推荐模型）：OpenAI、Anthropic、OpenRouter、DeepSeek，以及 Google Gemini、Moonshot（Kimi）、智谱（GLM）、阿里云百炼（Qwen）。**不对本地模型做专门适配** |
 | P1-4 | 标注与笔记 | 基于 Locator 的高亮和笔记 |
 | P1-5 | 导出 | 导出页面或章节为 Markdown（同时供 agent 使用） |
 | P1-6 | $FIftiMain 复用 | 解析 CHM 自带的全文索引，加速首次搜索 |
@@ -207,7 +207,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 | 同步 | 暂不做 | 首要用户 |
 | 布局 | 宽屏和中屏：左栏可切换面板 + 中间多标签 + 右栏 Agent；**手机：独立的导航栈式交互模型**（U2b） | 首要用户 |
 | Agent 接口 | CLI + Skill 为主，MCP 作为薄封装 | 讨论结论 |
-| 内置 agent 底座 | **不自研 agent 运行时**。不套用 pi coding agent（依赖 Node，iOS 无法运行，而且默认带可写工具）。采用 **Vercel AI SDK 7（`ToolLoopAgent`）**，运行在前端；模型请求通过 Rust 侧代理发出，由代理注入 API Key，因此 Key 不进入 WebView。备选方案为 Rust 的 `rig`。理由见 ARCHITECTURE §7 | 首要用户要求不重复造轮子；选型为采纳建议，待确认 |
+| 内置 agent 底座 | **不自研 agent 运行时**。不套用 pi coding agent（依赖 Node，iOS 无法运行，而且默认带可写工具）。采用 **Vercel AI SDK 7（`ToolLoopAgent`）**，运行在前端；模型请求通过 Rust 侧代理发出，由代理注入 API Key，因此 Key 不进入 WebView。备选方案为 Rust 的 `rig`。理由见 ARCHITECTURE §7 | 首要用户（评审通过） |
 | AI 提供方 | 只提供 OpenAI 兼容和 Anthropic 兼容两类自定义接口，加主流服务预设；本地模型不做专门适配 | 首要用户 |
 | Linux 打包 | AppImage + deb + rpm | 首要用户 |
 | 测试集 | 以自制合成样本为主（可以入库），公开真实文件只入库下载脚本，私有文件只放在本地 | 首要用户 |
@@ -221,7 +221,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 | Apple 开发者账号（公证 + iOS 上架） | 申请 / 暂不申请（只用 TestFlight 侧载或不发布 iOS） | 第 4 阶段（移动端）之前 |
 | Windows 代码签名 | 购买证书 / 暂不签名（SmartScreen 会警告） | 第 2 阶段发布之前 |
 | 各平台最低版本 | 见 §5 | 第 2 阶段之前 |
-| 搜索评测集 | 由首要用户整理 30～50 条查询及预期页面 | 第 1 阶段检索工作包之前 |
+| 搜索评测集 | 已决定：由子代理基于 C 层 5 本书构建金标，首要用户抽查 | 第 1 阶段检索工作包之前完成抽查 |
 
 ## 12. 风险
 
