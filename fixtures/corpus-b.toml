@@ -1,0 +1,111 @@
+# size（字节）和 sha256 均针对最终 CHM。每本书缓存为 <id>.chm。
+# 直接下载的 CHM 使用 archive = "none" 和空 member。
+# 下载来源提供本地测试样本，仓库只记录元数据。
+
+[[book]]
+id = "python-3-8-10"
+url = "https://www.python.org/ftp/python/3.8.10/python3810.chm"
+sha256 = "e40befe3f75cb6c37390f7b1533e7ecfddc5bdd0e01f1118ccd7b53d6ff72400"
+size = 8597086
+archive = "none"
+member = ""
+license = "PSF-2.0；文档示例另可按 0BSD 使用"
+license_url = "https://github.com/python/cpython/blob/v3.8.10/Doc/license.rst"
+generator = "Sphinx + hhc.exe"
+notes = "Python 3.8.10 官方 Windows 帮助，含标准库文档、索引和附录。"
+
+[[book]]
+id = "php-5-en"
+url = "https://doc.php.net/archives/php5/php_manual_en.chm"
+sha256 = "afd3f3cf6b5e8e60de6e692c5cbf3684418295c2416f37aba8da96ab7ff56198"
+size = 17167035
+archive = "none"
+member = ""
+license = "CC-BY-3.0"
+license_url = "https://www.php.net/license/#doc-lic"
+generator = "DocBook / PhD + hhc.exe"
+notes = "PHP 5 官方英文归档，内附 CC BY 3.0。当前官方简体中文下载仅列出 HTML。"
+
+[[book]]
+id = "putty-0-83"
+url = "https://the.earth.li/~sgtatham/putty/0.83/putty.chm"
+sha256 = "3508241b8284fa643a69e6cbbde1a8273748c0d9ad4312be70cb90f26a474ac3"
+size = 367239
+archive = "none"
+member = ""
+license = "MIT"
+license_url = "https://www.chiark.greenend.org.uk/~sgtatham/putty/licence.html"
+generator = "Halibut"
+notes = "PuTTY 0.83 英文用户手册，Halibut 直接生成 CHM。"
+
+[[book]]
+id = "7zip-9-20"
+url = "https://www.7-zip.org/a/7za920.zip"
+sha256 = "bcd680a6b67fb8fc518430ecd459608b693842d54b3256bce608362f4dba8d2e"
+size = 91020
+archive = "zip"
+member = "7-zip.chm"
+license = "LGPL-2.1-or-later"
+license_url = "https://www.7-zip.org/license.txt"
+generator = "hhc.exe"
+notes = "9.20 官方独立命令行版 ZIP。内置帮助许可页将 7z.dll 之外的文件归于 GNU LGPL，同包 license.txt 给出 LGPL 2.1 或更新版本。"
+
+[[book]]
+id = "autohotkey-2-0-19"
+url = "https://github.com/AutoHotkey/AutoHotkey/releases/download/v2.0.19/AutoHotkey_2.0.19.zip"
+sha256 = "33d035bbc23ce61fa83e13da126d17d3eb48ed210ca59e4f4bab46f1be3654c7"
+size = 2025538
+archive = "zip"
+member = "AutoHotkey.chm"
+license = "GPL-2.0"
+license_url = "https://github.com/AutoHotkey/AutoHotkeyDocs/blob/v2/docs/license.htm"
+generator = "hhc.exe"
+notes = "v2.0.19 官方便携 ZIP，CHM 内含同一 GPL v2 许可页。"
+
+[[book]]
+id = "freepascal-3-2-2-ref"
+url = "https://downloads.sourceforge.net/project/freepascal/Documentation/3.2.2/doc-chm.zip"
+sha256 = "2245c8c42e8b279d5d14ef182a3cf078a64979c5dbb9a5161a58e48284b8ea79"
+size = 937391
+archive = "zip"
+member = "help/ref.chm"
+license = "文档源码仓库标示 GPL-2.0"
+license_url = "https://github.com/fpc/FPCDocumentation/blob/bf1ebeec3d4fa55689867678342388c503866e62/LICENSE"
+generator = "TeX4ht + Free Pascal CHM writer"
+notes = "3.2.2 语言参考手册。官方提供离线文档 ZIP；文档源码仓库的 LICENSE 晚于 3.2.2 首发，未在发布 ZIP 中找到独立的许可文件。"
+
+[[book]]
+id = "nsis-3-11"
+url = "https://downloads.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip"
+sha256 = "3ab384cdc93ff8fab8eb518f39af50d0cf1d5784a31d05e31a6328a72cf435e7"
+size = 414860
+archive = "zip"
+member = "nsis-3.11/NSIS.chm"
+license = "Zlib（zlib/libpng）"
+license_url = "https://nsis.sourceforge.io/Docs/AppendixI.html#licenses"
+generator = "Halibut（NSIS 定制版）+ hhc.exe"
+notes = "3.11 官方 ZIP。CHM 附录 I 明确将文档列入 zlib/libpng 许可范围。"
+
+[[book]]
+id = "winmerge-2-16-44-ja"
+url = "https://github.com/WinMerge/winmerge/releases/download/v2.16.44/winmerge-2.16.44-x64-exe.zip"
+sha256 = "a1b91a441452cea8252e7540269d2ad24dbcbd35d7f5fe0b658035eaa869276f"
+size = 1084872
+archive = "zip"
+member = "WinMerge/Docs/WinMergeJapanese.chm"
+license = "GPL-2.0"
+license_url = "https://github.com/WinMerge/winmerge/blob/v2.16.44/LICENSE.md"
+generator = "DocBook XSL + hhc.exe"
+notes = "2.16.44 官方 x64 便携 ZIP 中的日文帮助。"
+
+[[book]]
+id = "ags-manual-0-12-1"
+url = "https://github.com/adventuregamestudio/ags-manual/releases/download/v0.12.1/ags-help.chm"
+sha256 = "819593f4984f4bc5b8994b2cb1963de7c4eb562b15008ae1d3211460b4c81a18"
+size = 6278176
+archive = "none"
+member = ""
+license = "Artistic-2.0"
+license_url = "https://github.com/adventuregamestudio/ags-manual/blob/v0.12.1/README.md#license"
+generator = "Pandoc + hhc.exe"
+notes = "Adventure Game Studio 英文手册。发布流程使用 Windows 的 HTML Help Workshop 构建，文档内容随 AGS 采用 Artistic License 2.0。"
