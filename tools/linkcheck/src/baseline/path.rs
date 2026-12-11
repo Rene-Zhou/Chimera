@@ -12,9 +12,12 @@ pub(crate) enum LinkTarget {
         path: String,
         fragment: Option<String>,
     },
+    /// 跨书链接。`raw_path` 保持链接中的原样（未做百分号解码、未规范化分隔符）：
+    /// `%xx` 解码出的字节属于目标书的编码，GBK/Big5/Shift_JIS 的尾字节可能是 `0x5C`（`\`），
+    /// 必须先按目标书编码解码成 Unicode 再规范化分隔符，见 [`decode_other_book_path`]。
     OtherBook {
         file: String,
-        path_bytes: Vec<u8>,
+        raw_path: String,
         fragment: Option<Vec<u8>>,
     },
     External,
@@ -75,17 +78,25 @@ fn resolve_chm(rest: &str, encoding: &'static Encoding) -> LinkTarget {
         return LinkTarget::InvalidPath;
     }
     let (path, fragment) = split_target(target);
-    let path = percent_decode(path);
-    let Some(path_bytes) =
-        normalized_segments(b"/", &path).map(|segments| with_root(&segments, &path))
-    else {
-        return LinkTarget::InvalidPath;
-    };
     LinkTarget::OtherBook {
         file,
-        path_bytes,
+        raw_path: path.to_owned(),
         fragment: fragment.map(percent_decode),
     }
+}
+
+/// 按目标书的路径编码解析跨书链接的路径：只在链接里**字面出现**的 `/`、`\` 处分段，
+/// 每段单独百分号解码并按 `encoding` 解码，最后消解 `.`/`..`。越过根目录时返回 `None`。
+pub(crate) fn decode_other_book_path(
+    raw_path: &str,
+    encoding: &'static Encoding,
+) -> Option<String> {
+    let decoded = decode_link_path(raw_path, encoding);
+    let segments = normalized_segments(b"", decoded.as_bytes())?;
+    Some(decode_path_bytes(
+        &with_root(&segments, decoded.as_bytes()),
+        encoding,
+    ))
 }
 
 fn resolve_internal(base: &str, href: &str, encoding: &'static Encoding) -> LinkTarget {

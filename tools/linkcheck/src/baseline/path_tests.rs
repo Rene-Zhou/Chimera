@@ -66,7 +66,7 @@ fn recognizes_cross_book_schemes_and_preserves_target_bytes() {
             resolve_link("/index.htm", &href, UTF_8),
             LinkTarget::OtherBook {
                 file: "C:/Books/Other Book.CHM".into(),
-                path_bytes: b"/\xd0\xc7\xcd\xbc.htm".to_vec(),
+                raw_path: r"\%D0%C7%CD%BC.htm".into(),
                 fragment: Some(b"x".to_vec()),
             }
         );
@@ -79,7 +79,7 @@ fn recognizes_cross_book_schemes_and_preserves_target_bytes() {
         resolve_link("/index.htm", "its:other.chm", UTF_8),
         LinkTarget::OtherBook {
             file: "other.chm".into(),
-            path_bytes: b"/".to_vec(),
+            raw_path: String::new(),
             fragment: None
         }
     );
@@ -110,4 +110,20 @@ fn distinguishes_network_mail_script_and_other_schemes() {
         resolve_link("/a.htm", "file:///a.htm", UTF_8),
         LinkTarget::Unsupported
     );
+}
+
+/// PR #7 Codex 评审：GBK 尾字节 0x5C 不得被当作路径分隔符。
+#[test]
+fn cross_book_paths_decode_before_normalizing_separators() {
+    // 「乗」在 GBK 中是 0x81 0x5C。
+    assert_eq!(
+        decode_other_book_path("/%81%5C.htm", GB18030).as_deref(),
+        Some("/乗.htm")
+    );
+    assert_eq!(
+        decode_other_book_path(r"\sub\..\%D0%C7%CD%BC.htm", GB18030).as_deref(),
+        Some("/星图.htm")
+    );
+    assert_eq!(decode_other_book_path("", UTF_8).as_deref(), Some("/"));
+    assert_eq!(decode_other_book_path("/../x.htm", UTF_8), None);
 }

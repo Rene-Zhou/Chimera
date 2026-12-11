@@ -169,10 +169,10 @@ impl Library {
             },
             LinkTarget::OtherBook {
                 file,
-                path_bytes,
+                raw_path,
                 fragment,
             } => {
-                return self.resolve_cross(book, &file, &path_bytes, fragment);
+                return self.resolve_cross(book, &file, &raw_path, fragment);
             }
             LinkTarget::External => Resolution::External,
             LinkTarget::Mailto => Resolution::Mailto,
@@ -187,7 +187,7 @@ impl Library {
         &mut self,
         source: &Book,
         file: &str,
-        path_bytes: &[u8],
+        raw_path: &str,
         fragment: Option<Vec<u8>>,
     ) -> CheckedLink {
         let mut link = CheckedLink {
@@ -205,7 +205,10 @@ impl Library {
             return link;
         };
         link.book_opened = true;
-        let path = baseline::decode_path_bytes(path_bytes, book.path_encoding);
+        let Some(path) = baseline::decode_other_book_path(raw_path, book.path_encoding) else {
+            link.resolution = Resolution::Broken(Failure::InvalidPath);
+            return link;
+        };
         let fragment =
             fragment.map(|bytes| baseline::decode_path_bytes(&bytes, book.path_encoding));
         link.resolution = if path == "/" && fragment.is_none() {

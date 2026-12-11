@@ -5,6 +5,8 @@ mod path;
 mod sitemap;
 mod system;
 
-pub(crate) use path::{LinkTarget, PathIndex, decode_path_bytes, resolve_link};
+pub(crate) use path::{
+    LinkTarget, PathIndex, decode_other_book_path, decode_path_bytes, resolve_link,
+};
 pub(crate) use sitemap::locals;
 pub(crate) use system::{System, read_system};
