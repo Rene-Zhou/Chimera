@@ -1,5 +1,7 @@
 # 第三方组件声明(THIRD_PARTY NOTICES)
 
+> **v1 / v2 说明**:下述 chmlib 仅存在于 v1(Swift)发布物中。v2 使用纯 Rust 自研 CHM 解析器(LZX 解压基于 `lzxd`,MIT/Apache-2.0),**v2 发布物不包含 chmlib**;v2 开发期仅在测试工具 `chimera-testkit` 中编译 vendored chmlib 作差分参照,不随产品分发。v2 的第三方依赖清单将在首个发布前由 `cargo about`/前端许可扫描生成并补入本文件。
+
 ## chmlib 0.40a
 
 - 来源:上游 `chmlib-0.40a`(orig tarball,取自 Ubuntu archive pool,与 jedsoft.org 官方发布同源)

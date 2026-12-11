@@ -5,3 +5,6 @@ xcuserdata/
 *.xcodeproj
 dist/
 .pi/
+
+# v2：C 层私有 CHM 测试集与其搜索金标（真实书，不入库）
+fixtures/corpus-c/

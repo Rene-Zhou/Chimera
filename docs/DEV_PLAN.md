@@ -1,0 +1,130 @@
+# Chimera v2 多 Agent 开发计划
+
+> 配套：[PRD](PRD.md) · [架构](ARCHITECTURE.md) · [CHM 兼容性](CHM_COMPAT.md)
+> 本计划沿用 v1 `docs/v1/PERF_REVIEW.md` 中验证过的做法：**先合入契约，再按文件独占划分工作流，各工作流在独立 worktree 中并行开发，最后统一验收。**
+
+## 1. 角色与模型分工
+
+| 角色 | 模型 | 适合的任务 | 默认推理强度 |
+|---|---|---|---|
+| **编排者 / 架构师** | Claude Opus 5.5（主线程） | 规划、契约设计、集成、阶段验收、与首要用户沟通 | high |
+| **前端与设计** | Claude Opus 5.5（子任务） | 设计体系、UI/UX、React 组件、交互、响应式与移动端布局、文案 | high；设计体系阶段用 xhigh |
+| **复杂后端** | GPT 6.2 Astra | CHM 解析与 LZX、内容管线与路径解析、Locator 解析算法、检索与分词、agent 循环、安全评审 | high；解析器与检索用 xhigh |
+| **通用工程** | GPT 6.2 Sol | 脚手架、CI、CLI/MCP、存储与迁移、测试集工程与工具、Tauri 外壳、打包发布、移动端构建配置 | medium；Tauri 安全相关用 high |
+
+**交叉评审规则**：每个工作包的 PR 由另一个模型评审，评审作为新的委派任务发起。
+
+- Sol 写的后端代码 → Astra 评审（medium）
+- Astra 写的后端代码 → Sol 评审正确性与测试覆盖（medium）；涉及解析器或安全时，再加一轮 Astra 评审（high，用新的上下文）
+- Opus 写的前端代码 → Sol 评审工程质量（medium）；视觉与交互由首要用户在阶段关卡验收
+- 所有 PR 合入前，由编排者做集成检查
+
+## 2. 协作约定
+
+1. **契约先行**：每个阶段开始前，由编排者把跨工作包的接口（Rust trait/类型、JSON Schema、postMessage 协议、IPC commands）合入 `main`，工作包只能实现契约，不得擅自修改。需要改契约时，先回报编排者。
+2. **文件独占**：每个工作包列出自己独占的目录或文件，不得修改范围之外的文件。共享文件（如 `Cargo.toml` 的 workspace 成员列表）由编排者统一修改。
+3. **隔离与分支**：**任何开发都不直接提交到 `main`**。v2 使用长期集成分支 **`v2`**：每个工作包在独立 worktree 中开发，分支命名 `v2/wpX.Y-<slug>`，以 PR 合入 `v2`；`v2` 在阶段关卡（最迟 G2 桌面版达到对等时）经首要用户确认后，再以 PR 合入 `main`。`main` 只接收纯文档 PR 和 v1 的维护修复（同样走 PR）。v2 代码都在新目录中，不影响 v1 的构建和发布流水线。
+4. **完成定义**：`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test` 全部通过（前端为 lint、typecheck、Vitest）；验收标准中列出的证据写进 PR 描述；新增的公共 API 有文档注释。
+5. **测试驱动**：解析与检索类工作包先写测试（A 层样本 + `expected.json`），再写实现。
+6. **基准书门控**：基准书和 C 层的书都位于 `fixtures/corpus-c/`（不入库）。依赖它们的测试在文件不存在时跳过（沿用 v1 的做法）；在 worktree 中需要设置 `CHIMERA_CORPUS_C` 为主仓库该目录的绝对路径。
+7. **阶段关卡**：每个阶段结束时，由首要用户确认后才进入下一阶段（标记 👤 的项需要首要用户参与）。
+
+## 3. 阶段与工作包
+
+依赖关系一览（→ 表示依赖）：
+
+```
+P0 基础 ─┬─ WP0.1 脚手架+CI ─┐
+         ├─ WP0.2 核心契约 ───┼─→ P1 core ─┬─ WP1.1 容器/LZX ──┬─→ WP1.6 CLI/Skill/MCP ─→ G1
+         ├─ WP0.3 A 层样本 ───┘            ├─ WP1.2 元数据/目录 ─┤
+         └─ WP0.4 B 层/linkcheck           ├─ WP1.3 内容管线 ───┤
+                                          ├─ WP1.4 检索 ───────┤
+                                          ├─ WP1.5 存储/迁移 ───┘
+                                          └─ WP2.1 设计体系（提前启动，与 P1 并行）
+P2 桌面 ── WP2.2 Tauri 外壳 ─┬─ WP2.3 bridge.js ─┬─ WP2.4 界面外壳 ─ WP2.5 阅读功能 ─ WP2.6 打包 → G2
+P3 书库/检索 ── WP3.1 ~ WP3.3 → G3
+P4 移动端 ── WP4.1 构建 ─ WP4.2 移动 UX ─ WP4.3 性能 → G4
+P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
+```
+
+### 第 0 阶段：基础与契约
+
+| WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
+|---|---|---|---|---|
+| 0.1 | Cargo workspace、各 crate 空骨架、rustfmt/clippy 配置、`ci-v2.yml`（macOS/Windows/Ubuntu 三平台矩阵）；`.gitignore` 补充 `target/`、`node_modules/` | Sol / medium | `Cargo.toml`、`crates/*/Cargo.toml`、`.github/workflows/ci-v2.yml`、`rust-toolchain.toml` | 三平台 CI 全绿；v1 的 `ci.yml` 不受影响 |
+| 0.2 | 按 ARCHITECTURE §3 写出契约代码：`RandomAccess`、`Chm` 的公开 API（方法体先写 `todo!()`）、`Entry`、`ChmError`、`Locator` 及其 JSON Schema、内容管线 trait、检索 API、postMessage 协议的 TS 类型 | **Opus（编排者）/ high**；Astra / high 评审 | `crates/*/src/lib.rs` 中的公开类型、`app/bridge/protocol.ts` | 能编译；Astra 评审通过；文档注释完整 |
+| 0.3 | 测试集工具：`tools/build-fixtures`（调用 chmcmd；Windows CI job 调用 hhc.exe）、`chimera-testkit` 中的 `expected.json` 加载与比对；先完成 CHM_COMPAT §1.2 中的 8 个样本（basic、enc-gbk、enc-big5、path-tolerance、anchors、cross-book、activex、no-hhc） | Sol / high | `fixtures/`、`tools/build-fixtures/`、`crates/chimera-testkit/` | 两种编译器的产物都已入库；CI 重新编译后哈希一致 |
+| 0.4 | `fixtures/corpus-b.toml` 加下载脚本（含 SHA256 校验）；`tools/linkcheck` 骨架（先基于 chmlib 参考读取器跑通，后续切换到 chimera-chm） | Sol / medium | `fixtures/corpus-b.toml`、`tools/linkcheck/`、`tools/corpus/` | 能在 B 层上输出 `compat-report.json`，作为**基线** |
+
+👤 **G0**：~~评审 PRD~~ ✅（2026-12-12 通过）；~~确认 C 层目录~~ ✅（5 本书已放入 `fixtures/corpus-c/`）；搜索金标由子代理构建（Sol / high，格式见 CHM_COMPAT §5），首要用户抽查。
+
+### 第 1 阶段：Rust core + CLI/MCP
+
+WP1.1～1.5 可以完全并行；WP1.2～1.4 在 WP1.1 完成之前，先基于 `chimera-testkit` 提供的 chmlib 参考读取器（实现了同一个 trait）开发。
+
+| WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
+|---|---|---|---|---|
+| 1.1 | 纯 Rust 容器：ITSF/ITSP/PMGL/PMGI、第 0/1 节、LZX（`lzxd`）及 reset table、块 LRU 缓存、`read_range`；`forbid(unsafe_code)`；fuzz 目标 | **Astra / xhigh** | `crates/chimera-chm/src/container/`、`fuzz/` | A 层全部通过；与 chmlib 在 A、B、基准书上逐 entry 字节一致；模糊测试 1 小时无 panic；基准书顺序读取全部页面 ≤ v1 用时 |
+| 1.2 | 元数据：#SYSTEM、#WINDOWS、#TOPICS、#URLTBL、#STRINGS、#TOCIDX；sitemap（.hhc/.hhk）容错解析（**移植 v1 的 `CHMSitemapParser`、`CHMSystemInfo`、`CHMTextDecoder` 及其测试**，包括 .hhk 双 Name 的处理）；编码检测 | Sol / high | `crates/chimera-chm/src/meta/`、`src/sitemap/`、`src/encoding/` | v1 的对应测试全部移植并通过；基准书目录 8514 项、索引 21 条与 v1 一致；`no-hhc`、`binary-toc` 样本通过 |
+| 1.3 | 内容管线：路径规范化与大小写不敏感索引、lol_html 改写（链接、OBJECT 降级、charset、注入）、CSP；HTML 快照测试 | **Astra / high** | `crates/chimera-content/` | `path-tolerance`、`cross-book`、`activex`、`anchors` 样本通过；linkcheck 的 B 层链接可解析率 ≥ 基线 |
+| 1.4 | 检索：tantivy schema、CJK 二元组与单字字段、繁简转换、子树 facet、原文校验、摘要、Locator 生成；`tools/search-eval` | **Astra / xhigh** | `crates/chimera-index/`、`tools/search-eval/` | 评测集 Top-3 命中率 ≥ 90% 且 ≥ v1 基线；基准书建索引 ≤ 5s、搜索 p95 < 100ms（M 系列芯片） |
+| 1.5 | SQLite 存储与迁移；v1 数据导入（ARCHITECTURE §5） | Sol / medium | `crates/chimera-store/` | 用 v1 状态目录的样例完成导入测试；迁移可重复执行 |
+| 1.6 | CLI（全部子命令及 `--json` schema）、`skills/chimera/SKILL.md`、`chimera mcp`（rmcp） | Sol / high | `crates/chimera-cli/`、`skills/` | 在真实的 Claude Code 和 pi 中，用 Skill 完成 5 个查书任务并给出正确引用；MCP 通过 inspector 验证 |
+| 1.7 | linkcheck 切换到 chimera-chm 和内容管线；生成 A、B、C 三层兼容性报告 | Sol / medium | `tools/linkcheck/` | A 层 100%；B 层 ≥ 99% |
+
+👤 **G1**：首要用户在本机用 CLI 查基准书；审阅兼容性报告和搜索评测结果。
+
+### 第 2 阶段：桌面应用（达到 v1 对等）
+
+| WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
+|---|---|---|---|---|
+| 2.1 | **设计体系**（第 1 阶段期间就启动）：设计令牌（浅色和深色）、字体、图标风格、组件规格；**两套信息架构**：宽屏三栏（含中屏浮层）与手机导航栈（PRD U2b），各自的线框图；关键页面的高保真原型（桌面阅读页、手机书籍主页和阅读页，发布为可交互的 Artifact 供评审）。手机交互必须在这一步就定稿，避免第 4 阶段返工 | **Opus / xhigh** | `app/ui/src/design/`、`docs/DESIGN.md` | 👤 首要用户确认原型 |
+| 2.2 | Tauri 外壳：协议处理器（接入 chimera-content，异步 + Range）、capabilities 隔离、commands（按契约）、文件打开与关联、单实例、窗口状态、深链接 `chimera://open` | Sol / high；**Astra / high 做安全评审** | `app/src-tauri/` | 内容 origin 无法调用 IPC（有测试证明）；三平台都能打开基准书 |
+| 2.3 | bridge.js：链接拦截、Locator 上报与解析（C9）、reveal 与高亮（C1、C10）、页内查找（F6）、主题注入、选区上报；Playwright 测试 | **Astra / high** | `app/bridge/` | `anchors` 样本和 Locator 跨字号、跨宽度测试通过；页内查找与 v1 冒烟场景等价 |
+| 2.4 | 界面外壳：ActivityBar、左栏各面板（虚拟化目录树、索引、搜索、书签）、标签页、右栏占位与引导、设置、命令面板、专注模式、i18n | **Opus / high** | `app/ui/src/`（`design/` 除外） | F3、F4、F5、F7、F9、F10 达到对等 |
+| 2.5 | 阅读功能：历史与滑动翻页、缩放、内容主题、目录同步（C8）、阅读位置恢复（F11）、v1 数据导入的引导界面 | **Opus / high** | `app/ui/src/reader/` | F6、F8、F11、C8 验收通过 |
+| 2.6 | 打包发布：三平台安装包、`release-v2.yml`、Homebrew Cask 升级路径、updater（默认关闭） | Sol / medium | `.github/workflows/release-v2.yml`、`Casks/`、`app/src-tauri/tauri.conf.json` 中的 bundle 段 | 三平台安装包都能安装运行；从 v1 用 cask 升级后，数据导入成功 |
+
+👤 **G2**：首要用户日常使用桌面版一周，验收 F1–F12 对等和 C 系列；发布 v2.0 beta。
+
+### 第 3 阶段：书库与检索升级
+
+| WP | 内容 | 模型 / 强度 | 验收 |
+|---|---|---|---|
+| 3.1 | 书库数据层、跨书索引管理、缓存清理（L1、L3） | Sol / medium | 书移动后能重新定位；删除书后缓存被清理 |
+| 3.2 | 跨书搜索与范围限定（S-4），结果按章节分组（S-5），精确短语模式 | Astra / high | 评测集的跨书查询达标 |
+| 3.3 | 书库界面、搜索面板升级 | Opus / high | 👤 首要用户验收 |
+
+### 第 4 阶段：移动端（iPad、Android 平板与折叠屏、手机）
+
+> 前置条件 👤：安装完整 Xcode（当前只有 Command Line Tools）、JDK 和 Android SDK/NDK；决定是否申请 Apple 开发者账号。
+
+| WP | 内容 | 模型 / 强度 | 验收 |
+|---|---|---|---|
+| 4.1 | iOS 与 Android 构建配置；文档类型与打开方式；Android SAF 的 `RandomAccess` 实现；生命周期与 WebView 状态恢复；CI 移动端构建 | Sol / high | 真机上能打开基准书；折叠屏展开或折叠后状态不丢失 |
+| 4.2 | `shell-phone` 实现（PRD U2b）：书库首页、书籍主页、沉浸式阅读页、"最近页面"栈、全屏会话、底部工具栏与手势、返回行为规则；中屏浮层；折叠屏切换外壳时保持状态 | **Opus / high** | 👤 首要用户在 iPad、手机、Android 宽屏上验收 |
+| 4.3 | 移动端性能：内存上限、后台建索引、启动优化 | Astra / medium | 满足 PRD §8 的移动端指标 |
+
+### 第 5 阶段：AI（v2.x）
+
+| WP | 内容 | 模型 / 强度 | 验收 |
+|---|---|---|---|
+| 5.1 | 基于 AI SDK 7 `ToolLoopAgent` 集成 agent：只读工具定义、系统提示词、引用协议（Locator）、不可信内容的标记、对抗性注入测试集；先做技术验证（spike），确认各 provider 的自定义 `fetch`、流式输出和移动端 WebView 都可行，不可行则切换到 rig | **Astra / high** | 评测问答集的引用准确率；注入样本不会触发越权行为 |
+| 5.2 | Rust 侧 `ai_fetch` 代理（Key 注入、端点白名单、流式转发、数据去向记录）+ 各平台钥匙串存储 + 提供方配置的存储 | Sol / high；**Astra / high 做安全评审** | API Key 不出现在 WebView、配置文件和日志中；未配置的端点一律被拒绝 |
+| 5.3 | Agent 面板：对话、引用卡片与回跳闪烁、把当前页或选中文字加入上下文、会话范围 | **Opus / high** | 👤 首要用户验收 |
+| 5.4 | 混合检索：可选下载 embedding 模型、向量索引、RRF 融合，与 BM25 对比评测 | **Astra / xhigh** | 评测集提升显著时才默认开启 |
+| 5.5 | 提供方设置界面与预设（OpenAI、Anthropic、OpenRouter、DeepSeek 等）；对两类自定义接口逐个预设做兼容性冒烟测试（需要首要用户提供测试 Key，或在本地使用兼容的模拟服务） | Sol / medium（界面部分由 Opus 负责） | 每个预设都能完成一次带工具调用的问答 |
+
+## 4. 首要用户的待办（👤 汇总）
+
+| 时间点 | 事项 |
+|---|---|
+| G0 之前 | 评审 PRD；整理搜索评测集（查询加预期页面）；指定 C 层目录 |
+| WP2.1 | 评审设计原型 |
+| G2 之前 | 决定 Windows 代码签名；确定各平台最低版本 |
+| 第 4 阶段之前 | 安装 Xcode、JDK、Android SDK；决定是否申请 Apple 开发者账号 |
+| 每个关卡 | 实际使用并验收 |
+
+## 5. 本地环境现状（2026-12-12）
+
+已有：rustc/cargo 1.98.1、Node 26、pnpm 11、fpc（含 chmcmd、chmls）、7zz。缺少：Xcode（iOS 构建必需）、JDK 和 Android SDK（Android 构建必需）。详见 [`DEV_ENV.md`](DEV_ENV.md)。

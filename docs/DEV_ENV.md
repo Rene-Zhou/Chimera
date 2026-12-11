@@ -1,5 +1,42 @@
 # 开发环境说明(DEV_ENV)
 
+> 本文件分两部分:**v2(Rust + Tauri)** 在前,**v1(Swift,维护中)** 在后。
+
+## v2 工具链(Rust + Tauri v2)
+
+| 工具 | 用途 | 现状(2026-12-12) |
+|---|---|---|
+| rustup / rustc / cargo 1.98.1 | Rust workspace | ✅ 已安装 |
+| Node 26 + pnpm 11 | 前端 `app/ui`、bridge | ✅ 已安装 |
+| Tauri CLI(`cargo install tauri-cli` 或 `pnpm tauri`) | 桌面/移动构建 | ⏳ WP0.1 时安装 |
+| fpc(含 `chmcmd`、`chmls`) | 编译和检查 A 层样本 | ✅ 已安装(Homebrew) |
+| `7zz` | 解包 CHM(排查问题、构建金标时查看内容) | ✅ 已安装 |
+| HTML Help Workshop `hhc.exe` | 另一种样本编译器 | 仅在 CI Windows runner 上使用 |
+| 完整 Xcode | iOS 构建(Tauri iOS 需要 xcodebuild) | ❌ 仅 CLT,第 4 阶段前安装 |
+| JDK 17+、Android SDK/NDK | Android 构建 | ❌ 缺失,第 4 阶段前安装 |
+| cargo-fuzz(nightly) | 解析器模糊测试 | ⏳ WP1.1 时安装 |
+
+常用命令(WP0.1 落成后以 README/脚本为准):
+
+```bash
+cargo test --workspace            # 全部 Rust 测试(基准书测试按文件存在门控)
+cargo clippy --workspace -- -D warnings
+pnpm -C app/ui test               # 前端测试
+pnpm -C app tauri dev             # 桌面开发运行
+```
+
+环境变量:
+
+- `CHIMERA_BENCHMARK_CHM`:基准书路径(默认 `fixtures/corpus-c/DND.26.09.13.chm`;注意 v1 的 Swift 测试仍然读取 `~/Downloads/DND.26.09.13.chm`)
+- `CHIMERA_CORPUS_B`:B 层下载缓存目录;`CHIMERA_CORPUS_C`:C 层私有书目录(默认 `fixtures/corpus-c/`,已 gitignore;**在 worktree 中必须用绝对路径指向主仓库的这个目录**,见 [CHM_COMPAT](CHM_COMPAT.md) §1.4)
+- `CHIMERA_STATE_DIR`:隔离状态目录(沿用 v1 语义,冒烟/测试用)
+
+> ⚠️ 下文 v1 的「LaunchServices 卫生」规则同样适用于 v2:调试包必须使用 `io.github.rene.chimera.debug` 之类的独立 bundle id,且不声明 `.chm` 文档类型;只有正式发布包才使用 `io.github.rene.chimera`。
+
+---
+
+# v1(Swift)开发环境
+
 ## 机器现状
 
 - macOS(Apple Silicon),**仅安装 Command Line Tools(CLT)**,无完整 Xcode
