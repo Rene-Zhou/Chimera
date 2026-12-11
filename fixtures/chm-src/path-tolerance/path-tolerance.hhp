@@ -1,0 +1,11 @@
+[OPTIONS]
+Compiled file=path-tolerance.chm
+Title=Path Tolerance
+Default topic=index.htm
+Language=0x409 English (United States)
+Contents file=contents.hhc
+Index file=keywords.hhk
+
+[FILES]
+index.htm
+Guide/Mixed Case.htm

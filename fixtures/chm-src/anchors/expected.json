@@ -1,0 +1,80 @@
+{
+  "entries_min": 6,
+  "system": {
+    "title": "Anchors",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Introduction",
+      "local": "/index.htm#intro",
+      "children": []
+    },
+    {
+      "title": "Photo notes",
+      "local": "/chapter.htm#after-image",
+      "children": []
+    }
+  ],
+  "resolve": {},
+  "links": [
+    {
+      "from": "/index.htm",
+      "href": "#intro",
+      "to": {
+        "book": null,
+        "path": "/index.htm",
+        "fragment": "intro"
+      }
+    },
+    {
+      "from": "/index.htm",
+      "href": "chapter.htm#after-image",
+      "to": {
+        "book": null,
+        "path": "/chapter.htm",
+        "fragment": "after-image"
+      }
+    },
+    {
+      "from": "/chapter.htm",
+      "href": "#legacy-name",
+      "to": {
+        "book": null,
+        "path": "/chapter.htm",
+        "fragment": "legacy-name"
+      }
+    }
+  ],
+  "anchors": [
+    {
+      "path": "/index.htm",
+      "fragment": "intro",
+      "exists": true
+    },
+    {
+      "path": "/chapter.htm",
+      "fragment": "after-image",
+      "exists": true
+    },
+    {
+      "path": "/chapter.htm",
+      "fragment": "legacy-name",
+      "exists": true
+    },
+    {
+      "path": "/chapter.htm",
+      "fragment": "missing",
+      "exists": false
+    }
+  ],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/chapter.htm": "chapter.htm",
+    "/tall.png": "tall.png",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

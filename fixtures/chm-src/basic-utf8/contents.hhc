@@ -1,0 +1,19 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD></HEAD><BODY>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Signal Station">
+<param name="Local" value="index.htm">
+</OBJECT>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Beacon">
+<param name="Local" value="beacon.htm">
+</OBJECT>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Logbook">
+<param name="Local" value="log.htm">
+</OBJECT>
+</UL>
+</UL>
+</BODY></HTML>

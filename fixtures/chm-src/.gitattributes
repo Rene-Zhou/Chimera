@@ -1,0 +1,7 @@
+*.hhp text eol=crlf
+*.hhc text eol=lf
+*.hhk text eol=lf
+*.htm text eol=lf
+*.json text eol=lf
+*.png binary
+enc-*/*.htm -text

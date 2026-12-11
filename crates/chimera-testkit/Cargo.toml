@@ -11,6 +11,9 @@ chimera-chm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+anyhow.workspace = true
+
 [build-dependencies]
 cc.workspace = true
 

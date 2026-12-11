@@ -1,0 +1,31 @@
+{
+  "entries_min": 6,
+  "system": {
+    "title": "Reading Room Controls",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Reading Room Controls",
+      "local": "/index.htm",
+      "children": []
+    },
+    {
+      "title": "Reading Room",
+      "local": "/room.htm",
+      "children": []
+    }
+  ],
+  "resolve": {},
+  "links": [],
+  "anchors": [],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/room.htm": "room.htm",
+    "/sign.png": "sign.png",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

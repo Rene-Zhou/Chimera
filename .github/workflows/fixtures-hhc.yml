@@ -1,0 +1,103 @@
+name: v2 CHM 样本
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'fixtures/chm-src/**'
+      - 'fixtures/chm-built/**'
+      - 'tools/build-fixtures/**'
+      - 'crates/chimera-testkit/**'
+      - 'crates/chimera-chm/**'
+      - 'Sources/CChmlib/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/fixtures-hhc.yml'
+  push:
+    branches: [main, v2]
+    paths:
+      - 'fixtures/chm-src/**'
+      - 'fixtures/chm-built/**'
+      - 'tools/build-fixtures/**'
+      - 'crates/chimera-testkit/**'
+      - 'crates/chimera-chm/**'
+      - 'Sources/CChmlib/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/fixtures-hhc.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  chmcmd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 Free Pascal 样本编译器
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fp-utils-3.2.2
+      - name: 比对重新编译的 CHM
+        env:
+          CHMCMD: /usr/bin/chmcmd-3.2.2
+          CHIMERA_REBUILT_FIXTURES: ${{ runner.temp }}/chmcmd-rebuilt
+        run: |
+          cargo run --locked -p build-fixtures -- --out-dir "$CHIMERA_REBUILT_FIXTURES"
+          cargo test --locked -p chimera-testkit --test reference chmcmd_rebuild_matches -- --ignored --nocapture
+
+  hhc:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - name: 安装 HTML Help Workshop
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          choco install html-help-workshop --version=1.32.1 -y --no-progress --execution-timeout=240
+          $workshop = Join-Path ${env:ProgramFiles(x86)} 'HTML Help Workshop'
+          $hhc = Join-Path $workshop 'hhc.exe'
+          if (!(Test-Path $hhc)) {
+            # Microsoft 已下架原下载。使用 Download Center 的归档副本并核对其 SHA-1。
+            $installer = Join-Path $env:RUNNER_TEMP 'htmlhelp.exe'
+            $archive = 'https://web.archive.org/web/20121010000000id_/https://download.microsoft.com/download/0/A/9/0A939EF6-E31C-430F-A3DF-DFAE7960D564/htmlhelp.exe'
+            Invoke-WebRequest -Uri $archive -OutFile $installer -TimeoutSec 120
+            if ((Get-FileHash $installer -Algorithm SHA1).Hash -ne 'FE949E02D25349C6B41C478061BB5464FAA146D0') {
+              throw 'HTML Help Workshop 安装文件的哈希不匹配'
+            }
+            $extracted = Join-Path $env:RUNNER_TEMP 'html-workshop'
+            $extract = Start-Process -FilePath $installer -ArgumentList "/Q /C /T:`"$extracted`"" -Wait -PassThru
+            if ($extract.ExitCode -ne 0) { throw '无法解包 HTML Help Workshop' }
+
+            # 旧安装包的查看器更新会弹出对话框。仅安装编译器与工具。
+            $inf = Join-Path $extracted 'htmlhelp.inf'
+            $fixed = Join-Path $extracted 'htmlhelp-fixed.inf'
+            (Get-Content $inf) -replace '^"hhupd.exe /C', ';$0' | Set-Content -Encoding ascii $fixed
+            $rundll = Join-Path $env:SystemRoot 'SysWOW64/rundll32.exe'
+            $install = Start-Process -FilePath $rundll -ArgumentList "advpack.dll,LaunchINFSection `"$fixed`",,3,N" -Wait -PassThru
+            if ($install.ExitCode -ne 0 -or !(Test-Path $hhc)) { throw '无法安装 HTML Help Workshop' }
+          }
+          "CHIMERA_HHC=$hhc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          exit 0
+      - name: 编译合成 CHM
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:GITHUB_WORKSPACE 'fixtures/chm-built/hhc'
+          New-Item -ItemType Directory -Force -Path $output | Out-Null
+          $projects = Get-ChildItem 'fixtures/chm-src' -Recurse -File -Filter '*.hhp'
+          if (!$projects) { throw '找不到样本工程' }
+          foreach ($project in $projects) {
+            # hhc.exe 成功时返回 1。
+            $build = Start-Process -FilePath $env:CHIMERA_HHC -WorkingDirectory $project.DirectoryName -ArgumentList $project.Name -NoNewWindow -Wait -PassThru
+            $chm = Join-Path $project.DirectoryName ($project.BaseName + '.chm')
+            if ($build.ExitCode -ne 1 -or !(Test-Path $chm) -or (Get-Item $chm).Length -eq 0) {
+              throw "编译失败：$($project.Name)（退出码 $($build.ExitCode)）"
+            }
+            Move-Item -LiteralPath $chm -Destination $output
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixtures-hhc
+          path: fixtures/chm-built/hhc/*.chm
+          if-no-files-found: error

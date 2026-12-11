@@ -1,0 +1,54 @@
+{
+  "entries_min": 6,
+  "system": {
+    "title": "Signal Station",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Signal Station",
+      "local": "/index.htm",
+      "children": [
+        {
+          "title": "Beacon",
+          "local": "/beacon.htm",
+          "children": []
+        },
+        {
+          "title": "Logbook",
+          "local": "/log.htm",
+          "children": []
+        }
+      ]
+    }
+  ],
+  "resolve": {},
+  "links": [
+    {
+      "from": "/index.htm",
+      "href": "beacon.htm",
+      "to": {
+        "book": null,
+        "path": "/beacon.htm",
+        "fragment": null
+      }
+    }
+  ],
+  "anchors": [],
+  "search": [
+    {
+      "q": "brass shutter",
+      "expect_paths": [
+        "/beacon.htm"
+      ]
+    }
+  ],
+  "files": {
+    "/index.htm": "index.htm",
+    "/beacon.htm": "beacon.htm",
+    "/log.htm": "log.htm",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

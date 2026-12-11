@@ -1,0 +1,10 @@
+[OPTIONS]
+Compiled file=no-hhc.chm
+Title=Workshop Notes
+Default topic=index.htm
+Language=0x409 English (United States)
+Full-text search=Yes
+
+[FILES]
+index.htm
+measure.htm
