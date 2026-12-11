@@ -124,6 +124,19 @@ pub enum IndexError {
     /// 查询为空或无法解析。
     #[error("无效查询: {0}")]
     InvalidQuery(String),
+    /// 页面来源报告的错误（读取或解码某一页失败）；构建因此中止，原有索引保持不变。
+    #[error(transparent)]
+    PageSource(#[from] PageSourceError),
+}
+
+/// 页面来源（调用方）在产出 [`PageInput`] 时遇到的错误。
+#[derive(Debug, thiserror::Error)]
+#[error("读取页面 {path} 失败: {message}")]
+pub struct PageSourceError {
+    /// 出错的页面路径。
+    pub path: String,
+    /// 错误描述。
+    pub message: String,
 }
 
 /// 建索引的进度回调参数：`(已处理页数, 总页数)`。
@@ -136,11 +149,15 @@ pub struct BookIndex {
 }
 
 impl BookIndex {
-    /// 在 `dir`（不存在则创建；已存在则清空）中为一本书建索引。
+    /// 为一本书建索引，结果位于 `dir`。
+    ///
+    /// 先在 `dir` 的同级临时目录中构建，全部成功后再原子地替换 `dir`；任何失败（包括 `pages`
+    /// 产出的第一个 `Err`，构建会立即中止）都不会破坏 `dir` 中原有的可用索引。
+    /// 跳过个别坏页的策略由调用方决定：调用方可以自己记录并跳过，而不是产出 `Err`。
     pub fn create(
         dir: &Path,
         book: BookId,
-        pages: impl IntoIterator<Item = PageInput>,
+        pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
         total_pages: usize,
         progress: Progress<'_>,
     ) -> Result<Self, IndexError> {

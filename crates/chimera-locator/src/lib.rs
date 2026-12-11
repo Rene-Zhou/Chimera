@@ -5,7 +5,13 @@
 //! （`app/bridge/protocol.ts`）与之保持一致，由跨语言测试保证。
 //!
 //! **解析顺序**（由 bridge.js 实现）：`fragment` 命中即结束 → `quote` 模糊匹配
-//! （容忍空白差异）→ `css` → `progress`。
+//! （容忍空白差异）→ `css` → `progress`。`quote` 在页内有多个候选时（同页存在完全相同的段落），
+//! 选择位置与 `progress` 最接近的一处；没有 `progress` 时取第一处。生成 Locator 的一方
+//! （检索、bridge）因此应尽量同时填写 `quote` 与 `progress`。
+//!
+//! **三方一致**：Rust 类型、`schema/locator.schema.json`、TS 类型必须接受与拒绝同一组输入，
+//! 以 `schema/locator.vectors.json` 中的正反例为准（Rust 侧见本 crate 测试，TS 侧由 WP2.3 补充）。
+//! 规则：未知字段拒绝；可选字段可以缺失，但**不能为 `null`**；字段约束见 [`Locator::validate`]。
 
 use std::fmt;
 use std::str::FromStr;
@@ -83,6 +89,7 @@ impl From<BookId> for String {
 /// `exact` 是被定位的文本；`prefix`/`suffix` 是紧邻的上下文（建议各 ≤ 32 个字符），
 /// 用于在 `exact` 多次出现时消歧。比较时忽略空白差异。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TextQuote {
     /// 紧邻 `exact` 之前的文本。
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -95,7 +102,10 @@ pub struct TextQuote {
 }
 
 /// 书中的一个位置。
+///
+/// 反序列化会做完整校验（见模块文档的一致性规则）；手工构造的值请在使用前调用 [`Locator::validate`]。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "LocatorWire")]
 pub struct Locator {
     /// 书的标识。
     pub book: BookId,
@@ -145,11 +155,13 @@ impl Locator {
         Ok(())
     }
 
-    /// 编码为深链接 `chimera://open?loc=<base64url(JSON)>`（无填充）。
-    pub fn to_deep_link(&self) -> String {
-        let json = serde_json::to_vec(self).expect("Locator 序列化不会失败");
+    /// 编码为深链接 `chimera://open?loc=<base64url(JSON)>`（无填充）。先做 [`Locator::validate`]，
+    /// 保证生成的链接一定能被 [`Locator::from_deep_link`] 接受。
+    pub fn to_deep_link(&self) -> Result<String, LocatorError> {
+        self.validate()?;
+        let json = serde_json::to_vec(self).map_err(|_| LocatorError::InvalidField("json"))?;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json);
-        format!("{DEEP_LINK_PREFIX}{b64}")
+        Ok(format!("{DEEP_LINK_PREFIX}{b64}"))
     }
 
     /// 解析深链接，并做 [`Locator::validate`] 校验。
@@ -160,7 +172,47 @@ impl Locator {
         let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(b64)
             .map_err(|_| LocatorError::InvalidDeepLink)?;
-        let loc: Self = serde_json::from_slice(&json).map_err(|_| LocatorError::InvalidDeepLink)?;
+        serde_json::from_slice(&json).map_err(|_| LocatorError::InvalidDeepLink)
+    }
+}
+
+/// 反序列化用的线上表示：拒绝未知字段与 `null`，转换时做 [`Locator::validate`]。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocatorWire {
+    book: BookId,
+    path: String,
+    #[serde(default, deserialize_with = "non_null")]
+    fragment: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
+    css: Option<String>,
+    #[serde(default, deserialize_with = "non_null")]
+    quote: Option<TextQuote>,
+    #[serde(default, deserialize_with = "non_null")]
+    progress: Option<f32>,
+}
+
+/// 字段出现时必须是 `T`（`null` 会因为 `T` 不接受 `null` 而报错）；字段缺失时由 `default` 得到 `None`。
+fn non_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+impl TryFrom<LocatorWire> for Locator {
+    type Error = LocatorError;
+
+    fn try_from(w: LocatorWire) -> Result<Self, Self::Error> {
+        let loc = Self {
+            book: w.book,
+            path: w.path,
+            fragment: w.fragment,
+            css: w.css,
+            quote: w.quote,
+            progress: w.progress,
+        };
         loc.validate()?;
         Ok(loc)
     }
@@ -168,6 +220,7 @@ impl Locator {
 
 /// Locator 相关错误。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LocatorError {
     /// 不是 64 位小写十六进制。
     #[error("无效的 BookId: {0}")]
@@ -217,7 +270,7 @@ mod tests {
             progress: Some(0.25),
             ..Locator::page(book(), "/玩家手册/法术.htm")
         };
-        let link = loc.to_deep_link();
+        let link = loc.to_deep_link().unwrap();
         assert!(link.starts_with(DEEP_LINK_PREFIX));
         assert_eq!(Locator::from_deep_link(&link).unwrap(), loc);
     }
@@ -230,6 +283,29 @@ mod tests {
         loc.progress = Some(1.5);
         assert_eq!(loc.validate(), Err(LocatorError::InvalidField("progress")));
         assert!(Locator::from_deep_link("chimera://open?loc=!!").is_err());
+        assert!(loc.to_deep_link().is_err());
+    }
+
+    /// 与 schema、TS 共用的正反例。
+    #[test]
+    fn shared_vectors() {
+        let v: serde_json::Value =
+            serde_json::from_str(include_str!("../schema/locator.vectors.json")).unwrap();
+        for case in v["valid"].as_array().unwrap() {
+            let loc: Locator = serde_json::from_value(case["value"].clone())
+                .unwrap_or_else(|e| panic!("应接受 {}: {e}", case["name"]));
+            // 往返后不变。
+            let again: Locator =
+                serde_json::from_value(serde_json::to_value(&loc).unwrap()).unwrap();
+            assert_eq!(again, loc);
+        }
+        for case in v["invalid"].as_array().unwrap() {
+            assert!(
+                serde_json::from_value::<Locator>(case["value"].clone()).is_err(),
+                "应拒绝 {}",
+                case["name"]
+            );
+        }
     }
 
     /// schema 文件中的示例必须能被 Rust 类型接受（跨语言一致性的 Rust 侧）。

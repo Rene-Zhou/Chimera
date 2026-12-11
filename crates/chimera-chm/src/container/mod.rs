@@ -16,6 +16,8 @@ pub enum Section {
     Uncompressed,
     /// 第 1 节：MSCompressed（LZX），`offset` 是**解压后**流中的偏移。
     Compressed,
+    /// 其他节编号（标准 CHM 只有 0 和 1）。条目照常枚举；读取时返回 [`crate::ChmError::Unsupported`]。
+    Other(u64),
 }
 
 /// 目录中的一个条目（文件或目录）。
@@ -48,15 +50,33 @@ impl Entry {
     }
 }
 
-/// 防御恶意文件的上限。超限时返回 [`crate::ChmError::LimitExceeded`]。
+/// LZX 窗口大小的格式上限（2MB，即窗口位数 21）。超出视为损坏，不可调整。
+pub const MAX_LZX_WINDOW: u32 = 1 << 21;
+
+/// 目录块大小的格式上限。规范中常见为 4KB/8KB，超出视为损坏，不可调整。
+pub const MAX_DIRECTORY_CHUNK_SIZE: u32 = 64 * 1024;
+
+/// 调用方可调的资源预算（防御恶意文件）。超出时返回 [`crate::ChmError::LimitExceeded`]。
+///
+/// 格式固定上限见 [`MAX_LZX_WINDOW`]、[`MAX_DIRECTORY_CHUNK_SIZE`]。所有基于文件中声明值的分配，
+/// 都必须先用受检运算（`checked_*`）对照这些上限，再分配内存。
+///
+/// 外部代码请用 `Limits::default()` 再修改字段，不要用结构体字面量（`#[non_exhaustive]`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limits {
     /// 目录条目数上限。
     pub max_entries: u64,
+    /// 全部条目路径的累计字节数上限（约束目录占用的内存）。
+    pub max_total_path_bytes: u64,
     /// 单个条目长度上限（字节）。
     pub max_entry_length: u64,
     /// 目录块（PMGL/PMGI）数量上限。
     pub max_directory_chunks: u64,
+    /// LZX reset table 的项数上限。
+    pub max_reset_table_entries: u64,
+    /// 第 1 节声明的解压后总长度上限（字节）。
+    pub max_uncompressed_length: u64,
     /// LZX 解压块 LRU 缓存的块数（性能参数，不是安全上限）。
     pub cache_blocks: usize,
 }
@@ -65,8 +85,11 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_entries: 1_000_000,
+            max_total_path_bytes: 256 * 1024 * 1024,
             max_entry_length: 512 * 1024 * 1024,
             max_directory_chunks: 1_000_000,
+            max_reset_table_entries: 4_000_000,
+            max_uncompressed_length: 4 * 1024 * 1024 * 1024,
             cache_blocks: 128,
         }
     }
@@ -77,7 +100,9 @@ impl Default for Limits {
 /// 由纯 Rust 的 [`Container`] 实现，也由 `chimera-testkit` 中的 chmlib 参考读取器实现，
 /// 两者必须对同一文件给出逐字节相同的结果（差分测试）。实现必须线程安全。
 pub trait ContainerRead: Send + Sync {
-    /// 全部条目，按 [`Entry::path`] 的字节序排序。
+    /// 全部条目，按 `(path 的字节序, raw_path 的字节序)` 排序（两个原始名有损解码成同一 `path` 时，
+    /// 以 `raw_path` 决胜）。在打开时排序一次，之后**下标稳定**，可作为条目的标识
+    /// （`chimera_content::path::PathIndex` 返回的就是这个下标）。
     fn entries(&self) -> &[Entry];
 
     /// 按路径**精确**查找（区分大小写，不做任何规范化）。

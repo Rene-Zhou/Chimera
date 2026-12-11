@@ -89,6 +89,9 @@ pub fn read_windows(c: &dyn ContainerRead) -> Result<Vec<WindowDef>> {
 }
 
 /// 读取全部主题。条目不存在时返回空列表。
+///
+/// `#TOPICS` 每项给出标题在 `#STRINGS` 中的偏移和 `#URLTBL` 中的偏移；`#URLTBL` 项再给出
+/// 路径字符串在 **`#URLSTR`** 中的偏移（不要把 `#URLTBL` 的偏移当作字符串）。所有偏移都要做越界检查。
 pub fn read_topics(c: &dyn ContainerRead) -> Result<Vec<Topic>> {
     let _ = c;
     todo!("WP1.2")

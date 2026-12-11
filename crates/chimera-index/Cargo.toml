@@ -9,6 +9,8 @@ rust-version.workspace = true
 chimera-locator.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tantivy.workspace = true
+zhconv.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

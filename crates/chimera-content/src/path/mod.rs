@@ -2,7 +2,8 @@
 //!
 //! **实现归属：WP1.3**。
 
-use chimera_chm::Entry;
+use chimera_chm::ContainerRead;
+use chimera_chm::encoding::Encoding;
 
 /// 一个 `href`/`src` 解析后的目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,11 +17,14 @@ pub enum LinkTarget {
         fragment: Option<String>,
     },
     /// 其他 CHM 中的页面：来自 `ms-its:`、`mk:@MSITStore:`、`its:`。
+    ///
+    /// 目标书内的路径以**字节**保存（`%xx` 已解码、反斜杠已转换、`.`/`..` 已消解），
+    /// 因为它的编码取决于目标书；目标书打开后，用目标书的路径编码调用 [`decode_path_bytes`] 得到路径。
     OtherBook {
-        /// 链接中写的 CHM 文件名或路径（原样，可能是相对路径或绝对 Windows 路径）。
+        /// 链接中写的 CHM 文件名或路径（按当前书的路径编码解码；可能是相对路径或绝对 Windows 路径）。
         file: String,
-        /// 目标书内的规范化路径。
-        path: String,
+        /// 目标书内的规范化路径字节（以 `/` 开头）。
+        path_bytes: Vec<u8>,
         /// 锚点。
         fragment: Option<String>,
     },
@@ -36,11 +40,19 @@ pub enum LinkTarget {
 
 /// 解析页面 `base_path`（本书内规范化路径）中出现的 `href`。
 ///
-/// 需要处理：相对路径、`./`、`../`（不得越过根）、反斜杠、`%xx`（UTF-8 解码失败时按书的默认编码）、
-/// 仅有 `#frag` 的页内链接、`ms-its:file.chm::/p.htm#x`、`mk:@MSITStore:C:\a\b.chm::/p.htm`、
-/// `its:`，以及 scheme 的大小写变体。
-pub fn resolve_link(base_path: &str, href: &str) -> LinkTarget {
-    let _ = (base_path, href);
+/// `path_encoding` 是本书**内部路径**使用的编码：`%xx` 解码出的字节先按 UTF-8 解释，
+/// 不合法时按它解码（通常为 `chimera_chm::encoding::encoding_for_lcid(container.header_lcid())`）。
+///
+/// 需要处理：相对路径、`./`、`../`（不得越过根）、反斜杠、`%xx`、仅有 `#frag` 的页内链接、
+/// `ms-its:file.chm::/p.htm#x`、`mk:@MSITStore:C:\a\b.chm::/p.htm`、`its:`，以及 scheme 的大小写变体。
+pub fn resolve_link(base_path: &str, href: &str, path_encoding: &'static Encoding) -> LinkTarget {
+    let _ = (base_path, href, path_encoding);
+    todo!("WP1.3")
+}
+
+/// 把规范化路径字节解码为路径：先按 UTF-8，不合法时按 `path_encoding`。
+pub fn decode_path_bytes(bytes: &[u8], path_encoding: &'static Encoding) -> String {
+    let _ = (bytes, path_encoding);
     todo!("WP1.3")
 }
 
@@ -51,14 +63,15 @@ pub struct PathIndex {
 }
 
 impl PathIndex {
-    /// 由条目构建。多个条目的规范化键冲突时，优先精确大小写匹配，其次保留字节序最小者。
-    pub fn build<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
-        let _ = entries.into_iter();
+    /// 由容器的全部条目构建（下标即 [`ContainerRead::entries`] 中的位置）。
+    /// 多个条目的大小写不敏感键冲突时，保留下标最小者（大小写不敏感查找只返回它）。
+    pub fn build(container: &dyn ContainerRead) -> Self {
+        let _ = container;
         todo!("WP1.3")
     }
 
-    /// 查找 [`LinkTarget::Internal`] 的 `path` 对应的条目下标（即 [`chimera_chm::ContainerRead::entries`]
-    /// 中的位置）。先精确匹配，再做大小写不敏感匹配。
+    /// 查找 [`LinkTarget::Internal`] 的 `path` 对应的条目下标。先精确匹配，再做大小写不敏感匹配
+    /// （Unicode 简单大小写折叠）。
     pub fn lookup(&self, path: &str) -> Option<usize> {
         let _ = path;
         todo!("WP1.3")

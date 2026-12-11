@@ -9,6 +9,7 @@ rust-version.workspace = true
 chimera-chm.workspace = true
 chimera-locator.workspace = true
 encoding_rs.workspace = true
+lol_html.workspace = true
 thiserror.workspace = true
 
 [lints]

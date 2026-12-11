@@ -125,13 +125,13 @@ pub struct Locator {
 
 ### 3.4 bridge.js ⇄ 主界面协议
 
-内容 iframe 与主界面跨源，只通过 `postMessage` 通信，每条消息都带会话 nonce，主界面校验 `event.origin`。
+内容 iframe 与主界面跨源。每次 iframe 加载时，主界面通过 `postMessage` 把一个 `MessageChannel` 端口交给 bridge.js（握手），之后双方只经这个端口通信。书页脚本不可信，主界面把每条内容消息都当作不可信请求处理（授权规则见 `app/bridge/protocol.ts` 文件头，那里是本协议的权威定义；下表为概览）。
 
 | 方向 | 消息 | 用途 |
 |---|---|---|
 | 内容 → 主 | `ready{path,title,headings}` | 页面加载完成，同步标签标题和目录高亮（C8） |
 | 内容 → 主 | `navigate{href,newTab}` | 拦截链接点击（含 ⌘/Ctrl+点击）；外部链接交给主界面确认后用系统浏览器打开 |
-| 内容 → 主 | `position{locator}` | 节流上报阅读位置（C9） |
+| 内容 → 主 | `position{locator}` | 节流上报阅读位置（C9）；内容侧的 Locator 不含 book，由主界面按会话补全 |
 | 内容 → 主 | `selection{text,locator}` | 选中文字，供书签、引用、发给 agent 使用 |
 | 主 → 内容 | `reveal{locator,highlight?}` | 定位并高亮（C1、C10、AI 引用回跳） |
 | 主 → 内容 | `find{query,dir}` / `findResult{index,total}` | 页内查找（F6） |

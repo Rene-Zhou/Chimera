@@ -78,10 +78,18 @@ pub enum StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// 本地状态存储。
+///
+/// 必须是 `Send + Sync`（Tauri 会在多个命令间共享同一个实例）：实现中用 `Mutex<rusqlite::Connection>`，
+/// 每个写方法在持锁期间完成一个事务。
 #[derive(Debug)]
 pub struct Store {
-    // WP1.5：rusqlite::Connection 等。
+    // WP1.5：Mutex<rusqlite::Connection> 等。
 }
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Store>();
+};
 
 impl Store {
     /// 以读写方式打开（不存在则创建），并执行迁移。
@@ -140,6 +148,19 @@ impl Store {
     /// 保存一本书的阅读位置（调用方负责节流）。
     pub fn set_position(&self, locator: &Locator) -> Result<()> {
         let _ = locator;
+        todo!("WP1.5")
+    }
+
+    /// 一本书的目录展开状态：已展开节点的序号（目录按先序遍历展开后的位置）。
+    /// 同一 BookId 的目录内容固定，因此序号稳定。
+    pub fn toc_expansion(&self, book: &BookId) -> Result<Vec<u32>> {
+        let _ = book;
+        todo!("WP1.5")
+    }
+
+    /// 保存目录展开状态（整体替换）。
+    pub fn set_toc_expansion(&self, book: &BookId, expanded: &[u32]) -> Result<()> {
+        let _ = (book, expanded);
         todo!("WP1.5")
     }
 

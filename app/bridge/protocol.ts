@@ -1,26 +1,50 @@
 /**
- * 主界面 ⇄ 内容 iframe（bridge.js）之间的 postMessage 协议。见 docs/ARCHITECTURE.md §3.4。
+ * 主界面 ⇄ 内容 iframe（bridge.js）之间的通信协议。见 docs/ARCHITECTURE.md §3.4。
  *
- * 契约文件：修改须经编排者同意，并递增 BRIDGE_PROTOCOL_VERSION（不兼容时）。
+ * 契约文件：修改须经编排者同意；不兼容的修改必须递增 BRIDGE_PROTOCOL_VERSION。
  * 实现归属：bridge 侧 WP2.3，主界面侧 WP2.4/2.5。
  *
- * 安全约定：
- * - 内容 iframe 与主界面跨源，只能通过 postMessage 通信。
- * - 每条消息都带会话 nonce：主界面在加载 iframe 时通过地址的 fragment 参数
- *   `#chimera-nonce=<nonce>` 传入（bridge.js 读取后立即从地址中移除），双方都必须校验。
- * - 主界面必须校验 `event.origin` 等于当前书的内容 origin；bridge 必须校验 `event.source === window.parent`。
+ * ## 威胁模型
+ * 书页自身的脚本与 bridge.js 运行在同一个页面里，书页脚本是**不可信**的：它可以伪造任何消息、
+ * 调用 window.parent.postMessage，也能读到页面中的任何全局变量。在 Windows/Android 上，
+ * 所有书共享同一个内容 origin（http://chm.localhost）。因此：
+ * - 协议只保证"消息来自当前这次 iframe 加载"，**不保证消息来自用户操作**；
+ * - 主界面必须把每条内容消息都当作**不可信请求**，按下面的授权规则处理。
+ *
+ * ## 握手（每次 iframe 加载）
+ * 1. 主界面在 iframe 的 load 事件后创建 MessageChannel，把 port2 通过
+ *    `iframe.contentWindow.postMessage({chimera: "hello", v, session}, expectedOrigin, [port2])` 发出。
+ *    `expectedOrigin` 是当前书的内容 origin，`session` 是新的随机值。
+ * 2. bridge.js 作为 <head> 中第一个脚本，在页面任何脚本之前注册**捕获阶段**的 message 监听器；
+ *    只接受第一条 `event.source === window.parent` 且结构正确的 hello，取出端口后调用
+ *    `stopImmediatePropagation()`，之后忽略所有 hello。
+ * 3. 此后双方**只通过这个 MessagePort 通信**；主界面忽略 window 上的所有 message 事件。
+ * 4. 主界面把会话绑定到（iframe 元素、本次加载、当前书 BookId）；iframe 导航或重新加载后，
+ *    旧端口立即关闭，等待新的握手。会话值不出现在 URL 中，页面原有的 #anchor 不受影响。
+ *
+ * ## 主界面的授权规则（必须实现，WP2.4/2.5，评审时逐条核对）
+ * - 所有消息都要做运行时结构校验（字段类型、长度上限），不合法则丢弃。
+ * - `Locator.book` 一律由主界面按当前会话填写：内容侧只发送 {@link PageLocator}（没有 book 字段）。
+ * - `navigate`：
+ *   - 目标在当前书的内容 origin 内 → 在当前标签或新标签打开；
+ *   - `_chimera/open-book`（跨书）→ 只能打开书库中已有的书，或与当前书同目录的文件；
+ *   - 外部链接 → 必须由主界面弹出确认，用户同意后才用系统浏览器打开；
+ *   - 其他 scheme 一律拒绝。另外对 navigate 做频率限制（防止页面脚本刷出大量标签）。
+ * - `key`：只转发白名单内的组合键（历史前进/后退、查找、缩放、关闭/新建标签、命令面板）。
+ * - `position`、`selection`：只更新当前标签的状态，不触发任何其他动作。
+ * - 内容消息永远不能触发：打开文件、访问设置或钥匙串、调用 AI、发起网络请求。
  */
 
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 
-/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致。 */
+/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致；正反例见 locator.vectors.json。 */
 export interface TextQuote {
   prefix?: string;
   exact: string;
   suffix?: string;
 }
 
-/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致。 */
+/** 与 crates/chimera-locator/schema/locator.schema.json 保持一致；正反例见 locator.vectors.json。 */
 export interface Locator {
   /** 书文件内容的 SHA-256（小写十六进制，64 字符）。 */
   book: string;
@@ -33,42 +57,52 @@ export interface Locator {
   progress?: number;
 }
 
+/** 内容侧使用的位置：没有 book，由主界面按会话补全。 */
+export type PageLocator = Omit<Locator, "book">;
+
 /** 页面中的一个小标题（用于目录同步与页内大纲）。 */
 export interface Heading {
   level: 1 | 2 | 3 | 4 | 5 | 6;
   text: string;
-  /** 指向该标题的 Locator（css 必填）。 */
-  locator: Locator;
+  /** 指向该标题的位置，css 必填。 */
+  locator: PageLocator & { css: string };
 }
 
-// ───────────────────────── 内容 → 主界面 ─────────────────────────
+/** 握手消息（通过 window.postMessage 发送，携带 MessagePort）。 */
+export interface Hello {
+  chimera: "hello";
+  v: typeof BRIDGE_PROTOCOL_VERSION;
+  session: string;
+}
+
+// ───────────────────────── 内容 → 主界面（经 MessagePort）─────────────────────────
 
 export type ContentToHost =
-  /** 页面 DOM 就绪（DOMContentLoaded 之后）。 */
+  /** 握手完成、页面 DOM 就绪（DOMContentLoaded 之后）。 */
   | { type: "ready"; payload: { path: string; title: string; headings: Heading[] } }
-  /**
-   * 用户点击链接。bridge 拦截所有导航型点击（含 ⌘/Ctrl+点击、中键）并上报，由主界面决定
-   * 在当前标签、新标签、其他书或系统浏览器中打开。`href` 为改写后的绝对地址。
-   */
+  /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
   | { type: "navigate"; payload: { href: string; newTab: boolean } }
   /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
-  | { type: "position"; payload: { locator: Locator } }
+  | { type: "position"; payload: { locator: PageLocator } }
   /** 选区变化（防抖）；选区为空时 text 为空字符串、locator 为 null。 */
-  | { type: "selection"; payload: { text: string; locator: Locator | null } }
+  | { type: "selection"; payload: { text: string; locator: PageLocator | null } }
   /** 对 reveal 请求的回应。 */
-  | { type: "revealResult"; payload: { requestId: number; found: boolean; resolvedBy: "fragment" | "quote" | "css" | "progress" | "none" } }
+  | {
+      type: "revealResult";
+      payload: { requestId: number; found: boolean; resolvedBy: "fragment" | "quote" | "css" | "progress" | "none" };
+    }
   /** 页内查找的状态（index 从 1 开始；无匹配时为 0）。 */
   | { type: "findResult"; payload: { requestId: number; index: number; total: number } }
-  /** 页面内的键盘快捷键（iframe 获得焦点时主界面收不到按键，由 bridge 转发白名单内的组合键）。 */
+  /** iframe 获得焦点时的键盘组合键（主界面只处理白名单内的）。 */
   | { type: "key"; payload: { key: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean } }
-  /** 水平滑动手势（用于历史前进/后退；delta 为累计像素，end 表示手势结束）。 */
+  /** 水平滑动手势（历史前进/后退；deltaX 为累计像素，end 表示手势结束）。 */
   | { type: "swipe"; payload: { deltaX: number; end: boolean } };
 
-// ───────────────────────── 主界面 → 内容 ─────────────────────────
+// ───────────────────────── 主界面 → 内容（经 MessagePort）─────────────────────────
 
 export type HostToContent =
   /** 定位到 locator；highlight 为 true 时闪烁高亮目标（搜索命中、AI 引用回跳）。 */
-  | { type: "reveal"; payload: { requestId: number; locator: Locator; highlight: boolean } }
+  | { type: "reveal"; payload: { requestId: number; locator: PageLocator; highlight: boolean } }
   /** 页内查找。query 为空字符串表示清除高亮。 */
   | { type: "find"; payload: { requestId: number; query: string; direction: "next" | "prev" } }
   /** 应用主题与排版（完整 CSS 文本，替换上一次注入的主题）。 */
@@ -76,25 +110,15 @@ export type HostToContent =
   /** 请求立即上报一次 position（例如切换标签前）。 */
   | { type: "requestPosition"; payload: Record<string, never> };
 
-/** 线上的消息信封。 */
-export interface Envelope<M> {
-  v: typeof BRIDGE_PROTOCOL_VERSION;
-  nonce: string;
-  msg: M;
-}
-
-export type ContentEnvelope = Envelope<ContentToHost>;
-export type HostEnvelope = Envelope<HostToContent>;
-
-/** 运行时校验信封的外层结构（不校验 msg 细节）。 */
-export function isEnvelope(data: unknown, nonce: string): data is Envelope<unknown> {
+/** 运行时校验握手消息的结构（bridge 侧使用）。 */
+export function isHello(data: unknown): data is Hello {
   if (typeof data !== "object" || data === null) return false;
-  const e = data as Record<string, unknown>;
+  const h = data as Record<string, unknown>;
   return (
-    e.v === BRIDGE_PROTOCOL_VERSION &&
-    e.nonce === nonce &&
-    typeof e.msg === "object" &&
-    e.msg !== null &&
-    typeof (e.msg as Record<string, unknown>).type === "string"
+    h.chimera === "hello" &&
+    h.v === BRIDGE_PROTOCOL_VERSION &&
+    typeof h.session === "string" &&
+    h.session.length >= 16 &&
+    h.session.length <= 128
   );
 }
