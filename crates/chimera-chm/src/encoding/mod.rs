@@ -81,28 +81,47 @@ pub fn detect_page_encoding(bytes: &[u8], book_default: &'static Encoding) -> &'
     }
 }
 
-/// 在 HTML 头部查找 charset 声明。只识别真正的 `<meta>` 标签（跳过 `<!-- -->` 注释），
-/// 并按属性解析：`charset` 属性，或 `http-equiv="content-type"` 加 `content` 中的 `charset=`。
+/// 在 HTML 头部查找 charset 声明。按标签与引号边界推进扫描：
+/// 注释（`<!-- -->`）、`<!…>`/`<?…>` 整体跳过；每个开始或结束标签都完整解析属性（尊重引号），
+/// 因此属性值中出现的 `<meta …>`、`<!--` 都不会被误认。只在 `<meta>` 标签上识别
+/// `charset` 属性，或 `http-equiv="content-type"` 加 `content` 中的 `charset=`。
 fn declared_charset(head: &[u8]) -> Option<&'static Encoding> {
     let mut i = 0;
     while i < head.len() {
-        if head[i..].starts_with(b"<!--") {
-            i = find(&head[i + 4..], b"-->").map(|e| i + 4 + e + 3)?;
+        if head[i] != b'<' {
+            i += 1;
             continue;
         }
-        if head[i] == b'<'
-            && head.len() > i + 5
-            && head[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
-            && (head[i + 5].is_ascii_whitespace() || head[i + 5] == b'/')
+        let rest = &head[i + 1..];
+        if rest.starts_with(b"!--") {
+            i = find(&rest[3..], b"-->").map(|e| i + 4 + e + 3)?;
+        } else if matches!(rest.first(), Some(b'!' | b'?')) {
+            i = rest
+                .iter()
+                .position(|&b| b == b'>')
+                .map(|e| i + 1 + e + 1)?;
+        } else if rest
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
         {
-            let (attrs, end) = parse_attributes(head, i + 5);
-            if let Some(enc) = charset_from_meta(&attrs) {
+            // 结束标签 `</name …>` 的名称从第 2 个字节开始。
+            let closing = usize::from(rest[0] == b'/');
+            let name_len = closing
+                + rest[closing..]
+                    .iter()
+                    .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                    .unwrap_or(rest.len() - closing);
+            let (attrs, end) = parse_attributes(head, i + 1 + name_len);
+            if closing == 0
+                && rest[..name_len].eq_ignore_ascii_case(b"meta")
+                && let Some(enc) = charset_from_meta(&attrs)
+            {
                 return Some(enc);
             }
             i = end;
-            continue;
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     None
 }
@@ -295,6 +314,35 @@ mod tests {
         assert_eq!(
             detect_page_encoding(b"<!-- <meta charset=big5>", GB18030),
             GB18030
+        );
+    }
+
+    #[test]
+    fn attribute_values_do_not_fool_the_scanner() {
+        // 属性值里的 <meta> 不是声明（误报）。
+        assert_eq!(
+            detect_page_encoding(
+                b"<div title=\"<meta charset=big5>\"></div><p>x</p>",
+                GB18030
+            ),
+            GB18030
+        );
+        // 属性值里的 <!-- 不是注释开始，后面的真实声明必须被识别（漏报）。
+        assert_eq!(
+            detect_page_encoding(b"<div title=\"<!--\"></div><meta charset=big5>", GB18030),
+            BIG5
+        );
+        assert_eq!(
+            detect_page_encoding(b"<a title='x>y'><meta charset='big5'>", GB18030),
+            BIG5
+        );
+        // 结束标签、文档类型声明、处理指令不影响扫描。
+        assert_eq!(
+            detect_page_encoding(
+                b"<?xml version=\"1.0\"?><!DOCTYPE html></b><meta charset=big5>",
+                GB18030
+            ),
+            BIG5
         );
     }
 }
