@@ -22,7 +22,7 @@
 │        │                                                                          │
 │  ┌─────▼────────┐ ┌───────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────┐ │
 │  │ chimera-chm  │→│chimera-content│ │chimera-index │ │chimera-store │ │chimera-  │ │
-│  │ 容器/LZX/元数据│ │HTML 管线/路径  │ │tantivy/CJK   │ │SQLite/迁移    │ │agent(v2.x)│ │
+│  │ 容器/LZX/元数据│ │HTML 管线/路径  │ │tantivy/CJK   │ │SQLite/迁移    │ │ai-proxy   │ │
 │  └──────────────┘ └───────────────┘ └──────────────┘ └──────────────┘ └──────────┘ │
 └──────────────────────────────────────────────────────────────────────────────────┘
           同一组 crate 也被 `chimera` CLI（含 `chimera mcp`）复用
@@ -40,12 +40,11 @@ crates/
   chimera-locator/         # Locator 类型与序列化（Rust 与 TS 共用的 schema）
   chimera-index/           # 检索：tantivy、CJK 分词、繁简转换、片段与 Locator
   chimera-store/           # SQLite：书库、书签、位置、设置、v1 导入
-  chimera-agent/           # v2.x：LLM 提供方抽象、只读工具、引用
   chimera-cli/             # 二进制 `chimera`；子命令 `mcp`（rmcp，stdio）
   chimera-testkit/         # 测试集加载、预期结果比对、差分测试（只作开发依赖）
 app/
-  src-tauri/               # Tauri v2 外壳：commands、协议、capabilities、各平台配置
-  ui/                      # React + TS + Vite 前端
+  src-tauri/               # Tauri v2 外壳：commands、协议、capabilities、各平台配置、AI 请求代理（v2.x）
+  ui/                      # React + TS + Vite 前端（shell-wide/ 与 shell-phone/ 两套外壳，共用 components/、state/、agent/）
   bridge/                  # 注入到内容页的 bridge.js（TS 编译产物）
 fixtures/
   chm-src/<case>/          # 合成样本工程（.hhp/.hhc/.hhk/html）+ expected.json
@@ -164,7 +163,12 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
 ## 6. 前端（app/ui）
 
 - React + TypeScript + Vite；Tailwind CSS；Radix UI 基础组件；TanStack Virtual（目录可能超过 8000 项，必须虚拟化）；cmdk（命令面板）；Zustand（状态）；i18next（中英文）。
-- 布局：`ActivityBar | LeftPanel | Tabs+ContentFrame | AgentPanel`。断点 600/840dp 对应 PRD U2 的三档；窄屏时面板改为底部弹出层，标签页改为标签切换器。
+- **两套外壳，共用底层**：
+  - `shell-wide`（宽屏和中屏，PRD U2）：`ActivityBar | LeftPanel | Tabs+ContentFrame | AgentPanel`；在 600–840dp 时左右栏改为浮层。
+  - `shell-phone`（<600dp，PRD U2b）：导航栈式路由，依次为书库首页 → 书籍主页（搜本书、目录、索引、书签）→ 沉浸式阅读页 → 全屏会话；"最近页面"栈代替标签栏。
+  - 两套外壳共用 `state/`（Zustand：书库、标签或最近页面、阅读位置、设置）、`components/`（目录列表、搜索结果、书签项、引用卡片等）和 `agent/`；外壳只负责页面结构和导航。
+  - 窗口尺寸跨过 600dp 时切换外壳（折叠屏展开或折叠、分屏），此前先把当前状态序列化，保证"同一本书、同一位置"继续阅读。
+  - 内容 iframe 与 bridge 协议在两套外壳中完全相同。
 - 设计体系：在第 2 阶段 WP2.1 中先产出设计令牌（颜色、字体、间距、圆角、动效）和组件规格，再写页面。
 
 ## 7. Agent 接口
@@ -172,7 +176,18 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
 - **CLI**（clap）：`chimera <info|toc|search|read|resolve|cite|library|mcp>`，所有命令都支持 `--json`（输出带 `schema_version`）；退出码有统一约定。CLI 与 App 共用书库数据库和索引缓存，以只读方式打开，避免锁冲突。
 - **Skill**：`skills/chimera/SKILL.md`，描述查书的流程（先 search，再 read 目标段落，最后用 cite 生成引用）。
 - **MCP**：`chimera mcp` 使用 rmcp（官方 Rust SDK），通过 stdio 暴露 search、read、toc、cite 工具，内部复用 CLI 的实现。
-- **内置 agent（v2.x）**：Rust 侧实现 agent 循环；提供方抽象支持 OpenAI 兼容接口、Anthropic、Google、本地端点；流式事件通过 Tauri event 推送到前端；API Key 通过 keyring（桌面）或平台插件（移动端）存取，不进入 WebView。
+- **内置 agent（v2.x）：采用成熟运行时，不自研循环。**
+  - **选型**：Vercel AI SDK 7 的 `ToolLoopAgent`（TypeScript），运行在主 WebView 中。备选为 Rust 的 `rig`。
+  - **选它的理由**：
+    - 提供方覆盖最广：官方提供 OpenAI、Anthropic、DeepSeek 等 provider 和 openai-compatible provider，OpenRouter 有社区 provider；
+    - 工具循环、流式输出、重试等能力成熟，并且有面向聊天界面的状态管理，适合直接做 Agent 面板；
+    - 运行在 WebView 中，因此桌面和移动端都能用，不依赖 Node。
+    - rig 仍处于 0.x 版本，一年内从 0.36 升到 0.47，API 拆分变动频繁，更适合作为备选。
+  - **Key 不进入 WebView**：各 provider 都配置自定义 `fetch`（**需验证 AI SDK 7 的各 provider 是否都支持**），由它调用 Tauri command `ai_fetch`。Rust 侧的代理负责：①从钥匙串取出 Key 并注入请求头；②只允许请求用户已配置的提供方端点（白名单）；③把流式响应通过 Tauri Channel 转发回前端；④记录数据去向，供界面展示（PRD §7）。前端只持有 provider ID 和一个占位 Key。
+  - **工具**：`search`、`read`、`toc`、`open` 都是对 Tauri commands 的薄封装，全部只读；工具返回的书中内容统一包裹在明确的"不可信数据"标记中。
+  - **提供方配置**：只有两类，`openai-compatible`（base URL、Key、模型，可选 Chat Completions 或 Responses 接口）和 `anthropic-compatible`（base URL、Key、模型）；预设只是预填好的这两类配置（PRD AI-3）。
+  - **Key 存储**：桌面用 keyring crate；移动端用 Keychain、Keystore 插件。
+  - **CLI 不内置 agent**：外部 agent 通过 CLI、Skill 或 MCP 使用 Chimera 即可。
 
 ## 8. 平台要点
 

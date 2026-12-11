@@ -58,7 +58,7 @@ v2 使用 **Rust + Tauri v2 重写**：core 用纯 Rust 实现，界面跨桌面
 |---|---|---|---|
 | macOS | 14 Sonoma（沿用 v1） | DMG + Homebrew Cask | v2.0 |
 | Windows | 10 1809+ / 11（WebView2） | NSIS/MSI 安装包，后续考虑 winget | v2.0 |
-| Linux | WebKitGTK 4.1（Ubuntu 22.04+） | AppImage + deb | v2.0 |
+| Linux | WebKitGTK 4.1（Ubuntu 22.04+、Fedora 39+） | AppImage + deb + rpm | v2.0 |
 | iPadOS / iOS | 17+ | TestFlight，然后 App Store | v2.1 |
 | Android（手机、平板、折叠屏） | API 29（Android 10）+，System WebView 版本下限待定 | APK，然后上架 Play | v2.1 |
 
@@ -115,11 +115,12 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 | # | 功能 | 说明 |
 |---|---|---|
 | U1 | 三栏布局（桌面、宽屏） | **左栏**：顶部图标切换目录、索引、搜索、书签、书库；**中间**：多标签文档区；**右栏**：Agent 面板（v2.0 显示占位和引导，v2.x 启用）。两侧面板可折叠，并记住状态 |
-| U2 | 响应式三档 | 窄屏（<600dp，手机）：正文全屏，面板改为底部弹出层或抽屉，标签页改为标签切换器，底部工具栏；中屏（600–840dp，折叠屏内屏、平板竖屏）：左右栏以浮层出现；宽屏（>840dp）：完整三栏 |
+| U2 | 宽屏与中屏（三栏体系） | 宽屏（>840dp：桌面、iPad 与安卓平板横屏、折叠屏展开横置）用完整三栏；中屏（600–840dp：折叠屏内屏、平板竖屏）保留三栏的信息架构，左右栏改为浮层 |
+| U2b | **手机（窄屏 <600dp）独立交互模型** | 不沿用三栏，而是围绕"**查**"重新设计的导航栈式界面（类似阅读类 App，而不是 IDE）：<br>① **书库首页**：最近阅读、全部书籍、顶部全局搜索框；<br>② **书籍主页**：顶部是醒目的"搜本书"输入框，下面是目录（整页展示，层层进入，不用抽屉）、索引、书签入口，"继续阅读"按钮；<br>③ **阅读页**：沉浸式全屏，点击正文切换显示或隐藏界面；底部工具栏放目录、搜索、书签、问答、更多（字号/主题）；左右滑动对应历史前进/后退；<br>④ **多标签改为"最近页面"栈**：不显示标签栏，可从工具栏打开最近浏览页面的列表（类似浏览器的标签切换器），数量上限较小；<br>⑤ **问答**：全屏会话页；点击引用跳到阅读页，并显示"返回对话"浮动按钮；<br>⑥ 搜索结果、目录、书签都是整页列表，只用底部弹出层承载轻量操作（如书签编辑、字号调整）。<br>手机与宽屏共用同一套数据、状态和组件库，但**页面结构和导航逻辑各自独立** |
 | U3 | 内容主题化 | 正文字体、字号、行高、宽度、浅色/深色/护眼主题。CSS 注入改用更稳的策略，取代 v1 实验性的反色暗色模式 |
 | U4 | 专注模式 | 一键隐藏两侧面板和标签栏 |
 | U5 | 命令面板 | ⌘K / Ctrl+K，用于搜书内页面、执行命令、切换标签（加速器，非主入口） |
-| U6 | 移动端交互 | 系统返回手势对应阅读历史；单手可达；折叠屏展开/折叠、分屏时保留阅读状态 |
+| U6 | 移动端通用交互 | 系统返回手势在导航栈与阅读历史之间的行为规则明确；单手可达；折叠屏展开或折叠、分屏时在 U2 与 U2b 之间切换布局，且不丢失阅读状态 |
 | U7 | 本地化 | 简体中文 + 英文，默认跟随系统 |
 | U8 | 无障碍 | 支持键盘完整操作、读屏软件标签、系统字号 |
 
@@ -143,9 +144,9 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 
 | # | 功能 | 说明 |
 |---|---|---|
-| AI-1 | 内置 Agent | 右栏对话；自带 API Key；只读工具（search、read、toc、open）；回答必须附带引用，点击回跳并闪烁高亮；可以把当前页或选中文字作为上下文；会话范围可选单本书或整个书库 |
+| AI-1 | 内置 Agent | 右栏对话（手机上为全屏会话页）；自带 API Key；只读工具（search、read、toc、open）；回答必须附带引用，点击回跳并闪烁高亮；可以把当前页或选中文字作为上下文；会话范围可选单本书或整个书库。**agent 运行时基于成熟框架，不自研循环**（选型见 §10） |
 | AI-2 | 混合检索 | BM25 加端侧向量模型（如 EmbeddingGemma 级别，模型可选下载），后台构建向量索引（移动端在充电时进行）。是否默认开启，取决于评测集上相对纯 BM25 的提升 |
-| AI-3 | 本地模型 | 作为另一种提供方：桌面接 Ollama、LM Studio（OpenAI 兼容接口）；移动端试验系统模型（Apple Foundation Models、Gemini Nano）或 llama.cpp。小模型只用单轮的"检索后回答"模式，不跑多轮 agent 循环 |
+| AI-3 | AI 服务提供方 | 两类**通用自定义接口**：OpenAI 兼容（Chat Completions / Responses）和 Anthropic 兼容（Messages），用户自行填写 base URL、API Key 和模型名，因此可以接入任何服务，包括用户自己部署的本地模型。另外提供**主流服务的预设**（预填 base URL 与推荐模型）：OpenAI、Anthropic、OpenRouter、DeepSeek，以及 Google Gemini、Moonshot（Kimi）、智谱（GLM）、阿里云百炼（Qwen）等（候选，待确认）。**不对本地模型做专门适配** |
 | P1-4 | 标注与笔记 | 基于 Locator 的高亮和笔记 |
 | P1-5 | 导出 | 导出页面或章节为 Markdown（同时供 agent 使用） |
 | P1-6 | $FIftiMain 复用 | 解析 CHM 自带的全文索引，加速首次搜索 |
@@ -157,12 +158,13 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 - EPUB、MOBI、PDF 等其他格式
 - CHM 编辑或编译
 - 任何默认联网的功能，任何遥测
+- 本地模型的专门适配（Ollama 集成、端侧推理、系统自带模型等）：用户通过 AI-3 的自定义 base URL 自行接入即可
 - 使用 pi 等编程 agent 作为内置 agent 的底座（见 §10）
 
 ## 7. AI 与隐私细则
 
 1. AI 功能**默认关闭**；没有配置任何提供方时，右栏只显示引导。
-2. **用户自带 API Key**：支持 OpenAI 兼容接口、Anthropic、Google，以及本地 OpenAI 兼容端点。Key 存在系统钥匙串（macOS/iOS Keychain、Android Keystore、Windows Credential Manager、Linux Secret Service），不写入配置文件，也不进入 WebView。
+2. **用户自带 API Key**：通过 AI-3 的 OpenAI 兼容和 Anthropic 兼容两类自定义接口加主流服务预设接入。Key 存在系统钥匙串（macOS/iOS Keychain、Android Keystore、Windows Credential Manager、Linux Secret Service），不写入配置文件，也不进入 WebView。
 3. **数据去向透明**：每次请求前，界面都能看到将发往哪个端点、包含哪些原文片段。不上传整本书。
 4. **工具只读**：内置 agent 的工具只能读书、搜索、打开页面，不能执行命令，也不能写文件。
 5. **防御提示注入**：书中的内容一律视为不可信数据，在提示词中隔离标注；用户需要知道，搜索结果里的文字可能带有指令。
@@ -188,7 +190,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 |---|---|---|
 | macOS | GitHub Release DMG + Homebrew Cask | 待决策：是否申请 Apple 开发者账号做公证（iOS 上架也需要） |
 | Windows | GitHub Release（NSIS/MSI） | 待决策：代码签名证书 |
-| Linux | AppImage + deb | 不需要 |
+| Linux | AppImage + deb + rpm | 不需要 |
 | iOS | TestFlight，然后 App Store | 需要 Apple 开发者账号 |
 | Android | GitHub Release APK，然后 Play | 自签名密钥 |
 
@@ -203,9 +205,11 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 | 平台 | 桌面三平台 + iOS/iPadOS + Android（同时覆盖手机和宽屏） | 首要用户 |
 | 隐私 | 默认离线；AI 用户自带 API Key | 首要用户 |
 | 同步 | 暂不做 | 首要用户 |
-| 布局 | 左栏可切换面板 + 中间多标签 + 右栏 Agent | 首要用户 |
+| 布局 | 宽屏和中屏：左栏可切换面板 + 中间多标签 + 右栏 Agent；**手机：独立的导航栈式交互模型**（U2b） | 首要用户 |
 | Agent 接口 | CLI + Skill 为主，MCP 作为薄封装 | 讨论结论 |
-| 内置 agent 底座 | agent 循环用 Rust 自己实现，不套用 pi（pi 依赖 Node，iOS 无法运行，而且默认带可写工具）；pi 等外部 agent 通过 CLI 和 Skill 接入 | 讨论结论 |
+| 内置 agent 底座 | **不自研 agent 运行时**。不套用 pi coding agent（依赖 Node，iOS 无法运行，而且默认带可写工具）。采用 **Vercel AI SDK 7（`ToolLoopAgent`）**，运行在前端；模型请求通过 Rust 侧代理发出，由代理注入 API Key，因此 Key 不进入 WebView。备选方案为 Rust 的 `rig`。理由见 ARCHITECTURE §7 | 首要用户要求不重复造轮子；选型为采纳建议，待确认 |
+| AI 提供方 | 只提供 OpenAI 兼容和 Anthropic 兼容两类自定义接口，加主流服务预设；本地模型不做专门适配 | 首要用户 |
+| Linux 打包 | AppImage + deb + rpm | 首要用户 |
 | 测试集 | 以自制合成样本为主（可以入库），公开真实文件只入库下载脚本，私有文件只放在本地 | 首要用户 |
 | 仓库 | v2 与 v1 放在同一仓库的新目录中（`crates/`、`app/`、`fixtures/`），v1 进入维护状态，直到 v2 桌面版达到对等 | 讨论结论 |
 | 产品名、图标、协议 | 沿用 v1：Chimera、`assets/icon/chimera.svg`、MIT | v1 |
