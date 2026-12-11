@@ -1,0 +1,12 @@
+[OPTIONS]
+Compiled file=activex.chm
+Title=Reading Room Controls
+Default topic=index.htm
+Language=0x409 English (United States)
+Contents file=contents.hhc
+Index file=keywords.hhk
+
+[FILES]
+index.htm
+room.htm
+sign.png

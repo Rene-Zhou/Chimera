@@ -1,0 +1,38 @@
+{
+  "entries_min": 3,
+  "system": {
+    "title": "Workshop Notes",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Workshop Notes",
+      "local": "/index.htm",
+      "children": []
+    },
+    {
+      "title": "Measuring",
+      "local": "/measure.htm",
+      "children": []
+    }
+  ],
+  "resolve": {},
+  "links": [
+    {
+      "from": "/index.htm",
+      "href": "measure.htm",
+      "to": {
+        "book": null,
+        "path": "/measure.htm",
+        "fragment": null
+      }
+    }
+  ],
+  "anchors": [],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/measure.htm": "measure.htm"
+  }
+}

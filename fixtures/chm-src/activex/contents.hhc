@@ -1,0 +1,13 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD></HEAD><BODY>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Reading Room Controls">
+<param name="Local" value="index.htm">
+</OBJECT>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Reading Room">
+<param name="Local" value="room.htm">
+</OBJECT>
+</UL>
+</BODY></HTML>

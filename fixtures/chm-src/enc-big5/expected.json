@@ -1,0 +1,53 @@
+{
+  "entries_min": 7,
+  "system": {
+    "title": "Big5 Tide Chart",
+    "default_topic": "/index.htm",
+    "lcid": 1028
+  },
+  "toc": [
+    {
+      "title": "Big5 Tide Chart",
+      "local": "/index.htm",
+      "children": [
+        {
+          "title": "Missing declaration",
+          "local": "/undeclared.htm",
+          "children": []
+        },
+        {
+          "title": "Conflicting declaration",
+          "local": "/conflict.htm",
+          "children": []
+        },
+        {
+          "title": "UTF-8 BOM",
+          "local": "/bom.htm",
+          "children": []
+        }
+      ]
+    }
+  ],
+  "resolve": {},
+  "links": [],
+  "anchors": [],
+  "search": [
+    {
+      "q": "潮汐圖",
+      "expect_paths": [
+        "/index.htm",
+        "/undeclared.htm",
+        "/conflict.htm",
+        "/bom.htm"
+      ]
+    }
+  ],
+  "files": {
+    "/index.htm": "index.htm",
+    "/undeclared.htm": "undeclared.htm",
+    "/conflict.htm": "conflict.htm",
+    "/bom.htm": "bom.htm",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

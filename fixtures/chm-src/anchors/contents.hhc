@@ -1,0 +1,13 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD></HEAD><BODY>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Introduction">
+<param name="Local" value="index.htm#intro">
+</OBJECT>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Photo notes">
+<param name="Local" value="chapter.htm#after-image">
+</OBJECT>
+</UL>
+</BODY></HTML>

@@ -1,0 +1,48 @@
+{
+  "entries_min": 5,
+  "system": {
+    "title": "Path Tolerance",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Field Note",
+      "local": "/Guide/Mixed Case.htm",
+      "children": []
+    }
+  ],
+  "resolve": {
+    "/GUIDE/mixed case.HTM": "/Guide/Mixed Case.htm",
+    "./GUIDE\\mixed%20case.HTM": "/Guide/Mixed Case.htm",
+    "/Guide/.././INDEX.HTM": "/index.htm"
+  },
+  "links": [
+    {
+      "from": "/index.htm",
+      "href": "./GUIDE\\mixed%20case.HTM",
+      "to": {
+        "book": null,
+        "path": "/Guide/Mixed Case.htm",
+        "fragment": null
+      }
+    },
+    {
+      "from": "/Guide/Mixed Case.htm",
+      "href": ".././INDEX.HTM",
+      "to": {
+        "book": null,
+        "path": "/index.htm",
+        "fragment": null
+      }
+    }
+  ],
+  "anchors": [],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/Guide/Mixed Case.htm": "Guide/Mixed Case.htm",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

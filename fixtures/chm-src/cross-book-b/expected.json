@@ -1,0 +1,40 @@
+{
+  "entries_min": 4,
+  "system": {
+    "title": "Cross-book B",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Cross-book B",
+      "local": "/index.htm",
+      "children": []
+    }
+  ],
+  "resolve": {},
+  "links": [
+    {
+      "from": "/index.htm",
+      "href": "its:cross-book-a.chm::/index.htm#port-a",
+      "to": {
+        "book": "cross-book-a",
+        "path": "/index.htm",
+        "fragment": "port-a"
+      }
+    }
+  ],
+  "anchors": [
+    {
+      "path": "/index.htm",
+      "fragment": "port-b",
+      "exists": true
+    }
+  ],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/contents.hhc": "contents.hhc",
+    "/keywords.hhk": "keywords.hhk"
+  }
+}

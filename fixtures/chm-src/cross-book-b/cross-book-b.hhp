@@ -1,0 +1,10 @@
+[OPTIONS]
+Compiled file=cross-book-b.chm
+Title=Cross-book B
+Default topic=index.htm
+Language=0x409 English (United States)
+Contents file=contents.hhc
+Index file=keywords.hhk
+
+[FILES]
+index.htm

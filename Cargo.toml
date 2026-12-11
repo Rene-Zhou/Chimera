@@ -7,6 +7,7 @@ members = [
     "crates/chimera-locator",
     "crates/chimera-store",
     "crates/chimera-testkit",
+    "tools/build-fixtures",
 ]
 resolver = "3"
 

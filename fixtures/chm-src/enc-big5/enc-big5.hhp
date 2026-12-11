@@ -1,0 +1,13 @@
+[OPTIONS]
+Compiled file=enc-big5.chm
+Title=Big5 Tide Chart
+Default topic=index.htm
+Language=0x404 Chinese (Taiwan)
+Contents file=contents.hhc
+Index file=keywords.hhk
+
+[FILES]
+index.htm
+undeclared.htm
+conflict.htm
+bom.htm

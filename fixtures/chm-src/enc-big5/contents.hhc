@@ -1,0 +1,23 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD></HEAD><BODY>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Big5 Tide Chart">
+<param name="Local" value="index.htm">
+</OBJECT>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Missing declaration">
+<param name="Local" value="undeclared.htm">
+</OBJECT>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Conflicting declaration">
+<param name="Local" value="conflict.htm">
+</OBJECT>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="UTF-8 BOM">
+<param name="Local" value="bom.htm">
+</OBJECT>
+</UL>
+</UL>
+</BODY></HTML>
