@@ -89,7 +89,7 @@ impl From<BookId> for String {
 /// `exact` 是被定位的文本；`prefix`/`suffix` 是紧邻的上下文（建议各 ≤ 32 个字符），
 /// 用于在 `exact` 多次出现时消歧。比较时忽略空白差异。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "MapOnly<TextQuoteWire>")]
 pub struct TextQuote {
     /// 紧邻 `exact` 之前的文本。
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -105,7 +105,7 @@ pub struct TextQuote {
 ///
 /// 反序列化会做完整校验（见模块文档的一致性规则）；手工构造的值请在使用前调用 [`Locator::validate`]。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(try_from = "LocatorWire")]
+#[serde(try_from = "MapOnly<LocatorWire>")]
 pub struct Locator {
     /// 书的标识。
     pub book: BookId,
@@ -176,7 +176,50 @@ impl Locator {
     }
 }
 
+/// 只接受映射（JSON 对象）形式的输入。serde 派生的结构体默认也接受序列（按位置），而 Schema 只允许对象。
+struct MapOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = MapOnly<T>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapOnly)
+            }
+        }
+        d.deserialize_map(V(std::marker::PhantomData))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextQuoteWire {
+    #[serde(default)]
+    prefix: String,
+    exact: String,
+    #[serde(default)]
+    suffix: String,
+}
+
+impl From<MapOnly<TextQuoteWire>> for TextQuote {
+    fn from(MapOnly(w): MapOnly<TextQuoteWire>) -> Self {
+        Self {
+            prefix: w.prefix,
+            exact: w.exact,
+            suffix: w.suffix,
+        }
+    }
+}
+
 /// 反序列化用的线上表示：拒绝未知字段与 `null`，转换时做 [`Locator::validate`]。
+/// `progress` 先按 `f64` 校验范围再收窄为 `f32`，避免 `1.00000001` 被舍入成 `1.0` 后通过校验。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocatorWire {
@@ -189,7 +232,7 @@ struct LocatorWire {
     #[serde(default, deserialize_with = "non_null")]
     quote: Option<TextQuote>,
     #[serde(default, deserialize_with = "non_null")]
-    progress: Option<f32>,
+    progress: Option<f64>,
 }
 
 /// 字段出现时必须是 `T`（`null` 会因为 `T` 不接受 `null` 而报错）；字段缺失时由 `default` 得到 `None`。
@@ -201,17 +244,20 @@ where
     T::deserialize(d).map(Some)
 }
 
-impl TryFrom<LocatorWire> for Locator {
+impl TryFrom<MapOnly<LocatorWire>> for Locator {
     type Error = LocatorError;
 
-    fn try_from(w: LocatorWire) -> Result<Self, Self::Error> {
+    fn try_from(MapOnly(w): MapOnly<LocatorWire>) -> Result<Self, Self::Error> {
+        if w.progress.is_some_and(|p| !(0.0..=1.0).contains(&p)) {
+            return Err(LocatorError::InvalidField("progress"));
+        }
         let loc = Self {
             book: w.book,
             path: w.path,
             fragment: w.fragment,
             css: w.css,
             quote: w.quote,
-            progress: w.progress,
+            progress: w.progress.map(|p| p as f32),
         };
         loc.validate()?;
         Ok(loc)

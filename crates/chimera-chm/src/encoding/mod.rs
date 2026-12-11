@@ -81,44 +81,118 @@ pub fn detect_page_encoding(bytes: &[u8], book_default: &'static Encoding) -> &'
     }
 }
 
-/// 在 HTML 头部查找 charset 声明（ASCII 大小写不敏感的宽松扫描）。
+/// 在 HTML 头部查找 charset 声明。只识别真正的 `<meta>` 标签（跳过 `<!-- -->` 注释），
+/// 并按属性解析：`charset` 属性，或 `http-equiv="content-type"` 加 `content` 中的 `charset=`。
 fn declared_charset(head: &[u8]) -> Option<&'static Encoding> {
-    let lower: Vec<u8> = head.iter().map(u8::to_ascii_lowercase).collect();
-    let mut from = 0;
-    while let Some(pos) = find(&lower[from..], b"<meta") {
-        let start = from + pos;
-        let end = lower[start..]
-            .iter()
-            .position(|&b| b == b'>')
-            .map_or(lower.len(), |e| start + e);
-        let tag = &lower[start..end];
-        if let Some(cs) = find(tag, b"charset") {
-            let mut rest = &tag[cs + b"charset".len()..];
-            rest = trim_start(rest);
-            if let Some(r) = rest.strip_prefix(b"=") {
-                let r = trim_start(r);
-                let r = r
-                    .strip_prefix(b"\"")
-                    .or_else(|| r.strip_prefix(b"'"))
-                    .unwrap_or(r);
-                let label_end = r
-                    .iter()
-                    .position(|&b| {
-                        matches!(b, b'"' | b'\'' | b';' | b'>' | b'/') || b.is_ascii_whitespace()
-                    })
-                    .unwrap_or(r.len());
-                if let Some(enc) = Encoding::for_label(&r[..label_end]) {
-                    let name = enc.name();
-                    if name == "UTF-16LE" || name == "UTF-16BE" {
-                        return Some(UTF_8);
-                    }
-                    return Some(enc);
-                }
-            }
+    let mut i = 0;
+    while i < head.len() {
+        if head[i..].starts_with(b"<!--") {
+            i = find(&head[i + 4..], b"-->").map(|e| i + 4 + e + 3)?;
+            continue;
         }
-        from = end.max(start + 1);
+        if head[i] == b'<'
+            && head.len() > i + 5
+            && head[i + 1..i + 5].eq_ignore_ascii_case(b"meta")
+            && (head[i + 5].is_ascii_whitespace() || head[i + 5] == b'/')
+        {
+            let (attrs, end) = parse_attributes(head, i + 5);
+            if let Some(enc) = charset_from_meta(&attrs) {
+                return Some(enc);
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
     }
     None
+}
+
+/// `(小写属性名, 原始值)`。
+type Attribute = (Vec<u8>, Vec<u8>);
+
+/// 解析标签属性，返回 `(小写属性名, 原始值)` 列表与标签结束后的位置。
+fn parse_attributes(s: &[u8], mut i: usize) -> (Vec<Attribute>, usize) {
+    let mut attrs = Vec::new();
+    loop {
+        while i < s.len() && (s[i].is_ascii_whitespace() || s[i] == b'/') {
+            i += 1;
+        }
+        if i >= s.len() {
+            return (attrs, i);
+        }
+        if s[i] == b'>' {
+            return (attrs, i + 1);
+        }
+        let name_start = i;
+        while i < s.len() && !s[i].is_ascii_whitespace() && !matches!(s[i], b'=' | b'>' | b'/') {
+            i += 1;
+        }
+        let name = s[name_start..i].to_ascii_lowercase();
+        while i < s.len() && s[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = Vec::new();
+        if i < s.len() && s[i] == b'=' {
+            i += 1;
+            while i < s.len() && s[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < s.len() && (s[i] == b'"' || s[i] == b'\'') {
+                let quote = s[i];
+                let v_start = i + 1;
+                let v_end = s[v_start..]
+                    .iter()
+                    .position(|&b| b == quote)
+                    .map_or(s.len(), |p| v_start + p);
+                value = s[v_start..v_end].to_vec();
+                i = (v_end + 1).min(s.len());
+            } else {
+                let v_start = i;
+                while i < s.len() && !s[i].is_ascii_whitespace() && s[i] != b'>' {
+                    i += 1;
+                }
+                value = s[v_start..i].to_vec();
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name, value));
+        }
+    }
+}
+
+fn charset_from_meta(attrs: &[Attribute]) -> Option<&'static Encoding> {
+    let get = |n: &[u8]| {
+        attrs
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_slice())
+    };
+    let label = if let Some(cs) = get(b"charset") {
+        cs.to_vec()
+    } else if get(b"http-equiv")
+        .is_some_and(|v| v.trim_ascii().eq_ignore_ascii_case(b"content-type"))
+    {
+        let content = get(b"content")?.to_ascii_lowercase();
+        let pos = find(&content, b"charset")?;
+        let rest = trim_start(&content[pos + b"charset".len()..]);
+        let rest = trim_start(rest.strip_prefix(b"=")?);
+        let rest = rest
+            .strip_prefix(b"\"")
+            .or_else(|| rest.strip_prefix(b"'"))
+            .unwrap_or(rest);
+        let end = rest
+            .iter()
+            .position(|&b| matches!(b, b'"' | b'\'' | b';') || b.is_ascii_whitespace())
+            .unwrap_or(rest.len());
+        rest[..end].to_vec()
+    } else {
+        return None;
+    };
+    let enc = Encoding::for_label(label.trim_ascii())?;
+    if enc.name() == "UTF-16LE" || enc.name() == "UTF-16BE" {
+        return Some(UTF_8);
+    }
+    Some(enc)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -189,5 +263,38 @@ mod tests {
         );
         assert_eq!(detect_page_encoding(b"", BIG5), BIG5);
         assert_eq!(detect_page_encoding(b"<meta charset", BIG5), BIG5);
+    }
+
+    #[test]
+    fn only_real_meta_declarations_count() {
+        // 注释中的 meta、其他属性名、没有 http-equiv 的 content 都不算声明。
+        assert_eq!(
+            detect_page_encoding(b"<!-- <meta charset=big5> --><p>x</p>", GB18030),
+            GB18030
+        );
+        assert_eq!(
+            detect_page_encoding(b"<meta data-charset=big5><p>x</p>", GB18030),
+            GB18030
+        );
+        assert_eq!(
+            detect_page_encoding(b"<meta name=x content=\"charset=big5\">", GB18030),
+            GB18030
+        );
+        assert_eq!(
+            detect_page_encoding(b"<metadata charset=big5>", GB18030),
+            GB18030
+        );
+        // 注释之后的真实声明仍然生效；未闭合的注释直接放弃。
+        assert_eq!(
+            detect_page_encoding(
+                b"<!-- x --><META HTTP-EQUIV='Content-Type' CONTENT='text/html; Charset = big5'>",
+                GB18030
+            ),
+            BIG5
+        );
+        assert_eq!(
+            detect_page_encoding(b"<!-- <meta charset=big5>", GB18030),
+            GB18030
+        );
     }
 }
