@@ -18,13 +18,14 @@ pub enum LinkTarget {
     },
     /// 其他 CHM 中的页面：来自 `ms-its:`、`mk:@MSITStore:`、`its:`。
     ///
-    /// 目标书内的路径以**字节**保存（`%xx` 已解码、反斜杠已转换、`.`/`..` 已消解），
-    /// 因为它的编码取决于目标书；目标书打开后，用目标书的路径编码调用 [`decode_path_bytes`] 得到路径。
+    /// 目标书内的路径**保持链接中的原样**（未做百分号解码，也未规范化分隔符）：`%xx` 解码出的字节
+    /// 属于目标书的编码，而 GBK/Big5/Shift_JIS 双字节字符的尾字节可能是 `0x5C`（`\`），
+    /// 在解码前规范化分隔符会把字符拆坏。目标书打开后，用 [`resolve_other_book_path`] 得到路径。
     OtherBook {
         /// 链接中写的 CHM 文件名或路径（按当前书的路径编码解码；可能是相对路径或绝对 Windows 路径）。
         file: String,
-        /// 目标书内的规范化路径字节（以 `/` 开头）。
-        path_bytes: Vec<u8>,
+        /// `::` 之后、`#` 与 `?` 之前的原始路径文本（可能为空，表示目标书的默认页）。
+        raw_path: String,
         /// 锚点。
         fragment: Option<String>,
     },
@@ -50,9 +51,19 @@ pub fn resolve_link(base_path: &str, href: &str, path_encoding: &'static Encodin
     todo!("WP1.3")
 }
 
-/// 把规范化路径字节解码为路径：先按 UTF-8，不合法时按 `path_encoding`。
+/// 把路径字节解码为字符串：先按 UTF-8，不合法时按 `path_encoding`。
 pub fn decode_path_bytes(bytes: &[u8], path_encoding: &'static Encoding) -> String {
     let _ = (bytes, path_encoding);
+    todo!("WP1.3")
+}
+
+/// 按目标书的路径编码解析 [`LinkTarget::OtherBook`] 的 `raw_path`：只在链接中**字面出现**的
+/// `/`、`\` 处分段，每段单独百分号解码并用 [`decode_path_bytes`] 解码，最后消解 `.`/`..`。
+/// 返回以 `/` 开头的规范化路径；越过根目录等无效路径返回 `None`；空路径返回 `Some("/")`。
+///
+/// 回归用例：`resolve_other_book_path("/%81%5C.htm", GBK)` 必须得到 `/乗.htm`（「乗」的 GBK 尾字节为 `0x5C`）。
+pub fn resolve_other_book_path(raw_path: &str, path_encoding: &'static Encoding) -> Option<String> {
+    let _ = (raw_path, path_encoding);
     todo!("WP1.3")
 }
 
