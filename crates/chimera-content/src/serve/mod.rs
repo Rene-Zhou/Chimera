@@ -10,7 +10,9 @@
 //! - `<meta charset>`/`http-equiv` 改为 utf-8；
 //! - 在 `<head>`（没有则在文档开头）注入 bridge 脚本与主题样式。
 //!
-//! 路径以 `_chimera/` 开头的请求是应用保留地址，由协议处理器处理，不进入本服务。
+//! 路径以 `_chimera/` 开头的请求是应用保留地址（bridge 脚本、主题样式、跨书跳转等），由协议处理器处理，
+//! 不进入本服务。保留地址**挂在每本书自己的 origin 下**（`<origin_base>_chimera/…`），
+//! 因此与书页同源，CSP 的 `'self'` 即可放行，无需为它们放宽任何来源。
 
 use std::sync::Arc;
 
@@ -30,13 +32,28 @@ pub struct ServeOptions {
     /// 本书内容的地址前缀，以 `/` 结尾。各平台不同：
     /// macOS/iOS/Linux 为 `chm://<book>/`，Windows/Android 为 `http://chm.localhost/<book>/`。
     pub origin_base: String,
-    /// bridge 脚本的绝对地址（例如 `chm://_chimera/bridge.js`）。
-    pub bridge_script_url: String,
-    /// 主题样式表的绝对地址；`None` 表示不注入。
-    pub theme_css_url: Option<String>,
+    /// 是否注入主题样式表（[`ServeOptions::theme_css_url`]）。
+    pub inject_theme: bool,
     /// 允许嵌入本内容的来源（CSP `frame-ancestors`）：应用主界面的 origin（各平台不同，
     /// 例如 `tauri://localhost`、`http://tauri.localhost`）以及内容 origin 自身（用于书内 frameset/iframe，C4）。
     pub frame_ancestors: Vec<String>,
+}
+
+impl ServeOptions {
+    /// 应用保留地址：`<origin_base>_chimera/<name>`，与书页同源。
+    pub fn reserved_url(&self, name: &str) -> String {
+        format!("{}_chimera/{name}", self.origin_base)
+    }
+
+    /// 注入到每个 HTML 页面的 bridge 脚本地址（同源，见 [`ServeOptions::reserved_url`]）。
+    pub fn bridge_script_url(&self) -> String {
+        self.reserved_url("bridge.js")
+    }
+
+    /// 主题样式表地址（同源）。
+    pub fn theme_css_url(&self) -> String {
+        self.reserved_url("theme.css")
+    }
 }
 
 /// HTTP Range 请求（单区间）。
@@ -126,6 +143,21 @@ impl ContentService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_urls_share_the_book_origin() {
+        let opts = ServeOptions {
+            book: BookId::from_content(b"x"),
+            book_encoding: encoding_rs::GBK,
+            path_encoding: encoding_rs::GBK,
+            origin_base: "chm://abc/".to_owned(),
+            inject_theme: true,
+            frame_ancestors: vec![],
+        };
+        // 与书页同源，CSP 的 'self' 才能放行 bridge（PR #4 Codex 评审）。
+        assert_eq!(opts.bridge_script_url(), "chm://abc/_chimera/bridge.js");
+        assert_eq!(opts.theme_css_url(), "chm://abc/_chimera/theme.css");
+    }
 
     #[test]
     fn csp_forbids_network_and_objects() {

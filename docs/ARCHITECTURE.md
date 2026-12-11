@@ -117,7 +117,7 @@ pub struct Locator {
                 · 链接：ms-its: / mk:@MSITStore: / its: / 相对路径 → chm://（C2）
                 · <OBJECT classid=adb880a6…> → 可点击的 HTML 降级（C5）
                 · <meta charset> 改为 utf-8
-                · 注入 <script src="chm://_chimera/bridge.js"> 和主题 CSS
+                · 注入 <script src="<本书 origin>/_chimera/bridge.js"> 和主题 CSS（与书页同源，CSP 的 'self' 即可放行）
             → 响应头：CSP（禁止 http(s)；允许 inline/eval 以兼容老页面）、X-Content-Type-Options
 ```
 
