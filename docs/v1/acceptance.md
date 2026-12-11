@@ -1,5 +1,7 @@
 # Chimera v1.0 验收走查(F1–F12)
 
+> **已归档(v1)**:v2 桌面版必须达到本文 F1–F12 的对等(见 [`docs/PRD.md`](../PRD.md) §6.1)。
+
 基准文件:`~/Downloads/DND.26.09.13.chm`(36.7MB,zh-CN/GBK,7028 个 HTML 页,含 .hhc/.hhk/$FIftiMain,UTF-8 内部路径)
 测试:`./scripts/test.sh` **49/49 绿** · `./scripts/smoke.sh` 7/7(隔离状态目录,可重复运行) · 走查日期:2026-09-26(第三轮,基准书更换后)
 

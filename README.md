@@ -16,6 +16,8 @@
 
 ---
 
+> **v2 规划中**:Chimera v2 将以 Rust + Tauri v2 重写,覆盖 macOS / Windows / Linux / iOS / Android,并加入更完整的 CHM 兼容性、更好的检索、书库与 AI(CLI/MCP + 内置 agent,默认离线、自带 API Key)。见 [`docs/PRD.md`](docs/PRD.md) 与 [`docs/DEV_PLAN.md`](docs/DEV_PLAN.md)。下文描述的是当前发布的 v1(macOS)。
+
 ## 功能亮点 / Features
 
 - **打开即读**:直接渲染 `.chm` 容器内资源,按需 LZX 解压,零磁盘解压、秒开大文件
