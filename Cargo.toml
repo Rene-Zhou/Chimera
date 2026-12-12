@@ -9,7 +9,9 @@ members = [
     "crates/chimera-testkit",
     "tools/build-fixtures",
     "tools/linkcheck",
+    "tools/search-eval",
 ]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]

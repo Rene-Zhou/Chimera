@@ -9,8 +9,8 @@
 ## 工作包规则（详见 DEV_PLAN §2）
 
 1. 只修改自己工作包声明的**独占范围**内的文件。需要改动契约（公开类型、JSON Schema、postMessage 协议、IPC commands）或共享文件时，停下来回报编排者，不要自行修改。
-2. **不得直接在 `main` 上提交**。在独立的 worktree 和分支（`wp/X.Y-<slug>`（不能用 `v2/` 前缀：Git 不允许分支 `v2` 与 `v2/...` 同时存在））上开发，以 PR 合入集成分支 **`v2`**；`v2` 只在阶段关卡经首要用户确认后才合入 `main`。
-3. 完成前必须通过：`cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace`；前端还要通过 `pnpm lint`、`pnpm typecheck`、`pnpm test`。在 PR 描述中贴出验收证据（命令和关键输出）。
+2. **不得直接在 `main` 上提交**。每个阶段一个分支 `phase-N`（从集成分支 **`v2`** 拉出），阶段结束时以一个 PR 合入 `v2`；`v2` 只在阶段关卡经首要用户确认后才合入 `main`。并行开发时在独立 worktree 的本地临时分支（`wp/X.Y-<slug>`，不能用 `v2/` 前缀）上提交，**不推送、不开 PR**，由编排者评审后合并进 `phase-N`。
+3. 完成前必须通过：`cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace`；前端还要通过 `pnpm lint`、`pnpm typecheck`、`pnpm test`。在交付报告中贴出验收证据（命令和关键输出）。
 4. 解析和检索类代码先写测试（A 层样本加 `expected.json`）。依赖基准书或 C 层文件的测试，在文件不存在时必须跳过，不能失败。
 5. 判断测试是否真的运行过，要看输出中的测试计数，不能只看退出码（v1 曾出现过"假绿"）。
 

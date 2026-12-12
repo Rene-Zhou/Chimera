@@ -14,7 +14,7 @@ on:
       - 'Cargo.lock'
       - '.github/workflows/fixtures-hhc.yml'
   push:
-    branches: [main, v2]
+    branches: [main, v2, 'phase-*']
     paths:
       - 'fixtures/chm-src/**'
       - 'fixtures/chm-built/**'

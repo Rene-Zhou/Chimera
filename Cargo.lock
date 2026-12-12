@@ -272,6 +272,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "chimera-search-eval"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "chimera-store"
 version = "0.1.0"
 dependencies = [
