@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "chimera-chm-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+chimera-chm = { path = "../crates/chimera-chm" }
+
+[[bin]]
+name = "container"
+path = "fuzz_targets/container.rs"
+test = false
+doc = false
+bench = false
