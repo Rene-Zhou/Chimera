@@ -83,6 +83,31 @@ export interface Heading {
   locator: PageLocator & { css: string };
 }
 
+/**
+ * 颜色重映射所需的方案颜色（`#rrggbb`）。来自当前阅读配色方案（预置或用户自定义），
+ * 主界面负责校验格式与对比度后再下发。
+ */
+export interface ContentRemap {
+  paper: string;
+  ink: string;
+  link: string;
+  /** 深色方案：启用有色背景压暗与图片降亮度。 */
+  dark: boolean;
+}
+
+/**
+ * bridge 插入书页 DOM 的标记约定（`theme.css` 依此写样式）：
+ * - 页内查找与搜索命中：`<mark data-chimera-hit>`，当前项为 `data-chimera-hit="current"`；
+ * - reveal 高亮闪烁：目标元素加 `data-chimera-flash`，动画结束时改为 `data-chimera-flash="done"` 触发淡出；
+ * - 宽表格包裹：`<div data-chimera-table-wrap>`。
+ * bridge 撤销时必须完整还原 DOM（不留下这些属性和包裹元素）。
+ */
+export const BRIDGE_DOM_ATTRIBUTES = {
+  hit: "data-chimera-hit",
+  flash: "data-chimera-flash",
+  tableWrap: "data-chimera-table-wrap",
+} as const;
+
 /** 握手消息（通过 window.postMessage 发送，携带 MessagePort）。 */
 export interface Hello {
   chimera: "hello";
@@ -120,8 +145,14 @@ export type HostToContent =
   | { type: "reveal"; payload: { requestId: number; locator: PageLocator; highlight: boolean } }
   /** 页内查找。query 为空字符串表示清除高亮。 */
   | { type: "find"; payload: { requestId: number; query: string; direction: "next" | "prev" } }
-  /** 应用主题与排版（完整 CSS 文本，替换上一次注入的主题）。 */
-  | { type: "theme"; payload: { css: string } }
+  /**
+   * 应用主题与排版。`css` 是完整 CSS 文本，替换上一次注入的主题（含 `--chimera-*` 变量、
+   * 命中与闪烁样式）。`remap` 非 null 时 bridge 做颜色重映射（DESIGN §3.6 第 2 层）：把接近白色的
+   * 背景映射为 `paper`、接近黑色的文字映射为 `ink`，`dark` 为 true 时其余有色背景按亮度压暗并保留色相，
+   * 图片和视频只降亮度、不反色；为 null（“书的原样”或与书原色一致的浅色方案）时撤销已做的重映射。
+   * 阅读字号走 `css` 中的文本缩放，bridge 不单独处理。
+   */
+  | { type: "theme"; payload: { css: string; remap: ContentRemap | null } }
   /** 请求立即上报一次 position（例如切换标签前）。 */
   | { type: "requestPosition"; payload: Record<string, never> };
 

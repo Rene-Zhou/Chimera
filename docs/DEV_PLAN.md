@@ -76,7 +76,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | 1.6 | CLI（全部子命令及 `--json` schema）、`skills/chimera/SKILL.md`、`chimera mcp`（rmcp） | Sol / high | `crates/chimera-cli/`、`skills/` | 在真实的 Claude Code 和 pi 中，用 Skill 完成 5 个查书任务并给出正确引用；MCP 通过 inspector 验证 |
 | 1.7 | linkcheck 切换到 chimera-chm 和内容管线；生成 A、B、C 三层兼容性报告 | Sol / medium | `tools/linkcheck/` | A 层 100%；B 层 ≥ 99% |
 
-👤 **G1**：首要用户在本机用 CLI 查基准书；审阅兼容性报告和搜索评测结果。
+👤 **G1** ✅（2026-12-13 通过）：首要用户在本机用 CLI 查基准书；审阅兼容性报告和搜索评测结果；确认 WP2.1 设计原型（决定见 DESIGN §10，含改用 Nord 默认配色、配色方案可自定义、手机正文末尾上一篇/目录/下一篇导航）。PR #9 已合入 `v2`。
 
 **第 1 阶段交付状态（2026-12-12，分支 `phase-1`）**：WP1.1～1.7 与 WP2.1 均已合入，每个工作包都经过交叉评审。
 
@@ -108,6 +108,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
 |---|---|---|---|---|
 | 2.1 | **设计体系**（第 1 阶段期间就启动）：设计令牌（浅色和深色）、字体、图标风格、组件规格；**两套信息架构**：宽屏三栏（含中屏浮层）与手机导航栈（PRD U2b），各自的线框图；关键页面的高保真原型（桌面阅读页、手机书籍主页和阅读页，发布为可交互的 Artifact 供评审）。手机交互必须在这一步就定稿，避免第 4 阶段返工 | **Opus / xhigh** | `app/ui/src/design/`、`docs/DESIGN.md` | 👤 首要用户确认原型 |
+| 2.1b | **设计修订（G1 反馈）**：默认配色改为 Nord（界面浅色/深色、强调色、命中色、书脊色）；配色方案模型（界面令牌 + 书页颜色为一套方案）、预置方案（Nord、GitHub、Solarized 等，外加白纸、米黄、豆沙绿、墨黑等阅读向方案）与用户自定义（从少数基色推导其余令牌、对比度检查）；手机阅读页正文末尾“上一篇 · 目录 · 下一篇”；同步更新令牌代码与两个原型 | **Opus / high** | `app/ui/src/design/`、`docs/DESIGN.md`、`docs/design/` | 所有预置方案通过 DESIGN §3 的对比度要求（有测试）；原型可切换方案并演示自定义 |
 | 2.2 | Tauri 外壳：协议处理器（接入 chimera-content，异步 + Range）、capabilities 隔离、commands（按契约）、文件打开与关联、单实例、窗口状态、深链接 `chimera://open` | Sol / high；**Astra / high 做安全评审** | `app/src-tauri/` | 内容 origin 无法调用 IPC（有测试证明）；共享 origin 平台上书与书之间隔离（ARCHITECTURE §3.5，有测试证明）；三平台都能打开基准书 |
 | 2.3 | bridge.js：链接拦截、Locator 上报与解析（C9）、reveal 与高亮（C1、C10）、页内查找（F6）、主题注入、选区上报；Playwright 测试 | **Astra / high** | `app/bridge/` | `anchors` 样本和 Locator 跨字号、跨宽度测试通过；页内查找与 v1 冒烟场景等价 |
 | 2.4 | 界面外壳：ActivityBar、左栏各面板（虚拟化目录树、索引、搜索、书签）、标签页、右栏占位与引导、设置、命令面板、专注模式、i18n | **Opus / high** | `app/ui/src/`（`design/` 除外） | F3、F4、F5、F7、F9、F10 达到对等 |

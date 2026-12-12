@@ -175,7 +175,8 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
   - `shell-wide`（宽屏和中屏，PRD U2）：`ActivityBar | LeftPanel | Tabs+ContentFrame | AgentPanel`；在 600–840dp 时左右栏改为浮层。
   - `shell-phone`（<600dp，PRD U2b）：导航栈式路由，依次为书库首页 → 书籍主页（搜本书、目录、索引、书签）→ 沉浸式阅读页 → 全屏会话；"最近页面"栈代替标签栏。
   - 两套外壳共用 `state/`（Zustand：书库、标签或最近页面、阅读位置、设置）、`components/`（目录列表、搜索结果、书签项、引用卡片等）和 `agent/`；外壳只负责页面结构和导航。
-  - 窗口尺寸跨过 600dp 时切换外壳（折叠屏展开或折叠、分屏），此前先把当前状态序列化，保证"同一本书、同一位置"继续阅读。
+  - 外壳由 `shellFor(width, height)`（`app/ui/src/design/tokens.ts`）按宽和高共同选择：宽度 < 600dp，或宽度 ≥ 600dp 但高度 < 480dp（手机横屏）时用 `shell-phone`。切换外壳（折叠屏展开或折叠、分屏）前先把当前状态序列化，保证"同一本书、同一位置"继续阅读；宽屏标签与手机"最近页面"之间的状态映射见 DESIGN §5.1。
+  - **配色方案**：界面令牌与书页颜色来自同一个配色方案（默认 Nord，预置与用户自定义见 DESIGN §3）。界面侧以 CSS 变量切换；书页侧由主界面生成 `theme{css, remap}` 消息交给 bridge（`app/bridge/protocol.ts`）。
   - 内容 iframe 与 bridge 协议在两套外壳中完全相同。
 - 设计体系：在第 2 阶段 WP2.1 中先产出设计令牌（颜色、字体、间距、圆角、动效）和组件规格，再写页面。
 
