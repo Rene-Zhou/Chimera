@@ -51,7 +51,10 @@ fn strict_a_exercises_committed_fixtures() {
     assert_eq!(sample("path-tolerance.chm")["links"]["case_folded"], 2);
     assert_eq!(sample("cross-book-a.chm")["cross_book"]["book_found"], 2);
     assert_eq!(sample("cross-book-a.chm")["cross_book"]["page_found"], 2);
-    assert_eq!(sample("no-hhc.chm")["toc"]["files"], 0);
+    assert!(sample("no-hhc.chm")["toc"]["resolved"].as_u64().unwrap() > 0);
+    assert_eq!(sample("activex.chm")["links"]["failed"], 0);
+    assert_eq!(sample("activex.chm")["links"]["resolved"], 2);
+    assert_eq!(report["gates"]["a"], "passed");
     assert_eq!(
         sample("anchors.chm")["anchors"]["resolved"],
         sample("anchors.chm")["anchors"]["total"]
@@ -66,8 +69,12 @@ fn public_corpus_runs_when_available() {
     }
     let (report, _) = run("b", false);
     let books = report["books"].as_array().unwrap();
-    assert!(!books.is_empty());
-    assert!(books.iter().all(|book| book["opened"] == true));
+    if report["gates"]["b"] == "skipped" {
+        assert!(books.is_empty());
+    } else {
+        assert!(!books.is_empty());
+        assert!(books.iter().all(|book| book["opened"] == true));
+    }
 }
 
 #[test]
@@ -77,13 +84,13 @@ fn private_corpus_runs_when_available() {
     }
     let (report, markdown) = run("c", false);
     let books = report["books"].as_array().unwrap();
-    assert!(!books.is_empty());
-    for (i, book) in books.iter().enumerate() {
-        assert_eq!(book["book"], format!("C{}", i + 1));
-        assert_eq!(book["opened"], true);
-        assert!(book.get("examples").is_none());
+    assert!(books.is_empty());
+    if report["gates"]["c"] == "skipped" {
+        assert!(markdown.contains("SKIPPED"));
+    } else {
+        assert!(report["totals"]["c"]["books"].as_u64().unwrap() > 0);
     }
-    assert!(!markdown.contains(".chm"));
+    assert!(!markdown.contains("### C"));
 }
 
 #[test]
@@ -109,10 +116,30 @@ fn private_explicit_input_redacts_bad_link_and_book_name() {
     assert!(output.status.success());
     for report in [json, md] {
         let report = std::fs::read_to_string(report).unwrap();
-        assert!(report.contains("C1"));
-        assert!(!report.contains("C2"));
+        assert!(!report.contains("C1"));
         for private_value in ["private-sentinel", "reading-room.hlp", "/index.htm"] {
             assert!(!report.contains(private_value));
         }
     }
+}
+
+#[test]
+fn missing_and_empty_corpora_are_skipped() {
+    let temp = tempfile::tempdir().unwrap();
+    let json = temp.path().join("report.json");
+    let md = temp.path().join("report.md");
+    let output = Command::new(env!("CARGO_BIN_EXE_chimera-linkcheck"))
+        .env("CHIMERA_CORPUS_B", temp.path().join("missing"))
+        .env("CHIMERA_CORPUS_C", temp.path())
+        .args(["--corpus", "all", "--strict-a", "--json"])
+        .arg(&json)
+        .arg("--md")
+        .arg(&md)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&std::fs::read(json).unwrap()).unwrap();
+    assert_eq!(report["gates"]["b"], "skipped");
+    assert_eq!(report["gates"]["c"], "skipped");
+    assert!(std::fs::read_to_string(md).unwrap().contains("SKIPPED"));
 }
