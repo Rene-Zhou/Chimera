@@ -57,7 +57,7 @@ fn grades_ranks_and_denominators() {
 fn missing_books_are_skipped_and_questions_are_separate() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("gold");
-    assert!(run(root.path(), None)?.acceptance.times.is_empty());
+    assert!(run(root.path(), &[])?.acceptance.times.is_empty());
     fs::create_dir(&dir)?;
     let fixture = built_fixtures("chmcmd")?
         .into_iter()
@@ -77,9 +77,9 @@ fn missing_books_are_skipped_and_questions_are_separate() -> Result<()> {
         dir.join("example.chm.gold.json"),
         serde_json::to_vec(&gold)?,
     )?;
-    assert!(run(root.path(), None)?.acceptance.times.is_empty());
+    assert!(run(root.path(), &[])?.acceptance.times.is_empty());
     fs::write(root.path().join("example.chm"), file)?;
-    let result = run(root.path(), None)?;
+    let result = run(root.path(), &[])?;
     assert_eq!(result.acceptance.top, [1; 4]);
     assert_eq!(result.acceptance.times.len(), 1);
     assert_eq!(result.questions.times.len(), 1);
@@ -93,10 +93,26 @@ fn missing_books_are_skipped_and_questions_are_separate() -> Result<()> {
         holdout.join("example.chm.gold.json"),
         serde_json::to_vec(&separate)?,
     )?;
-    let independent = run(root.path(), Some(&holdout))?;
+    let independent = run(root.path(), std::slice::from_ref(&holdout))?;
     assert!(independent.acceptance.times.is_empty());
     assert_eq!(independent.questions.times.len(), 1);
-    assert_eq!(run(root.path(), None)?.acceptance.times.len(), 1);
+    // 两个目录按书合并后校验，不能跨文件重复计算同一条查询。
+    assert!(run(root.path(), &[]).is_err());
+    separate["queries"][0]["id"] = "ex-003".into();
+    let save = |gold: &serde_json::Value| {
+        fs::write(holdout.join("example.chm.gold.json"), gold.to_string())
+    };
+    save(&separate)?;
+    assert!(run(root.path(), &[dir.clone(), holdout.clone()]).is_err());
+    separate["queries"][0]["q"] = "another question".into();
+    save(&separate)?;
+    let merged = run(root.path(), &[])?;
+    assert_eq!(merged.books, 1);
+    assert_eq!(merged.acceptance.times.len(), 1);
+    assert_eq!(merged.questions.times.len(), 2);
+    separate["queries"][0]["id"] = "ex-001".into();
+    save(&separate)?;
+    assert!(run(root.path(), &[]).is_err());
     Ok(())
 }
 
@@ -109,7 +125,7 @@ fn validate_manifest(actual: &[(&str, usize)], expected: &[(&str, usize)]) -> Re
     Ok(())
 }
 
-// 只在 release 的完整 C 层上检查总体命中率，独立留出集不进入分母。
+// 只在 release 的完整 C 层上检查两组开发集。
 #[cfg(not(debug_assertions))]
 #[test]
 fn release_gold_top_three() -> Result<()> {
@@ -136,19 +152,53 @@ fn release_gold_top_three() -> Result<()> {
         )?;
         return Ok(());
     }
-    let books = read_gold(&root.join("gold"))?;
+    let dirs = development_dirs(&root);
+    if dirs.iter().any(|dir| !dir.is_dir()) {
+        use std::io::Write;
+        writeln!(std::io::stderr().lock(), "SKIPPED（缺少 C 层开发集目录）")?;
+        return Ok(());
+    }
+    let books = read_gold(&dirs[0])?;
     let actual = books
         .iter()
         .map(|g| (g.book.as_str(), g.queries.len()))
         .collect::<Vec<_>>();
     validate_manifest(&actual, &EXPECTED)?;
-    let report = evaluate(&root, books)?;
+    let extra = read_gold(&dirs[1])?;
+    validate_manifest(
+        &extra
+            .iter()
+            .map(|g| (g.book.as_str(), g.queries.len()))
+            .collect::<Vec<_>>(),
+        &EXPECTED.map(|(name, _)| (name, 8)),
+    )?;
+    let report = evaluate(&root, merge(vec![books, extra])?)?;
     assert_eq!(report.books, EXPECTED.len());
     assert_eq!(
         (report.acceptance.times.len(), report.questions.times.len()),
-        (71, 7)
+        (111, 7)
     );
     report.acceptance.print("非question");
+    assert_eq!(report.subsets[&0].times.len(), 71);
+    assert_eq!(report.subsets[&1].times.len(), 40);
+    assert_eq!(report.kinds.len(), 8);
+    assert_eq!(report.variant_checks, report.kinds["variant"].times.len());
+    assert!(
+        report.variant_differences.is_empty(),
+        "繁简前十有差异 {:?}",
+        report.variant_differences
+    );
+    for (kind, stats) in &report.kinds {
+        stats.print(kind);
+        assert!(
+            stats.top[1] * 4 >= stats.times.len() * 3,
+            "{kind} Top-3 低于 75%"
+        );
+    }
+    assert!(
+        report.subsets[&0].top[1] * 10 >= 71 * 9,
+        "原开发集 Top-3 低于 90%"
+    );
     assert!(report.acceptance.top[1] * 10 >= report.acceptance.times.len() * 9);
     Ok(())
 }

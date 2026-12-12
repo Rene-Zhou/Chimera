@@ -16,6 +16,7 @@ chimera-testkit = { path = "../../crates/chimera-testkit" }
 html-escape = "=0.2.13"
 lol_html.workspace = true
 serde.workspace = true
+zhconv.workspace = true
 serde_json.workspace = true
 tempfile = "=3.27.0"
 

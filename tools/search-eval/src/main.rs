@@ -5,7 +5,7 @@
 mod tests;
 mod toc;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -31,6 +31,8 @@ struct Gold {
 
 #[derive(Deserialize)]
 struct Case {
+    #[serde(skip)]
+    subset: usize,
     id: String,
     q: String,
     kind: String,
@@ -153,18 +155,25 @@ struct Report {
     acceptance: Stats,
     questions: Stats,
     kinds: BTreeMap<String, Stats>,
+    subsets: BTreeMap<usize, Stats>,
     books: usize,
     build: Duration,
     missed: Vec<(String, String)>,
+    variant_checks: usize,
+    variant_differences: Vec<String>,
 }
 
 impl Report {
     fn evaluate(&mut self, book_path: &Path, gold: Gold) -> Result<()> {
-        ensure!(
-            gold.schema_version == 1 && !gold.queries.is_empty(),
-            "金标格式错误"
-        );
+        let mut ids = HashSet::new();
+        let mut queries = HashSet::new();
         for case in &gold.queries {
+            ensure!(ids.insert(&case.id), "书内金标 id 重复");
+            // 同一词分别限定在全书和目录内，检索意图不同。
+            ensure!(
+                !case.q.trim().is_empty() && queries.insert((case.q.trim(), &case.scope)),
+                "书内同一范围的查询为空或重复"
+            );
             ensure!(
                 !case.id.is_empty()
                     && case
@@ -244,6 +253,24 @@ impl Report {
                 .iter()
                 .map(|h| relevant.get(&h.path.to_lowercase()).copied().unwrap_or(0))
                 .collect::<Vec<_>>();
+            if case.kind == "variant" {
+                let simplified = zhconv::zhconv(&case.q, zhconv::Variant::ZhHans);
+                let check = index
+                    .search(&SearchQuery {
+                        text: simplified,
+                        ..query.clone()
+                    })
+                    .map_err(|_| anyhow::anyhow!("{} 繁简自检失败", case.id))?;
+                self.variant_checks += 1;
+                if !hits
+                    .hits
+                    .iter()
+                    .map(|h| &h.path)
+                    .eq(check.hits.iter().map(|h| &h.path))
+                {
+                    self.variant_differences.push(case.id.clone());
+                }
+            }
             if grades.iter().take(3).all(|g| *g == 0) {
                 self.missed.push((case.id.clone(), case.kind.clone()));
             }
@@ -252,6 +279,10 @@ impl Report {
                 self.questions.add(&grades, &ideal, time);
             } else {
                 normal.add(&grades, &ideal, time);
+                self.subsets
+                    .entry(case.subset)
+                    .or_default()
+                    .add(&grades, &ideal, time);
                 self.acceptance.add(&grades, &ideal, time);
                 self.kinds
                     .entry(case.kind.clone())
@@ -304,29 +335,63 @@ fn evaluate(root: &Path, books: Vec<Gold>) -> Result<Report> {
     Ok(report)
 }
 
-fn run(root: &Path, gold_dir: Option<&Path>) -> Result<Report> {
-    let default = root.join("gold");
-    let dir = gold_dir.unwrap_or(&default);
-    if gold_dir.is_none() && !dir.try_exists()? {
-        println!("SKIPPED（缺少 C 层金标目录）");
-        return Ok(Report::default());
+fn development_dirs(root: &Path) -> [PathBuf; 2] {
+    let gold = root.join("gold");
+    [gold.clone(), gold.join("holdout")]
+}
+
+fn merge(sets: Vec<Vec<Gold>>) -> Result<Vec<Gold>> {
+    let mut books = BTreeMap::<String, Gold>::new();
+    for (subset, set) in sets.into_iter().enumerate() {
+        for mut gold in set {
+            ensure!(
+                gold.schema_version == 1 && !gold.queries.is_empty(),
+                "金标格式错误"
+            );
+            for case in &mut gold.queries {
+                case.subset = subset;
+            }
+            if let Some(book) = books.get_mut(&gold.book) {
+                ensure!(
+                    book.book_sha256 == gold.book_sha256,
+                    "同一本书的金标 SHA-256 不一致"
+                );
+                book.queries.append(&mut gold.queries);
+            } else {
+                books.insert(gold.book.clone(), gold);
+            }
+        }
     }
-    let books = read_gold(dir)?;
-    ensure!(!books.is_empty(), "目录中没有金标");
-    if gold_dir.is_some() {
-        println!("独立评测（不参与门控）");
+    Ok(books.into_values().collect())
+}
+
+fn run(root: &Path, dirs: &[PathBuf]) -> Result<Report> {
+    let defaults = development_dirs(root);
+    let mut sets = Vec::new();
+    let selected = if dirs.is_empty() { &defaults[..] } else { dirs };
+    for dir in selected {
+        if dirs.is_empty() && !dir.try_exists()? {
+            println!("SKIPPED（缺少 C 层开发集目录）");
+            continue;
+        }
+        let books = read_gold(dir)?;
+        ensure!(!books.is_empty(), "目录中没有金标");
+        sets.push(books);
     }
-    evaluate(root, books)
+    evaluate(root, merge(sets)?)
 }
 
 fn main() -> Result<()> {
-    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    let gold_dir = match args.as_slice() {
-        [] => None,
-        [flag, path] if flag == "--gold-dir" => Some(Path::new(path)),
-        _ => anyhow::bail!("用法 chimera-search-eval [--gold-dir <目录>]"),
-    };
-    let report = run(&corpus_root(), gold_dir)?;
+    let mut args = std::env::args_os().skip(1);
+    let mut dirs = Vec::new();
+    while let Some(flag) = args.next() {
+        ensure!(
+            flag == "--gold-dir",
+            "用法 chimera-search-eval [--gold-dir <目录>]..."
+        );
+        dirs.push(PathBuf::from(args.next().context("--gold-dir 缺少目录")?));
+    }
+    let report = run(&corpus_root(), &dirs)?;
     if report.books == 0 {
         println!("没有可评测的书");
         return Ok(());
@@ -336,11 +401,24 @@ fn main() -> Result<()> {
         report.books,
         report.build.as_secs_f64()
     );
+    for (i, stats) in &report.subsets {
+        stats.print(&format!("目录{}/非question", i + 1));
+    }
     report.acceptance.print("非question");
     for (kind, stats) in report.kinds {
         stats.print(&kind);
     }
     report.questions.print("question");
+    if report.variant_checks > 0 {
+        println!(
+            "繁简前十顺序一致 {}/{}",
+            report.variant_checks - report.variant_differences.len(),
+            report.variant_checks
+        );
+        for id in report.variant_differences {
+            println!("{id} 繁简前十有差异");
+        }
+    }
     println!("Top-3 未命中");
     for (id, kind) in report.missed {
         println!("{id} {kind}");
