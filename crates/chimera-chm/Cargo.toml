@@ -12,3 +12,6 @@ lzxd.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+chimera-testkit = { path = "../chimera-testkit" }

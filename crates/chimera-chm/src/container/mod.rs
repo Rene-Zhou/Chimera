@@ -3,6 +3,10 @@
 //! **实现归属：WP1.1**（`docs/DEV_PLAN.md`）。本文件中的公开类型与签名是契约，修改前须经编排者同意；
 //! 内部实现（私有字段、子模块）由 WP1.1 自由组织在 `container/` 目录下。
 
+mod binary;
+mod compressed;
+mod directory;
+
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -129,8 +133,9 @@ pub trait ContainerRead: Send + Sync {
 
 /// 纯 Rust 的 CHM 容器。`Send + Sync`，内部持有 LZX 块的 LRU 缓存。
 pub struct Container {
-    _src: Arc<dyn RandomAccess>,
-    // WP1.1：目录、节信息、reset table、块缓存等私有字段。
+    src: Arc<dyn RandomAccess>,
+    directory: directory::Directory,
+    compressed: Option<compressed::Compressed>,
 }
 
 impl std::fmt::Debug for Container {
@@ -143,33 +148,71 @@ impl Container {
     /// 打开容器：校验 ITSF 头、解析 ITSP 目录、读取第 1 节的 ControlData 与 ResetTable。
     /// 不解压任何内容（内容按需解压）。
     pub fn open(src: Arc<dyn RandomAccess>, limits: Limits) -> Result<Self> {
-        let _ = (src, limits);
-        todo!("WP1.1")
+        let directory = directory::Directory::parse(src.as_ref(), &limits)?;
+        let compressed = compressed::Compressed::parse(src.as_ref(), &directory, &limits)?;
+        Ok(Self {
+            src,
+            directory,
+            compressed,
+        })
+    }
+
+    fn read_entry(&self, entry: &Entry, range: Range<u64>, full: bool) -> Result<Vec<u8>> {
+        // Entry 的字段公开，先验证它确实来自本目录（包括同名条目）。
+        if !self.entries()[self.lower_bound(&entry.path)..]
+            .iter()
+            .take_while(|e| e.path == entry.path)
+            .any(|e| e == entry)
+        {
+            return Err(crate::ChmError::NotFound(entry.path.clone()));
+        }
+        if let Section::Other(n) = entry.section {
+            return Err(crate::ChmError::Unsupported(format!("CHM section {n}")));
+        }
+        let len = range.end.min(entry.length).saturating_sub(range.start);
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let start = binary::end(entry.offset, range.start, u64::MAX, "entry range")?;
+        let mut out = binary::bytes(len)?;
+        if entry.section == Section::Uncompressed {
+            let at = binary::end(self.directory.data, start, self.src.len(), "section 0")?;
+            binary::read(self.src.as_ref(), at, &mut out)?;
+        } else {
+            self.compressed
+                .as_ref()
+                .ok_or_else(|| binary::corrupt("section 1", start))?
+                .read_into(self.src.as_ref(), start, &mut out, full)?;
+        }
+        Ok(out)
+    }
+
+    fn lower_bound(&self, path: &str) -> usize {
+        self.entries().partition_point(|e| e.path.as_str() < path)
     }
 }
 
 impl ContainerRead for Container {
     fn entries(&self) -> &[Entry] {
-        todo!("WP1.1")
+        &self.directory.entries
     }
 
     fn entry(&self, path: &str) -> Option<&Entry> {
-        let _ = path;
-        todo!("WP1.1")
+        self.entries()
+            .get(self.lower_bound(path))
+            .filter(|e| e.path == path)
     }
 
     fn header_lcid(&self) -> u32 {
-        todo!("WP1.1")
+        self.directory.lcid
     }
 
     fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
-        let _ = entry;
-        todo!("WP1.1")
+        self.read_entry(entry, 0..entry.length, true)
     }
 
     fn read_range(&self, entry: &Entry, range: Range<u64>) -> Result<Vec<u8>> {
-        let _ = (entry, range);
-        todo!("WP1.1")
+        self.read_entry(entry, range, false)
     }
 }
 
