@@ -1,0 +1,299 @@
+/*
+ * Chimera v2 设计令牌（CSS 变量形式）
+ *
+ * 规格与取值理由见 docs/DESIGN.md §3。数值与 tokens.ts 一一对应，修改时两边同步。
+ *
+ * 用法：
+ *   - 在 app/ui 的入口样式里 `@import "./design/tokens.css";`（Tailwind v4 再引入 ./design/theme.css）。
+ *   - 主题：不设 data-theme 时跟随系统；用户显式选择后在 <html> 上设 data-theme="light" | "dark"。
+ *   - 密度：默认按指针类型（pointer: coarse 为触控密度）；可在 <html> 上设 data-density="compact" | "touch" 强制。
+ *
+ * 命名：所有变量以 --ch- 为前缀，避免与 Tailwind 默认变量冲突。
+ * 这些令牌只用于应用界面（应用 origin）。书的内容在 chm:// origin 中，内容主题见 content-themes.ts。
+ */
+
+:root {
+  color-scheme: light;
+
+  /* ── 颜色：界面（浅色） ─────────────────────────────────────────────
+   * 中性色带一点黛紫偏色，与图标的深梅色 #403746 同源。 */
+  --ch-bg-chrome: #f3f2f6;      /* 标题栏、活动栏、侧栏、状态栏 */
+  --ch-bg-surface: #ffffff;     /* 文档区底色、激活标签、卡片 */
+  --ch-bg-elevated: #ffffff;    /* 弹出层、对话框、菜单（配合阴影） */
+  --ch-bg-sunken: #ebe9ef;      /* 侧栏中的输入框、代码块、引用块 */
+  --ch-bg-hover: #e9e7ee;
+  --ch-bg-active: #e1dee7;      /* 按下 */
+  --ch-bg-selected: #ece6f4;    /* 当前项（目录当前页、选中结果），= accent 的浅底 */
+  --ch-border: #e2e0e7;         /* 发丝线：分隔面板、列表分组 */
+  --ch-border-strong: #cfcbd6;  /* 卡片、弹出层描边 */
+  --ch-border-control: #8e8999; /* 复选框、单选、开关、输入框外沿；≥ 3:1 */
+
+  --ch-fg: #1f1c24;             /* 主文字 */
+  --ch-fg-muted: #5b5664;       /* 次要文字；在所有界面底色上 ≥ 4.5:1 */
+  --ch-fg-subtle: #7c7787;      /* 占位符、禁用、装饰性图标；≥ 3:1，不用于必须阅读的信息 */
+
+  --ch-accent: #5c4676;         /* 黛紫：位置（当前页、激活标签）、焦点、引用 */
+  --ch-accent-hover: #4d3a64;
+  --ch-accent-soft: #ece6f4;
+  --ch-fg-on-accent: #ffffff;
+  --ch-focus-ring: #7b5fa6;
+
+  --ch-mark: #fce7a1;           /* 搜索命中（藤黄）：只表示"命中"，不与 accent 混用 */
+  --ch-mark-current: #f5c451;   /* 当前命中 */
+  --ch-mark-fg: #1f1c24;
+  --ch-cite-flash: rgb(92 70 118 / 0.22); /* 引用回跳闪烁（黛紫），1.6s 内淡出 */
+
+  --ch-danger: #9f2f28;
+  --ch-danger-soft: #fbe9e7;
+  --ch-warning: #8a5a00;
+  --ch-warning-soft: #fbf1dc;
+  --ch-success: #2f6b45;
+  --ch-success-soft: #e6f2ea;
+
+  --ch-scrim: rgb(24 20 30 / 0.32); /* 浮层面板与对话框的遮罩 */
+  --ch-shadow-color: 32 24 44;      /* 阴影 RGB 三元组，配合 --ch-shadow-* 使用 */
+
+  /* 书脊色：每本书按 BookId 哈希取一个，用于封面、标签上的书标记、手机书籍主页页头。
+   * 浅色下作为底色时其上文字用白色（≥ 4.5:1）。 */
+  --ch-spine-1: #5c4676; /* 黛紫 */
+  --ch-spine-2: #3d5a80; /* 靛青 */
+  --ch-spine-3: #2f6b5a; /* 松绿 */
+  --ch-spine-4: #8a5a2b; /* 赭石 */
+  --ch-spine-5: #9a3d3d; /* 朱砂（降饱和） */
+  --ch-spine-6: #8c7322; /* 藤黄（降明度） */
+  --ch-spine-7: #56606b; /* 苍灰 */
+  --ch-spine-8: #6b4a3a; /* 檀褐 */
+  --ch-fg-on-spine: #ffffff;
+
+  /* ── 字体 ────────────────────────────────────────────────────────
+   * 不打包任何字体（离线、包体积 < 20MB）。拉丁字体在前，中文字体在后：
+   * 拉丁字母用系统界面字体，汉字回退到各平台的中文系统字体。 */
+  --ch-font-ui: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
+    "Source Han Sans SC", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji";
+  --ch-font-ui-tc: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang TC",
+    "Microsoft JhengHei UI", "Microsoft JhengHei", "Noto Sans CJK TC", "Source Han Sans TC",
+    "Noto Sans TC", sans-serif;
+  --ch-font-serif: "Iowan Old Style", Charter, Georgia, "Noto Serif", "Songti SC", STSong,
+    "Noto Serif CJK SC", "Source Han Serif SC", "Noto Serif SC", SimSun, serif;
+  --ch-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", "Cascadia Code", Menlo, Consolas,
+    "Noto Sans Mono", "Liberation Mono", monospace;
+
+  /* 界面字号阶梯（桌面密度）。rem 以 16px 为基准，跟随系统/WebView 字号缩放。 */
+  --ch-text-2xs: 0.6875rem; /* 11px 状态栏、徽标计数 */
+  --ch-text-xs: 0.75rem;    /* 12px 章节路径、元信息、快捷键 */
+  --ch-text-sm: 0.8125rem;  /* 13px 界面正文：目录行、标签、按钮 */
+  --ch-text-md: 0.875rem;   /* 14px 搜索输入、问答正文、设置项 */
+  --ch-text-lg: 1rem;       /* 16px 面板标题、对话框标题 */
+  --ch-text-xl: 1.25rem;    /* 20px 空状态标题、错误页标题 */
+  --ch-text-2xl: 1.75rem;   /* 28px 书库标题（桌面）、手机大标题 */
+
+  --ch-leading-tight: 1.25; /* 单行控件、标题 */
+  --ch-leading-ui: 1.5;     /* 多行界面文字（中文需要比拉丁文更松） */
+  --ch-leading-prose: 1.75; /* 问答回答、说明段落 */
+
+  --ch-weight-regular: 400;
+  --ch-weight-medium: 500;  /* 标签、激活项。Windows 微软雅黑无 500，回落为 400 */
+  --ch-weight-semibold: 600;/* 标题。微软雅黑渲染为 700 */
+
+  /* ── 间距（4px 栅格） ───────────────────────────────────────────── */
+  --ch-space-0: 0;
+  --ch-space-0-5: 0.125rem; /* 2 */
+  --ch-space-1: 0.25rem;    /* 4 */
+  --ch-space-1-5: 0.375rem; /* 6 */
+  --ch-space-2: 0.5rem;     /* 8 */
+  --ch-space-3: 0.75rem;    /* 12 */
+  --ch-space-4: 1rem;       /* 16 */
+  --ch-space-5: 1.25rem;    /* 20 */
+  --ch-space-6: 1.5rem;     /* 24 */
+  --ch-space-8: 2rem;       /* 32 */
+  --ch-space-10: 2.5rem;    /* 40 */
+  --ch-space-12: 3rem;      /* 48 */
+  --ch-space-16: 4rem;      /* 64 */
+
+  /* ── 圆角：按层级区分，不统一一个值 ─────────────────────────────── */
+  --ch-radius-xs: 3px;   /* 快捷键标记、计数徽标 */
+  --ch-radius-sm: 5px;   /* 列表行、目录行、标签内关闭按钮、小按钮 */
+  --ch-radius-md: 7px;   /* 按钮、输入框、引用卡片 */
+  --ch-radius-lg: 10px;  /* 弹出层、菜单、命令面板 */
+  --ch-radius-xl: 14px;  /* 对话框、浮层面板 */
+  --ch-radius-sheet: 18px; /* 手机底部弹出层顶部两角 */
+  --ch-radius-full: 999px;
+
+  /* ── 阴影：只用于浮起的层；停靠的面板只用发丝线 ─────────────────── */
+  --ch-shadow-popover: 0 1px 2px rgb(var(--ch-shadow-color) / 0.08),
+    0 6px 20px rgb(var(--ch-shadow-color) / 0.12);
+  --ch-shadow-overlay: 0 0 0 1px rgb(var(--ch-shadow-color) / 0.06),
+    0 12px 40px rgb(var(--ch-shadow-color) / 0.18);
+  --ch-shadow-dialog: 0 0 0 1px rgb(var(--ch-shadow-color) / 0.06),
+    0 24px 64px rgb(var(--ch-shadow-color) / 0.24);
+
+  /* ── 动效 ─────────────────────────────────────────────────────── */
+  --ch-dur-instant: 80ms;   /* 悬停、按下 */
+  --ch-dur-fast: 140ms;     /* 展开箭头、弹出层出现 */
+  --ch-dur-base: 220ms;     /* 浮层面板、底部弹出层 */
+  --ch-dur-slow: 300ms;     /* 手机导航栈推入/弹出 */
+  --ch-dur-flash: 1600ms;   /* 引用/搜索命中回跳后的高亮淡出 */
+  --ch-ease-standard: cubic-bezier(0.2, 0, 0, 1);  /* 进入与状态变化 */
+  --ch-ease-exit: cubic-bezier(0.3, 0, 1, 1);      /* 退出 */
+  --ch-ease-linear: linear;
+
+  /* ── 层级 ─────────────────────────────────────────────────────── */
+  --ch-z-sticky: 10;
+  --ch-z-panel-overlay: 30;
+  --ch-z-popover: 40;
+  --ch-z-dialog: 50;
+  --ch-z-palette: 55;
+  --ch-z-toast: 60;
+
+  /* ── 布局尺寸 ─────────────────────────────────────────────────── */
+  --ch-titlebar-h: 40px;
+  --ch-activitybar-w: 44px;
+  --ch-tabbar-h: 36px;
+  --ch-pagebar-h: 36px;
+  --ch-statusbar-h: 24px;
+  --ch-left-panel-w: 288px;     /* 默认；可拖动 220–480，记住宽度 */
+  --ch-right-panel-w: 360px;    /* 默认；可拖动 300–560 */
+  --ch-content-min-w: 560px;    /* 停靠面板后文档区不得窄于此，否则面板改为浮层 */
+
+  --ch-phone-topbar-h: 44px;    /* 不含安全区 */
+  --ch-phone-toolbar-h: 56px;   /* 不含安全区 */
+  --ch-touch-target: 44px;      /* 触控目标下限 */
+
+  /* ── 密度（桌面 = compact） ───────────────────────────────────── */
+  --ch-row-h: 28px;             /* 目录树行、索引行 */
+  --ch-row-h-2line: 52px;       /* 书签、书库列表 */
+  --ch-control-h: 28px;         /* 按钮、输入框 */
+  --ch-icon-size: 16px;
+  --ch-icon-stroke: 1.75;
+  --ch-tree-indent: 14px;
+}
+
+/* ── 深色界面 ─────────────────────────────────────────────────────── */
+/* 跟随系统（未显式选择浅色时） */
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --ch-bg-chrome: #18171c;
+    --ch-bg-surface: #1e1d23;
+    --ch-bg-elevated: #26252c;
+    --ch-bg-sunken: #131217;
+    --ch-bg-hover: #24232a;
+    --ch-bg-active: #2c2b33;
+    --ch-bg-selected: #2d2639;
+    --ch-border: #2e2c35;
+    --ch-border-strong: #403d48;
+    --ch-border-control: #747080;
+    --ch-fg: #e8e6ed;
+    --ch-fg-muted: #a8a3b2;
+    --ch-fg-subtle: #8a8594;
+    --ch-accent: #b9a6da;
+    --ch-accent-hover: #cbbbe6;
+    --ch-accent-soft: #2d2639;
+    --ch-fg-on-accent: #1a1520;
+    --ch-focus-ring: #c6b3e6;
+    --ch-mark: #5a4714;
+    --ch-mark-current: #8c6a12;
+    --ch-mark-fg: #f4f1f7;
+    --ch-cite-flash: rgb(185 166 218 / 0.24);
+    --ch-danger: #f08a80;
+    --ch-danger-soft: #3a2523;
+    --ch-warning: #e0b55c;
+    --ch-warning-soft: #3a3020;
+    --ch-success: #7fc79a;
+    --ch-success-soft: #1f3328;
+    --ch-scrim: rgb(6 5 9 / 0.56);
+    --ch-shadow-color: 0 0 0;
+    --ch-spine-1: #b9a6da;
+    --ch-spine-2: #93b3db;
+    --ch-spine-3: #86c2ae;
+    --ch-spine-4: #d9a877;
+    --ch-spine-5: #e39a93;
+    --ch-spine-6: #d8c06c;
+    --ch-spine-7: #aab4bf;
+    --ch-spine-8: #c9a48f;
+    --ch-fg-on-spine: #1a1520;
+  }
+}
+
+/* 显式选择深色（与上面取值相同，保证两种方式都能覆盖） */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --ch-bg-chrome: #18171c;
+  --ch-bg-surface: #1e1d23;
+  --ch-bg-elevated: #26252c;
+  --ch-bg-sunken: #131217;
+  --ch-bg-hover: #24232a;
+  --ch-bg-active: #2c2b33;
+  --ch-bg-selected: #2d2639;
+  --ch-border: #2e2c35;
+  --ch-border-strong: #403d48;
+  --ch-border-control: #747080;
+  --ch-fg: #e8e6ed;
+  --ch-fg-muted: #a8a3b2;
+  --ch-fg-subtle: #8a8594;
+  --ch-accent: #b9a6da;
+  --ch-accent-hover: #cbbbe6;
+  --ch-accent-soft: #2d2639;
+  --ch-fg-on-accent: #1a1520;
+  --ch-focus-ring: #c6b3e6;
+  --ch-mark: #5a4714;
+  --ch-mark-current: #8c6a12;
+  --ch-mark-fg: #f4f1f7;
+  --ch-cite-flash: rgb(185 166 218 / 0.24);
+  --ch-danger: #f08a80;
+  --ch-danger-soft: #3a2523;
+  --ch-warning: #e0b55c;
+  --ch-warning-soft: #3a3020;
+  --ch-success: #7fc79a;
+  --ch-success-soft: #1f3328;
+  --ch-scrim: rgb(6 5 9 / 0.56);
+  --ch-shadow-color: 0 0 0;
+  --ch-spine-1: #b9a6da;
+  --ch-spine-2: #93b3db;
+  --ch-spine-3: #86c2ae;
+  --ch-spine-4: #d9a877;
+  --ch-spine-5: #e39a93;
+  --ch-spine-6: #d8c06c;
+  --ch-spine-7: #aab4bf;
+  --ch-spine-8: #c9a48f;
+  --ch-fg-on-spine: #1a1520;
+}
+
+/* ── 触控密度 ─────────────────────────────────────────────────────── */
+@media (pointer: coarse) {
+  :root:not([data-density="compact"]) {
+    --ch-row-h: 44px;
+    --ch-row-h-2line: 64px;
+    --ch-control-h: 40px;
+    --ch-icon-size: 20px;
+    --ch-tree-indent: 16px;
+  }
+}
+
+:root[data-density="touch"] {
+  --ch-row-h: 44px;
+  --ch-row-h-2line: 64px;
+  --ch-control-h: 40px;
+  --ch-icon-size: 20px;
+  --ch-tree-indent: 16px;
+}
+
+/* ── 繁体字形：书为 zh-Hant 时，渲染书内文字的界面区域（目录、索引、搜索摘要、引用）
+ * 在容器上设 lang="zh-Hant"，后代继承字体。只匹配带属性的元素本身，不覆盖其中的等宽字体。 */
+[lang|="zh-Hant"],
+[lang="zh-TW"],
+[lang="zh-HK"] {
+  font-family: var(--ch-font-ui-tc);
+}
+
+/* ── 减少动态效果 ─────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --ch-dur-fast: 0ms;
+    --ch-dur-base: 80ms;  /* 面板改为淡入，不滑动（组件负责去掉位移） */
+    --ch-dur-slow: 80ms;
+    --ch-dur-flash: 2400ms; /* 回跳高亮保留但不闪烁：静态显示更久后淡出 */
+  }
+}
