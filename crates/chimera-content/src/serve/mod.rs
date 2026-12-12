@@ -4,17 +4,31 @@
 //!
 //! HTML 的处理流程：按 `chimera_chm::encoding::detect_page_encoding` 解码 → 转 UTF-8 → lol_html 流式改写：
 //! - 链接：`ms-its:`/`mk:@MSITStore:`/`its:`/相对路径 → [`ServeOptions::origin_base`] 下的绝对地址
-//!   （跨书链接 → `<origin_base>_chimera/open-book?file=…&path=…`，由主界面处理）；
+//!   （跨书链接 → `<origin_base>_chimera/open-book?file=…&path=…&fragment=…`，由主界面处理）；
+//! - 改写内联和独立 CSS 的静态地址，清除跨书直接引用；
 //! - `<OBJECT classid="clsid:adb880a6-d8ff-11cf-9377-00aa003b7a11">`（HHCtrl）→ 可点击的 HTML 降级
 //!   （Related Topics 输出链接列表；ALink/KLink 输出 `<origin_base>_chimera/klink?…` 链接）；
 //! - `<meta charset>`/`http-equiv` 改为 utf-8；
-//! - 在 `<head>`（没有则在文档开头）注入 bridge 脚本与主题样式。
+//! - 在 `<head>`（没有则在文档前导内容之后的隐式 head）注入 bridge 脚本与主题样式。
 //!
 //! 路径以 `_chimera/` 开头的请求是应用保留地址（bridge 脚本、主题样式、跨书跳转等），由协议处理器处理，
 //! 不进入本服务。保留地址**挂在每本书自己的 origin 下**（`<origin_base>_chimera/…`），
 //! 因此与书页同源，CSP 的 `'self'` 即可放行，无需为它们放宽任何来源。
 
+mod controls;
+mod css;
+mod objects;
+mod policy;
+use policy::reserved;
+mod rewrite;
+mod urls;
+
+use std::ops::Range;
 use std::sync::Arc;
+
+use crate::path::{MAX_LINK, PathIndex, resolve_other_book_path};
+use chimera_chm::Entry;
+use html_escape::encode_text;
 
 use chimera_chm::ContainerRead;
 use chimera_chm::encoding::Encoding;
@@ -103,9 +117,9 @@ object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {ancesto
 ///
 /// 只依赖 [`ContainerRead`]，因此可以在 WP1.1 完成前用 chmlib 参考读取器开发与测试。
 pub struct ContentService {
-    _container: Arc<dyn ContainerRead>,
-    _opts: ServeOptions,
-    // WP1.3：PathIndex 等。
+    container: Arc<dyn ContainerRead>,
+    opts: ServeOptions,
+    index: PathIndex,
 }
 
 impl std::fmt::Debug for ContentService {
@@ -117,8 +131,12 @@ impl std::fmt::Debug for ContentService {
 impl ContentService {
     /// 创建服务（会构建路径索引）。
     pub fn new(container: Arc<dyn ContainerRead>, opts: ServeOptions) -> Self {
-        let _ = (container, opts);
-        todo!("WP1.3")
+        let index = PathIndex::build(container.as_ref());
+        Self {
+            container,
+            opts,
+            index,
+        }
     }
 
     /// 处理一个请求。
@@ -126,7 +144,7 @@ impl ContentService {
     /// - `raw_path`：地址中 `origin_base` 之后、`?` 之前的部分，**尚未做百分号解码**
     ///   （由服务只解码一次，因此文件名中的 `%23`、`%3F` 不会被误当作 `#`、`?`）；
     /// - `query`：`?` 之后的部分（不含 `?`），没有则为 `None`；fragment 不会到达服务端；
-    /// - `range`：HTTP Range 请求，只对非 HTML 资源生效（HTML 经改写后长度会变化，一律返回 200）。
+    /// - `range`：HTTP Range 请求，HTML、CSS 必须完整改写，忽略 Range 并返回 200。
     ///
     /// 不返回错误：找不到时为 404 页面（路径经 HTML 转义），区间无效为 416，读取失败为 500。
     pub fn serve(
@@ -135,8 +153,177 @@ impl ContentService {
         query: Option<&str>,
         range: Option<ByteRange>,
     ) -> ContentResponse {
-        let _ = (raw_path, query, range);
-        todo!("WP1.3")
+        // 查询参数由页面脚本读取，不参与 CHM 条目查找。
+        let _ = query;
+        let path = resolve_other_book_path(raw_path, self.opts.path_encoding);
+        let entry = path
+            .as_deref()
+            .filter(|path| !reserved(path))
+            .and_then(|p| self.entry(p));
+        let Some(entry) = entry.filter(|e| !e.is_dir() && !reserved(&e.path)) else {
+            let display = path.as_deref().unwrap_or(if raw_path.len() <= MAX_LINK {
+                raw_path
+            } else {
+                "…"
+            });
+            return self.response(
+                404,
+                HTML,
+                format!(
+                    "<!doctype html><meta charset=utf-8><h1>404</h1><p>{}</p>",
+                    encode_text(display)
+                )
+                .into_bytes(),
+            );
+        };
+        self.read(entry, range)
+            .unwrap_or_else(|| self.response(500, "text/plain; charset=utf-8", b"500".to_vec()))
+    }
+
+    fn entry(&self, path: &str) -> Option<&Entry> {
+        self.container.entries().get(self.index.lookup(path)?)
+    }
+
+    fn read(&self, entry: &Entry, range: Option<ByteRange>) -> Option<ContentResponse> {
+        let len = entry.length;
+        let mime = match mime_type(&entry.path) {
+            Some(mime) => mime,
+            None => {
+                // 仅未知类型需要读取文件头。Range 可能从文件中间开始。
+                let prefix = self.container.read_range(entry, 0..len.min(512)).ok()?;
+                sniff(&prefix)
+            }
+        };
+        // CSS 与 HTML 一样，先完整扫描再响应，避免分段绕过改写。
+        if matches!(mime, HTML | CSS) {
+            if len > MAX_DOCUMENT {
+                return None;
+            }
+            let bytes = self.container.read(entry).ok()?;
+            if bytes.len() as u64 != len {
+                return None;
+            }
+            let body = if mime == CSS {
+                css::stylesheet(self, &entry.path, &bytes)?
+            } else {
+                rewrite::html(self, &entry.path, &bytes)?
+            };
+            return Some(self.response(200, mime, body));
+        }
+
+        let mut content_range = None;
+        let (status, body) = if let Some(request) = range {
+            if let Some(span) = request.span(len) {
+                let size = span.end - span.start;
+                if size > MAX_BODY as u64 {
+                    return None;
+                }
+                content_range = Some(format!("bytes {}-{}/{len}", span.start, span.end - 1));
+                let bytes = self.container.read_range(entry, span).ok()?;
+                if bytes.len() as u64 != size {
+                    return None;
+                }
+                (206, bytes)
+            } else {
+                content_range = Some(format!("bytes */{len}"));
+                (416, Vec::new())
+            }
+        } else {
+            if len > MAX_BODY as u64 {
+                return None;
+            }
+            let bytes = self.container.read(entry).ok()?;
+            if bytes.len() as u64 != len {
+                return None;
+            }
+            (200, bytes)
+        };
+        let mut response = self.response(status, mime, body);
+        response
+            .headers
+            .push(("Accept-Ranges".into(), "bytes".into()));
+        if let Some(value) = content_range {
+            response.headers.push(("Content-Range".into(), value));
+        }
+        Some(response)
+    }
+
+    fn response(&self, status: u16, mime: &str, body: Vec<u8>) -> ContentResponse {
+        let headers = vec![
+            (
+                "Content-Security-Policy".into(),
+                csp(&self.opts.frame_ancestors),
+            ),
+            ("X-Content-Type-Options".into(), "nosniff".into()),
+            ("Content-Length".into(), body.len().to_string()),
+        ];
+        ContentResponse {
+            status,
+            mime: mime.to_owned(),
+            headers,
+            body,
+        }
+    }
+}
+
+const CSS: &str = "text/css; charset=utf-8";
+const HTML: &str = "text/html; charset=utf-8";
+// 分别限制解码前的 HTML/CSS、大资源的单次读取和改写输出。更大的媒体仍可分段读取。
+const MAX_DOCUMENT: u64 = 16 * 1024 * 1024;
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+fn mime_type(path: &str) -> Option<&'static str> {
+    let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
+    match ext.to_ascii_lowercase().as_str() {
+        "htm" | "html" | "shtml" | "xhtml" | "xht" => Some(HTML),
+        _ => match mime_guess::from_ext(ext).first_raw() {
+            Some("text/html") => Some(HTML),
+            Some("text/css") => Some(CSS),
+            other => other,
+        },
+    }
+}
+
+fn sniff(prefix: &[u8]) -> &'static str {
+    match prefix {
+        [0x89, b'P', b'N', b'G', 13, 10, 26, 10, ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
+        _ => {
+            let decoded;
+            let start = if let Some((encoding, skip)) = Encoding::for_bom(prefix) {
+                decoded = encoding.decode_without_bom_handling(&prefix[skip..]).0;
+                decoded.as_bytes()
+            } else {
+                prefix
+            }
+            .trim_ascii_start();
+            let lower = start.to_ascii_lowercase();
+            if ["<!doctype html", "<html", "<head", "<body"]
+                .iter()
+                .any(|tag| {
+                    lower
+                        .strip_prefix(tag.as_bytes())
+                        .and_then(|rest| rest.first())
+                        .is_some_and(|c| c.is_ascii_whitespace() || *c == b'>')
+                })
+            {
+                HTML
+            } else {
+                "application/octet-stream"
+            }
+        }
+    }
+}
+
+impl ByteRange {
+    fn span(self, len: u64) -> Option<Range<u64>> {
+        let span = match self {
+            Self::Closed(a, b) => a..b.saturating_add(1).min(len),
+            Self::From(a) => a..len,
+            Self::Suffix(n) => len.saturating_sub(n)..len,
+        };
+        (!span.is_empty()).then_some(span)
     }
 }
 

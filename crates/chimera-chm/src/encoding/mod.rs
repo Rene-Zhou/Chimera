@@ -4,6 +4,8 @@
 //! `CHMTextDecoder`/`CHMCharset` 测试（`Sources/ChimeraCore/CHMTextDecoder.swift`），
 //! 补充 `docs/CHM_COMPAT.md` C7 的情形，并在测试暴露问题时修正实现（签名不变）。
 
+pub(crate) mod html;
+
 pub use encoding_rs::Encoding;
 use encoding_rs::{
     BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_8, WINDOWS_874, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
@@ -81,111 +83,15 @@ pub fn detect_page_encoding(bytes: &[u8], book_default: &'static Encoding) -> &'
     }
 }
 
-/// 在 HTML 头部查找 charset 声明。按标签与引号边界推进扫描：
-/// 注释（`<!-- -->`）、`<!…>`/`<?…>` 整体跳过；每个开始或结束标签都完整解析属性（尊重引号），
-/// 因此属性值中出现的 `<meta …>`、`<!--` 都不会被误认。只在 `<meta>` 标签上识别
-/// `charset` 属性，或 `http-equiv="content-type"` 加 `content` 中的 `charset=`。
+/// 只识别完整的 meta 标签，跳过注释和其他标签中的属性值。
 fn declared_charset(head: &[u8]) -> Option<&'static Encoding> {
-    let mut i = 0;
-    while i < head.len() {
-        if head[i] != b'<' {
-            i += 1;
-            continue;
-        }
-        let rest = &head[i + 1..];
-        if rest.starts_with(b"!--") {
-            i = find(&rest[3..], b"-->").map(|e| i + 4 + e + 3)?;
-        } else if matches!(rest.first(), Some(b'!' | b'?')) {
-            i = rest
-                .iter()
-                .position(|&b| b == b'>')
-                .map(|e| i + 1 + e + 1)?;
-        } else if rest
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'/')
-        {
-            // 结束标签 `</name …>` 的名称从第 2 个字节开始。
-            let closing = usize::from(rest[0] == b'/');
-            let name_len = closing
-                + rest[closing..]
-                    .iter()
-                    .position(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
-                    .unwrap_or(rest.len() - closing);
-            let (attrs, end) = parse_attributes(head, i + 1 + name_len);
-            if closing == 0
-                && rest[..name_len].eq_ignore_ascii_case(b"meta")
-                && let Some(enc) = charset_from_meta(&attrs)
-            {
-                return Some(enc);
-            }
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-    None
+    html::tags(head)
+        .filter(|tag| !tag.closing && tag.name.eq_ignore_ascii_case(b"meta"))
+        .find_map(|tag| charset_from_meta(&tag))
 }
 
-/// `(小写属性名, 原始值)`。
-type Attribute = (Vec<u8>, Vec<u8>);
-
-/// 解析标签属性，返回 `(小写属性名, 原始值)` 列表与标签结束后的位置。
-fn parse_attributes(s: &[u8], mut i: usize) -> (Vec<Attribute>, usize) {
-    let mut attrs = Vec::new();
-    loop {
-        while i < s.len() && (s[i].is_ascii_whitespace() || s[i] == b'/') {
-            i += 1;
-        }
-        if i >= s.len() {
-            return (attrs, i);
-        }
-        if s[i] == b'>' {
-            return (attrs, i + 1);
-        }
-        let name_start = i;
-        while i < s.len() && !s[i].is_ascii_whitespace() && !matches!(s[i], b'=' | b'>' | b'/') {
-            i += 1;
-        }
-        let name = s[name_start..i].to_ascii_lowercase();
-        while i < s.len() && s[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let mut value = Vec::new();
-        if i < s.len() && s[i] == b'=' {
-            i += 1;
-            while i < s.len() && s[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < s.len() && (s[i] == b'"' || s[i] == b'\'') {
-                let quote = s[i];
-                let v_start = i + 1;
-                let v_end = s[v_start..]
-                    .iter()
-                    .position(|&b| b == quote)
-                    .map_or(s.len(), |p| v_start + p);
-                value = s[v_start..v_end].to_vec();
-                i = (v_end + 1).min(s.len());
-            } else {
-                let v_start = i;
-                while i < s.len() && !s[i].is_ascii_whitespace() && s[i] != b'>' {
-                    i += 1;
-                }
-                value = s[v_start..i].to_vec();
-            }
-        }
-        if !name.is_empty() {
-            attrs.push((name, value));
-        }
-    }
-}
-
-fn charset_from_meta(attrs: &[Attribute]) -> Option<&'static Encoding> {
-    let get = |n: &[u8]| {
-        attrs
-            .iter()
-            .find(|(k, _)| k == n)
-            .map(|(_, v)| v.as_slice())
-    };
+fn charset_from_meta(tag: &html::Tag<'_>) -> Option<&'static Encoding> {
+    let get = |name: &[u8]| tag.attribute(name);
     let label = if let Some(cs) = get(b"charset") {
         cs.to_vec()
     } else if get(b"http-equiv")
@@ -344,5 +250,90 @@ mod tests {
             ),
             BIG5
         );
+    }
+}
+
+#[cfg(test)]
+mod v1_tests {
+    use super::*;
+
+    fn decode_page(bytes: &[u8], lcid: u32) -> String {
+        decode(bytes, detect_page_encoding(bytes, encoding_for_lcid(lcid)))
+    }
+
+    #[test]
+    fn legacy_lcid_mapping_and_text_decoding() {
+        assert_eq!(encoding_for_lcid(0x1004), GB18030);
+        assert_eq!(encoding_for_lcid(0x0412), EUC_KR);
+        assert_eq!(decode_page(b"\xb7\xa8\xca\xf5", 0x0804), "法术");
+        assert_eq!(decode_page(b"\xaa\x6b\xb3\x4e", 0x0404), "法術");
+        assert_eq!(
+            decode_page(b"<!DOCTYPE HTML PUBLIC>", 0x0804),
+            "<!DOCTYPE HTML PUBLIC>"
+        );
+        assert_eq!(decode_page("\u{feff}法术".as_bytes(), 0), "法术");
+    }
+
+    #[test]
+    fn decodes_declared_and_conflicting_page_encodings() {
+        assert!(decode_page("<meta charset=utf-8>法术".as_bytes(), 0x0409).ends_with("法术"));
+        assert!(decode_page(b"<meta charset=utf-8>\xb7\xa8\xca\xf5", 0x0804).ends_with("法术"));
+        assert!(decode_page(b"<meta charset=Big5>\xaa\x6b\xb3\x4e", 0x0804).ends_with("法術"));
+        assert!(
+            decode_page("\u{feff}<meta charset=Big5>法术".as_bytes(), 0x0404).ends_with("法术")
+        );
+    }
+
+    #[test]
+    fn detects_charset_quoting_and_case_variants() {
+        for (html, encoding) in [
+            (br#"<meta charset="utf-8">"#.as_slice(), UTF_8),
+            (b"<meta charset='GBK'>", encoding_rs::GBK),
+            (b"<meta charset=Big5>", BIG5),
+            (b"<meta charset=gbk >", encoding_rs::GBK),
+            (
+                br#"<meta http-equiv="Content-Type" content="text/html; charset=windows-1251;">"#,
+                WINDOWS_1251,
+            ),
+            (br#"<META CHARSET="Shift_JIS">"#, SHIFT_JIS),
+            (b"<meta CharSet=euc-jp>", encoding_rs::EUC_JP),
+        ] {
+            assert_eq!(detect_page_encoding(html, WINDOWS_1252), encoding);
+        }
+    }
+
+    #[test]
+    fn ignores_absent_truncated_and_late_charset_declarations() {
+        for html in [
+            b"<html><body>ASCII</body></html>".as_slice(),
+            b"",
+            br#"<meta charset="utf-8"#,
+            br#"<meta charset="utf-8""#,
+        ] {
+            assert_eq!(detect_page_encoding(html, BIG5), BIG5);
+        }
+        let mut late = vec![b' '; 5000];
+        late.extend(b"<meta charset=utf-8>");
+        assert_eq!(detect_page_encoding(&late, BIG5), BIG5);
+    }
+
+    #[test]
+    fn unmarked_legacy_pages_use_the_v2_default_without_an_lcid() {
+        let bytes = b"\xb7\xa8\xca\xf5";
+        assert_eq!(
+            detect_page_encoding(bytes, encoding_for_lcid(0)),
+            WINDOWS_1252
+        );
+    }
+
+    #[test]
+    fn gb2312_and_gbk_labels_decode_gbk_and_four_byte_gb18030_extensions() {
+        // GBK-only 龘 and supplementary U+20000 (encoded as four bytes by GB18030).
+        let extension = &b"\xfd\x93\x95\x32\x82\x36"[..];
+        for label in ["GB2312", "GBK"] {
+            let mut page = format!("<meta charset={label}>").into_bytes();
+            page.extend(extension);
+            assert!(decode_page(&page, 0x0409).ends_with("龘𠀀"));
+        }
     }
 }

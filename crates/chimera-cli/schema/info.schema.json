@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chimera info",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "book",
+    "file",
+    "title",
+    "default_topic",
+    "lcid",
+    "entry_count",
+    "keyword_count",
+    "encoding"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "file": {"type": "string"},
+    "title": {"type": "string"},
+    "default_topic": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+    "lcid": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+    "entry_count": {"type": "integer", "minimum": 0},
+    "keyword_count": {"type": "integer", "minimum": 0},
+    "encoding": {"type": "string"}
+  }
+}

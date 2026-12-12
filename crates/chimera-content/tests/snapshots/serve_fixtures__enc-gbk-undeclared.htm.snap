@@ -1,0 +1,7 @@
+---
+source: crates/chimera-content/tests/serve_fixtures.rs
+expression: page
+---
+<!doctype html>
+<html><head><script src="chm://abc/_chimera/bridge.js"></script><link rel="stylesheet" href="chm://abc/_chimera/theme.css"><title>Missing declaration</title></head>
+<body><h1>星图</h1><p>夜班观测员用星图核对北方的坐标。</p></body></html>
