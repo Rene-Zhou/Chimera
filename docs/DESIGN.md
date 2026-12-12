@@ -826,7 +826,8 @@ Nord 有 16 个官方颜色：Polar Night（nord0–3，深底）、Snow Storm�
 - 每个原型是单个自包含的 HTML 文件，没有外部依赖（图标内联、系统字体），可以直接用浏览器打开，也可以发布为 Artifact。宽度 375px 时没有横向滚动（已用无头 Chrome 在 375 / 768 / 1024 / 1180 / 1280 / 1440 宽度、浅色和深色下检查）。
 - 示例书《雾港编年：核心规则》及另外三本书名是原型自编的虚构内容（一套 2d10 的航海奇幻规则），与任何真实出版物无关。
 - 两个文件开头的 `BOOK-DATA` 和 `ICONS` 代码块内容相同，修改示例内容时两边同步。
-- 两个文件中的 `SCHEME-LIB` 代码块由 `app/ui/src/design/color.ts` 与 `schemes.ts` 编译得到（去掉 `export`），原型里的方案取值、对比度检查和自定义推导与正式代码完全相同；修改这两个文件后重新生成。
+- 两个文件中的 `SCHEME-LIB` 代码块由 `app/ui/src/design/color.ts` 与 `schemes.ts` 编译得到（包成全局常量 `SCHEMES`），原型里的方案取值、对比度检查和自定义推导与正式代码完全相同；修改这两个文件后在仓库根目录运行 `node docs/design/prototype/gen-scheme-lib.mjs` 重新生成（需先 `pnpm install`）。`APPEARANCE` 代码块（明暗、方案、书页配色和编辑器的原型逻辑）在两个文件中内容相同，修改时两边同步。
+- 原型用普通 `div` 模拟书页，用页面内的滚动判断“到页末”，模拟 §12 建议的 bridge `scroll{atEnd}`。
 - 原型用普通 `div` 模拟书页 iframe，用页面内的数据模拟检索和 agent；真实实现中书页在 `chm://` origin，检索来自 `chimera-index`，引用来自 Locator。
 - 原型用 `localStorage` 记住明暗、配色方案、自定义方案和阅读设置，仅为评审方便。
 
