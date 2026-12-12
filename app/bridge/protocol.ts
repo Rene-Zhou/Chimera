@@ -16,32 +16,40 @@
  *
  * ## 握手（每次 iframe 加载）
  * 1. 主界面在 iframe 的 load 事件后创建 MessageChannel，把 port2 通过
- *    `iframe.contentWindow.postMessage({chimera: "hello", v, session}, expectedOrigin, [port2])` 发出。
- *    `expectedOrigin` 是当前书的内容 origin，`session` 是新的随机值。
+ *    `iframe.contentWindow.postMessage({chimera: "hello", v, session}, "*", [port2])` 发出。
+ *    内容 iframe 使用 `sandbox="allow-scripts"`（不透明 origin，序列化为 `"null"`），无法指定目标 origin，
+ *    因此 targetOrigin 为 `"*"`；前提是主界面 CSP 以 `frame-src` 把 iframe 限定为内容 origin（WP2.2/2.4 验收项）。
+ *    hello 只发给**刚触发 load 的那次加载**的 `contentWindow`。`session` 是新的随机值，与 URL 中的会话凭证、
+ *    IPC 授权值互相独立。
  * 2. bridge.js 作为 <head> 中第一个脚本，在页面任何脚本之前注册**捕获阶段**的 message 监听器；
  *    只接受第一条 `event.source === window.parent` 且结构正确的 hello，取出端口后调用
  *    `stopImmediatePropagation()`，之后忽略所有 hello。
  * 3. 此后双方**只通过这个 MessagePort 通信**；主界面忽略 window 上的所有 message 事件。
- * 4. 主界面把会话绑定到（iframe 元素、本次加载、当前书 BookId）；iframe 导航或重新加载后，
- *    旧端口立即关闭，等待新的握手。会话值不出现在 URL 中，页面原有的 #anchor 不受影响。
+ * 4. 主界面把会话绑定到（iframe 元素、加载代次、Rust 登记的 BookId 与会话凭证）；iframe 导航、重新加载或被移除后，
+ *    旧端口立即关闭，等待新的握手。握手 session 值不出现在 URL 中，页面原有的 #anchor 不受影响。
+ *    由于 hello 可能到达 iframe 导航后的文档，端口**不证明**文档地址或用户意图。
+ *
+ * ## 内容地址
+ * 内容地址形如 `<内容 origin>/<BookId>/<会话凭证>/<path>`（见 app/src-tauri/SECURITY.md）。下文的“内容会话前缀”
+ * 指 `<内容 origin>/<BookId>/<会话凭证>/`；在共享 origin 的平台上，只比较 origin 不足以区分书和会话。
  *
  * ## 主界面的授权规则（必须实现，WP2.4/2.5，评审时逐条核对）
  * - 所有消息都要做运行时结构校验（字段类型、长度上限），不合法则丢弃。
  * - `Locator.book` 一律由主界面按当前会话填写：内容侧只发送 {@link PageLocator}（没有 book 字段）。
  * - `navigate`：先把 href 解析为结构化目标，**按以下顺序**判断（顺序重要：跨书请求必须先于普通同源规则匹配，
  *   否则在共享 origin 的平台上会被当作普通页面导航放行）：
- *   1. `<内容 origin>/_chimera/open-book?…`（跨书）→ 只能打开书库中已有的书，或与当前书同目录的文件；
+ *   1. `<内容会话前缀>_chimera/open-book?…`（跨书）→ 只能打开书库中已有的书，或与当前书同目录的文件；
  *      目标书由主界面按文件名或 BookId 查找，不信任 href 中的其他参数。
  *      参数格式（由 chimera-content 生成）：`_chimera/open-book?file=…&path=…&fragment=…`。`path` 与可选的
  *      `fragment` 是链接中的**原文**（可能含目标书编码的 `%xx` 转义），再对其 UTF-8 字节做一次查询参数百分号编码。
  *      接收端用 `URLSearchParams` 还原一次传输编码，打开目标书后，以**目标书**的路径编码分别调用
  *      `resolve_other_book_path` 与 `decode_fragment`；不得提前二次解码，也不得经由 URL hash 中转锚点；
- *   2. `<内容 origin>/_chimera/klink?…`（HHCtrl ALink/KLink 控件的降级链接）→ 主界面只读取
+ *   2. `<内容会话前缀>_chimera/klink?…`（HHCtrl ALink/KLink 控件的降级链接）→ 主界面只读取
  *      `keywords`（`;` 分隔，总长 ≤ 1024，最多 32 个）与 `type`（`alink`/`klink`）两个参数，
  *      其余参数一律忽略；动作**只能**是在当前书的索引（KLink）或关联主题（ALink）中查询这些关键词，
  *      并以列表让用户选择要打开的页面。不能触发跨书打开或其他任何动作；
  *   3. 其他 `_chimera/` 地址 → 拒绝（应用保留地址只能由主界面自己生成）；
- *   4. 内容 origin 内的地址 → 取出地址中的 **BookId 与规范化路径**，BookId 必须等于当前会话的书
+ *   4. 内容 origin 内的地址 → 必须以**当前标签的内容会话前缀**开头（BookId 与凭证都相同），取出规范化路径
  *      （共享 origin 平台上不能只比较 origin），然后在当前标签或新标签打开；
  *   5. 外部链接（http/https/mailto）→ 必须由主界面弹出确认，用户同意后才交给系统打开；
  *   6. 其他一律拒绝。另外对 navigate 做频率限制（防止页面脚本刷出大量标签或确认框）。
