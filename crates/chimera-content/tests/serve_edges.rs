@@ -102,7 +102,7 @@ fn reserved_and_invalid_paths_are_not_served() {
     }
     for raw in ["file%23%3F.css", "file%2523.css"] {
         let r = service.serve(raw, Some("foo"), None);
-        assert_eq!(r.mime, "text/css");
+        assert_eq!(r.mime, "text/css; charset=utf-8");
         assert_eq!(r.body, b"body{}");
     }
     let r = service.serve("<script>alert(1)</script>", None, None);
@@ -139,7 +139,7 @@ fn headless_frames_and_query_escaping() {
     assert!(!text.contains("theme.css"));
     assert!(text.contains("http://chm.localhost/book/b%23%3F.htm?a=1&amp;b=2#x%20y"));
     assert!(text.contains(r#"target="t" href="http://chm.localhost/book/dir/a%26b.htm""#));
-    assert!(text.contains("open-book?file=b.chm&amp;path=%5C%2581%255C.htm#z"));
+    assert!(text.contains("open-book?file=b.chm&amp;path=%5C%2581%255C.htm&amp;fragment=z"));
 }
 
 #[test]
@@ -330,7 +330,7 @@ fn decode_attribute_references_once_before_url_parsing() {
     assert!(html.contains("a%26#38-b.htm"));
     assert!(html.contains("b%C2%A9-c.htm") && html.contains("b%26copy%3Dx"));
     assert!(
-        html.contains("open-book?file=b.chm&amp;path=%2F%25D0%25C7.htm#%D0%C7"),
+        html.contains("open-book?file=b.chm&amp;path=%2F%25D0%25C7.htm&amp;fragment=%25D0%25C7"),
         "{html}"
     );
 }
@@ -468,4 +468,177 @@ fn data_only_survives_on_resource_attributes() {
         "{html}"
     );
     assert!(html.contains("data:text/css") && html.contains("data:image/png"));
+}
+
+#[test]
+fn mixed_encoding_survives_html_and_browser_serialization() {
+    use chimera_content::path::{decode_fragment, resolve_other_book_path};
+    for prefix in [
+        "http://chm.localhost/book/",
+        "//chm.localhost/book/",
+        "chm://book/",
+    ] {
+        let html = rewrite(&format!(
+            "\u{feff}<a href='{prefix}a/../中%D0%C7.htm?q#中%D0%C7'>"
+        ));
+        let href = html
+            .split("href=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        let url = url::Url::parse(href).unwrap();
+        assert_eq!(
+            resolve_other_book_path(url.path(), GBK).as_deref(),
+            Some("/book/中星.htm")
+        );
+        assert_eq!(decode_fragment(url.fragment().unwrap(), GBK), "中星");
+        assert_eq!(url.query(), Some("q"));
+    }
+    let html = rewrite("\u{feff}<a href='its:b.chm::/中%D0%C7.htm#中%D0%C7+%2520&amp;#'>");
+    let href = html
+        .split("href=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let url = url::Url::parse(&href.replace("&amp;", "&")).unwrap();
+    assert!(url.fragment().is_none());
+    let args: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(args["path"], "/中%D0%C7.htm");
+    assert_eq!(args["fragment"], "中%D0%C7+%2520&#");
+    assert_eq!(
+        resolve_other_book_path(&args["path"], GBK).as_deref(),
+        Some("/中星.htm")
+    );
+    assert_eq!(decode_fragment(&args["fragment"], GBK), "中星+%20&#");
+}
+
+fn stylesheet(bytes: Vec<u8>, origin: &str) -> String {
+    let mut book = Book::new(&["/a.css"], "");
+    book.entries[0].length = bytes.len() as u64;
+    book.bytes = bytes;
+    let r = book
+        .service_at(origin)
+        .serve("a.css", None, Some(ByteRange::From(3)));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.mime, "text/css; charset=utf-8");
+    assert!(!r.headers.iter().any(|(name, _)| name.contains("Range")));
+    String::from_utf8(r.body).unwrap()
+}
+
+#[test]
+fn static_css_uses_one_url_policy_in_all_three_locations() {
+    let css = r#"@import /**/ "http://chm.localhost/other/a.css";
+@im\70 ort url(//chm.localhost/other/b.css);
+@import "chm://other/c.css" screen;
+p{background:URL(  http://chm.localhost/other/bg );
+mask:url("//chm.localhost/other/m");
+mask:url("\a0 http://chm.localhost/other/space");
+src:url(chm://other/font);
+border-image:url(../other/out);
+cursor:u\72l(\2f\2f chm.localhost/oth\65 r/escape);
+list-style:url("chm:\2f /other/quoted");
+background-image:image-set("chm://other/set" 1x,url(chm://other/set2) 2x);
+content:"url(chm://fake/string)"; /* url(chm://fake/comment) */
+color:red;background:url(https://example.test/ok);mask:url(chm://book/ok.svg)}"#;
+    let attr = rewrite(&format!("<p style='{}'>", css));
+    let style = rewrite(&format!("<style>{css}</style>"));
+    let file = stylesheet(css.into(), "http://chm.localhost/book/");
+    for s in [attr, style, file] {
+        assert!(!s.contains("other/") && !s.contains("escape"), "{s}");
+        for preserved in [
+            "url(chm://fake/string)",
+            "url(chm://fake/comment)",
+            "https://example.test/ok",
+            "ok.svg",
+            "color:red",
+        ] {
+            assert!(s.contains(preserved), "{s}");
+        }
+    }
+}
+
+#[test]
+fn css_custom_origin_chunking_entities_and_raw_text() {
+    let prefix = " ".repeat(32768 - "<style>a{mask:ur".len());
+    let html = rewrite(&format!(
+        "{prefix}<style>a{{mask:url(//chm.localhost/other/m)}}</style><style>b{{src:url(x?a=\\3c /style>)}}</style><p style='mask:url(&#47;&#47;chm.localhost/other/x)'>"
+    ));
+    assert!(!html.contains("other/"));
+    assert_eq!(html.matches("</style>").count(), 2);
+    assert!(html.contains("b{src:"));
+    let css = "a{mask:url(https://reader.test/library/other/m);src:url(../other/font);background:url(https://reader.test/library/book/p)}";
+    let output = stylesheet(css.into(), "https://reader.test/library/book/");
+    assert!(!output.contains("other/"));
+    assert!(output.contains("library/book/p"));
+}
+
+#[test]
+fn css_encoding_bom_then_charset_then_book() {
+    let rule = "a{content:'中星'}";
+    for bytes in [
+        GBK.encode(rule).0.into_owned(),
+        encoding_rs::BIG5
+            .encode(&format!("@charset \"big5\";{rule}"))
+            .0
+            .into_owned(),
+        format!("\u{feff}@charset \"gbk\";{rule}").into_bytes(),
+        format!("\u{feff}{rule}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect(),
+    ] {
+        assert_eq!(stylesheet(bytes, "chm://book/"), rule);
+    }
+}
+
+#[test]
+fn large_prologue_page_and_dense_attributes_have_bounded_output() {
+    let prefix = format!("<!--{}-->", "x".repeat(1024 * 1024));
+    let page = format!(
+        "{prefix}<head></head>{}{}",
+        "t".repeat(4 * 1024 * 1024),
+        "<img src=x style='mask:url(x)'>".repeat(4096)
+    );
+    let out = rewrite(&page);
+    assert!(out.starts_with(&format!("{prefix}<head><script")));
+    assert_eq!(out.matches("<img ").count(), 4096);
+    assert!(out.len() < page.len() + 1024 * 1024);
+}
+
+#[test]
+fn css_limits_depth_expansion_and_malformed_input() {
+    let deep = "a{background:".to_owned() + &"f(".repeat(4096);
+    let mut book = Book::new(&["/deep.css", "/huge.css"], &deep);
+    book.entries[1].length = u64::MAX;
+    let service = book.service();
+    for path in ["deep.css", "huge.css"] {
+        assert_eq!(service.serve(path, None, None).status, 500);
+    }
+
+    let path = format!("/{}/a.htm", "d".repeat(8192));
+    let page = format!("<img style='background:{}'>", "url(x),".repeat(512));
+    let service = Book::new(&[&path], &page).service();
+    assert_eq!(service.serve(&path, None, None).status, 500);
+
+    let malformed = r#"a{mask:url("chm://other/z"#;
+    let out = stylesheet(malformed.into(), "chm://book/");
+    assert!(!out.contains("other/z"));
+}
+
+#[test]
+fn css_relative_urls_use_the_stylesheet_directory() {
+    let css = r#"@import "base.css";a{src:url(../f.woff);mask:url(#one);background:url(../../other/x);cursor:url("")}"#;
+    let r = Book::new(&["/styles/a.css"], css)
+        .service()
+        .serve("styles/a.css", None, None);
+    let out = String::from_utf8(r.body).unwrap();
+    assert!(out.contains("/book/styles/base.css"));
+    assert!(out.contains("/book/f.woff"));
+    assert!(out.contains("url(#one)"));
+    assert!(out.contains(r#"cursor:url("")"#));
+    assert!(!out.contains("other/x"));
 }

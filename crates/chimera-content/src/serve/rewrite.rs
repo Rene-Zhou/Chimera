@@ -1,13 +1,17 @@
 //! HTML 属性先还原字符引用，再解析路径；最后分别做 URL 编码和 HTML 转义。
 use super::{
-    ContentService, HTML, MAX_BODY, ServeOptions,
-    controls::Controls,
-    urls::{Links, Usage},
+    ContentService, HTML, MAX_BODY, ServeOptions, css,
+    objects::Controls,
+    policy::{attribute, usage},
+    urls::Links,
 };
-use crate::path::MAX_LINK;
 use chimera_chm::encoding::detect_page_encoding;
 use html_escape::encode_double_quoted_attribute as attr;
-use lol_html::{HtmlRewriter, MemorySettings, Settings, element, html_content::Element};
+use lol_html::{
+    HtmlRewriter, MemorySettings, Settings, element,
+    html_content::{ContentType, Element},
+    text,
+};
 use std::{cell::Cell, rc::Rc};
 
 // 单次请求共用预算，计入输入、解码、生成的属性、控件参数和渲染、最终输出。
@@ -20,18 +24,10 @@ impl Budget {
     }
 
     pub fn charge(&self, size: usize) -> Result<(), &'static str> {
-        let left = self.0.get().checked_sub(size).ok_or("HTML 改写超过预算")?;
+        let left = self.0.get().checked_sub(size).ok_or("内容改写超过预算")?;
         self.0.set(left);
         Ok(())
     }
-}
-
-pub(super) fn attribute(el: &Element<'_, '_>, name: &str) -> Option<String> {
-    let raw = el.get_attribute(name)?;
-    if raw.len() > MAX_LINK {
-        return None;
-    }
-    decode_attribute(raw)
 }
 
 fn injection(opts: &ServeOptions) -> String {
@@ -46,20 +42,6 @@ fn injection(opts: &ServeOptions) -> String {
         ));
     }
     markup
-}
-
-// 让 HTML 分词器在属性上下文恰好解码一次，包括无分号引用和命名引用的后继字符规则。
-fn decode_attribute(raw: String) -> Option<String> {
-    if !raw.contains('&') {
-        return Some(raw);
-    }
-    let tag = format!(r#"<x a="{}">"#, raw.replace('"', "&#34;"));
-    for token in html5gum::Tokenizer::new(tag.as_str()) {
-        if let html5gum::Token::StartTag(tag) = token.ok()? {
-            return String::from_utf8(tag.attributes.get(b"a".as_slice())?.to_vec()).ok();
-        }
-    }
-    None
 }
 
 // 只越过文档前导 token 和 html 开始标签。遇到其他内容时浏览器将隐式创建 head。
@@ -118,6 +100,18 @@ fn rewrite_urls(
     service: &ContentService,
 ) -> lol_html::HandlerResult {
     let tag = el.tag_name();
+    if el.has_attribute("style") {
+        if let Some(value) = attribute(el, "style") {
+            links.budget.charge(value.len())?;
+            // 与 srcset 一样，限制单属性中短 URL 重复展开产生的临时缓冲。
+            let style = css::rewrite(&value, links, service, 2 * 1024 * 1024)?;
+            let escaped = attr(&style);
+            links.budget.charge(escaped.len())?;
+            el.set_attribute("style", &escaped)?;
+        } else {
+            el.remove_attribute("style");
+        }
+    }
     // ping/archive 是地址列表，srcdoc 会引入未经改写的嵌套文档。
     for name in ["ping", "archive", "srcdoc"] {
         el.remove_attribute(name);
@@ -146,30 +140,11 @@ fn rewrite_urls(
         if (name == "data" && tag != "object") || !el.has_attribute(name) {
             continue;
         }
-        let usage = match (tag.as_str(), name) {
-            ("frame" | "iframe", "src") => Usage::LocalOnly,
-            ("a" | "area", "href" | "xlink:href")
-            | (_, "action" | "formaction" | "cite" | "longdesc") => Usage::Navigation,
-            ("link", "href")
-                if attribute(el, "rel").is_some_and(|rel| {
-                    rel.split_ascii_whitespace().any(|v| {
-                        matches!(
-                            v.to_ascii_lowercase().as_str(),
-                            "stylesheet" | "icon" | "preload" | "modulepreload"
-                        )
-                    })
-                }) =>
-            {
-                Usage::Resource
-            }
-            ("base" | "link", "href") | (_, "usemap" | "profile") => Usage::LocalOnly,
-            _ => Usage::Resource,
-        };
         let url = match attribute(el, name) {
             Some(value) if matches!(name, "srcset" | "imagesrcset") => {
                 links.srcset(&value, service)?
             }
-            Some(value) => links.url(&value, usage, Some(service)),
+            Some(value) => links.url(&value, usage(el, name), Some(service)),
             None => None,
         };
         if let Some(url) = url {
@@ -185,21 +160,14 @@ fn rewrite_urls(
 
 pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let opts = &service.opts;
-    if path.len() > MAX_LINK || opts.origin_base.len() > MAX_LINK {
-        return None;
-    }
+    let links = Rc::new(Links::new(opts, path)?);
     let encoding = detect_page_encoding(bytes, opts.book_encoding);
     let (text, _) = encoding.decode_with_bom_removal(bytes);
-    let links = Rc::new(Links {
-        opts: opts.clone(),
-        base: path.into(),
-        origin: url::Url::parse(&opts.origin_base).ok()?,
-        budget: Budget::new(2 * MAX_BODY),
-    });
     links.budget.charge(bytes.len() + text.len()).ok()?;
     let controls = Controls::default();
     let mut output = Vec::new();
     let overflow = Cell::new(false);
+    let mut style = String::new();
     let settings = Settings::new()
         .with_memory_settings(MemorySettings::new().with_max_allowed_memory_usage(8 * 1024 * 1024))
         .append_element_content_handler(element!("*", |el| {
@@ -223,8 +191,31 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
             }
             rewrite_urls(el, &links, service)
         }))
-        .append_element_content_handler(element!("object", |el| controls.start(el, &links)))
-        .append_element_content_handler(element!("param", |el| controls.param(el, &links)));
+        .append_element_content_handler(text!("style", |chunk| {
+            // 分片边界可能落在 URL 或转义内部，直到文本节点结束才统一分词。
+            links.budget.charge(chunk.as_str().len())?;
+            style.push_str(chunk.as_str());
+            if chunk.last_in_text_node() {
+                let rewritten = css::rewrite(&style, &links, service, MAX_BODY)?;
+                chunk.replace(&rewritten, ContentType::Html);
+                style.clear();
+            } else {
+                chunk.remove();
+            }
+            Ok(())
+        }))
+        .append_element_content_handler(element!("object", |el| {
+            let links = Rc::clone(&links);
+            controls.start(el, move |control, end| {
+                let rendered = control.render(&links)?;
+                links.budget.charge(rendered.len())?;
+                end.after(&rendered, ContentType::Html);
+                Ok(())
+            })
+        }))
+        .append_element_content_handler(
+            element!("param", |el| controls.param(el, |n| links.budget.charge(n)))
+        );
     let mut rewriter = HtmlRewriter::new(settings, |chunk: &[u8]| {
         if overflow.get()
             || chunk.len() > MAX_BODY - output.len()

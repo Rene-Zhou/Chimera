@@ -1,6 +1,11 @@
-//! 按用途处理 URL。CSS 的 url()、@import 与脚本动态请求由 WP2.2 在协议层隔离。
-use super::{ContentService, ServeOptions, reserved, rewrite::Budget};
-use crate::path::{LinkTarget, MAX_LINK, decode_fragment, resolve_link, resolve_other_book_path};
+//! 将通过分类的 URL 编码为内容服务地址。
+use super::{
+    ContentService, ServeOptions,
+    policy::{Usage, classify},
+    reserved,
+    rewrite::Budget,
+};
+use crate::path::{LinkTarget, MAX_LINK};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use url::Url;
 
@@ -15,14 +20,6 @@ pub(super) fn component(s: &str) -> String {
     utf8_percent_encode(s, COMPONENT).to_string()
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Usage {
-    Resource,
-    Navigation,
-    LocalOnly,
-    Control,
-}
-
 pub(super) struct Links {
     pub opts: ServeOptions,
     pub base: String,
@@ -31,41 +28,26 @@ pub(super) struct Links {
 }
 
 impl Links {
+    pub fn new(opts: &ServeOptions, path: &str) -> Option<Self> {
+        if path.len() > MAX_LINK || opts.origin_base.len() > MAX_LINK {
+            return None;
+        }
+        Some(Self {
+            opts: opts.clone(),
+            base: path.into(),
+            origin: Url::parse(&opts.origin_base).ok()?,
+            budget: Budget::new(2 * super::MAX_BODY),
+        })
+    }
+
     pub fn url(
         &self,
         href: &str,
         usage: Usage,
         service: Option<&ContentService>,
     ) -> Option<String> {
-        let href = href.trim_matches(|c: char| c <= ' ');
-        if href.len() > MAX_LINK || href.contains('\0') {
-            return None;
-        }
-        // 与浏览器一致，URL 中的制表符和换行不参与 scheme、主机或路径解析。
-        let clean;
-        let href = if href.contains(['\t', '\n', '\r']) {
-            clean = href.replace(['\t', '\n', '\r'], "");
-            &clean
-        } else {
-            href
-        };
-        let scheme = href.split_once(':').map(|(s, _)| s).unwrap_or_default();
-        if scheme.eq_ignore_ascii_case("data") {
-            return (usage == Usage::Resource).then(|| href.to_owned());
-        }
-        if scheme.eq_ignore_ascii_case("javascript") {
-            // 兼容书页自身的脚本，实际导航由 bridge 和 WP2.2 拦截。
-            return service.is_some().then(|| href.to_owned());
-        }
-        if matches!(href.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
-            || ["http", "https", "chm", self.origin.scheme()]
-                .iter()
-                .any(|s| scheme.eq_ignore_ascii_case(s))
-        {
-            return self.absolute(href, usage, service);
-        }
-        let enc = self.opts.path_encoding;
-        match resolve_link(&self.base, href, enc) {
+        let (href, target) = classify(&self.opts, &self.origin, &self.base, href, usage).ok()?;
+        match target {
             LinkTarget::Internal { path, fragment } => {
                 let query = href.split('#').next()?.split_once('?').map(|(_, q)| q);
                 self.internal(&path, query, fragment, service)
@@ -74,73 +56,26 @@ impl Links {
                 file,
                 raw_path,
                 raw_fragment,
-            } if matches!(usage, Usage::Navigation | Usage::Control) => {
+            } => {
                 let mut url = format!(
                     "{}?file={}&path={}",
                     self.opts.reserved_url("open-book"),
                     component(&file),
                     component(&raw_path)
                 );
-                // path 经 URLSearchParams 还原一次，hash 保留原始转义，均由目标书解码。
+                // path、fragment 都以原文的 UTF-8 字节做查询参数转义。接收端先用
+                // URLSearchParams 还原一次，再以目标书编码分别调用
+                // resolve_other_book_path / decode_fragment，不能用浏览器 hash 中转。
                 if let Some(f) = raw_fragment {
-                    url.push('#');
-                    url.push_str(&f);
+                    url.push_str("&fragment=");
+                    url.push_str(&component(&f));
                 }
                 Some(url)
             }
-            LinkTarget::Mailto(s) if usage == Usage::Navigation => Some(s),
+            LinkTarget::External(s) | LinkTarget::Mailto(s) => Some(s),
+            LinkTarget::Script if service.is_some() => Some(href.into()),
             _ => None,
         }
-    }
-
-    fn absolute(
-        &self,
-        href: &str,
-        usage: Usage,
-        service: Option<&ContentService>,
-    ) -> Option<String> {
-        // URL 解析器先处理 userinfo、端口、主机转义和点段，再比较完整的书标识。
-        let base = &self.origin;
-        let url = base.join(href).ok()?;
-        let host = url.host_str()?;
-        let same_host = base
-            .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case(host));
-        let id = if base.scheme() == "chm" {
-            base.host_str()?
-        } else {
-            base.path().trim_end_matches('/').rsplit('/').next()?
-        };
-        // origin_base 是调用方登记的本书前缀。跨平台形式还可直接使用书的内容哈希。
-        let is_current = |book: &str| book == self.opts.book.as_str() || book == id;
-        let raw = if host.eq_ignore_ascii_case("chm.localhost")
-            && (matches!(url.scheme(), "http" | "https") || href.starts_with("//"))
-        {
-            let path = url.path().strip_prefix('/')?;
-            let (book, path) = path.split_once('/').unwrap_or((path, ""));
-            if !is_current(book) {
-                return None;
-            }
-            path
-        } else if url.scheme() == "chm" {
-            if !is_current(host) {
-                return None;
-            }
-            url.path()
-        } else if same_host && base.scheme() != "chm" {
-            url.path().strip_prefix(base.path())?
-        } else {
-            return (usage == Usage::Navigation && matches!(url.scheme(), "http" | "https"))
-                .then(|| url.into());
-        };
-        let enc = self.opts.path_encoding;
-        let path = resolve_other_book_path(raw, enc)?;
-        self.internal(
-            &path,
-            url.query(),
-            url.fragment().map(|f| decode_fragment(f, enc)),
-            service,
-        )
     }
 
     fn internal(

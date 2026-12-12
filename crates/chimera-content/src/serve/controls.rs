@@ -1,85 +1,13 @@
-//! HHCtrl 的参数在开始标签之后才可知。按嵌套层次收集，到结束标签时输出降级内容。
-use html_escape::{encode_double_quoted_attribute as attr, encode_text};
-use lol_html::{
-    HandlerResult,
-    html_content::{ContentType, Element},
-};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
-
+//! HHCtrl 降级内容的 HTML 渲染。
 use super::{
-    rewrite::attribute,
-    urls::{Links, Usage, component},
+    objects::Control,
+    urls::{Links, component},
 };
-
-const HHCTRL: &str = "adb880a6-d8ff-11cf-9377-00aa003b7a11";
-
-#[derive(Default)]
-pub(super) struct Controls(Rc<RefCell<Vec<Option<Control>>>>);
-
-impl Controls {
-    pub fn start(&self, el: &mut Element<'_, '_>, links: &Rc<Links>) -> HandlerResult {
-        if !el.can_have_content() {
-            return Ok(());
-        }
-        let hhctrl = attribute(el, "classid").is_some_and(|id| {
-            let id = id.trim().to_ascii_lowercase();
-            id.strip_prefix("clsid:")
-                .unwrap_or(&id)
-                .trim_matches(['{', '}'])
-                == HHCTRL
-        });
-        if self.0.borrow().len() >= 128 {
-            return Err("OBJECT 嵌套过深".into());
-        }
-        self.0.borrow_mut().push(hhctrl.then(Control::default));
-        if hhctrl {
-            el.remove();
-        }
-        let stack = Rc::clone(&self.0);
-        let links = Rc::clone(links);
-        el.on_end_tag(Box::new(move |end| {
-            if let Some(Some(control)) = stack.borrow_mut().pop() {
-                let rendered = control.render(&links)?;
-                links.budget.charge(rendered.len())?;
-                end.after(&rendered, ContentType::Html);
-            }
-            Ok(())
-        }))
-    }
-
-    pub fn param(&self, el: &Element<'_, '_>, links: &Links) -> HandlerResult {
-        if let Some(Some(control)) = self.0.borrow_mut().last_mut()
-            && let (Some(name), Some(value)) = (attribute(el, "name"), attribute(el, "value"))
-        {
-            links.budget.charge(name.len() + value.len())?;
-            let key = name.trim().to_ascii_lowercase();
-            match key.as_str() {
-                "command" => control.command = value,
-                "button" => control.button = value,
-                _ => {
-                    if let Some(n) = key.strip_prefix("item").and_then(|s| s.parse::<u32>().ok()) {
-                        if control.items.len() >= 1024 {
-                            return Err("HHCtrl 参数过多".into());
-                        }
-                        control.items.insert(n, value);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct Control {
-    command: String,
-    button: String,
-    items: BTreeMap<u32, String>,
-}
+use html_escape::{encode_double_quoted_attribute as attr, encode_text};
 
 impl Control {
-    fn render(&self, links: &Links) -> Result<String, &'static str> {
-        let cmd = self.command.split(',').next().unwrap_or_default().trim();
+    pub(super) fn render(&self, links: &Links) -> Result<String, &'static str> {
+        let cmd = self.command_name();
         let title = self
             .button
             .split_once(':')
@@ -93,11 +21,8 @@ impl Control {
         match kind.as_str() {
             "related topics" | "relatedtopics" => {
                 details.push_str("<ul>");
-                for value in self.items.values() {
-                    let mut fields = value.split(';').map(str::trim);
-                    let name = fields.next().unwrap_or_default();
-                    let href = fields.next().unwrap_or(name);
-                    if let Some(url) = links.url(href, Usage::Control, None) {
+                for (name, href, usage) in self.targets() {
+                    if let Some(url) = links.url(href, usage, None) {
                         let text = if name.is_empty() { href } else { name };
                         let item = format!(
                             r#"<li><a href="{}">{}</a></li>"#,
@@ -124,8 +49,8 @@ impl Control {
                 return Ok(format!(r#"<a href="{}">{label}</a>"#, attr(&url)));
             }
             "splash" => {
-                if !first.is_empty()
-                    && let Some(url) = links.url(first, Usage::LocalOnly, None)
+                if let Some((_, href, usage)) = self.targets().next()
+                    && let Some(url) = links.url(href, usage, None)
                 {
                     details = format!(
                         r#"<a href="{0}"><img src="{0}" alt="{1}"></a>"#,

@@ -119,3 +119,21 @@ fn escaped_runs_do_not_reinterpret_literal_unicode() {
     );
     assert_eq!(decode_fragment("é%25%32%30-%zz-%D0%C7", GBK), "é%20-%zz-星");
 }
+
+#[test]
+fn literal_ascii_can_complete_legacy_multibyte_sequences() {
+    for (enc, lead, expected) in [
+        (GBK, "81", "丄"),
+        (encoding_rs::BIG5, "A4", "乙"),
+        (encoding_rs::SHIFT_JIS, "81", "、"),
+    ] {
+        for tail in ["A", "%41"] {
+            let raw = format!("%{lead}{tail}");
+            assert_eq!(decode_fragment(&raw, enc), expected);
+            assert_eq!(
+                resolve_other_book_path(&format!("中{raw}.htm"), enc),
+                Some(format!("/中{expected}.htm"))
+            );
+        }
+    }
+}

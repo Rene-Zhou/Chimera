@@ -4,7 +4,8 @@
 //!
 //! HTML 的处理流程：按 `chimera_chm::encoding::detect_page_encoding` 解码 → 转 UTF-8 → lol_html 流式改写：
 //! - 链接：`ms-its:`/`mk:@MSITStore:`/`its:`/相对路径 → [`ServeOptions::origin_base`] 下的绝对地址
-//!   （跨书链接 → `<origin_base>_chimera/open-book?file=…&path=…`，由主界面处理）；
+//!   （跨书链接 → `<origin_base>_chimera/open-book?file=…&path=…&fragment=…`，由主界面处理）；
+//! - 改写内联和独立 CSS 的静态地址，清除跨书直接引用；
 //! - `<OBJECT classid="clsid:adb880a6-d8ff-11cf-9377-00aa003b7a11">`（HHCtrl）→ 可点击的 HTML 降级
 //!   （Related Topics 输出链接列表；ALink/KLink 输出 `<origin_base>_chimera/klink?…` 链接）；
 //! - `<meta charset>`/`http-equiv` 改为 utf-8；
@@ -15,6 +16,10 @@
 //! 因此与书页同源，CSP 的 `'self'` 即可放行，无需为它们放宽任何来源。
 
 mod controls;
+mod css;
+mod objects;
+mod policy;
+use policy::reserved;
 mod rewrite;
 mod urls;
 
@@ -139,7 +144,7 @@ impl ContentService {
     /// - `raw_path`：地址中 `origin_base` 之后、`?` 之前的部分，**尚未做百分号解码**
     ///   （由服务只解码一次，因此文件名中的 `%23`、`%3F` 不会被误当作 `#`、`?`）；
     /// - `query`：`?` 之后的部分（不含 `?`），没有则为 `None`；fragment 不会到达服务端；
-    /// - `range`：HTTP Range 请求，只对非 HTML 资源生效（HTML 经改写后长度会变化，一律返回 200）。
+    /// - `range`：HTTP Range 请求，HTML、CSS 必须完整改写，忽略 Range 并返回 200。
     ///
     /// 不返回错误：找不到时为 404 页面（路径经 HTML 转义），区间无效为 416，读取失败为 500。
     pub fn serve(
@@ -189,16 +194,21 @@ impl ContentService {
                 sniff(&prefix)
             }
         };
-        if mime == HTML {
-            if len > MAX_HTML {
+        // CSS 与 HTML 一样，先完整扫描再响应，避免分段绕过改写。
+        if matches!(mime, HTML | CSS) {
+            if len > MAX_DOCUMENT {
                 return None;
             }
             let bytes = self.container.read(entry).ok()?;
             if bytes.len() as u64 != len {
                 return None;
             }
-            let body = rewrite::html(self, &entry.path, &bytes)?;
-            return Some(self.response(200, HTML, body));
+            let body = if mime == CSS {
+                css::stylesheet(self, &entry.path, &bytes)?
+            } else {
+                rewrite::html(self, &entry.path, &bytes)?
+            };
+            return Some(self.response(200, mime, body));
         }
 
         let mut content_range = None;
@@ -256,17 +266,11 @@ impl ContentService {
     }
 }
 
+const CSS: &str = "text/css; charset=utf-8";
 const HTML: &str = "text/html; charset=utf-8";
-// 分别限制解码前的 HTML、大资源的单次读取和改写输出。更大的媒体仍可分段读取。
-const MAX_HTML: u64 = 16 * 1024 * 1024;
+// 分别限制解码前的 HTML/CSS、大资源的单次读取和改写输出。更大的媒体仍可分段读取。
+const MAX_DOCUMENT: u64 = 16 * 1024 * 1024;
 const MAX_BODY: usize = 64 * 1024 * 1024;
-
-fn reserved(path: &str) -> bool {
-    path.trim_start_matches('/')
-        .split('/')
-        .next()
-        .is_some_and(|first| first.eq_ignore_ascii_case("_chimera"))
-}
 
 fn mime_type(path: &str) -> Option<&'static str> {
     let ext = path.rsplit('/').next()?.rsplit_once('.')?.1;
@@ -274,6 +278,7 @@ fn mime_type(path: &str) -> Option<&'static str> {
         "htm" | "html" | "shtml" | "xhtml" | "xht" => Some(HTML),
         _ => match mime_guess::from_ext(ext).first_raw() {
             Some("text/html") => Some(HTML),
+            Some("text/css") => Some(CSS),
             other => other,
         },
     }
