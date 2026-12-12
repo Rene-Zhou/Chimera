@@ -5,122 +5,42 @@
  * 这里的常量只给需要在 JS 中计算的地方使用，例如虚拟列表行高、断点判断、
  * Tauri 原生窗口背景色、动画时长。修改任何取值时请同时修改 `tokens.css`。
  *
- * 规格说明见 `docs/DESIGN.md` §3。
+ * 规格说明见 `docs/DESIGN.md` §3。颜色的唯一来源是 `schemes.ts`（配色方案），这里只转出默认方案的取值。
  */
+
+import { presetSchemes, type ColorToken, type SchemeMode, type UiColors } from "./schemes";
 
 /** 界面主题。`system` 表示跟随系统，不在 `<html>` 上设置 `data-theme`。 */
 export type UiTheme = "system" | "light" | "dark";
 
 /** 解析后的界面明暗。 */
-export type ResolvedUiTheme = "light" | "dark";
+export type ResolvedUiTheme = SchemeMode;
 
-/** 界面颜色令牌名（不含 `--ch-` 前缀）。 */
-export type ColorToken =
-  | "bg-chrome"
-  | "bg-surface"
-  | "bg-elevated"
-  | "bg-sunken"
-  | "bg-hover"
-  | "bg-active"
-  | "bg-selected"
-  | "border"
-  | "border-strong"
-  | "border-control"
-  | "fg"
-  | "fg-muted"
-  | "fg-subtle"
-  | "accent"
-  | "accent-hover"
-  | "accent-soft"
-  | "fg-on-accent"
-  | "focus-ring"
-  | "mark"
-  | "mark-current"
-  | "mark-fg"
-  | "cite-flash"
-  | "danger"
-  | "danger-soft"
-  | "warning"
-  | "warning-soft"
-  | "success"
-  | "success-soft"
-  | "scrim";
+/** 界面颜色令牌名（不含 `--ch-` 前缀）。定义在 schemes.ts，这里转出以保持原有导入路径。 */
+export type { ColorToken } from "./schemes";
 
-/** 浅色与深色界面的颜色取值（与 tokens.css 相同）。 */
-export const colors: Record<ResolvedUiTheme, Record<ColorToken, string>> = {
-  light: {
-    "bg-chrome": "#f3f2f6",
-    "bg-surface": "#ffffff",
-    "bg-elevated": "#ffffff",
-    "bg-sunken": "#ebe9ef",
-    "bg-hover": "#e9e7ee",
-    "bg-active": "#e1dee7",
-    "bg-selected": "#ece6f4",
-    border: "#e2e0e7",
-    "border-strong": "#cfcbd6",
-    "border-control": "#8e8999",
-    fg: "#1f1c24",
-    "fg-muted": "#5b5664",
-    "fg-subtle": "#7c7787",
-    accent: "#5c4676",
-    "accent-hover": "#4d3a64",
-    "accent-soft": "#ece6f4",
-    "fg-on-accent": "#ffffff",
-    "focus-ring": "#7b5fa6",
-    mark: "#fce7a1",
-    "mark-current": "#f5c451",
-    "mark-fg": "#1f1c24",
-    "cite-flash": "rgb(92 70 118 / 0.22)",
-    danger: "#9f2f28",
-    "danger-soft": "#fbe9e7",
-    warning: "#8a5a00",
-    "warning-soft": "#fbf1dc",
-    success: "#2f6b45",
-    "success-soft": "#e6f2ea",
-    scrim: "rgb(24 20 30 / 0.32)",
-  },
-  dark: {
-    "bg-chrome": "#18171c",
-    "bg-surface": "#1e1d23",
-    "bg-elevated": "#26252c",
-    "bg-sunken": "#131217",
-    "bg-hover": "#24232a",
-    "bg-active": "#2c2b33",
-    "bg-selected": "#2d2639",
-    border: "#2e2c35",
-    "border-strong": "#403d48",
-    "border-control": "#747080",
-    fg: "#e8e6ed",
-    "fg-muted": "#a8a3b2",
-    "fg-subtle": "#8a8594",
-    accent: "#b9a6da",
-    "accent-hover": "#cbbbe6",
-    "accent-soft": "#2d2639",
-    "fg-on-accent": "#1a1520",
-    "focus-ring": "#c6b3e6",
-    mark: "#5a4714",
-    "mark-current": "#8c6a12",
-    "mark-fg": "#f4f1f7",
-    "cite-flash": "rgb(185 166 218 / 0.24)",
-    danger: "#f08a80",
-    "danger-soft": "#3a2523",
-    warning: "#e0b55c",
-    "warning-soft": "#3a3020",
-    success: "#7fc79a",
-    "success-soft": "#1f3328",
-    scrim: "rgb(6 5 9 / 0.56)",
-  },
+/**
+ * 默认配色方案（Nord）的界面颜色，与 tokens.css 中的默认值相同（`tokens.test.ts` 校验两者一致）。
+ * 其他方案与自定义方案见 schemes.ts；Tauri 原生窗口背景色等需要在 JS 中取色的地方，
+ * 应按当前方案用 `resolveVariant(scheme, mode).ui` 取值，这里只是默认值。
+ */
+export const colors: Record<ResolvedUiTheme, UiColors> = {
+  light: presetSchemes.nord.light.ui,
+  dark: presetSchemes.nord.dark.ui,
 };
 
 /**
  * 书脊色：每本书按 `BookId` 稳定地取一个，用于封面、标签上的书标记、手机书籍主页页头。
- * 浅色界面下作为底色（其上文字为白色），深色界面下使用较亮的一组（其上文字为深色）。
+ * 取自 Nord 的 Frost 与 Aurora 色组和 Polar Night，与所有配色方案无关（书的“身份色”不随方案变化）。
+ * 浅色界面下作为底色（其上文字为白色，≥ 4.7:1），深色界面下用较亮的一组（其上文字为 nord0，≥ 5:1）。
  */
 export const spines = {
-  names: ["黛紫", "靛青", "松绿", "赭石", "朱砂", "藤黄", "苍灰", "檀褐"],
-  light: ["#5c4676", "#3d5a80", "#2f6b5a", "#8a5a2b", "#9a3d3d", "#8c7322", "#56606b", "#6b4a3a"],
-  dark: ["#b9a6da", "#93b3db", "#86c2ae", "#d9a877", "#e39a93", "#d8c06c", "#aab4bf", "#c9a48f"],
-  fgOn: { light: "#ffffff", dark: "#1a1520" },
+  names: ["霜蓝", "冰青", "绯红", "暮橙", "麦黄", "苔绿", "藕紫", "岩灰"],
+  /** 对应的 Nord 色（亮度经过调整，色相不变）。 */
+  source: ["nord10", "nord7", "nord11", "nord12", "nord13", "nord14", "nord15", "nord3"],
+  light: ["#5376a0", "#507b7b", "#b35760", "#a7614c", "#8d6f30", "#637b4c", "#8d6886", "#4c566a"],
+  dark: ["#82a7d3", "#8fbcbb", "#ea888f", "#dc927a", "#ebcb8b", "#a3be8c", "#bf99b8", "#9aa5b8"],
+  fgOn: { light: "#ffffff", dark: "#2e3440" },
 } as const;
 
 /**
@@ -255,6 +175,6 @@ export function shellFor(width: number, height: number): Shell {
 }
 
 /** 读取 CSS 变量的引用字符串，例如 `cssVar("accent")` → `var(--ch-accent)`。 */
-export function cssVar(name: ColorToken | string): string {
+export function cssVar(name: ColorToken | (string & {})): string {
   return `var(--ch-${name})`;
 }

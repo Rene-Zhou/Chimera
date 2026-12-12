@@ -55,6 +55,8 @@
  *   6. 其他一律拒绝。另外对 navigate 做频率限制（防止页面脚本刷出大量标签或确认框）。
  * - `key`：只转发白名单内的组合键（历史前进/后退、查找、缩放、关闭/新建标签、命令面板）。
  * - `position`、`selection`：只更新当前标签的状态，不触发任何其他动作。
+ * - `scroll`：只影响阅读页外壳元素（页末导航卡片、沉浸模式工具栏）的显示与隐藏，不触发导航或其他动作；
+ *   做结构校验，频率限制同 `position`。书页脚本可以伪造它，最坏只是让这些元素出现或消失。
  * - 内容消息永远不能触发：打开文件、访问设置或钥匙串、调用 AI、发起网络请求。
  */
 
@@ -144,7 +146,13 @@ export type ContentToHost =
   /** iframe 获得焦点时的键盘组合键（主界面只处理白名单内的）。 */
   | { type: "key"; payload: { key: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean } }
   /** 水平滑动手势（历史前进/后退；deltaX 为累计像素，end 表示手势结束）。 */
-  | { type: "swipe"; payload: { deltaX: number; end: boolean } };
+  | { type: "swipe"; payload: { deltaX: number; end: boolean } }
+  /**
+   * 滚动状态（边沿触发：任一字段变化时发送，`ready` 之后立即发一次）。供手机页末导航和沉浸模式使用。
+   * `atTop`：滚动位置 ≤ 8px；`atEnd`：剩余可滚动距离 ≤ 8px 或页面不可滚动（主题注入的页末空白计入可滚动距离）；
+   * `direction`：同向累计滚动 ≥ 14px 时更新，初始为 null。
+   */
+  | { type: "scroll"; payload: { atTop: boolean; atEnd: boolean; direction: "up" | "down" | null } };
 
 // ───────────────────────── 主界面 → 内容（经 MessagePort）─────────────────────────
 
@@ -158,7 +166,9 @@ export type HostToContent =
    * 命中与闪烁样式）。`remap` 非 null 时 bridge 做颜色重映射（DESIGN §3.6 第 2 层）：把接近白色的
    * 背景映射为 `paper`、接近黑色的文字映射为 `ink`，`dark` 为 true 时其余有色背景按亮度压暗并保留色相，
    * 图片和视频只降亮度、不反色；为 null（“书的原样”或与书原色一致的浅色方案）时撤销已做的重映射。
-   * 阅读字号走 `css` 中的文本缩放，bridge 不单独处理。
+   * 阅读字号走 `css` 中的文本缩放，bridge 不单独处理。`css` 可能包含
+   * `html{padding-bottom:var(--chimera-end-space)}`（手机页末空白），bridge 计算 `scroll.atEnd` 时无需特殊处理。
+   * `remap` 为 null 的精确条件由主界面的 `remapForPage()` 决定：“书的原样”，或浅色方案且纸色与白色 ΔE_ok < 0.01。
    */
   | { type: "theme"; payload: { css: string; remap: ContentRemap | null } }
   /** 请求立即上报一次 position（例如切换标签前）。 */

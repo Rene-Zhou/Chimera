@@ -1,118 +1,32 @@
 /**
- * 阅读内容主题（U3）。
+ * 书页配色与排版（U3）：生成 bridge `theme{css, remap}` 消息的两部分。
  *
- * 书页运行在 `chm://` origin 中，界面令牌（tokens.css）进不去；主界面通过 bridge 协议的
- * `theme{css}` 消息把这里生成的 CSS 注入书页。本文件只负责**取值与基础 CSS**，
- * 不做 DOM 操作。需要逐元素处理的部分（书自带的白底、黑字、`<font color>`、`bgcolor`
- * 的颜色重映射，宽表格包裹）由 bridge.js 完成，策略见 docs/DESIGN.md §3.6。
+ * 书页运行在 `chm://` origin 中，界面令牌（tokens.css）进不去；主界面把这里生成的 CSS 和重映射参数
+ * 经 bridge 下发。本文件只负责**取值与基础 CSS**，不做 DOM 操作。需要逐元素处理的部分（书自带的白底、
+ * 黑字、`<font color>`、`bgcolor` 的颜色重映射，宽表格包裹）由 bridge.js 完成，策略见 docs/DESIGN.md §3.6。
  *
  * 注入的变量统一用 `--chimera-` 前缀，避免与书自身的 CSS 冲突。
  */
 
-import { fonts, type ResolvedUiTheme } from "./tokens";
+import type { ContentRemap } from "../../../bridge/protocol";
+import {
+  readingSchemes,
+  resolveVariant,
+  isWhitePaper,
+  type ColorScheme,
+  type PageColors,
+  type ReadingSchemeId,
+  type SchemeMode,
+} from "./schemes";
+import { fonts } from "./tokens";
 
-/** 内容主题 ID。`auto` 跟随界面明暗（浅色 → paper，深色 → night）。 */
-export type ContentThemeId = "auto" | "original" | "paper" | "sepia" | "green" | "night" | "black";
-
-/** 一个内容主题的配色。 */
-export interface ContentPalette {
-  /** 中文名（界面显示用；英文见 i18n 资源）。 */
-  readonly label: string;
-  /** 纸色：页面底色。 */
-  readonly paper: string;
-  /** 墨色：正文文字。 */
-  readonly ink: string;
-  /** 次要文字（图注、页脚）。 */
-  readonly inkMuted: string;
-  /** 链接。 */
-  readonly link: string;
-  /** 发丝线（表格边框、分隔线）。 */
-  readonly rule: string;
-  /** 选区底色。 */
-  readonly selection: string;
-  /** 搜索命中底色 / 当前命中底色。 */
-  readonly mark: string;
-  readonly markCurrent: string;
-  /** 引用回跳闪烁色。 */
-  readonly flash: string;
-  /** 书中图片的滤镜：深色纸上略降亮度，不反色。 */
-  readonly imageFilter: string;
-  readonly scheme: "light" | "dark";
-}
-
-/** 主题取值。对比度：ink/paper ≥ 11:1，link/paper ≥ 6.5:1，inkMuted/paper ≥ 5.5:1。 */
-export const contentPalettes: Record<Exclude<ContentThemeId, "auto" | "original">, ContentPalette> = {
-  paper: {
-    label: "白纸",
-    paper: "#ffffff",
-    ink: "#1f1c24",
-    inkMuted: "#5b5664",
-    link: "#5a3f86",
-    rule: "#e2e0e7",
-    selection: "rgb(92 70 118 / 0.18)",
-    mark: "#fce7a1",
-    markCurrent: "#f5c451",
-    flash: "rgb(92 70 118 / 0.22)",
-    imageFilter: "none",
-    scheme: "light",
-  },
-  sepia: {
-    label: "米黄",
-    paper: "#f5eedf",
-    ink: "#3a2f24",
-    inkMuted: "#6b5b48",
-    link: "#7a4320",
-    rule: "#e2d6bf",
-    selection: "rgb(122 67 32 / 0.16)",
-    mark: "#f7dc8a",
-    markCurrent: "#eebc45",
-    flash: "rgb(122 67 32 / 0.2)",
-    imageFilter: "none",
-    scheme: "light",
-  },
-  green: {
-    label: "豆沙绿",
-    paper: "#c7edcc",
-    ink: "#1e2b21",
-    inkMuted: "#41574a",
-    link: "#2b4f7e",
-    rule: "#a9d4b0",
-    selection: "rgb(43 79 126 / 0.18)",
-    mark: "#f4e48c",
-    markCurrent: "#e9c847",
-    flash: "rgb(43 79 126 / 0.2)",
-    imageFilter: "none",
-    scheme: "light",
-  },
-  night: {
-    label: "夜间",
-    paper: "#1e1d23",
-    ink: "#d4d0da",
-    inkMuted: "#9c97a6",
-    link: "#b9a6da",
-    rule: "#34313c",
-    selection: "rgb(185 166 218 / 0.26)",
-    mark: "#5a4714",
-    markCurrent: "#8c6a12",
-    flash: "rgb(185 166 218 / 0.26)",
-    imageFilter: "brightness(0.88)",
-    scheme: "dark",
-  },
-  black: {
-    label: "墨黑",
-    paper: "#000000",
-    ink: "#c4c0ca",
-    inkMuted: "#8f8a99",
-    link: "#a794cb",
-    rule: "#26242b",
-    selection: "rgb(167 148 203 / 0.28)",
-    mark: "#4d3d10",
-    markCurrent: "#7a5c0f",
-    flash: "rgb(167 148 203 / 0.28)",
-    imageFilter: "brightness(0.8)",
-    scheme: "dark",
-  },
-};
+/**
+ * 书页配色的选择：
+ * - `follow`：跟随界面方案（默认），用当前界面方案、当前明暗的书页颜色；
+ * - `original`：书的原样，不注入任何颜色（只注入排版与命中样式）；
+ * - 阅读方案 ID：固定使用该阅读方案，不随界面明暗变化。
+ */
+export type PageSchemeChoice = "follow" | "original" | ReadingSchemeId;
 
 /** 正文字体选择。`book` 保持书自己的字体。 */
 export type ContentFont = "book" | "sans" | "serif";
@@ -128,7 +42,7 @@ export const contentWidthEm: Record<Exclude<ContentWidth, "full">, number> = {
 
 /** 用户的阅读设置（持久化在 settings 中）。 */
 export interface ReadingSettings {
-  theme: ContentThemeId;
+  pageScheme: PageSchemeChoice;
   font: ContentFont;
   /** 正文字号（px），12–28。 */
   fontSize: number;
@@ -140,7 +54,7 @@ export interface ReadingSettings {
 }
 
 export const defaultReadingSettings: ReadingSettings = {
-  theme: "auto",
+  pageScheme: "follow",
   font: "book",
   fontSize: 17,
   lineHeight: 1.75,
@@ -148,34 +62,70 @@ export const defaultReadingSettings: ReadingSettings = {
   refineTypography: true,
 };
 
-/** 把 `auto` 解析为具体主题。`original` 原样返回（只注入排版，不注入颜色）。 */
-export function resolveContentTheme(
-  id: ContentThemeId,
-  ui: ResolvedUiTheme,
-): Exclude<ContentThemeId, "auto"> {
-  if (id !== "auto") return id;
-  return ui === "dark" ? "night" : "paper";
+/** 当前界面外观：生效的界面方案和解析后的明暗。 */
+export interface AppearanceContext {
+  scheme: ColorScheme;
+  mode: SchemeMode;
+}
+
+/** 生成书页主题时外壳给出的额外参数。 */
+export interface ContentThemeOptions {
+  /**
+   * 页末预留的空白高度（px），只有手机阅读页使用：外壳在书页滚到底时把“上一篇 · 目录 · 下一篇”
+   * 卡片显示在这块空白上（DESIGN §5.3）。缺省为 0，即不预留。
+   */
+  endSpacePx?: number;
 }
 
 /**
- * 生成注入书页的基础 CSS（经 bridge `theme{css}` 下发）。
+ * 解析书页实际使用的颜色。返回 null 表示“书的原样”（不注入颜色）。
+ */
+export function resolvePageColors(choice: PageSchemeChoice, ctx: AppearanceContext): PageColors | null {
+  if (choice === "original") return null;
+  if (choice === "follow") return resolveVariant(ctx.scheme, ctx.mode).page;
+  return readingSchemes[choice].page;
+}
+
+/**
+ * 颜色重映射参数（bridge `theme.remap`）。以下情况为 null，bridge 撤销已做的重映射：
+ * 1. “书的原样”（`page` 为 null）；
+ * 2. 浅色且纸色与白色无可见差别（{@link isWhitePaper}，例如白纸、GitHub 浅色）：书的白底本来就是纸色，
+ *    重映射没有可见效果，省掉一次全 DOM 遍历；书里显式写的黑字保持原样。
+ *
+ * 其余情况（Nord 浅色的 nord6 纸、米黄、豆沙绿、所有深色）都需要重映射；`dark` 等于纸色是否为深色。
+ */
+export function remapForPage(page: PageColors | null): ContentRemap | null {
+  if (!page) return null;
+  if (page.mode === "light" && isWhitePaper(page.paper)) return null;
+  return { paper: page.paper, ink: page.ink, link: page.link, dark: page.mode === "dark" };
+}
+
+/** “书的原样”时命中与闪烁仍需要颜色：书的底色未知，按白纸取值。 */
+const originalHitColors = readingSchemes.paper.page;
+
+/**
+ * 生成注入书页的基础 CSS（bridge `theme.css`）。
  *
  * 只使用保守的选择器，不改变书的布局结构：
  * - 颜色：设在 html/body 和链接上；书中元素自带的颜色由 bridge 的重映射处理。
  * - 排版：只作用于段落级文字元素，表格、定位元素、框架页不动。
  * - 搜索命中与引用闪烁使用 bridge 插入的 `mark[data-chimera-hit]` 与 `[data-chimera-flash]`。
+ * - 页末空白（手机）：`html` 的下内边距，不插入任何元素。
  */
-export function buildContentThemeCss(settings: ReadingSettings, ui: ResolvedUiTheme): string {
-  const themeId = resolveContentTheme(settings.theme, ui);
+export function buildContentThemeCss(
+  settings: ReadingSettings,
+  ctx: AppearanceContext,
+  options: ContentThemeOptions = {},
+): string {
+  const p = resolvePageColors(settings.pageScheme, ctx);
   const lines: string[] = [];
 
-  if (themeId !== "original") {
-    const p = contentPalettes[themeId];
+  if (p) {
     lines.push(
-      `:root{color-scheme:${p.scheme};--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
-        `--chimera-ink-muted:${p.inkMuted};--chimera-link:${p.link};--chimera-rule:${p.rule};` +
-        `--chimera-selection:${p.selection};--chimera-mark:${p.mark};` +
-        `--chimera-mark-current:${p.markCurrent};--chimera-flash:${p.flash};` +
+      `:root{color-scheme:${p.mode};--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
+        `--chimera-ink-muted:${p.inkMuted};--chimera-link:${p.link};--chimera-rule:${p.hairline};` +
+        `--chimera-selection:${p.selection};--chimera-mark:${p.hit};` +
+        `--chimera-mark-current:${p.hitCurrent};--chimera-flash:${p.flash};` +
         `--chimera-image-filter:${p.imageFilter}}`,
       `html{background:var(--chimera-paper)!important}`,
       `body{background:transparent!important;color:var(--chimera-ink)!important}`,
@@ -185,11 +135,8 @@ export function buildContentThemeCss(settings: ReadingSettings, ui: ResolvedUiTh
       `img,svg,video,canvas{filter:var(--chimera-image-filter)}`,
     );
   } else {
-    // 原样配色：仍需要命中与闪烁的颜色，取白纸主题的值。
-    const p = contentPalettes.paper;
-    lines.push(
-      `:root{--chimera-mark:${p.mark};--chimera-mark-current:${p.markCurrent};--chimera-flash:${p.flash}}`,
-    );
+    const o = originalHitColors;
+    lines.push(`:root{--chimera-mark:${o.hit};--chimera-mark-current:${o.hitCurrent};--chimera-flash:${o.flash}}`);
   }
 
   lines.push(
@@ -203,11 +150,14 @@ export function buildContentThemeCss(settings: ReadingSettings, ui: ResolvedUiTh
     `@media (prefers-reduced-motion:reduce){[data-chimera-flash]{transition-duration:2400ms}}`,
   );
 
+  const endSpace = Math.max(0, Math.round(options.endSpacePx ?? 0));
+  if (endSpace > 0) {
+    lines.push(`:root{--chimera-end-space:${endSpace}px}`, `html{padding-bottom:var(--chimera-end-space)!important}`);
+  }
+
   if (settings.refineTypography) {
-    const family =
-      settings.font === "sans" ? fonts.ui : settings.font === "serif" ? fonts.serif : null;
-    const width =
-      settings.width === "full" ? null : `${contentWidthEm[settings.width]}em`;
+    const family = settings.font === "sans" ? fonts.ui : settings.font === "serif" ? fonts.serif : null;
+    const width = settings.width === "full" ? null : `${contentWidthEm[settings.width]}em`;
     lines.push(
       `body{font-size:${settings.fontSize}px;` +
         (width ? `max-width:${width};margin-inline:auto;` : "") +
@@ -215,8 +165,7 @@ export function buildContentThemeCss(settings: ReadingSettings, ui: ResolvedUiTh
         `-webkit-text-size-adjust:100%;text-size-adjust:100%}`,
       `p,li,dd,dt,blockquote{line-height:${settings.lineHeight}}`,
       // 中文标点与中西文间距：渐进增强，不支持的 WebView 忽略。
-      `body{text-spacing-trim:normal;text-autospace:normal;line-break:strict;` +
-        `overflow-wrap:break-word}`,
+      `body{text-spacing-trim:normal;text-autospace:normal;line-break:strict;` + `overflow-wrap:break-word}`,
     );
     if (family) {
       lines.push(`body,p,li,dd,dt,td,th,h1,h2,h3,h4,h5,h6{font-family:${family}!important}`);
@@ -224,4 +173,27 @@ export function buildContentThemeCss(settings: ReadingSettings, ui: ResolvedUiTh
   }
 
   return lines.join("\n");
+}
+
+/** 颜色重映射参数，等价于 `remapForPage(resolvePageColors(...))`。 */
+export function buildContentRemap(settings: ReadingSettings, ctx: AppearanceContext): ContentRemap | null {
+  return remapForPage(resolvePageColors(settings.pageScheme, ctx));
+}
+
+/** bridge `theme` 消息的 payload（`HostToContent` 中 `type: "theme"` 的 `payload`）。 */
+export interface ThemePayload {
+  css: string;
+  remap: ContentRemap | null;
+}
+
+/** 一次生成 bridge `theme{css, remap}` 消息的两部分。界面方案、明暗或阅读设置变化时重新调用并下发。 */
+export function buildThemePayload(
+  settings: ReadingSettings,
+  ctx: AppearanceContext,
+  options: ContentThemeOptions = {},
+): ThemePayload {
+  return {
+    css: buildContentThemeCss(settings, ctx, options),
+    remap: buildContentRemap(settings, ctx),
+  };
 }

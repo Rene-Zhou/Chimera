@@ -101,6 +101,7 @@ test("只接受父页的首次有效握手；书页在握手前替换原生 API"
   expect(await frame.evaluate(() => location.hash)).toBe("#original");
   await send(page, { type: "requestPosition", payload: {} });
   expect((await receive(page, "position")).locator).not.toHaveProperty("book");
+  await receive(page, "scroll");
   expect(await page.evaluate(() => [window.duplicate.length, window.received.length])).toEqual([0, 0]);
   expect((await reveal(page, { path: "/book.htm", quote: { exact: "x" } })).resolvedBy).toBe("quote");
 });
@@ -295,6 +296,31 @@ test("滚动节流保留末次位置，主动请求和 pagehide 立即发送", a
     dispatchEvent(new Event("pagehide"));
   });
   expect((await receive(page, "position")).locator.progress).toBeCloseTo((800 - 8) / 3000);
+});
+
+test("滚动状态边沿触发：顶部、页末、方向，书页改写 scrollY 不影响", async ({ page }) => {
+  const { frame } = await book(page, '<!doctype html><head></head><body style="margin:0"><div style="height:2000px">正文</div>',
+    "page.htm", "<script>Object.defineProperty(window, 'scrollY', { get: () => 0 })</script>");
+  expect(await receive(page, "scroll")).toEqual({ atTop: true, atEnd: false, direction: null });
+  await frame.evaluate(() => scrollTo(0, 5));
+  await frame.evaluate(() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 50))));
+  expect(await page.evaluate(() => window.received.filter(m => m.type === "scroll"))).toHaveLength(0);
+  await frame.evaluate(() => scrollTo(0, 200));
+  expect(await receive(page, "scroll")).toEqual({ atTop: false, atEnd: false, direction: "down" });
+  await frame.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  expect(await receive(page, "scroll")).toEqual({ atTop: false, atEnd: true, direction: "down" });
+  await frame.evaluate(() => scrollBy(0, -5));
+  await frame.evaluate(() => new Promise(r => setTimeout(r, 50)));
+  expect(await page.evaluate(() => window.received.filter(m => m.type === "scroll"))).toHaveLength(0);
+  await frame.evaluate(() => scrollBy(0, -30));
+  expect(await receive(page, "scroll")).toEqual({ atTop: false, atEnd: false, direction: "up" });
+});
+
+test("不足一屏的页面在就绪时即报告页末；主题加页末空白后重新计算", async ({ page }) => {
+  await book(page, "<!doctype html><head></head><body><p>短页</p>");
+  expect(await receive(page, "scroll")).toEqual({ atTop: true, atEnd: true, direction: null });
+  await send(page, { type: "theme", payload: { css: "html{padding-bottom:2000px}", remap: null } });
+  expect(await receive(page, "scroll")).toEqual({ atTop: true, atEnd: false, direction: null });
 });
 
 test("书页可处理点击、javascript 链接和提交，后续监听器仍运行", async ({ page }) => {

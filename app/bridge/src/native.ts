@@ -40,3 +40,6 @@ export const disconnectResize = ResizeObserver.prototype.disconnect;
 export const messageSource = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "source")!.get!;
 export const messageData = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data")!.get!;
 export const messagePorts = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "ports")!.get!;
+export const scrollTopOf = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!.get!;
+export const scrollHeightOf = Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight")!.get!;
+export const clientHeightOf = Object.getOwnPropertyDescriptor(Element.prototype, "clientHeight")!.get!;

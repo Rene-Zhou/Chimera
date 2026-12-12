@@ -62,6 +62,15 @@ export const chimeraPreset = {
       warning: { DEFAULT: v("warning"), soft: v("warning-soft") },
       success: { DEFAULT: v("success"), soft: v("success-soft") },
       scrim: v("scrim"),
+      // 贴着书页的外壳元素（手机阅读页工具栏、页末导航）用书页颜色：bg-page、text-page-ink …
+      page: {
+        DEFAULT: v("page-paper"),
+        ink: v("page-ink"),
+        "ink-muted": v("page-ink-muted"),
+        link: v("page-link"),
+        hairline: v("page-hairline"),
+        bar: v("page-bar"),
+      },
       spine: {
         1: v("spine-1"),
         2: v("spine-2"),
