@@ -164,33 +164,39 @@ fn parse(text: &str, sitemap: bool) -> Option<Page> {
             }));
     } else {
         settings = settings
-            .append_element_content_handler(element!("[href], [src], [id], a[name]", |el| {
-                for name in ["href", "src"] {
-                    if el.has_attribute(name) {
-                        page.links.push(Link {
-                            href: attribute(el, name),
-                            usage: usage(el, name),
-                        });
+            .append_element_content_handler(element!(
+                "object, [href], [src], [id], a[name]",
+                |el| {
+                    if el.tag_name() == "object" {
+                        let objects = Rc::clone(&objects);
+                        controls.start(el, move |control, _| {
+                            objects.borrow_mut().extend(control.targets().map(
+                                |(_, href, usage)| Link {
+                                    href: Some(href.to_owned()),
+                                    usage,
+                                },
+                            ));
+                            Ok(())
+                        })?;
                     }
-                }
-                page.anchors.extend(attribute(el, "id"));
-                if el.tag_name() == "a" {
-                    page.anchors.extend(attribute(el, "name"));
-                }
-                Ok(())
-            }))
-            .append_element_content_handler(element!("object", |el| {
-                let objects = Rc::clone(&objects);
-                controls.start(el, move |control, _| {
-                    objects
-                        .borrow_mut()
-                        .extend(control.targets().map(|(_, href, usage)| Link {
-                            href: Some(href.to_owned()),
-                            usage,
-                        }));
+                    if controls.inside_removed() {
+                        return Ok(());
+                    }
+                    for name in ["href", "src"] {
+                        if el.has_attribute(name) {
+                            page.links.push(Link {
+                                href: attribute(el, name),
+                                usage: usage(el, name),
+                            });
+                        }
+                    }
+                    page.anchors.extend(attribute(el, "id"));
+                    if el.tag_name() == "a" {
+                        page.anchors.extend(attribute(el, "name"));
+                    }
                     Ok(())
-                })
-            }))
+                }
+            ))
             .append_element_content_handler(element!("param", |el| controls.param(el, |_| Ok(()))));
     }
     let mut parser = HtmlRewriter::new(settings, |_: &[u8]| {});
@@ -480,4 +486,31 @@ fn corpus_counts_only_rendered_control_targets() {
     assert_eq!(page.links[0].href.as_deref(), Some("its:b.chm::/x"));
     assert!(page.links[0].usage == Usage::Control);
     assert!(page.links[1].usage == Usage::LocalOnly);
+}
+
+#[test]
+fn corpus_omits_removed_control_subtrees() {
+    let page = parse(
+        r#"
+        <object id="gone" classid="clsid:adb880a6-d8ff-11cf-9377-00aa003b7a11">
+            <param name="Command" value="Related Topics">
+            <param name="Item1" value="name;actual.htm">
+            <a name="fallback" href="fallback.htm"><img src="gone.png"></a>
+            <object><a id="nested" href="nested.htm"></a></object>
+            <object classid="adb880a6-d8ff-11cf-9377-00aa003b7a11">
+                <param name="Command" value="Splash"><param name="Item1" value="nested.png">
+            </object>
+        </object>
+        <object id="kept"><a name="outside" href="visible.htm"></a></object>"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(page.anchors, ["kept", "outside"]);
+    assert_eq!(
+        page.links
+            .iter()
+            .filter_map(|l| l.href.as_deref())
+            .collect::<Vec<_>>(),
+        ["visible.htm", "actual.htm"]
+    );
 }

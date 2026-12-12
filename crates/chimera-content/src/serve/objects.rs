@@ -12,6 +12,10 @@ const HHCTRL: &str = "adb880a6-d8ff-11cf-9377-00aa003b7a11";
 pub(super) struct Controls(Rc<RefCell<Vec<Option<Control>>>>);
 
 impl Controls {
+    pub fn inside_removed(&self) -> bool {
+        self.0.borrow().iter().any(Option::is_some)
+    }
+
     pub fn start(
         &self,
         el: &mut Element<'_, '_>,
@@ -20,13 +24,15 @@ impl Controls {
         if !el.can_have_content() {
             return Ok(());
         }
-        let hhctrl = attribute(el, "classid").is_some_and(|id| {
-            let id = id.trim().to_ascii_lowercase();
-            id.strip_prefix("clsid:")
-                .unwrap_or(&id)
-                .trim_matches(['{', '}'])
-                == HHCTRL
-        });
+        // 已删除控件内的嵌套 OBJECT 只占栈位，隔开内外参数，不生成第二份降级内容。
+        let hhctrl = !self.inside_removed()
+            && attribute(el, "classid").is_some_and(|id| {
+                let id = id.trim().to_ascii_lowercase();
+                id.strip_prefix("clsid:")
+                    .unwrap_or(&id)
+                    .trim_matches(['{', '}'])
+                    == HHCTRL
+            });
         if self.0.borrow().len() >= 128 {
             return Err("OBJECT 嵌套过深".into());
         }

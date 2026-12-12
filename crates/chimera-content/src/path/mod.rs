@@ -6,7 +6,6 @@ use std::collections::HashMap;
 
 use chimera_chm::ContainerRead;
 use chimera_chm::encoding::Encoding;
-use percent_encoding::percent_decode_str;
 
 /// 一个 `href`/`src` 解析后的目标。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,35 +131,54 @@ fn split_target(href: &str) -> (&str, Option<&str>) {
 }
 
 /// 解码不含 # 的原始锚点。跨书时由调用方打开目标书后，传入目标书的路径编码。
-/// 百分号转义与字面 ASCII 一起优先按 UTF-8 解码，失败时回退到 path_encoding。
+/// 每串连续的百分号转义独立尝试 UTF-8，失败时回退到 path_encoding。
 pub fn decode_fragment(raw: &str, path_encoding: &'static Encoding) -> String {
     decode_segments(raw, path_encoding)
 }
 
-// 字面非 ASCII 已是 Unicode，不能混入旧编码字节。ASCII 则可能是双字节尾字节，
-// 例如 GBK 的 %81A、%81%41 都是「丄」。字面路径分隔符仍作为边界。
-fn decode_segments(raw: &str, enc: &'static Encoding) -> String {
-    if !raw.contains('%') {
-        return raw.to_owned();
-    }
+// 只把连续的 %xx 放在一起判断编码。字面字符（包括非 ASCII）已经是 Unicode。
+fn decode_segments(mut raw: &str, enc: &'static Encoding) -> String {
     let mut decoded = String::with_capacity(raw.len());
-    let mut start = 0;
-    let mut append = |s: &str| {
-        if s.contains('%') {
-            let bytes: Vec<_> = percent_decode_str(s).collect();
-            decoded.push_str(&decode_path_bytes(&bytes, enc));
-        } else {
-            decoded.push_str(s);
+    let mut bytes = Vec::new();
+    while let Some(start) = raw.find('%') {
+        decoded.push_str(&raw[..start]);
+        raw = &raw[start..];
+        bytes.clear();
+        while let [b'%', hi, lo, ..] = raw.as_bytes()
+            && let Some(h) = char::from(*hi).to_digit(16)
+            && let Some(l) = char::from(*lo).to_digit(16)
+        {
+            bytes.push((h * 16 + l) as u8);
+            raw = &raw[3..];
         }
-    };
-    for (i, c) in raw.char_indices() {
-        if !c.is_ascii() || matches!(c, '/' | '\\') {
-            append(&raw[start..i]);
-            start = i + c.len_utf8();
-            append(&raw[i..start]);
+        if bytes.is_empty() {
+            decoded.push('%');
+            raw = &raw[1..];
+        } else {
+            let s = decode_path_bytes(&bytes, enc);
+            // 仅在末尾可能缺字节时试补一个字面 ASCII。分隔符仍是边界，
+            // 例如 GBK 的「乗」需要写成 %81%5C，而「丄」可以写成 %81A。
+            if let Some(prefix) = s.strip_suffix(char::REPLACEMENT_CHARACTER)
+                && std::str::from_utf8(&bytes).is_err()
+                && let Some(&tail) = raw.as_bytes().first()
+                && tail.is_ascii()
+                && !matches!(tail, b'/' | b'\\')
+            {
+                bytes.push(tail);
+                let (completed, _) = enc.decode_without_bom_handling(&bytes);
+                // 只检查末尾是否补全，前面另有坏字节时仍保留其替换字符。
+                if let Some(last) = completed.strip_prefix(prefix)
+                    && !last.starts_with(char::REPLACEMENT_CHARACTER)
+                {
+                    decoded.push_str(&completed);
+                    raw = &raw[1..];
+                    continue;
+                }
+            }
+            decoded.push_str(&s);
         }
     }
-    append(&raw[start..]);
+    decoded.push_str(raw);
     decoded
 }
 
@@ -202,7 +220,7 @@ pub fn decode_path_bytes(bytes: &[u8], path_encoding: &'static Encoding) -> Stri
 }
 
 /// 按目标书的路径编码解析 [`LinkTarget::OtherBook`] 的 `raw_path`：只在链接中**字面出现**的
-/// `/`、`\` 处分段，每段内的百分号转义和字面 ASCII 一起用 [`decode_path_bytes`] 解码，最后消解 `.`/`..`。
+/// `/`、`\` 处分段，按连续转义串分别解码，最后消解 `.`/`..`。
 /// 返回以 `/` 开头的规范化路径；越过根目录等无效路径返回 `None`；空路径返回 `Some("/")`。
 ///
 /// 回归用例：`resolve_other_book_path("/%81%5C.htm", GBK)` 必须得到 `/乗.htm`（「乗」的 GBK 尾字节为 `0x5C`）。

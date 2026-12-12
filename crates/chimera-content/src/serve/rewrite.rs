@@ -9,7 +9,7 @@ use chimera_chm::encoding::detect_page_encoding;
 use html_escape::encode_double_quoted_attribute as attr;
 use lol_html::{
     HtmlRewriter, MemorySettings, Settings, element,
-    html_content::{ContentType, Element},
+    html_content::{ContentType, Element, TextType},
     text,
 };
 use std::{cell::Cell, rc::Rc};
@@ -100,16 +100,35 @@ fn rewrite_urls(
     service: &ContentService,
 ) -> lol_html::HandlerResult {
     let tag = el.tag_name();
-    if el.has_attribute("style") {
-        if let Some(value) = attribute(el, "style") {
+    const SVG_ATTRS: &[&str] = &[
+        "fill",
+        "stroke",
+        "filter",
+        "clip-path",
+        "mask",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "cursor",
+    ];
+    let extra = if el.namespace_uri() == "http://www.w3.org/2000/svg" {
+        SVG_ATTRS
+    } else {
+        &[]
+    };
+    for name in std::iter::once("style").chain(extra.iter().copied()) {
+        if !el.has_attribute(name) {
+            continue;
+        }
+        if let Some(value) = attribute(el, name) {
             links.budget.charge(value.len())?;
             // 与 srcset 一样，限制单属性中短 URL 重复展开产生的临时缓冲。
             let style = css::rewrite(&value, links, service, 2 * 1024 * 1024)?;
             let escaped = attr(&style);
             links.budget.charge(escaped.len())?;
-            el.set_attribute("style", &escaped)?;
+            el.set_attribute(name, &escaped)?;
         } else {
-            el.remove_attribute("style");
+            el.remove_attribute(name);
         }
     }
     // ping/archive 是地址列表，srcdoc 会引入未经改写的嵌套文档。
@@ -158,6 +177,18 @@ fn rewrite_urls(
     Ok(())
 }
 
+// 外来内容的普通文本按 HTML 的 Data 状态还原字符引用。字面 < 不能重启标签解析。
+fn decode_style_text(raw: &str) -> Result<String, &'static str> {
+    let text = raw.replace('<', "&lt;");
+    let mut decoded = Vec::with_capacity(raw.len());
+    for token in html5gum::Tokenizer::new(text.as_str()) {
+        if let html5gum::Token::String(s) = token.map_err(|_| "样式文本分词失败")? {
+            decoded.extend_from_slice(&s);
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| "样式文本解码失败")
+}
+
 pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let opts = &service.opts;
     let links = Rc::new(Links::new(opts, path)?);
@@ -196,8 +227,17 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
             links.budget.charge(chunk.as_str().len())?;
             style.push_str(chunk.as_str());
             if chunk.last_in_text_node() {
+                let data = chunk.text_type() == TextType::Data;
+                if data && style.contains('&') {
+                    style = decode_style_text(&style)?;
+                }
                 let rewritten = css::rewrite(&style, &links, service, MAX_BODY)?;
-                chunk.replace(&rewritten, ContentType::Html);
+                if data {
+                    chunk.replace(&rewritten, ContentType::Text);
+                } else {
+                    // HTML RAWTEXT 和外来内容的 CDATA 均保留字面字符。
+                    chunk.replace(&rewritten, ContentType::Html);
+                }
                 style.clear();
             } else {
                 chunk.remove();

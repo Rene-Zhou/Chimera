@@ -642,3 +642,101 @@ fn css_relative_urls_use_the_stylesheet_directory() {
     assert!(out.contains(r#"cursor:url("")"#));
     assert!(!out.contains("other/x"));
 }
+
+#[test]
+fn foreign_styles_decode_references_only_in_ordinary_text() {
+    for tag in ["svg", "math"] {
+        let page = format!(
+            r#"<{tag}><style>.bg{{background-image:&#117;rl(//chm.localhost/other/bg.png);mask:url(a&amp;b);content:"&lt;/style&gt;&amp;copy;"}}</style></{tag}>"#
+        );
+        let html = rewrite(&page);
+        assert!(!html.contains("other/"), "{html}");
+        assert!(html.contains("/book/a%26b"), "{html}");
+        assert!(html.contains("&lt;/style&gt;&amp;copy;"), "{html}");
+    }
+    let raw = "a{content:'&copy;';mask:&#117;rl(a)}";
+    let html = rewrite(&format!(
+        "<style>{raw}</style><svg><style><![CDATA[{raw}b{{fill:url(x&amp;y);stroke:url(//chm.localhost/other/y)}}]]></style></svg>"
+    ));
+    assert!(html.contains(&format!("<style>{raw}</style>")), "{html}");
+    assert!(!html.contains("other/"), "{html}");
+    assert!(html.contains("/book/x%26amp%3By"), "{html}");
+}
+
+#[test]
+fn svg_presentation_attributes_use_css_urls() {
+    for name in [
+        "fill",
+        "stroke",
+        "filter",
+        "clip-path",
+        "mask",
+        "marker-start",
+        "marker-mid",
+        "marker-end",
+        "cursor",
+    ] {
+        let html = rewrite(&format!(
+            "<svg><path {name}='&#117;rl(//chm.localhost/other/a)'/><path {name}='url(local.svg#x)'/><path {name}='url(#inside)'/></svg>"
+        ));
+        assert!(!html.contains("other/"), "{html}");
+        assert!(
+            html.contains("/book/local.svg#x") && html.contains("url(#inside)"),
+            "{html}"
+        );
+    }
+    assert!(rewrite("<p fill='url(local)'>").contains("fill='url(local)'"));
+}
+
+#[test]
+fn css_image_only_rewrites_the_source_string() {
+    let css = r#"a{background:image( /**/ "a.png",red),image(rtl 'b.png',blue),image("//chm.localhost/other/x", red);content:image(red, "text")}"#;
+    let out = stylesheet(css.into(), "chm://book/");
+    assert!(
+        out.contains("chm://book/a.png") && out.contains("chm://book/b.png"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("other/") && out.contains(r#"image(red, "text")"#),
+        "{out}"
+    );
+}
+
+#[test]
+fn css_namespace_is_an_identifier() {
+    let ns = r#"@namespace x url(urn:example); @namespace url("urn:default"); @namespace p "urn:other";"#;
+    let out = stylesheet(format!("{ns}p{{mask:url(a)}}").into(), "chm://book/");
+    assert!(out.starts_with(ns) && out.contains("chm://book/a"), "{out}");
+}
+
+#[test]
+fn css_utf16_declarations_require_a_bom() {
+    let rule = "a{content:'中星'}";
+    for label in ["utf-16", "utf-16le", "UTF-16BE"] {
+        let css = format!("@charset \"{label}\";{rule}");
+        assert_eq!(stylesheet(css.into_bytes(), "chm://book/"), rule);
+    }
+    let bytes = format!("\u{feff}@charset \"utf-16le\";{rule}")
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(stylesheet(bytes, "chm://book/"), rule);
+}
+
+#[test]
+fn css_deep_base_resolution_is_budgeted() {
+    let path = format!("/{}a.css", "d/".repeat(32765));
+    // 每个目标展开后都超过路径上限，只产生空 URL，不能靠输出大小限制提前终止。
+    let css = format!("a{{background:{}}}", "url(pic.png),".repeat(4096));
+    let service = Book::new(&[&path], &css).service();
+    let start = std::time::Instant::now();
+    let response = service.serve(&path, None, None);
+    let elapsed = start.elapsed();
+    assert_eq!(response.status, 500);
+    if !cfg!(debug_assertions) {
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "{elapsed:?}"
+        );
+    }
+}

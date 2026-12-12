@@ -115,19 +115,16 @@ mod tests {
     #[test]
     fn related_topics_share_a_single_request_budget() {
         let origin = "chm://book/";
-        let links = Links {
-            opts: ServeOptions {
-                book: BookId::from_content(b"book"),
-                book_encoding: encoding_rs::UTF_8,
-                path_encoding: encoding_rs::UTF_8,
-                origin_base: origin.into(),
-                inject_theme: false,
-                frame_ancestors: vec![],
-            },
-            origin: url::Url::parse(origin).unwrap(),
-            base: "/a.htm".into(),
-            budget: Budget::new(64),
+        let opts = ServeOptions {
+            book: BookId::from_content(b"book"),
+            book_encoding: encoding_rs::UTF_8,
+            path_encoding: encoding_rs::UTF_8,
+            origin_base: origin.into(),
+            inject_theme: false,
+            frame_ancestors: vec![],
         };
+        let mut links = Links::new(&opts, "/a.htm").unwrap();
+        links.budget = Budget::new(64);
         let control = Control {
             command: "Related Topics".into(),
             items: [(1, "label;target.htm".into())].into(),

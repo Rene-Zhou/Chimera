@@ -137,3 +137,54 @@ fn literal_ascii_can_complete_legacy_multibyte_sequences() {
         }
     }
 }
+
+#[test]
+fn mixed_escape_runs_choose_encodings_independently() {
+    for (raw, expected) in [
+        ("%E4%B8%AD-%D0%C7.htm", "中-星.htm"),
+        ("中%E4%B8%AD-x%81A.htm", "中中-x丄.htm"),
+        ("%81A%E4%B8%AD%20%41", "丄中 A"),
+        ("%D0%C7A%81%5C.htm", "星A乗.htm"),
+        ("%81中%E4%B8%AD", "�中中"),
+        ("%FF%81A", "�丄"),
+        ("%EF%BF%BDA", "�A"),
+        ("%81%41%81A%E4%B8%AD", "丄丄中"),
+    ] {
+        assert_eq!(decode_fragment(raw, GBK), expected);
+        assert_eq!(
+            resolve_other_book_path(raw, GBK),
+            Some(format!("/{expected}"))
+        );
+        assert_eq!(
+            resolve_link("/x", &format!("{raw}#{raw}"), GBK),
+            LinkTarget::Internal {
+                path: format!("/{expected}"),
+                fragment: Some(expected.into()),
+            }
+        );
+    }
+}
+
+#[test]
+fn legacy_ascii_trails_survive_adjacent_utf8_runs() {
+    let mut checked = 0;
+    for enc in [GBK, encoding_rs::BIG5, encoding_rs::SHIFT_JIS] {
+        for lead in 0x80..=0xff {
+            for tail in b'@'..=b'~' {
+                let bytes = [lead, tail];
+                let (ch, errors) = enc.decode_without_bom_handling(&bytes);
+                if errors || tail == b'\\' || ch.chars().count() != 1 {
+                    continue;
+                }
+                checked += 1;
+                let raw = format!("%{lead:02X}{}-%E4%B8%AD", char::from(tail));
+                assert_eq!(decode_fragment(&raw, enc), format!("{ch}-中"));
+                assert_eq!(
+                    resolve_other_book_path(&raw, enc),
+                    Some(format!("/{ch}-中"))
+                );
+            }
+        }
+    }
+    assert!(checked >= 375);
+}

@@ -25,6 +25,7 @@ pub(super) struct Links {
     pub base: String,
     pub origin: Url,
     pub budget: Budget,
+    pub css_base_cost: usize,
 }
 
 impl Links {
@@ -32,7 +33,12 @@ impl Links {
         if path.len() > MAX_LINK || opts.origin_base.len() > MAX_LINK {
             return None;
         }
+        // normalize 会收集目录分段并拼接路径；预估分段向量扩容、拼接与路径查找的开销。
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let parts = dir.split('/').filter(|part| !part.is_empty()).count();
+        let css_base_cost = parts * 2 * size_of::<&str>() + 4 * dir.len();
         Some(Self {
+            css_base_cost,
             opts: opts.clone(),
             base: path.into(),
             origin: Url::parse(&opts.origin_base).ok()?,
