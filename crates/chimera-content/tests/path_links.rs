@@ -1,5 +1,7 @@
-use chimera_content::path::{LinkTarget, decode_path_bytes, resolve_link, resolve_other_book_path};
-use encoding_rs::{GBK, UTF_8};
+use chimera_content::path::{
+    LinkTarget, decode_fragment, decode_path_bytes, resolve_link, resolve_other_book_path,
+};
+use encoding_rs::{GBK, UTF_8, WINDOWS_1252};
 
 #[test]
 fn split_then_decode_once() {
@@ -33,7 +35,7 @@ fn defer_other_book_path_decoding() {
             LinkTarget::OtherBook {
                 file: "C:/书/星.CHM".into(),
                 raw_path: r"\目录\%81%5C.htm".into(),
-                fragment: Some("x".into())
+                raw_fragment: Some("x".into())
             }
         );
     }
@@ -51,7 +53,7 @@ fn defer_other_book_path_decoding() {
         LinkTarget::OtherBook {
             file: "b.chm".into(),
             raw_path: String::new(),
-            fragment: None
+            raw_fragment: None
         }
     );
 }
@@ -85,4 +87,35 @@ fn invalid_paths_and_schemes() {
         resolve_link("/x", "JAVASCRIPT:foo()", GBK),
         LinkTarget::Script
     );
+}
+
+#[test]
+fn cross_book_fragments_use_the_destination_encoding() {
+    for (src, dst, raw, expected) in [
+        (WINDOWS_1252, GBK, "%D0%C7", "星"),
+        (GBK, WINDOWS_1252, "%E9", "é"),
+        (GBK, WINDOWS_1252, "%E6%98%9F", "星"),
+    ] {
+        let LinkTarget::OtherBook {
+            raw_fragment: Some(f),
+            ..
+        } = resolve_link("/a", &format!("ms-its:b.chm::/p.htm#{raw}"), src)
+        else {
+            panic!("跨书锚点丢失")
+        };
+        assert_eq!(f, raw);
+        assert_eq!(decode_fragment(&f, dst), expected);
+    }
+}
+
+#[test]
+fn escaped_runs_do_not_reinterpret_literal_unicode() {
+    assert_eq!(
+        resolve_link("/", "中%D0%C7.htm#中%81%5C", GBK),
+        LinkTarget::Internal {
+            path: "/中星.htm".into(),
+            fragment: Some("中乗".into())
+        }
+    );
+    assert_eq!(decode_fragment("é%25%32%30-%zz-%D0%C7", GBK), "é%20-%zz-星");
 }

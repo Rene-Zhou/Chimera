@@ -6,7 +6,10 @@ use lol_html::{
 };
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use super::rewrite::{Links, attribute, component};
+use super::{
+    rewrite::attribute,
+    urls::{Links, Usage, component},
+};
 
 const HHCTRL: &str = "adb880a6-d8ff-11cf-9377-00aa003b7a11";
 
@@ -36,21 +39,23 @@ impl Controls {
         let links = Rc::clone(links);
         el.on_end_tag(Box::new(move |end| {
             if let Some(Some(control)) = stack.borrow_mut().pop() {
-                end.after(&control.render(&links)?, ContentType::Html);
+                let rendered = control.render(&links)?;
+                links.budget.charge(rendered.len())?;
+                end.after(&rendered, ContentType::Html);
             }
             Ok(())
         }))
     }
 
-    pub fn param(&self, el: &Element<'_, '_>) -> HandlerResult {
+    pub fn param(&self, el: &Element<'_, '_>, links: &Links) -> HandlerResult {
         if let Some(Some(control)) = self.0.borrow_mut().last_mut()
             && let (Some(name), Some(value)) = (attribute(el, "name"), attribute(el, "value"))
         {
+            links.budget.charge(name.len() + value.len())?;
             let key = name.trim().to_ascii_lowercase();
             match key.as_str() {
                 "command" => control.command = value,
                 "button" => control.button = value,
-                "defaulttopic" => control.default = value,
                 _ => {
                     if let Some(n) = key.strip_prefix("item").and_then(|s| s.parse::<u32>().ok()) {
                         if control.items.len() >= 1024 {
@@ -69,7 +74,6 @@ impl Controls {
 struct Control {
     command: String,
     button: String,
-    default: String,
     items: BTreeMap<u32, String>,
 }
 
@@ -93,38 +97,35 @@ impl Control {
                     let mut fields = value.split(';').map(str::trim);
                     let name = fields.next().unwrap_or_default();
                     let href = fields.next().unwrap_or(name);
-                    if let Some(url) = links.local_url(href) {
+                    if let Some(url) = links.url(href, Usage::Control, None) {
                         let text = if name.is_empty() { href } else { name };
-                        details.push_str(&format!(
+                        let item = format!(
                             r#"<li><a href="{}">{}</a></li>"#,
                             attr(&url),
                             encode_text(text)
-                        ));
-                        if details.len() > 2 * 1024 * 1024 {
+                        );
+                        if item.len() > 2 * 1024 * 1024 - details.len() {
                             return Err("HHCtrl 输出超过上限");
                         }
+                        links.budget.charge(item.len())?;
+                        details.push_str(&item);
                     }
                 }
                 details.push_str("</ul>");
             }
             "alink" | "klink" => {
-                let mut url = format!(
-                    "{}?type={kind}&file={}&keyword={}",
+                // Item1 是书名，DefaultTopic 是后备导航，都不能进入查询。
+                let keywords = bounded_keywords(self.items.get(&2).map_or("", String::as_str));
+                let url = format!(
+                    "{}?type={kind}&keywords={}",
                     links.opts.reserved_url("klink"),
-                    component(first),
-                    component(self.items.get(&2).map_or("", String::as_str))
+                    component(&keywords)
                 );
-                if !self.default.is_empty()
-                    && let Some(default) = links.local_url(&self.default)
-                {
-                    url.push_str("&default=");
-                    url.push_str(&component(&default));
-                }
                 return Ok(format!(r#"<a href="{}">{label}</a>"#, attr(&url)));
             }
             "splash" => {
                 if !first.is_empty()
-                    && let Some(url) = links.local_url(first)
+                    && let Some(url) = links.url(first, Usage::LocalOnly, None)
                 {
                     details = format!(
                         r#"<a href="{0}"><img src="{0}" alt="{1}"></a>"#,
@@ -146,5 +147,68 @@ impl Control {
         Ok(format!(
             "<details><summary>{label}</summary>{details}</details>"
         ))
+    }
+}
+
+// 按主界面 JS 的 UTF-16 长度限制，不截断代理对，分隔符也占一个单位。
+fn bounded_keywords(input: &str) -> String {
+    let mut words = String::new();
+    let mut remaining = 1024;
+    for word in input
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(32)
+    {
+        if !words.is_empty() {
+            if remaining <= 1 {
+                break;
+            }
+            remaining -= 1;
+            words.push(';');
+        }
+        for c in word.chars() {
+            if remaining < c.len_utf16() {
+                if words.ends_with(';') {
+                    words.pop();
+                }
+                return words;
+            }
+            words.push(c);
+            remaining -= c.len_utf16();
+        }
+    }
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::{ServeOptions, rewrite::Budget};
+    use chimera_locator::BookId;
+
+    #[test]
+    fn related_topics_share_a_single_request_budget() {
+        let origin = "chm://book/";
+        let links = Links {
+            opts: ServeOptions {
+                book: BookId::from_content(b"book"),
+                book_encoding: encoding_rs::UTF_8,
+                path_encoding: encoding_rs::UTF_8,
+                origin_base: origin.into(),
+                inject_theme: false,
+                frame_ancestors: vec![],
+            },
+            origin: url::Url::parse(origin).unwrap(),
+            base: "/a.htm".into(),
+            budget: Budget::new(64),
+        };
+        let control = Control {
+            command: "Related Topics".into(),
+            items: [(1, "label;target.htm".into())].into(),
+            ..Control::default()
+        };
+        assert!(control.render(&links).is_ok());
+        assert!(control.render(&links).is_err());
     }
 }

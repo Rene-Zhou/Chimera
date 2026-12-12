@@ -29,13 +29,16 @@ impl Book {
         }
     }
     fn service(self) -> ContentService {
+        self.service_at("http://chm.localhost/book/")
+    }
+    fn service_at(self, origin: &str) -> ContentService {
         ContentService::new(
             Arc::new(self),
             ServeOptions {
                 book: BookId::from_content(b"test"),
                 book_encoding: GBK,
                 path_encoding: GBK,
-                origin_base: "http://chm.localhost/book/".into(),
+                origin_base: origin.into(),
                 inject_theme: false,
                 frame_ancestors: vec![],
             },
@@ -130,9 +133,9 @@ fn headless_frames_and_query_escaping() {
     let raw = r##"<!-- <head> --><script>f()</script><frameset><frame src="..\b%23%3F.htm?a=1&amp;b=2#x%20y" name="t"></frameset><a target="t" href="a&amp;b.htm">A</a><a href="its:b.chm::\%81%5C.htm#z">B</a>"##;
     let s = Book::new(&["/dir/a.htm"], raw).service();
     let text = String::from_utf8(s.serve("dir/a.htm", None, None).body).unwrap();
-    assert!(
-        text.starts_with(r#"<script src="http://chm.localhost/book/_chimera/bridge.js"></script>"#)
-    );
+    assert!(text.starts_with(
+        r#"<!-- <head> --><script src="http://chm.localhost/book/_chimera/bridge.js"></script>"#
+    ));
     assert!(!text.contains("theme.css"));
     assert!(text.contains("http://chm.localhost/book/b%23%3F.htm?a=1&amp;b=2#x%20y"));
     assert!(text.contains(r#"target="t" href="http://chm.localhost/book/dir/a%26b.htm""#));
@@ -209,4 +212,260 @@ fn bound_large_attributes_and_nested_objects() {
     assert!(!String::from_utf8(r.body).unwrap().contains(&oversized));
     let s = Book::new(&["/x.htm"], &"<object>".repeat(130)).service();
     assert_eq!(s.serve("x.htm", None, None).status, 500);
+}
+
+fn rewrite(page: &str) -> String {
+    let r = Book::new(&["/a.htm", "/Asset.js"], page)
+        .service()
+        .serve("a.htm", None, None);
+    assert_eq!(r.status, 200);
+    String::from_utf8(r.body).unwrap()
+}
+
+#[test]
+fn only_document_head_can_receive_bridge() {
+    let prefix = " \n<!--lead--><!doctype html>\n<html lang='en'>\n";
+    for (before, rest) in [
+        ("", "<body><script>run()</script>"),
+        ("<HEAD id='h'>", "<script>run()</script></head>"),
+        (
+            "",
+            "<template><head></head></template><script>run()</script>",
+        ),
+        (
+            "",
+            "<object classid=adb880a6-d8ff-11cf-9377-00aa003b7a11><head></head></object><script>run()</script>",
+        ),
+        (
+            "",
+            "<noscript><head></head></noscript><script>run()</script>",
+        ),
+        ("", "<plaintext><head>"),
+        ("", "<!-- unfinished <head>"),
+        ("", "text<head></head>"),
+        ("", "<script>run()</script><head>"),
+        ("", ""),
+    ] {
+        let html = rewrite(&format!("{prefix}{before}{rest}"));
+        assert!(html.starts_with(&format!("{prefix}{before}<script src=\"http://chm.localhost/book/_chimera/bridge.js\"></script>")), "{html}");
+        assert_eq!(html.matches("bridge.js").count(), 1);
+    }
+}
+
+#[test]
+fn absolute_references_enforce_book_boundaries() {
+    for url in [
+        "http://chm.localhost/other/v",
+        "//chm.localhost/other/v",
+        "chm://other/v",
+        "HTTP://CHM.LOCALHOST:80/book2/v",
+        "http://chm.localhost/book/%2e%2e/other/v",
+        "http://user@chm.localhost/other/v",
+        "http://%63hm.localhost/other/v",
+        "http://chm.localhost/book/_ChImErA/v",
+        "http://chm.localhost/book/%2e%2e%2fother/v",
+        r"http:\\chm.localhost\other\v",
+    ] {
+        let html = rewrite(&format!(
+            r#"<script src="{url}"></script><iframe src="{url}"></iframe><img src="{url}"><link rel=stylesheet href="{url}"><a href="{url}">go</a><svg><use xlink:href="{url}"/></svg>"#
+        ));
+        assert_eq!(html.matches("src=").count(), 1, "{html}");
+        assert!(!html.contains("href="), "{html}");
+    }
+    for url in [
+        "http://chm.localhost/book/asset.js",
+        "//chm.localhost/book/asset.js",
+        "chm://book/asset.js",
+    ] {
+        let html = rewrite(&format!("<script src='{url}?a=1#f'></script>"));
+        assert!(
+            html.contains("http://chm.localhost/book/Asset.js?a=1#f"),
+            "{html}"
+        );
+    }
+}
+
+#[test]
+fn navigation_resource_and_refresh_policy() {
+    for url in [
+        "data:text/html,abc",
+        "blob:https://example.test/id",
+        "ftp://host/x",
+    ] {
+        let html = rewrite(&format!(
+            "<a href='{url}'><area href='{url}'><form action='{url}'><button formaction='{url}'><iframe src='{url}'></iframe><frame src='{url}'><meta http-equiv=Refresh content='0;url={url}'>"
+        ));
+        assert!(!html.contains(url), "{html}");
+    }
+    let html = rewrite(
+        r#"<meta http-equiv="refr&#101sh" content="0;url=https://example.test/"><iframe src="https://example.test/"></iframe><img src="data:image/png,abc"><video poster="poster.png"></video><form action='next.htm'><img src="its:x.chm::/a.png"><img src="https://example.test/x">"#,
+    );
+    assert!(
+        !html.contains("example.test") && !html.contains("open-book"),
+        "{html}"
+    );
+    for value in ["data:image/png,abc", "/book/poster.png", "/book/next.htm"] {
+        assert!(html.contains(value));
+    }
+    assert!(
+        !rewrite(&format!("<img src='data:img,{}'>", "a".repeat(1024 * 1024))).contains("data:")
+    );
+}
+
+#[test]
+fn srcset_candidates_include_data_commas() {
+    let html = rewrite(
+        r#"<source srcset="a.png 1x, //chm.localhost/other/v 2x, data:image/png;base64,AA== 3x, b.png 4x"><img srcset='x.png, y.png 200w'>"#,
+    );
+    assert!(html.contains("http://chm.localhost/book/a.png 1x, data:image/png;base64,AA== 3x, http://chm.localhost/book/b.png 4x"), "{html}");
+    assert!(html.contains("http://chm.localhost/book/x.png, http://chm.localhost/book/y.png 200w"));
+}
+
+#[test]
+fn decode_attribute_references_once_before_url_parsing() {
+    let html = rewrite(
+        r#"<a href='a&#38-b.htm'><img src=a&#x26-b.htm><a href="a&amp;#38-b.htm"><a href='b&copy-c.htm'><a href='b&copy=x'><a href="its:b.chm::/%D0%C7.htm#%D0%C7">"#,
+    );
+    assert_eq!(html.matches("a%26-b.htm").count(), 2, "{html}");
+    assert!(html.contains("a%26#38-b.htm"));
+    assert!(html.contains("b%C2%A9-c.htm") && html.contains("b%26copy%3Dx"));
+    assert!(
+        html.contains("open-book?file=b.chm&amp;path=%2F%25D0%25C7.htm#%D0%C7"),
+        "{html}"
+    );
+}
+
+#[test]
+fn klink_only_exposes_bounded_keywords() {
+    for words in ["k;".repeat(40), "星".repeat(1100)] {
+        let html = rewrite(&format!(
+            "<object classid=adb880a6-d8ff-11cf-9377-00aa003b7a11><param name=Command value=KLink><param name=Item1 value=secret.chm><param name=Item2 value='{words}'><param name=DefaultTopic value=secret.htm></object>"
+        ));
+        let value = html
+            .split("klink?type=klink&amp;keywords=")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap();
+        assert!(!value.contains('&') && !html.contains("secret"));
+        let words = percent_encoding::percent_decode_str(value)
+            .decode_utf8()
+            .unwrap();
+        assert!(
+            !words.is_empty() && words.chars().count() <= 1024 && words.split(';').count() <= 32
+        );
+    }
+}
+
+#[test]
+fn all_status_codes_have_security_headers() {
+    let s = Book::new(&["/ok.png", "/broken.htm", "/_cHiMeRa/v", "/guide/"], "abc").service();
+    for (path, range, expected) in [
+        ("ok.png", None, 200),
+        ("ok.png", Some(ByteRange::From(1)), 206),
+        ("_cHiMeRa/v", None, 404),
+        ("%255Fchimera/v", None, 404),
+        ("guide/", None, 404),
+        ("ok.png", Some(ByteRange::From(4)), 416),
+        ("broken.htm", None, 500),
+    ] {
+        let r = s.serve(path, None, range);
+        assert_eq!(r.status, expected);
+        assert!(r.headers.contains(&(
+            "Content-Security-Policy".into(),
+            chimera_content::serve::csp(&[])
+        )));
+        assert!(
+            r.headers
+                .contains(&("X-Content-Type-Options".into(), "nosniff".into()))
+        );
+    }
+    let r = Book::new(&["/empty.png"], "")
+        .service()
+        .serve("empty.png", None, None);
+    assert_eq!(r.status, 200);
+    assert!(r.body.is_empty() && r.headers.contains(&("Content-Length".into(), "0".into())));
+}
+
+#[test]
+fn sniff_bom_before_unknown_mime() {
+    let page = "\u{feff} <!doctype html><body>星";
+    for bytes in [
+        page.as_bytes().to_vec(),
+        page.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        page.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+    ] {
+        let mut book = Book::new(&["/p"], "");
+        book.entries[0].length = bytes.len() as u64;
+        book.bytes = bytes;
+        let r = book.service().serve("p", None, None);
+        assert_eq!(r.mime, "text/html; charset=utf-8");
+        let html = String::from_utf8(r.body).unwrap();
+        assert!(html.contains("bridge.js") && html.contains('星'));
+    }
+}
+
+#[test]
+fn prologue_survives_declarations_and_line_endings() {
+    for prefix in [
+        "<?xml version='1.0'?>\r\n<!doctype html><html>",
+        "<!--intro\r\npage-->\r\n<!doctype html><html>",
+        "<!doctype html><html lang='en'\r\n dir='ltr'><head>",
+        "<!doctype html><html><head title='a&#38-b'>",
+    ] {
+        let html = rewrite(&format!("{prefix}<body>ok"));
+        assert!(html.starts_with(&format!("{prefix}<script src=")), "{html}");
+    }
+}
+
+#[test]
+fn native_and_custom_origins_only_accept_the_current_book() {
+    for origin in ["chm://book/", "https://reader.test/library/book/"] {
+        let page = format!(
+            "<a href='{origin}asset.js'><a href='//chm.localhost/book/asset.js'><a href='chm://other/x'><a href='//chm.localhost/other/x'><a href='https://reader.test/library/other/x'>"
+        );
+        let s = Book::new(&["/a.htm", "/Asset.js"], &page).service_at(origin);
+        let html = String::from_utf8(s.serve("a.htm", None, None).body).unwrap();
+        assert_eq!(
+            html.matches(&format!("{origin}Asset.js")).count(),
+            2,
+            "{html}"
+        );
+        assert!(!html.contains("chm://other") && !html.contains("localhost/other"));
+        if origin.starts_with("https") {
+            assert!(!html.contains("library/other"));
+        }
+    }
+}
+
+#[test]
+fn dropping_a_url_does_not_expose_duplicate_attributes() {
+    let html = rewrite(
+        r#"<img src="http://chm.localhost/other/a" SRC="http://chm.localhost/other/b"><a href="data:x" href="data:y">"#,
+    );
+    assert!(
+        !html.contains("other/") && !html.contains("data:"),
+        "{html}"
+    );
+}
+
+#[test]
+fn expanded_srcset_stops_at_the_rewrite_budget() {
+    let path = format!("/{}/a.htm", "x".repeat(8192));
+    let page = format!("<img srcset='{}'>", "p 1x, ".repeat(512));
+    let s = Book::new(&[&path], &page).service();
+    assert_eq!(s.serve(&path, None, None).status, 500);
+}
+
+#[test]
+fn data_only_survives_on_resource_attributes() {
+    let html = rewrite(
+        "<base href='data:a'><link rel=canonical href='data:b'><link rel=stylesheet href='data:text/css,body{}'><video poster='data:image/png,abc'></video>",
+    );
+    assert!(
+        !html.contains("data:a") && !html.contains("data:b"),
+        "{html}"
+    );
+    assert!(html.contains("data:text/css") && html.contains("data:image/png"));
 }

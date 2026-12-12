@@ -2,7 +2,7 @@
 //!
 //! **实现归属：WP1.3**。
 
-use std::{borrow::Cow, collections::HashMap};
+use std::collections::HashMap;
 
 use chimera_chm::ContainerRead;
 use chimera_chm::encoding::Encoding;
@@ -29,8 +29,8 @@ pub enum LinkTarget {
         file: String,
         /// `::` 之后、`#` 与 `?` 之前的原始路径文本（可能为空，表示目标书的默认页）。
         raw_path: String,
-        /// 锚点。
-        fragment: Option<String>,
+        /// 链接中 `#` 之后的原文，未做百分号解码。调用方打开目标书后，用目标书的编码调用 [`decode_fragment`]。
+        raw_fragment: Option<String>,
     },
     /// 外部链接（`http:`、`https:`、`ftp:`）。由主界面确认后用系统浏览器打开。
     External(String),
@@ -65,7 +65,7 @@ fn parse(base: &str, href: &str, enc: &'static Encoding) -> Option<LinkTarget> {
         if let Some((scheme, rest)) = href.split_at_checked(prefix.len())
             && scheme.eq_ignore_ascii_case(prefix)
         {
-            let (target, fragment) = split_target(rest, enc);
+            let (target, raw_fragment) = split_target(rest);
             let (file, raw_path) = target.split_once("::").unwrap_or((target, ""));
             if file.is_empty() {
                 if !target.starts_with("::") {
@@ -73,10 +73,10 @@ fn parse(base: &str, href: &str, enc: &'static Encoding) -> Option<LinkTarget> {
                 }
                 return Some(LinkTarget::Internal {
                     path: resolve_other_book_path(raw_path, enc)?,
-                    fragment,
+                    fragment: raw_fragment.map(|f| decode_fragment(f, enc)),
                 });
             }
-            let file = decode_segments(file, enc);
+            let file = decode_segments(file, enc).replace('\\', "/");
             if file.contains('\0')
                 || !file
                     .rsplit_once('.')
@@ -87,7 +87,7 @@ fn parse(base: &str, href: &str, enc: &'static Encoding) -> Option<LinkTarget> {
             return Some(LinkTarget::OtherBook {
                 file,
                 raw_path: raw_path.to_owned(),
-                fragment,
+                raw_fragment: raw_fragment.map(str::to_owned),
             });
         }
     }
@@ -110,7 +110,8 @@ fn parse(base: &str, href: &str, enc: &'static Encoding) -> Option<LinkTarget> {
             _ => None,
         };
     }
-    let (raw, fragment) = split_target(href, enc);
+    let (raw, fragment) = split_target(href);
+    let fragment = fragment.map(|f| decode_fragment(f, enc));
     let path = if raw.is_empty() {
         base.to_owned()
     } else {
@@ -120,34 +121,49 @@ fn parse(base: &str, href: &str, enc: &'static Encoding) -> Option<LinkTarget> {
     Some(LinkTarget::Internal { path, fragment })
 }
 
-fn split_target<'a>(href: &'a str, enc: &'static Encoding) -> (&'a str, Option<String>) {
+fn split_target(href: &str) -> (&str, Option<&str>) {
     let (path, fragment) = href
         .split_once('#')
-        .map_or((href, None), |(path, f)| (path, Some(f)));
-    let path = path.split_once('?').map_or(path, |(p, _)| p);
+        .map_or((href, None), |(p, f)| (p, Some(f)));
     (
-        path,
-        fragment
-            .filter(|f| !f.is_empty())
-            .map(|f| decode_component(f, enc).into_owned()),
+        path.split_once('?').map_or(path, |(p, _)| p),
+        fragment.filter(|f| !f.is_empty()),
     )
 }
 
-fn decode_component<'a>(value: &'a str, enc: &'static Encoding) -> Cow<'a, str> {
-    match Cow::<[u8]>::from(percent_decode_str(value)) {
-        Cow::Borrowed(_) => Cow::Borrowed(value),
-        Cow::Owned(bytes) => Cow::Owned(decode_path_bytes(&bytes, enc)),
-    }
+/// 解码不含 # 的原始锚点。跨书时由调用方打开目标书后，传入目标书的路径编码。
+/// 连续的百分号转义字节优先按 UTF-8 解码，失败时回退到 path_encoding，字面字符保持不变。
+pub fn decode_fragment(raw: &str, path_encoding: &'static Encoding) -> String {
+    decode_segments(raw, path_encoding)
 }
 
-fn decode_segments(raw: &str, enc: &'static Encoding) -> String {
+// 只解码连续的 %xx，不把已经解码的字面 Unicode 再按旧编码解释。
+// 字面分隔符自然中断转义序列，转义的双字节尾字节（如 %81%5C）则和首字节一起解码。
+fn decode_segments(mut raw: &str, enc: &'static Encoding) -> String {
     let mut decoded = String::with_capacity(raw.len());
-    for (i, part) in raw.split(['/', '\\']).enumerate() {
-        if i != 0 {
-            decoded.push('/');
+    while let Some(i) = raw.find('%') {
+        decoded.push_str(&raw[..i]);
+        raw = &raw[i..];
+        let len = raw
+            .as_bytes()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .take_while(|chunk| {
+                chunk[0] == b'%' && chunk[1].is_ascii_hexdigit() && chunk[2].is_ascii_hexdigit()
+            })
+            .count()
+            * 3;
+        if len == 0 {
+            decoded.push('%');
+            raw = &raw[1..];
+        } else {
+            let bytes: Vec<_> = percent_decode_str(&raw[..len]).collect();
+            decoded.push_str(&decode_path_bytes(&bytes, enc));
+            raw = &raw[len..];
         }
-        decoded.push_str(&decode_component(part, enc));
     }
+    decoded.push_str(raw);
     decoded
 }
 
@@ -189,7 +205,7 @@ pub fn decode_path_bytes(bytes: &[u8], path_encoding: &'static Encoding) -> Stri
 }
 
 /// 按目标书的路径编码解析 [`LinkTarget::OtherBook`] 的 `raw_path`：只在链接中**字面出现**的
-/// `/`、`\` 处分段，每段单独百分号解码并用 [`decode_path_bytes`] 解码，最后消解 `.`/`..`。
+/// `/`、`\` 处分段，每段的连续百分号转义序列分别用 [`decode_path_bytes`] 解码，最后消解 `.`/`..`。
 /// 返回以 `/` 开头的规范化路径；越过根目录等无效路径返回 `None`；空路径返回 `Some("/")`。
 ///
 /// 回归用例：`resolve_other_book_path("/%81%5C.htm", GBK)` 必须得到 `/乗.htm`（「乗」的 GBK 尾字节为 `0x5C`）。
@@ -200,7 +216,7 @@ pub fn resolve_other_book_path(raw_path: &str, path_encoding: &'static Encoding)
     normalize("", &decode_segments(raw_path, path_encoding))
 }
 
-/// 大小写不敏感、容错的路径索引。由书的全部条目构建一次，之后只读。
+/// 大小写不敏感、容错的路径索引。由书的非目录条目构建一次，之后只读。
 #[derive(Debug, Default)]
 pub struct PathIndex {
     exact: HashMap<String, usize>,
@@ -208,11 +224,14 @@ pub struct PathIndex {
 }
 
 impl PathIndex {
-    /// 由容器的全部条目构建（下标即 [`ContainerRead::entries`] 中的位置）。
+    /// 由容器的非目录条目构建（下标即 [`ContainerRead::entries`] 中的位置）。
     /// 多个条目的大小写不敏感键冲突时，保留下标最小者（大小写不敏感查找只返回它）。
     pub fn build(container: &dyn ContainerRead) -> Self {
         let mut result = Self::default();
         for (i, entry) in container.entries().iter().enumerate() {
+            if entry.is_dir() {
+                continue;
+            }
             result.exact.entry(entry.path.clone()).or_insert(i);
             result.folded.entry(fold(&entry.path)).or_insert(i);
         }

@@ -1,130 +1,37 @@
 //! HTML 属性先还原字符引用，再解析路径；最后分别做 URL 编码和 HTML 转义。
-use chimera_chm::encoding::detect_page_encoding;
-use html_escape::{decode_html_entities, encode_double_quoted_attribute as attr};
-use lol_html::{
-    HtmlRewriter, MemorySettings, Settings, element,
-    html_content::{ContentType, Element},
+use super::{
+    ContentService, HTML, MAX_BODY, ServeOptions,
+    controls::Controls,
+    urls::{Links, Usage},
 };
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use crate::path::MAX_LINK;
+use chimera_chm::encoding::detect_page_encoding;
+use html_escape::encode_double_quoted_attribute as attr;
+use lol_html::{HtmlRewriter, MemorySettings, Settings, element, html_content::Element};
 use std::{cell::Cell, rc::Rc};
 
-use super::{ContentService, HTML, MAX_BODY, ServeOptions, controls::Controls, reserved};
-use crate::path::{LinkTarget, MAX_LINK, resolve_link};
+// 单次请求共用预算，计入输入、解码、生成的属性、控件参数和渲染、最终输出。
+// lol_html 另限 8 MiB 解析内存。WP2.2 还需限制并发改写数。
+pub(super) struct Budget(Cell<usize>);
 
-const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'~')
-    .remove(b'.');
-const PATH: &AsciiSet = &COMPONENT.remove(b'/');
+impl Budget {
+    pub fn new(limit: usize) -> Self {
+        Self(Cell::new(limit))
+    }
 
-pub(super) fn component(s: &str) -> String {
-    utf8_percent_encode(s, COMPONENT).to_string()
+    pub fn charge(&self, size: usize) -> Result<(), &'static str> {
+        let left = self.0.get().checked_sub(size).ok_or("HTML 改写超过预算")?;
+        self.0.set(left);
+        Ok(())
+    }
 }
 
 pub(super) fn attribute(el: &Element<'_, '_>, name: &str) -> Option<String> {
     let raw = el.get_attribute(name)?;
-    (raw.len() <= MAX_LINK).then(|| decode_html_entities(&raw).into_owned())
-}
-
-pub(super) struct Links {
-    pub opts: ServeOptions,
-    base: String,
-}
-
-impl Links {
-    pub fn local_url(&self, href: &str) -> Option<String> {
-        let target = resolve_link(&self.base, href, self.opts.path_encoding);
-        self.url(href, target, None)
+    if raw.len() > MAX_LINK {
+        return None;
     }
-
-    fn rewrite_attribute(
-        &self,
-        service: &ContentService,
-        el: &mut Element<'_, '_>,
-        name: &str,
-    ) -> lol_html::HandlerResult {
-        let Some(value) = el.get_attribute(name) else {
-            return Ok(());
-        };
-        // 大型内嵌图像无需路径解析。其他超长地址不交回浏览器自行解析。
-        if value.len() > MAX_LINK {
-            if !value
-                .trim_start()
-                .get(..5)
-                .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
-            {
-                el.remove_attribute(name);
-            }
-            return Ok(());
-        }
-        let raw = decode_html_entities(&value);
-        let target = resolve_link(&self.base, &raw, self.opts.path_encoding);
-        match target {
-            LinkTarget::External(_) | LinkTarget::Mailto(_) | LinkTarget::Script => return Ok(()),
-            LinkTarget::Unsupported(_)
-                if raw.trim().split_once(':').is_some_and(|(scheme, _)| {
-                    scheme.eq_ignore_ascii_case("data") || scheme.eq_ignore_ascii_case("blob")
-                }) =>
-            {
-                return Ok(());
-            }
-            _ => {}
-        }
-        if let Some(url) = self.url(&raw, target, Some(service)) {
-            el.set_attribute(name, &attr(&url))?;
-        } else {
-            // 不把越根路径留给浏览器重新解析，共享 origin 上 ../ 会越过 BookId。
-            el.remove_attribute(name);
-        }
-        Ok(())
-    }
-
-    fn url(
-        &self,
-        href: &str,
-        target: LinkTarget,
-        service: Option<&ContentService>,
-    ) -> Option<String> {
-        let href = href.trim();
-        let (mut url, fragment) = match target {
-            LinkTarget::Internal { path, fragment } => {
-                let path = service
-                    .and_then(|s| s.entry(&path))
-                    .map_or(path.as_str(), |entry| entry.path.as_str());
-                if reserved(path) {
-                    return None;
-                }
-                let mut url = self.opts.origin_base.clone();
-                url.extend(utf8_percent_encode(path.trim_start_matches('/'), PATH));
-                // URL 中保留查询串，不能把其中已有的 %xx 再编码。
-                if let Some((_, query)) = href.split('#').next()?.split_once('?') {
-                    url.push('?');
-                    url.push_str(query);
-                }
-                (url, fragment)
-            }
-            LinkTarget::OtherBook {
-                file,
-                raw_path,
-                fragment,
-            } => (
-                format!(
-                    "{}?file={}&path={}",
-                    self.opts.reserved_url("open-book"),
-                    component(&file),
-                    component(&raw_path)
-                ),
-                fragment,
-            ),
-            _ => return None,
-        };
-        if let Some(fragment) = fragment {
-            url.push('#');
-            url.extend(utf8_percent_encode(&fragment, COMPONENT));
-        }
-        Some(url)
-    }
+    decode_attribute(raw)
 }
 
 fn injection(opts: &ServeOptions) -> String {
@@ -141,63 +48,190 @@ fn injection(opts: &ServeOptions) -> String {
     markup
 }
 
+// 让 HTML 分词器在属性上下文恰好解码一次，包括无分号引用和命名引用的后继字符规则。
+fn decode_attribute(raw: String) -> Option<String> {
+    if !raw.contains('&') {
+        return Some(raw);
+    }
+    let tag = format!(r#"<x a="{}">"#, raw.replace('"', "&#34;"));
+    for token in html5gum::Tokenizer::new(tag.as_str()) {
+        if let html5gum::Token::StartTag(tag) = token.ok()? {
+            return String::from_utf8(tag.attributes.get(b"a".as_slice())?.to_vec()).ok();
+        }
+    }
+    None
+}
+
+// 只越过文档前导 token 和 html 开始标签。遇到其他内容时浏览器将隐式创建 head。
+// 在最终输出上找位置，避免在已删除的 OBJECT、template 等元素里误认 head。
+// 不跳过未闭合的注释或不完整的标签，否则注入内容也会变成注释或属性。
+fn head_position(text: &str) -> usize {
+    use html5gum::{DefaultEmitter, Token, Tokenizer};
+    let mut pos = 0;
+    loop {
+        let rest = text[pos..].trim_start_matches([' ', '\t', '\x0c', '\n', '\r']);
+        pos = text.len() - rest.len();
+        if !["<!", "<?", "<html", "<head"].iter().any(|prefix| {
+            rest.get(..prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+        }) {
+            return pos;
+        }
+        let mut parser =
+            Tokenizer::new_with_emitter(rest, DefaultEmitter::<usize>::new_with_span());
+        let token = loop {
+            match parser.next() {
+                Some(Ok(Token::Error(error))) => {
+                    if matches!(
+                        error.value,
+                        html5gum::Error::EofInComment
+                            | html5gum::Error::EofInDoctype
+                            | html5gum::Error::EofInTag
+                    ) {
+                        return pos;
+                    }
+                }
+                Some(Ok(token)) => break token,
+                _ => return pos,
+            }
+        };
+        let (end, head) = match token {
+            Token::StartTag(tag) if tag.name.as_slice() == b"head" => (tag.span.end, true),
+            Token::StartTag(tag) if tag.name.as_slice() == b"html" => (tag.span.end, false),
+            Token::Doctype(d) => (d.span.end, false),
+            Token::Comment(c) => (c.span.end, false),
+            _ => return pos,
+        };
+        if !rest.get(..end).is_some_and(|s| s.ends_with('>')) {
+            return pos;
+        }
+        pos += end;
+        if head {
+            return pos;
+        }
+    }
+}
+
+fn rewrite_urls(
+    el: &mut Element<'_, '_>,
+    links: &Links,
+    service: &ContentService,
+) -> lol_html::HandlerResult {
+    let tag = el.tag_name();
+    // ping/archive 是地址列表，srcdoc 会引入未经改写的嵌套文档。
+    for name in ["ping", "archive", "srcdoc"] {
+        el.remove_attribute(name);
+    }
+    for name in [
+        "href",
+        "xlink:href",
+        "src",
+        "background",
+        "poster",
+        "data",
+        "action",
+        "formaction",
+        "srcset",
+        "imagesrcset",
+        "cite",
+        "longdesc",
+        "usemap",
+        "profile",
+        "icon",
+        "codebase",
+        "manifest",
+        "lowsrc",
+        "dynsrc",
+    ] {
+        if (name == "data" && tag != "object") || !el.has_attribute(name) {
+            continue;
+        }
+        let usage = match (tag.as_str(), name) {
+            ("frame" | "iframe", "src") => Usage::LocalOnly,
+            ("a" | "area", "href" | "xlink:href")
+            | (_, "action" | "formaction" | "cite" | "longdesc") => Usage::Navigation,
+            ("link", "href")
+                if attribute(el, "rel").is_some_and(|rel| {
+                    rel.split_ascii_whitespace().any(|v| {
+                        matches!(
+                            v.to_ascii_lowercase().as_str(),
+                            "stylesheet" | "icon" | "preload" | "modulepreload"
+                        )
+                    })
+                }) =>
+            {
+                Usage::Resource
+            }
+            ("base" | "link", "href") | (_, "usemap" | "profile") => Usage::LocalOnly,
+            _ => Usage::Resource,
+        };
+        let url = match attribute(el, name) {
+            Some(value) if matches!(name, "srcset" | "imagesrcset") => {
+                links.srcset(&value, service)?
+            }
+            Some(value) => links.url(&value, usage, Some(service)),
+            None => None,
+        };
+        if let Some(url) = url {
+            let escaped = attr(&url);
+            links.budget.charge(escaped.len())?;
+            el.set_attribute(name, &escaped)?;
+        } else {
+            el.remove_attribute(name);
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
     let opts = &service.opts;
+    if path.len() > MAX_LINK || opts.origin_base.len() > MAX_LINK {
+        return None;
+    }
     let encoding = detect_page_encoding(bytes, opts.book_encoding);
     let (text, _) = encoding.decode_with_bom_removal(bytes);
     let links = Rc::new(Links {
         opts: opts.clone(),
         base: path.into(),
+        origin: url::Url::parse(&opts.origin_base).ok()?,
+        budget: Budget::new(2 * MAX_BODY),
     });
+    links.budget.charge(bytes.len() + text.len()).ok()?;
     let controls = Controls::default();
-    let markup = injection(opts);
-    let mut injected = false;
-    let mut seen_script = false;
     let mut output = Vec::new();
     let overflow = Cell::new(false);
     let settings = Settings::new()
         .with_memory_settings(MemorySettings::new().with_max_allowed_memory_usage(8 * 1024 * 1024))
-        .append_element_content_handler(element!("head, script", |el| {
-            if el.tag_name() == "script" {
-                seen_script = true;
-            } else if !seen_script && !injected {
-                el.prepend(&markup, ContentType::Html);
-                injected = true;
+        .append_element_content_handler(element!("*", |el| {
+            if overflow.get() {
+                return Err("HTML 输出超过上限".into());
             }
-            Ok(())
-        }))
-        .append_element_content_handler(element!("meta", |el| {
-            if el.has_attribute("charset") {
-                el.set_attribute("charset", "utf-8")?;
-            }
-            if attribute(el, "http-equiv")
-                .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-type"))
-            {
-                el.set_attribute("content", HTML)?;
-            }
-            Ok(())
-        }))
-        .append_element_content_handler(element!(
-            "[href], [src], [background], [poster], object[data]",
-            |el| {
-                if overflow.get() {
-                    return Err("HTML 输出超过上限".into());
+            if el.tag_name() == "meta" {
+                if el.has_attribute("charset") {
+                    el.set_attribute("charset", "utf-8")?;
                 }
-                for name in ["href", "src", "background", "poster", "data"] {
-                    if name == "data" && el.tag_name() != "object" {
-                        continue;
+                if el.has_attribute("http-equiv") {
+                    let equiv = attribute(el, "http-equiv");
+                    match equiv.as_deref().map(str::trim) {
+                        Some(v) if v.eq_ignore_ascii_case("content-type") => {
+                            el.set_attribute("content", HTML)?
+                        }
+                        Some(v) if !v.eq_ignore_ascii_case("refresh") => (),
+                        _ => el.remove(),
                     }
-                    links.rewrite_attribute(service, el, name)?;
                 }
-                Ok(())
             }
-        ))
+            rewrite_urls(el, &links, service)
+        }))
         .append_element_content_handler(element!("object", |el| controls.start(el, &links)))
-        .append_element_content_handler(element!("param", |el| controls.param(el)));
+        .append_element_content_handler(element!("param", |el| controls.param(el, &links)));
     let mut rewriter = HtmlRewriter::new(settings, |chunk: &[u8]| {
-        if chunk.len() > MAX_BODY - output.len() {
+        if overflow.get()
+            || chunk.len() > MAX_BODY - output.len()
+            || links.budget.charge(chunk.len()).is_err()
+        {
             overflow.set(true);
-        } else if !overflow.get() {
+        } else {
             output.extend_from_slice(chunk);
         }
     });
@@ -211,11 +245,12 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
     if overflow.get() {
         return None;
     }
-    if !injected {
-        if markup.len() > MAX_BODY - output.len() {
-            return None;
-        }
-        output.splice(..0, markup.bytes());
+    let markup = injection(opts);
+    if markup.len() > MAX_BODY - output.len() {
+        return None;
     }
+    links.budget.charge(markup.len()).ok()?;
+    let pos = head_position(std::str::from_utf8(&output).ok()?);
+    output.splice(pos..pos, markup.bytes());
     Some(output)
 }

@@ -1,6 +1,6 @@
 use chimera_chm::{ContainerRead, encoding::encoding_for_lcid};
 use chimera_content::{
-    path::{LinkTarget, PathIndex, resolve_link, resolve_other_book_path},
+    path::{LinkTarget, PathIndex, decode_fragment, resolve_link, resolve_other_book_path},
     serve::{ByteRange, ContentService, ServeOptions, csp},
 };
 use chimera_locator::BookId;
@@ -79,7 +79,7 @@ fn expected_paths_links_and_anchors() {
                 LinkTarget::OtherBook {
                     file,
                     raw_path,
-                    fragment,
+                    raw_fragment,
                 } => {
                     let target = link.to.book.unwrap();
                     assert_eq!(file, format!("{target}.chm"));
@@ -88,7 +88,11 @@ fn expected_paths_links_and_anchors() {
                         resolve_other_book_path(&raw_path, encoding_for_lcid(other.header_lcid()))
                             .unwrap();
                     let i = PathIndex::build(other.as_ref()).lookup(&path).unwrap();
-                    (other.entries()[i].path.clone(), fragment)
+                    (
+                        other.entries()[i].path.clone(),
+                        raw_fragment
+                            .map(|f| decode_fragment(&f, encoding_for_lcid(other.header_lcid()))),
+                    )
                 }
                 _ => panic!("未解析到页面"),
             };

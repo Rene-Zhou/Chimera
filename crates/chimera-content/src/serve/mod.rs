@@ -8,7 +8,7 @@
 //! - `<OBJECT classid="clsid:adb880a6-d8ff-11cf-9377-00aa003b7a11">`（HHCtrl）→ 可点击的 HTML 降级
 //!   （Related Topics 输出链接列表；ALink/KLink 输出 `<origin_base>_chimera/klink?…` 链接）；
 //! - `<meta charset>`/`http-equiv` 改为 utf-8；
-//! - 在 `<head>`（没有则在文档开头）注入 bridge 脚本与主题样式。
+//! - 在 `<head>`（没有则在文档前导内容之后的隐式 head）注入 bridge 脚本与主题样式。
 //!
 //! 路径以 `_chimera/` 开头的请求是应用保留地址（bridge 脚本、主题样式、跨书跳转等），由协议处理器处理，
 //! 不进入本服务。保留地址**挂在每本书自己的 origin 下**（`<origin_base>_chimera/…`），
@@ -16,6 +16,7 @@
 
 mod controls;
 mod rewrite;
+mod urls;
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -284,10 +285,14 @@ fn sniff(prefix: &[u8]) -> &'static str {
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         _ => {
-            let start = prefix
-                .strip_prefix(b"\xef\xbb\xbf")
-                .unwrap_or(prefix)
-                .trim_ascii_start();
+            let decoded;
+            let start = if let Some((encoding, skip)) = Encoding::for_bom(prefix) {
+                decoded = encoding.decode_without_bom_handling(&prefix[skip..]).0;
+                decoded.as_bytes()
+            } else {
+                prefix
+            }
+            .trim_ascii_start();
             let lower = start.to_ascii_lowercase();
             if ["<!doctype html", "<html", "<head", "<body"]
                 .iter()
