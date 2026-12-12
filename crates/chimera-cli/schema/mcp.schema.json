@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chimera mcp",
+  "type": "object",
+  "required": ["schema_version", "name", "version", "transport", "tools"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "name": {"const": "chimera"},
+    "version": {"type": "string"},
+    "transport": {"const": "stdio"},
+    "tools": {
+      "type": "array",
+      "uniqueItems": true,
+      "minItems": 7,
+      "items": {"enum": ["cite", "info", "library", "read", "resolve", "search", "toc"]}
+    }
+  }
+}
