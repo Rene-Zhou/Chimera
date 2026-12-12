@@ -153,7 +153,13 @@ pub(crate) fn policy(policy: String, probe: Option<&str>, base: &str) -> (String
             );
         }
         if cfg!(windows) && probe == Some("_chimera/smoke-ipc") {
-            let policy = policy.replace("connect-src 'none'", "connect-src http://ipc.localhost");
+            // 此合成页由独立源的测试 iframe 加载，保留 Origin 以通过 Tauri 协议解析。
+            let policy = policy
+                .replace("connect-src 'none'", "connect-src http://ipc.localhost")
+                .replace(
+                    "sandbox allow-scripts",
+                    "sandbox allow-scripts allow-same-origin",
+                );
             return (format!("{policy}; script-src 'unsafe-inline'"), false);
         }
         if probe == Some("_chimera/smoke-fetch") {
@@ -213,6 +219,7 @@ mod feature {
         TauriEntry,
         AppIpcDenied,
         PluginIpcDenied,
+        FallbackObserver,
         FallbackCsp,
         FallbackDispatch,
         FallbackReply,

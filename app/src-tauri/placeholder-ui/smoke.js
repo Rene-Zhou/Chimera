@@ -172,6 +172,7 @@ async function checkWindowsIpc(book, sandboxedFrame, before) {
     const fallback = onceFrom(sandboxedFrame, "fallback-result");
     sandboxedFrame.contentWindow.postMessage({ smoke: "run-fallback" }, "*");
     const evidence = await fallback;
+    probeFlag("fallback-observer", evidence.observed);
     probeFlag("fallback-csp", evidence.blocked);
     probeFlag("fallback-dispatch", evidence.dispatched);
     const after = (await invoke("smoke_snapshot")).ipc;

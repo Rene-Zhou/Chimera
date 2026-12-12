@@ -17,7 +17,7 @@
 | Windows WebView2 | Wry 对初始化脚本调用 `AddScriptToExecuteOnDocumentCreated`，子框架也会执行。脚本在 `window === window.top` 和精确主界面地址两项检查后才安装 IPC 函数。WebView2 注册脚本，无 HTML 响应注入。 | Wry 回调绑定顶层 `NavigationStarting`，仅允许主界面文档。子框架的离线限制由主界面和书页 CSP、iframe sandbox 与内容改写共同执行。 |
 | Android / iOS | 移动端内容协议在第 4 阶段的隔离方案通过安全评审前返回 501，打开书页返回 `content_unavailable`。Android 缺少 `DOCUMENT_START_SCRIPT` 时，Wry 的 HTML 回退会在自定义协议响应中内嵌初始化脚本。Tauri 2.13.0 也会将注册的 `chm` 协议分类为 Local。 | 移动端只允许主界面文档导航。 |
 
-三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
+三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。 Windows 的 Chromium 会拒绝有不透明祖先的嵌套框架通过 `frame-ancestors` 校验。Windows 书页响应保留 `sandbox allow-scripts`，同书嵌入由父页按会话限定的 `frame-src` 和协议层会话校验控制。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
 
 ## IPC 与 Tauri 内置命令
 

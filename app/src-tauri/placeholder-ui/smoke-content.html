@@ -129,7 +129,7 @@ window.addEventListener("message", async function fallback(event) {
     if (sent.size === commands.length) transportResult(true);
   }
   if (typeof original !== "function" || !Reflect.set(transport, "postMessage", observe)) {
-    send({ smoke: "fallback-result", dispatched: false, blocked: false });
+    send({ smoke: "fallback-result", observed: false });
     return;
   }
   const timer = setTimeout(() => transportResult(false), 2500);
@@ -140,6 +140,6 @@ window.addEventListener("message", async function fallback(event) {
   const [dispatched, csp] = await Promise.all([posted, blocked]);
   clearTimeout(timer);
   Reflect.set(transport, "postMessage", original);
-  send({ smoke: "fallback-result", dispatched, blocked: csp });
+  send({ smoke: "fallback-result", observed: true, dispatched, blocked: csp });
 });
 </script>
