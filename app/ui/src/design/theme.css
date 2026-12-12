@@ -6,7 +6,7 @@
  *   @import "./design/tokens.css";
  *   @import "./design/theme.css";
  *
- * `inline` 让工具类直接输出 var(--ch-*)，明暗切换由 tokens.css 完成，无需 dark: 变体。
+ * `inline` 让工具类直接输出 var(--ch-*)，明暗与配色方案切换由 tokens.css（及注入的方案样式）完成，无需 dark: 变体。
  * 先清空 Tailwind 默认色板，保证组件里的颜色都来自令牌。
  */
 
@@ -56,6 +56,13 @@
   --color-success: var(--ch-success);
   --color-success-soft: var(--ch-success-soft);
   --color-scrim: var(--ch-scrim);
+  /* 贴着书页的外壳元素（手机阅读页工具栏、页末导航）用书页颜色 */
+  --color-page: var(--ch-page-paper);
+  --color-page-ink: var(--ch-page-ink);
+  --color-page-ink-muted: var(--ch-page-ink-muted);
+  --color-page-link: var(--ch-page-link);
+  --color-page-hairline: var(--ch-page-hairline);
+  --color-page-bar: var(--ch-page-bar);
   --color-spine-1: var(--ch-spine-1);
   --color-spine-2: var(--ch-spine-2);
   --color-spine-3: var(--ch-spine-3);
