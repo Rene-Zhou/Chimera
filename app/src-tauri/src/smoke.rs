@@ -170,6 +170,33 @@ mod feature {
         Reload,
     }
 
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum ProbeCheck {
+        TopIsolated,
+        NoShellInvoke,
+        NameLocal,
+        FreshName,
+        SameScriptLoaded,
+        SameScriptRan,
+        CrossScriptRejected,
+        CrossScriptRan,
+        SameFetch,
+        CrossFetchRejected,
+        IpcFetchRejected,
+        IpcCsp,
+        NavigationCsp,
+        TopNavigationBlocked,
+        IpcCountUnchanged,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct ProbeEvidence {
+        check: ProbeCheck,
+        expected: bool,
+        actual: Option<bool>,
+    }
+
     impl Smoke {
         pub fn snapshot(&self) -> ApiResult<Snapshot> {
             Ok(self.counts.lock().map_err(|_| ApiError::Internal)?.clone())
@@ -196,14 +223,26 @@ mod feature {
             Ok(())
         }
 
-        pub fn finish(&self, stage: Option<SmokeStage>, benchmark: bool) -> bool {
+        pub fn finish(
+            &self,
+            stage: Option<SmokeStage>,
+            probe: Option<ProbeEvidence>,
+            benchmark: bool,
+        ) -> bool {
             let Ok(counts) = self.snapshot() else {
                 println!("CHIMERA_SMOKE FAIL audit");
                 return false;
             };
             counts.print();
             if let Some(stage) = stage {
-                println!("CHIMERA_SMOKE FAIL {stage:?}");
+                if let Some(probe) = probe {
+                    println!(
+                        "CHIMERA_SMOKE FAIL {stage:?} {:?} expected={} actual={:?}",
+                        probe.check, probe.expected, probe.actual
+                    );
+                } else {
+                    println!("CHIMERA_SMOKE FAIL {stage:?}");
+                }
                 return false;
             }
             let correct_ipc = counts
@@ -286,4 +325,4 @@ mod feature {
 }
 
 #[cfg(feature = "smoke")]
-pub(crate) use feature::{SmokeStage, bridge};
+pub(crate) use feature::{ProbeEvidence, SmokeStage, bridge};

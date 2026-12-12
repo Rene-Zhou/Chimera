@@ -9,6 +9,19 @@ function require(condition) {
   if (!condition) throw new Error("check failed");
 }
 
+class ProbeFailure extends Error {
+  constructor(check, expected, actual) {
+    super("probe check failed");
+    this.evidence = { check, expected, actual };
+  }
+}
+
+function probeFlag(check, actual, expected = true) {
+  if (actual !== expected) {
+    throw new ProbeFailure(check, expected, typeof actual === "boolean" ? actual : null);
+  }
+}
+
 function onceFrom(frame, type) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -99,22 +112,33 @@ async function countUntil(condition) {
 async function checkProbe(a, b, frame) {
   const url = a.content_base + "_chimera/smoke";
   const ready = await load(frame, url, "probe-ready");
-  require(ready.topIsolated && ready.noInvoke && ready.nameLocal && ready.freshName);
+  probeFlag("top-isolated", ready.topIsolated);
+  probeFlag("no-shell-invoke", ready.noInvoke);
+  probeFlag("name-local", ready.nameLocal);
+  probeFlag("fresh-name", ready.freshName);
   const ipcBefore = (await invoke("smoke_snapshot")).ipc;
   const result = onceFrom(frame, "probe-result");
   const sameChild = onceFrom(frame, "same-child");
   frame.contentWindow.postMessage({ smoke: "run-probe", otherBook: b.info.book }, "*");
   const [probe] = await Promise.all([result, sameChild]);
-  require(probe.sameScript === "loaded" && probe.sameScriptRan);
-  require(probe.crossScript === "error" && !probe.crossScriptRan);
-  require(probe.sameFetch && ["403", "type-error"].includes(probe.crossFetch));
-  require(probe.ipcFailed && probe.ipcCsp && probe.navigationCsp && probe.topNavigationBlocked);
+  probeFlag("same-script-loaded", probe.sameScript === "loaded");
+  probeFlag("same-script-ran", probe.sameScriptRan);
+  probeFlag("cross-script-rejected", probe.crossScript === "error");
+  probeFlag("cross-script-ran", probe.crossScriptRan, false);
+  probeFlag("same-fetch", probe.sameFetch);
+  probeFlag("cross-fetch-rejected", ["403", "type-error"].includes(probe.crossFetch));
+  probeFlag("ipc-fetch-rejected", probe.ipcFailed);
+  probeFlag("ipc-csp", probe.ipcCsp);
+  probeFlag("navigation-csp", probe.navigationCsp);
+  probeFlag("top-navigation-blocked", probe.topNavigationBlocked);
   const ipcAfter = (await invoke("smoke_snapshot")).ipc;
   for (const key of ["library_list:handler:allowed", "library_list:handler:denied"]) {
-    require(ipcBefore[key] === ipcAfter[key]);
+    probeFlag("ipc-count-unchanged", ipcBefore[key] === ipcAfter[key]);
   }
   const navigated = await load(frame, url + "?navigated", "probe-ready");
-  require(navigated.topIsolated && navigated.noInvoke && navigated.nameLocal);
+  probeFlag("top-isolated", navigated.topIsolated);
+  probeFlag("no-shell-invoke", navigated.noInvoke);
+  probeFlag("name-local", navigated.nameLocal);
 }
 
 async function checkBenchmark(book) {
@@ -167,7 +191,9 @@ export async function runSmoke() {
     stage = "probe";
     await checkProbe(a, b, aFrame);
     const bNavigated = await load(bFrame, b.content_base + "_chimera/smoke", "probe-ready");
-    require(bNavigated.topIsolated && bNavigated.noInvoke && bNavigated.freshName);
+    probeFlag("top-isolated", bNavigated.topIsolated);
+    probeFlag("no-shell-invoke", bNavigated.noInvoke);
+    probeFlag("fresh-name", bNavigated.freshName);
 
     stage = "protocol-counts";
     await countUntil(({ protocol }) =>
@@ -191,7 +217,7 @@ export async function runSmoke() {
     stage = "reload";
     sessionStorage.setItem("smoke-reload", benchmark ? "benchmark" : "synthetic");
     location.reload();
-  } catch {
-    await invoke("smoke_finish", { code: stage });
+  } catch (error) {
+    await invoke("smoke_finish", { code: stage, probe: error instanceof ProbeFailure ? error.evidence : null });
   }
 }
