@@ -236,8 +236,9 @@ fn headings_and_toc_title_affect_ranking() {
 fn invalid_path_does_not_publish_broken_locators() {
     let (dir, index) = build(vec![page("a", "test")]);
     let path = dir.path().join("index");
+    // 未规范化（不以 / 开头）的路径仍让构建失败，并保留旧索引。字面 `#` 的情况见下方的跳过测试。
     let bad = PageInput {
-        path: "/x#anchor".into(),
+        path: "x.htm".into(),
         ..Default::default()
     };
     assert!(matches!(
@@ -564,4 +565,15 @@ fn fallback_remaps_only_original_spans_also_with_expansions() {
         let (a, b) = h.snippet.highlights[0];
         assert_eq!(&h.snippet.text[a..b], "乾");
     }
+}
+
+#[test]
+fn literal_hash_filename_is_skipped_without_failing_the_book() {
+    // CHM 中字面带 `#` 的文件名（经 `%23` 链接）无法表示为 Locator.path，只跳过该页。
+    let mut odd = page("guide/topic", "mooncalf lantern");
+    odd.path = "/guide/topic#1.htm".into();
+    let (_temp, index) = build(vec![odd, page("guide/other", "mooncalf harbor")]);
+    let results = index.search(&query("mooncalf")).unwrap();
+    let paths: Vec<_> = results.hits.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(paths, ["/guide/other.htm"]);
 }

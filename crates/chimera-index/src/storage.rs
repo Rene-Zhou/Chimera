@@ -66,13 +66,22 @@ pub(super) fn facet(id: u32) -> Facet {
 }
 
 impl Fields {
-    fn document(&self, book: &BookId, page: PageInput) -> Result<TantivyDocument, IndexError> {
-        if !page.path.starts_with('/') || page.path.contains('#') {
+    /// 构造文档。路径含 `#`（字面文件名，Locator 无法表示）时返回 `Ok(None)`，由调用方跳过；
+    /// 不以 `/` 开头说明调用方没有规范化，仍是错误。
+    fn document(
+        &self,
+        book: &BookId,
+        page: PageInput,
+    ) -> Result<Option<TantivyDocument>, IndexError> {
+        if !page.path.starts_with('/') {
             return Err(PageSourceError {
                 path: page.path,
                 message: "页面路径未规范化".into(),
             }
             .into());
+        }
+        if page.path.contains('#') {
+            return Ok(None);
         }
         let mut doc = TantivyDocument::default();
         doc.add_text(self.book, book.as_str());
@@ -105,7 +114,7 @@ impl Fields {
         }
         doc.add_text(self.body, &body.text);
         doc.add_text(self.singles, &body.text);
-        Ok(doc)
+        Ok(Some(doc))
     }
 }
 
@@ -315,9 +324,12 @@ fn create_with_cleanup(
             .writer_with_num_threads(2, 64_000_000)
             .map_err(corrupt)?;
         for (i, page) in pages.into_iter().enumerate() {
-            writer
-                .add_document(fields.document(&book, page?)?)
-                .map_err(corrupt)?;
+            let page = page?;
+            // Locator 的 path 不允许含 `#`（与 fragment 区分）。CHM 中极少数字面带 `#` 的文件名
+            // 暂时无法表示为 Locator，跳过该页而不是让整本书的索引失败。
+            if let Some(document) = fields.document(&book, page)? {
+                writer.add_document(document).map_err(corrupt)?;
+            }
             progress(i + 1, total);
         }
         writer.commit().map_err(corrupt)?;
