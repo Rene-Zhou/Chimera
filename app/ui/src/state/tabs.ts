@@ -1,0 +1,116 @@
+/**
+ * 标签页（F7）。每个标签持有一个内容会话（可与同一本书的其他标签共享）与自己的 iframe。
+ *
+ * - `home`：书籍首页（应用自己渲染，不加载书页；DESIGN §10 决定 11：新建标签显示书籍首页）。
+ * - `page`：书页 iframe。`url` 是最近一次由主界面发起的跨文档导航地址，`nav` 每次递增以触发 iframe 导航。
+ */
+import { create } from "zustand";
+import type { ContentToHost, Heading, Locator, PageLocator } from "../../../bridge/protocol";
+import type { BookId, SessionId } from "../ipc/client";
+
+export type ScrollState = Extract<ContentToHost, { type: "scroll" }>["payload"];
+
+export interface PendingReveal {
+  /** 目标页（规范化前的书内路径）；ready 的页面与它不同（大小写不敏感）时丢弃。 */
+  path: string;
+  locator: PageLocator;
+  highlight: boolean;
+}
+
+export type TabError =
+  | { kind: "cross-book"; code: string }
+  | { kind: "open"; code: string };
+
+export interface Tab {
+  id: string;
+  kind: "home" | "page";
+  session: SessionId;
+  bookId: BookId;
+  url: string | null;
+  nav: number;
+  /** 规范化后的当前页路径（ready 之后才可靠）。 */
+  path: string | null;
+  fragment: string | null;
+  title: string;
+  ready: boolean;
+  headings: Heading[];
+  position: Locator | null;
+  selection: { text: string; locator: Locator | null } | null;
+  scroll: ScrollState | null;
+  pendingReveal: PendingReveal | null;
+  error: TabError | null;
+}
+
+interface TabsState {
+  tabs: Tab[];
+  activeId: string | null;
+  add(tab: Tab, opts?: { after?: string | null; activate?: boolean }): void;
+  update(id: string, patch: Partial<Tab> | ((tab: Tab) => Partial<Tab>)): void;
+  remove(id: string): void;
+  activate(id: string): void;
+}
+
+let seq = 0;
+export function newTabId(): string {
+  seq += 1;
+  return `t${seq}`;
+}
+
+export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & Partial<Tab>): Tab {
+  return {
+    id: newTabId(),
+    url: null,
+    nav: 0,
+    path: null,
+    fragment: null,
+    ready: false,
+    headings: [],
+    position: null,
+    selection: null,
+    scroll: null,
+    pendingReveal: null,
+    error: null,
+    ...p,
+  };
+}
+
+export const useTabs = create<TabsState>((set) => ({
+  tabs: [],
+  activeId: null,
+  add(tab, opts = {}) {
+    set((st) => {
+      const tabs = [...st.tabs];
+      const after = opts.after === undefined ? st.activeId : opts.after;
+      const i = after ? tabs.findIndex((t) => t.id === after) : -1;
+      tabs.splice(i >= 0 ? i + 1 : tabs.length, 0, tab);
+      return { tabs, activeId: opts.activate === false && st.activeId ? st.activeId : tab.id };
+    });
+  },
+  update(id, patch) {
+    set((st) => ({
+      tabs: st.tabs.map((t) => (t.id === id ? { ...t, ...(typeof patch === "function" ? patch(t) : patch) } : t)),
+    }));
+  },
+  remove(id) {
+    set((st) => {
+      const i = st.tabs.findIndex((t) => t.id === id);
+      if (i < 0) return st;
+      const tabs = st.tabs.filter((t) => t.id !== id);
+      let activeId = st.activeId;
+      if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
+      return { tabs, activeId };
+    });
+  },
+  activate(id) {
+    set((st) => (st.tabs.some((t) => t.id === id) ? { activeId: id } : st));
+  },
+}));
+
+export function activeTab(): Tab | null {
+  const { tabs, activeId } = useTabs.getState();
+  return tabs.find((t) => t.id === activeId) ?? null;
+}
+
+export function tabById(id: string): Tab | null {
+  return useTabs.getState().tabs.find((t) => t.id === id) ?? null;
+}

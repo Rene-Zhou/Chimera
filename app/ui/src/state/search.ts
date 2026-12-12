@@ -1,0 +1,119 @@
+/**
+ * 全文搜索（F5、S-4、S-5、C10）：调用 `search_start`，轮询 `search_status`，新的查询会取消旧任务。
+ */
+import { create } from "zustand";
+import { errorCode, invokeCommand, type SearchInput, type SearchProgress, type SearchReport } from "../ipc/client";
+
+export type SearchScope = "book" | "chapter" | "library";
+
+interface SearchState {
+  query: string;
+  scope: SearchScope;
+  exact: boolean;
+  status: "idle" | "running" | "done" | "error";
+  progress: SearchProgress | null;
+  report: SearchReport | null;
+  error: string | null;
+  /** 发起时的范围与书，用于结果说明。 */
+  ran: { query: string; scope: SearchScope; book: string | null } | null;
+  collapsed: ReadonlySet<string>;
+  selected: string | null;
+  recent: string[];
+  set(p: Partial<Pick<SearchState, "query" | "scope" | "exact" | "collapsed" | "selected">>): void;
+}
+
+export const useSearch = create<SearchState>((set) => ({
+  query: "",
+  scope: "book",
+  exact: false,
+  status: "idle",
+  progress: null,
+  report: null,
+  error: null,
+  ran: null,
+  collapsed: new Set(),
+  selected: null,
+  recent: [],
+  set(p) {
+    set(p);
+  },
+}));
+
+/** 每本书的结果上限（契约：≤ 200）。 */
+export const SEARCH_LIMIT = 200;
+const POLL_MS = 80;
+
+let current: { job: string | null; token: number } = { job: null, token: 0 };
+
+export function cancelSearch() {
+  const job = current.job;
+  current = { job: null, token: current.token + 1 };
+  if (job) invokeCommand("search_cancel", { job }).catch(() => {});
+}
+
+/** 构造 search_start 的输入。 */
+export function searchInput(
+  query: string,
+  scope: SearchScope,
+  exact: boolean,
+  ctx: { session: string | null; chapterNode: number | null },
+): SearchInput | null {
+  const q = query.trim();
+  if (!q) return null;
+  if (scope === "library") return { scope: ctx.session ? { type: "library", session: ctx.session } : { type: "library" }, query: q, exact, limit: SEARCH_LIMIT };
+  if (!ctx.session) return null;
+  if (scope === "chapter" && ctx.chapterNode !== null) {
+    return { scope: { type: "session", session: ctx.session, toc_node: ctx.chapterNode }, query: q, exact, limit: SEARCH_LIMIT };
+  }
+  return { scope: { type: "session", session: ctx.session }, query: q, exact, limit: SEARCH_LIMIT };
+}
+
+export async function runSearch(input: SearchInput, book: string | null) {
+  cancelSearch();
+  const token = current.token;
+  const { scope } = useSearch.getState();
+  useSearch.setState({ status: "running", progress: null, error: null, selected: null, ran: { query: input.query, scope, book } });
+  try {
+    const job = await invokeCommand("search_start", { request: input });
+    if (current.token !== token) {
+      invokeCommand("search_cancel", { job }).catch(() => {});
+      return;
+    }
+    current.job = job;
+    for (;;) {
+      const status = await invokeCommand("search_status", { job });
+      if (current.token !== token) return;
+      if (status.state === "running") {
+        useSearch.setState({ progress: status.progress });
+        await new Promise((r) => setTimeout(r, POLL_MS));
+        continue;
+      }
+      current.job = null;
+      if (status.state === "finished") {
+        const recent = [input.query, ...useSearch.getState().recent.filter((q) => q !== input.query)].slice(0, 8);
+        useSearch.setState({ status: "done", report: status.result, progress: null, recent });
+      } else if (status.state === "failed") useSearch.setState({ status: "error", error: status.error.code, progress: null });
+      else useSearch.setState({ status: "idle", progress: null });
+      return;
+    }
+  } catch (e) {
+    if (current.token === token) useSearch.setState({ status: "error", error: errorCode(e), progress: null });
+  }
+}
+
+/** 搜索结果分组：按章节路径（父级）分组，保持相关性顺序中各组首次出现的次序（S-5）。 */
+export function groupHits<T extends { section_path: string[] }>(hits: readonly T[]): { key: string; path: string[]; hits: T[] }[] {
+  const groups = new Map<string, { key: string; path: string[]; hits: T[] }>();
+  for (const hit of hits) {
+    // section_path 含本页自己的目录标题，分组用父级章节；顶层页面与不在目录中的页面归入同一组（path 为空）。
+    const path = hit.section_path.slice(0, -1);
+    const key = path.join("\u0000");
+    let g = groups.get(key);
+    if (!g) {
+      g = { key, path, hits: [] };
+      groups.set(key, g);
+    }
+    g.hits.push(hit);
+  }
+  return [...groups.values()];
+}
