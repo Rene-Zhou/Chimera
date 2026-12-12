@@ -1,5 +1,5 @@
 {
-  "entries_min": 4,
+  "entries_min": 5,
   "system": {
     "title": "Cross-book B",
     "default_topic": "/index.htm",
@@ -31,10 +31,19 @@
       "exists": true
     }
   ],
-  "search": [],
+  "search": [
+    {
+      "q": "port",
+      "expect_paths": [
+        "/index.htm",
+        "/chapter.htm"
+      ]
+    }
+  ],
   "files": {
     "/index.htm": "index.htm",
     "/contents.hhc": "contents.hhc",
-    "/keywords.hhk": "keywords.hhk"
+    "/keywords.hhk": "keywords.hhk",
+    "/chapter.htm": "chapter.htm"
   }
 }

@@ -563,6 +563,76 @@ mod tests {
     }
 
     #[test]
+    fn library_search_groups_real_books_and_limits_each_group() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chm-built/chmcmd");
+        let store = chimera_store::Store::open(Path::new(":memory:")).unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let mut ids = Vec::new();
+        for sample in ["cross-book-a.chm", "cross-book-b.chm"] {
+            let book = Book::open(&fixtures.join(sample)).unwrap();
+            store.upsert_book(&book.saved(false).unwrap()).unwrap();
+            ids.push(book.id);
+        }
+
+        let sessions = Sessions::new(false);
+        let generation = sessions.generation().unwrap();
+        let jobs = Arc::new(Jobs::default());
+        let search = |limit| {
+            let id = jobs
+                .start(
+                    SearchInput {
+                        scope: SearchScope::Library { session: None },
+                        query: "port".into(),
+                        exact: true,
+                        limit,
+                    },
+                    &sessions,
+                    &store,
+                    cache.path().to_owned(),
+                    generation,
+                )
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                match jobs.status(&id, generation).unwrap() {
+                    Status::Finished { result } => break result,
+                    Status::Running { .. } if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => panic!("合成样本的书库检索未完成"),
+                }
+            }
+        };
+
+        let all = search(2);
+        let capped = search(1);
+        for report in [&all, &capped] {
+            assert!(report.unavailable_books.is_empty());
+            assert_eq!(report.groups.len(), 2);
+        }
+        for id in ids {
+            let full = all.groups.iter().find(|group| group.book == id).unwrap();
+            let limited = capped.groups.iter().find(|group| group.book == id).unwrap();
+            assert_eq!(full.total_pages, 2);
+            assert_eq!(limited.total_pages, 2);
+            assert_eq!(limited.hits.len(), 1);
+            assert_eq!(limited.hits[0].path, full.hits[0].path);
+            let mut paths: Vec<_> = full
+                .hits
+                .iter()
+                .map(|hit| {
+                    assert_eq!(hit.book, id);
+                    assert_eq!(hit.locator.book, id);
+                    hit.path.as_str()
+                })
+                .collect();
+            paths.sort_unstable();
+            assert_eq!(paths, ["/chapter.htm", "/index.htm"]);
+        }
+    }
+
+    #[test]
     fn cancelled_jobs_stay_terminal_and_expire_for_the_owning_window() {
         let jobs = Jobs::default();
         let flag = Arc::new(AtomicBool::new(false));

@@ -167,7 +167,85 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
+}
+
+#[test]
+fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch(include_str!("../src/migrations/001_initial.sql"))
+        .unwrap();
+    sql.execute_batch(include_str!("../src/migrations/002_v1_import.sql"))
+        .unwrap();
+    sql.pragma_update(None, "user_version", 2).unwrap();
+
+    let opened = book("opened", Some(20));
+    let retained = book("retained", Some(19));
+    let unread = book("unread", None);
+    for entry in [&opened, &retained, &unread] {
+        let raw_path = entry.path.to_str().unwrap();
+        #[cfg(unix)]
+        let path = raw_path.as_bytes().to_vec();
+        #[cfg(windows)]
+        let path: Vec<_> = raw_path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        sql.execute(
+            "INSERT INTO books VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                entry.id.as_str(),
+                path,
+                entry.title,
+                entry.size.to_be_bytes(),
+                entry.mtime,
+                entry.added_at,
+                entry.last_opened_at,
+            ],
+        )
+        .unwrap();
+    }
+    let positions = Locator::page(opened.id.clone(), "/index.htm");
+    sql.execute(
+        "INSERT INTO positions VALUES (?1, ?2)",
+        [
+            opened.id.as_str(),
+            &serde_json::to_string(&positions).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let recent_ids = || {
+        sql.prepare("SELECT book_id FROM recents ORDER BY last_opened_at DESC")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let version = || -> u32 {
+        sql.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    let reader = Store::open_read_only(&db).unwrap();
+    let expected = [opened.clone(), retained.clone(), unread.clone()];
+    assert_eq!(reader.books().unwrap(), expected);
+    assert_eq!(
+        reader.position(&opened.id).unwrap(),
+        Some(positions.clone())
+    );
+    assert_eq!(version(), 2);
+    assert_eq!(recent_ids(), [opened.id.as_str(), retained.id.as_str()]);
+    drop(reader);
+
+    let writer = Store::open(&db).unwrap();
+    assert_eq!(version(), 4);
+    assert_eq!(writer.books().unwrap(), expected);
+    writer.remove_from_library(&opened.id).unwrap();
+    assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);
+    assert_eq!(writer.position(&opened.id).unwrap(), Some(positions));
+    assert_eq!(recent_ids(), [retained.id.as_str()]);
+    writer.upsert_book(&opened).unwrap();
+    assert_eq!(recent_ids(), [opened.id.as_str(), retained.id.as_str()]);
 }
 
 #[test]
