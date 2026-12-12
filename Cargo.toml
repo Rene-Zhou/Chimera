@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "app/src-tauri",
     "crates/chimera-chm",
     "crates/chimera-cli",
     "crates/chimera-content",

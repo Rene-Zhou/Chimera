@@ -76,3 +76,47 @@ jobs:
         run: pnpm typecheck
       - name: 测试
         run: pnpm test
+
+  app-smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CHIMERA_SMOKE: 1
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 安装 Rust 工具链
+        run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+      - name: 安装 Tauri 与虚拟显示依赖
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev xvfb xauth
+      - name: 构建内容桥接脚本
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @chimera/bridge build
+      - name: 校验 IPC 契约
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts
+          node --test app/ipc/commands.test.mjs
+      - name: 构建冒烟程序
+        run: cargo build -p chimera-app --features smoke
+      - name: macOS WebView 冒烟
+        if: matrix.os == 'macos-latest'
+        run: ./target/debug/chimera-app
+      - name: Windows WebView2 冒烟
+        if: matrix.os == 'windows-latest'
+        run: .\target\debug\chimera-app.exe
+      - name: Linux WebKitGTK 冒烟
+        if: matrix.os == 'ubuntu-latest'
+        run: xvfb-run --auto-servernum ./target/debug/chimera-app

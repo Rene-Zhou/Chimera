@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
     (2, include_str!("migrations/002_v1_import.sql")),
+    (3, include_str!("migrations/003_library_visibility.sql")),
 ];
 
 /// 书库中的一本书。
@@ -163,8 +164,20 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
                      size = excluded.size, mtime = excluded.mtime, added_at = excluded.added_at,
-                     last_opened_at = excluded.last_opened_at",
+                     last_opened_at = excluded.last_opened_at, in_library = 1",
                 book_params(book),
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
+    pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE books SET in_library = 0 WHERE id = ?1",
+                [book.as_str()],
             )
             .map_err(database_error)?;
             Ok(())
@@ -197,14 +210,19 @@ impl Store {
         })
     }
 
-    /// 全部书，按最近打开时间倒序。
+    /// 书库中可见的书，按最近打开时间倒序。
     pub fn books(&self) -> Result<Vec<Book>> {
         self.read(|connection| {
+            let visible = if check_supported_version(connection)? >= 3 {
+                "WHERE in_library = 1"
+            } else {
+                ""
+            };
             let mut statement = connection
-                .prepare(
+                .prepare(&format!(
                     "SELECT id, path, title, size, mtime, added_at, last_opened_at FROM books
-                 ORDER BY last_opened_at DESC, added_at DESC, id",
-                )
+                     {visible} ORDER BY last_opened_at DESC, added_at DESC, id",
+                ))
                 .map_err(database_error)?;
             let mut rows = statement.query([]).map_err(database_error)?;
             let mut books = Vec::new();
