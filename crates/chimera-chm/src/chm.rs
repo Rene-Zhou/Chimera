@@ -217,7 +217,8 @@ impl Chm {
         }
         match self.container.read(entry) {
             Ok(bytes) if bytes.len() as u64 == entry.length => {
-                let sitemap = parse_sitemap(&bytes, encoding);
+                let mut sitemap = parse_sitemap(&bytes, encoding);
+                sitemap.source = Some(entry.path.clone());
                 (!sitemap.items.is_empty()).then_some(sitemap)
             }
             _ => {

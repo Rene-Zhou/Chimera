@@ -16,6 +16,11 @@ pub struct Sitemap {
     pub properties: Vec<(String, String)>,
     /// 顶层条目。
     pub items: Vec<SitemapItem>,
+    /// 实际采用的文本 sitemap 条目路径（容器中的规范化路径，如 `/guide/contents.hhc`）。
+    /// 条目中相对的 `Local` 应以该文件所在目录为基准解析。来自二进制目录（`#TOCIDX`）或
+    /// `#TOPICS` 回退时为 `None`（这些来源中的路径相对书根）。由 [`crate::Chm::toc`] /
+    /// [`crate::Chm::index`] 填写，[`parse_sitemap`] 本身不知道来源，总是 `None`。
+    pub source: Option<String>,
 }
 
 /// 一个目录或索引条目。

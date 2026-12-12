@@ -362,8 +362,8 @@ impl Library {
                 stats.without_target += 1;
                 continue;
             };
-            // Chm 的 Sitemap 不公开所选来源路径。Local/URL 以书根为基准。
-            let source = "/";
+            // 以实际采用的 .hhc/.hhk 为基准；二进制目录与 #TOPICS 回退的路径相对书根。
+            let source = sitemap.source.as_deref().unwrap_or("/");
             let link = if href.trim().is_empty() {
                 CheckedLink::local(Resolution::Broken(Failure::InvalidPath))
             } else {

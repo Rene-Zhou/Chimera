@@ -337,3 +337,44 @@ fn without_line_breaks(text: &str) -> impl Iterator<Item = char> + '_ {
 fn slash_path(path: &str) -> String {
     path.replace('\\', "/")
 }
+
+#[test]
+fn sitemap_source_reports_the_selected_text_sitemap() {
+    let fixtures = built_fixtures("chmcmd").expect("A fixtures");
+    let mut checked = 0;
+    for fixture in fixtures {
+        let chm = open(fixture.chm_path());
+        let toc = chm.toc().expect("toc");
+        let has_hhc = chm.container().entries().iter().any(|entry| {
+            entry
+                .path
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("hhc"))
+        });
+        if fixture.case() == "no-hhc" {
+            // 回退到 #TOPICS 时路径相对书根，没有来源文件。
+            assert_eq!(toc.source, None, "{}", fixture.case());
+        } else if has_hhc && !toc.items.is_empty() {
+            let source = toc.source.as_deref().expect("text sitemap source");
+            assert!(source.starts_with('/'), "{}", fixture.case());
+            assert!(
+                source.to_ascii_lowercase().ends_with(".hhc"),
+                "{}",
+                fixture.case()
+            );
+            assert!(
+                chm.container().entry(source).is_some(),
+                "{}",
+                fixture.case()
+            );
+            checked += 1;
+        }
+        let index = chm.index().expect("index");
+        if let Some(source) = index.source.as_deref() {
+            assert!(source.to_ascii_lowercase().ends_with(".hhk"));
+        }
+    }
+    assert!(checked > 0);
+    // parse_sitemap 本身不知道来源。
+    assert_eq!(parse_sitemap(b"<ul></ul>", encoding_rs::UTF_8).source, None);
+}

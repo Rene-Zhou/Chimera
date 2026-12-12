@@ -398,25 +398,8 @@ impl Toc {
         let read = || -> anyhow::Result<Self> {
             let mut toc = Self::default();
             let sitemap = book.chm.toc()?;
-            // Sitemap 当前不带来源路径，优先尝试 #SYSTEM 指定的目录文件。
-            let configured = book
-                .chm
-                .system()?
-                .toc_file
-                .as_deref()
-                .and_then(|path| book.local("/", path).map(|(entry, _)| entry.path.as_str()))
-                .or_else(|| {
-                    book.chm
-                        .container()
-                        .entries()
-                        .iter()
-                        .map(|entry| entry.path.as_str())
-                        .find(|path| {
-                            path.rsplit_once('.')
-                                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("hhc"))
-                        })
-                });
-            let base = configured.unwrap_or("/");
+            // 相对链接以实际采用的目录文件为基准；二进制目录与 #TOPICS 回退的路径相对书根。
+            let base = sitemap.source.as_deref().unwrap_or("/");
             toc.collect(book, base, &sitemap.items, &mut Vec::new())?;
             Ok(toc)
         };
