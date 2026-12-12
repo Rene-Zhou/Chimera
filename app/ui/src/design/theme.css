@@ -1,0 +1,125 @@
+/*
+ * Tailwind v4 主题映射（与 tailwind-preset.ts 等价）。
+ *
+ * 用法（app/ui 入口样式）：
+ *   @import "tailwindcss";
+ *   @import "./design/tokens.css";
+ *   @import "./design/theme.css";
+ *
+ * `inline` 让工具类直接输出 var(--ch-*)，明暗切换由 tokens.css 完成，无需 dark: 变体。
+ * 先清空 Tailwind 默认色板，保证组件里的颜色都来自令牌。
+ */
+
+/* dark: 变体与 tokens.css 的判定一致：显式深色，或跟随系统且未显式选择浅色。
+ * 颜色已随变量切换，只有两种主题下结构不同时才需要 dark:。 */
+@custom-variant dark {
+  &:where(:root[data-theme="dark"], :root[data-theme="dark"] *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root:not([data-theme="light"]), :root:not([data-theme="light"]) *) {
+      @slot;
+    }
+  }
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-transparent: transparent;
+  --color-current: currentColor;
+  --color-chrome: var(--ch-bg-chrome);
+  --color-surface: var(--ch-bg-surface);
+  --color-elevated: var(--ch-bg-elevated);
+  --color-sunken: var(--ch-bg-sunken);
+  --color-hover: var(--ch-bg-hover);
+  --color-active: var(--ch-bg-active);
+  --color-selected: var(--ch-bg-selected);
+  --color-hairline: var(--ch-border);
+  --color-hairline-strong: var(--ch-border-strong);
+  --color-control: var(--ch-border-control);
+  --color-fg: var(--ch-fg);
+  --color-muted: var(--ch-fg-muted);
+  --color-subtle: var(--ch-fg-subtle);
+  --color-accent: var(--ch-accent);
+  --color-accent-hover: var(--ch-accent-hover);
+  --color-accent-soft: var(--ch-accent-soft);
+  --color-accent-fg: var(--ch-fg-on-accent);
+  --color-focus: var(--ch-focus-ring);
+  --color-mark: var(--ch-mark);
+  --color-mark-current: var(--ch-mark-current);
+  --color-mark-fg: var(--ch-mark-fg);
+  --color-flash: var(--ch-cite-flash);
+  --color-danger: var(--ch-danger);
+  --color-danger-soft: var(--ch-danger-soft);
+  --color-warning: var(--ch-warning);
+  --color-warning-soft: var(--ch-warning-soft);
+  --color-success: var(--ch-success);
+  --color-success-soft: var(--ch-success-soft);
+  --color-scrim: var(--ch-scrim);
+  --color-spine-1: var(--ch-spine-1);
+  --color-spine-2: var(--ch-spine-2);
+  --color-spine-3: var(--ch-spine-3);
+  --color-spine-4: var(--ch-spine-4);
+  --color-spine-5: var(--ch-spine-5);
+  --color-spine-6: var(--ch-spine-6);
+  --color-spine-7: var(--ch-spine-7);
+  --color-spine-8: var(--ch-spine-8);
+  --color-spine-fg: var(--ch-fg-on-spine);
+
+  --font-ui: var(--ch-font-ui);
+  --font-serif: var(--ch-font-serif);
+  --font-mono: var(--ch-font-mono);
+
+  --text-2xs: var(--ch-text-2xs);
+  --text-2xs--line-height: 1rem;
+  --text-xs: var(--ch-text-xs);
+  --text-xs--line-height: 1.125rem;
+  --text-sm: var(--ch-text-sm);
+  --text-sm--line-height: 1.25rem;
+  --text-md: var(--ch-text-md);
+  --text-md--line-height: 1.375rem;
+  --text-lg: var(--ch-text-lg);
+  --text-lg--line-height: 1.5rem;
+  --text-xl: var(--ch-text-xl);
+  --text-xl--line-height: 1.75rem;
+  --text-2xl: var(--ch-text-2xl);
+  --text-2xl--line-height: 2.25rem;
+
+  --font-weight-regular: var(--ch-weight-regular);
+  --font-weight-medium: var(--ch-weight-medium);
+  --font-weight-semibold: var(--ch-weight-semibold);
+
+  --leading-tight: var(--ch-leading-tight);
+  --leading-ui: var(--ch-leading-ui);
+  --leading-prose: var(--ch-leading-prose);
+
+  --radius-xs: var(--ch-radius-xs);
+  --radius-sm: var(--ch-radius-sm);
+  --radius-md: var(--ch-radius-md);
+  --radius-lg: var(--ch-radius-lg);
+  --radius-xl: var(--ch-radius-xl);
+  --radius-sheet: var(--ch-radius-sheet);
+
+  --shadow-popover: var(--ch-shadow-popover);
+  --shadow-overlay: var(--ch-shadow-overlay);
+  --shadow-dialog: var(--ch-shadow-dialog);
+
+  --spacing-row: var(--ch-row-h);
+  --spacing-row-2: var(--ch-row-h-2line);
+  --spacing-control: var(--ch-control-h);
+  --spacing-titlebar: var(--ch-titlebar-h);
+  --spacing-activitybar: var(--ch-activitybar-w);
+  --spacing-tabbar: var(--ch-tabbar-h);
+  --spacing-pagebar: var(--ch-pagebar-h);
+  --spacing-statusbar: var(--ch-statusbar-h);
+  --spacing-left-panel: var(--ch-left-panel-w);
+  --spacing-right-panel: var(--ch-right-panel-w);
+  --spacing-touch: var(--ch-touch-target);
+
+  --ease-standard: var(--ch-ease-standard);
+  --ease-exit: var(--ch-ease-exit);
+
+  --breakpoint-medium: 600px;
+  --breakpoint-expanded: 840px;
+  --breakpoint-large: 1200px;
+}
