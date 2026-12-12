@@ -83,7 +83,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | WP | 内容 | 模型 / 强度 | 独占范围 | 验收 |
 |---|---|---|---|---|
 | 2.1 | **设计体系**（第 1 阶段期间就启动）：设计令牌（浅色和深色）、字体、图标风格、组件规格；**两套信息架构**：宽屏三栏（含中屏浮层）与手机导航栈（PRD U2b），各自的线框图；关键页面的高保真原型（桌面阅读页、手机书籍主页和阅读页，发布为可交互的 Artifact 供评审）。手机交互必须在这一步就定稿，避免第 4 阶段返工 | **Opus / xhigh** | `app/ui/src/design/`、`docs/DESIGN.md` | 👤 首要用户确认原型 |
-| 2.2 | Tauri 外壳：协议处理器（接入 chimera-content，异步 + Range）、capabilities 隔离、commands（按契约）、文件打开与关联、单实例、窗口状态、深链接 `chimera://open` | Sol / high；**Astra / high 做安全评审** | `app/src-tauri/` | 内容 origin 无法调用 IPC（有测试证明）；三平台都能打开基准书 |
+| 2.2 | Tauri 外壳：协议处理器（接入 chimera-content，异步 + Range）、capabilities 隔离、commands（按契约）、文件打开与关联、单实例、窗口状态、深链接 `chimera://open` | Sol / high；**Astra / high 做安全评审** | `app/src-tauri/` | 内容 origin 无法调用 IPC（有测试证明）；共享 origin 平台上书与书之间隔离（ARCHITECTURE §3.5，有测试证明）；三平台都能打开基准书 |
 | 2.3 | bridge.js：链接拦截、Locator 上报与解析（C9）、reveal 与高亮（C1、C10）、页内查找（F6）、主题注入、选区上报；Playwright 测试 | **Astra / high** | `app/bridge/` | `anchors` 样本和 Locator 跨字号、跨宽度测试通过；页内查找与 v1 冒烟场景等价 |
 | 2.4 | 界面外壳：ActivityBar、左栏各面板（虚拟化目录树、索引、搜索、书签）、标签页、右栏占位与引导、设置、命令面板、专注模式、i18n | **Opus / high** | `app/ui/src/`（`design/` 除外） | F3、F4、F5、F7、F9、F10 达到对等 |
 | 2.5 | 阅读功能：历史与滑动翻页、缩放、内容主题、目录同步（C8）、阅读位置恢复（F11）、v1 数据导入的引导界面 | **Opus / high** | `app/ui/src/reader/` | F6、F8、F11、C8 验收通过 |
