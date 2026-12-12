@@ -1,0 +1,13 @@
+{
+  "recents": ["/v1-fixture/example.chm", "/v1-fixture/missing.chm", "/v1-fixture/other.chm"],
+  "books": {
+    "/v1-fixture/example.chm": {
+      "lastPath": "/chapter.htm",
+      "scrollPositions": {"/chapter.htm": 487.25}
+    },
+    "/v1-fixture/archived.chm": {
+      "lastPath": "/old.htm",
+      "scrollPositions": {}
+    }
+  }
+}

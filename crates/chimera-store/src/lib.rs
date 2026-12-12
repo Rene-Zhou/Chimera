@@ -4,10 +4,25 @@
 //! **实现归属：WP1.5**（书库扩展在 WP3.1，会话在 WP5.x）。实现使用 rusqlite（bundled），
 //! 迁移脚本按版本号顺序执行且可重复执行。CLI 以只读方式打开（[`Store::open_read_only`]），避免与 App 冲突。
 
+mod v1;
+
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use chimera_locator::{BookId, Locator};
-use serde::{Deserialize, Serialize};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("migrations/001_initial.sql")),
+    (2, include_str!("migrations/002_v1_import.sql")),
+];
 
 /// 书库中的一本书。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,7 +98,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// 每个写方法在持锁期间完成一个事务。
 #[derive(Debug)]
 pub struct Store {
-    // WP1.5：Mutex<rusqlite::Connection> 等。
+    connection: Option<Mutex<Connection>>,
+    read_only: bool,
 }
 
 const _: () = {
@@ -94,85 +110,230 @@ const _: () = {
 impl Store {
     /// 以读写方式打开（不存在则创建），并执行迁移。
     pub fn open(db_path: &Path) -> Result<Self> {
-        let _ = db_path;
-        todo!("WP1.5")
+        let mut connection = Connection::open(db_path).map_err(database_error)?;
+        // 先拒绝更新版本的数据库，再改动日志模式等持久化设置。
+        check_supported_version(&connection)?;
+        connection
+            .pragma_update(None, "foreign_keys", true)
+            .map_err(database_error)?;
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
+            .map_err(database_error)?;
+        if mode != "wal" && mode != "memory" {
+            return Err(StoreError::Database(format!("无法开启 WAL：{mode}")));
+        }
+        migrate(&mut connection)?;
+        Ok(Self {
+            connection: Some(Mutex::new(connection)),
+            read_only: false,
+        })
     }
 
     /// 以只读方式打开（CLI 使用）。不执行迁移；数据库不存在时返回空存储。
     pub fn open_read_only(db_path: &Path) -> Result<Self> {
-        let _ = db_path;
-        todo!("WP1.5")
+        let connection = match db_path.metadata() {
+            Ok(_) => {
+                let connection =
+                    Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                        .map_err(database_error)?;
+                // 版本 0 表示从未迁移过（没有业务表），按空存储处理；更新的版本拒绝读取。
+                if check_supported_version(&connection)? == 0 {
+                    None
+                } else {
+                    connection
+                        .pragma_update(None, "foreign_keys", true)
+                        .map_err(database_error)?;
+                    Some(Mutex::new(connection))
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        Ok(Self {
+            connection,
+            read_only: true,
+        })
     }
 
     /// 新增或更新书（按 `id` 去重；路径变化时更新路径）。
     pub fn upsert_book(&self, book: &Book) -> Result<()> {
-        let _ = book;
-        todo!("WP1.5")
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
+                     size = excluded.size, mtime = excluded.mtime, added_at = excluded.added_at,
+                     last_opened_at = excluded.last_opened_at",
+                book_params(book),
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
     }
 
     /// 按 `(路径, 大小, 修改时间)` 查找已缓存的 BookId，避免重复哈希。
     pub fn cached_book_id(&self, path: &Path, size: u64, mtime: i64) -> Result<Option<BookId>> {
-        let _ = (path, size, mtime);
-        todo!("WP1.5")
+        self.read(|connection| {
+            // 同一 (路径, 大小, 修改时间) 对应多个不同 BookId 时（例如同路径的文件被等大小的
+            // 另一本书替换且修改时间相同），缓存有歧义，返回 None 让调用方重新哈希。
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT id FROM books WHERE path = ?1 AND size = ?2 AND mtime = ?3
+                 LIMIT 2",
+                )
+                .map_err(database_error)?;
+            let ids = statement
+                .query_map(
+                    params![encode_path(path), size.to_be_bytes(), mtime],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(database_error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(database_error)?;
+            match ids.as_slice() {
+                [id] => id.parse().map(Some).map_err(format_error),
+                _ => Ok(None),
+            }
+        })
     }
 
     /// 全部书，按最近打开时间倒序。
     pub fn books(&self) -> Result<Vec<Book>> {
-        todo!("WP1.5")
+        self.read(|connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, path, title, size, mtime, added_at, last_opened_at FROM books
+                 ORDER BY last_opened_at DESC, added_at DESC, id",
+                )
+                .map_err(database_error)?;
+            let mut rows = statement.query([]).map_err(database_error)?;
+            let mut books = Vec::new();
+            while let Some(row) = rows.next().map_err(database_error)? {
+                books.push(read_book(row)?);
+            }
+            Ok(books)
+        })
     }
 
     /// 某本书的书签，按创建时间排序。
     pub fn bookmarks(&self, book: &BookId) -> Result<Vec<Bookmark>> {
-        let _ = book;
-        todo!("WP1.5")
+        self.read(|connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT id, locator, title, created_at FROM bookmarks
+                 WHERE book_id = ?1 ORDER BY created_at, id",
+                )
+                .map_err(database_error)?;
+            let mut rows = statement.query([book.as_str()]).map_err(database_error)?;
+            let mut bookmarks = Vec::new();
+            while let Some(row) = rows.next().map_err(database_error)? {
+                let locator: String = row.get(1).map_err(database_error)?;
+                bookmarks.push(Bookmark {
+                    id: row.get(0).map_err(database_error)?,
+                    locator: decode_locator(&locator, book)?,
+                    title: row.get(2).map_err(database_error)?,
+                    created_at: row.get(3).map_err(database_error)?,
+                });
+            }
+            Ok(bookmarks)
+        })
     }
 
     /// 添加书签，返回 ID。
     pub fn add_bookmark(&self, locator: &Locator, title: &str) -> Result<i64> {
-        let _ = (locator, title);
-        todo!("WP1.5")
+        self.write(|tx| {
+            let json = encode_locator(locator)?;
+            insert_bookmark(
+                tx,
+                &locator.book,
+                &json,
+                title,
+                unix_seconds(SystemTime::now()),
+            )
+        })
     }
 
     /// 删除书签。
     pub fn remove_bookmark(&self, id: i64) -> Result<()> {
-        let _ = id;
-        todo!("WP1.5")
+        self.write(|tx| {
+            tx.execute("DELETE FROM bookmarks WHERE id = ?1", [id])
+                .map_err(database_error)?;
+            Ok(())
+        })
     }
 
     /// 读取一本书的阅读位置。
     pub fn position(&self, book: &BookId) -> Result<Option<Locator>> {
-        let _ = book;
-        todo!("WP1.5")
+        self.read(|connection| {
+            let json: Option<String> = read_json_text(
+                connection,
+                "SELECT locator FROM positions WHERE book_id = ?1",
+                [book.as_str()],
+            )?;
+            json.map(|json| decode_locator(&json, book)).transpose()
+        })
     }
 
     /// 保存一本书的阅读位置（调用方负责节流）。
     pub fn set_position(&self, locator: &Locator) -> Result<()> {
-        let _ = locator;
-        todo!("WP1.5")
+        self.write(|tx| {
+            let json = encode_locator(locator)?;
+            tx.execute(
+                "INSERT INTO positions (book_id, locator) VALUES (?1, ?2)
+                 ON CONFLICT (book_id) DO UPDATE SET locator = excluded.locator",
+                params![locator.book.as_str(), json],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
     }
 
     /// 一本书的目录展开状态：已展开节点的序号（目录按先序遍历展开后的位置）。
     /// 同一 BookId 的目录内容固定，因此序号稳定。
     pub fn toc_expansion(&self, book: &BookId) -> Result<Vec<u32>> {
-        let _ = book;
-        todo!("WP1.5")
+        self.read(|connection| {
+            Ok(read_json(
+                connection,
+                "SELECT expanded FROM toc_expansion WHERE book_id = ?1",
+                [book.as_str()],
+            )?
+            .unwrap_or_default())
+        })
     }
 
     /// 保存目录展开状态（整体替换）。
     pub fn set_toc_expansion(&self, book: &BookId, expanded: &[u32]) -> Result<()> {
-        let _ = (book, expanded);
-        todo!("WP1.5")
+        self.write(|tx| {
+            let json = serde_json::to_string(expanded).map_err(format_error)?;
+            tx.execute(
+                "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
+                 ON CONFLICT (book_id) DO UPDATE SET expanded = excluded.expanded",
+                params![book.as_str(), json],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
     }
 
     /// 读取设置（JSON 对象；未设置时为空对象）。未知键必须原样保留。
     pub fn settings(&self) -> Result<serde_json::Value> {
-        todo!("WP1.5")
+        Ok(Value::Object(self.read(read_settings)?))
     }
 
     /// 合并写入设置（浅合并顶层键）。
     pub fn merge_settings(&self, patch: &serde_json::Value) -> Result<()> {
-        let _ = patch;
-        todo!("WP1.5")
+        self.write(|tx| {
+            let patch = patch
+                .as_object()
+                .ok_or_else(|| format_error("设置必须是 JSON 对象"))?;
+            let mut settings = read_settings(tx)?;
+            settings.extend(
+                patch
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            write_settings(tx, &settings)
+        })
     }
 
     /// 从 v1 状态目录（通常为 `~/Library/Application Support/Chimera/`）导入。可重复执行，不会产生重复数据。
@@ -182,7 +343,227 @@ impl Store {
         v1_dir: &Path,
         hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
     ) -> Result<V1ImportReport> {
-        let _ = (v1_dir, hash_book);
-        todo!("WP1.5")
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        // 不持有数据库锁读取文件或调用外部哈希函数。
+        let import = v1::Import::load(v1_dir, hash_book);
+        self.write(|tx| import.save(tx))
     }
+
+    fn lock(connection: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>> {
+        connection
+            .lock()
+            .map_err(|_| StoreError::Database("数据库连接锁已失效".into()))
+    }
+
+    fn read<T: Default>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.connection {
+            Some(connection) => query(&*Self::lock(connection)?),
+            None => Ok(T::default()),
+        }
+    }
+
+    fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let connection = self
+            .connection
+            .as_ref()
+            .filter(|_| !self.read_only)
+            .ok_or(StoreError::ReadOnly)?;
+        let mut connection = Self::lock(connection)?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(database_error)?;
+        let result = write(&tx)?;
+        tx.commit().map_err(database_error)?;
+        Ok(result)
+    }
+}
+
+fn database_error(error: rusqlite::Error) -> StoreError {
+    StoreError::Database(error.to_string())
+}
+
+/// 读取 `user_version`，高于本版本支持的最新迁移时返回错误。
+fn check_supported_version(connection: &Connection) -> Result<u32> {
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(database_error)?;
+    if MIGRATIONS
+        .last()
+        .is_some_and(|&(latest, _)| version > latest)
+    {
+        return Err(StoreError::Database(format!(
+            "不支持的数据库版本：{version}"
+        )));
+    }
+    Ok(version)
+}
+
+fn migrate(connection: &mut Connection) -> Result<()> {
+    // 在取得写锁后读取版本，以便多个进程同时打开时只迁移一次。
+    let tx = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(database_error)?;
+    let version: u32 = tx
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(database_error)?;
+    if MIGRATIONS
+        .last()
+        .is_some_and(|&(latest, _)| version > latest)
+    {
+        return Err(StoreError::Database(format!(
+            "不支持的数据库版本：{version}"
+        )));
+    }
+    for &(next, sql) in MIGRATIONS.iter().filter(|&&(next, _)| next > version) {
+        tx.execute_batch(sql).map_err(database_error)?;
+        tx.pragma_update(None, "user_version", next)
+            .map_err(database_error)?;
+    }
+    tx.commit().map_err(database_error)?;
+    Ok(())
+}
+
+fn book_params(book: &Book) -> impl Params + '_ {
+    (
+        book.id.as_str(),
+        encode_path(&book.path),
+        &book.title,
+        book.size.to_be_bytes(),
+        book.mtime,
+        book.added_at,
+        book.last_opened_at,
+    )
+}
+
+fn read_book(row: &Row<'_>) -> Result<Book> {
+    let id: String = row.get(0).map_err(database_error)?;
+    Ok(Book {
+        id: id.parse().map_err(format_error)?,
+        path: decode_path(row.get(1).map_err(database_error)?)?.into(),
+        title: row.get(2).map_err(database_error)?,
+        size: u64::from_be_bytes(row.get(3).map_err(database_error)?),
+        mtime: row.get(4).map_err(database_error)?,
+        added_at: row.get(5).map_err(database_error)?,
+        last_opened_at: row.get(6).map_err(database_error)?,
+    })
+}
+
+// 保存原生路径，避免无法表示为 UTF-8 的文件名在缓存中发生碰撞。
+#[cfg(unix)]
+fn encode_path(path: &Path) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_vec()
+}
+
+#[cfg(unix)]
+fn decode_path(bytes: Vec<u8>) -> Result<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    Ok(OsString::from_vec(bytes))
+}
+
+#[cfg(windows)]
+fn encode_path(path: &Path) -> Vec<u8> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .flat_map(u16::to_le_bytes)
+        .collect()
+}
+
+#[cfg(windows)]
+fn decode_path(bytes: Vec<u8>) -> Result<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format_error("路径含不完整的 UTF-16 单元"));
+    }
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+    Ok(OsString::from_wide(&units))
+}
+
+fn encode_locator(locator: &Locator) -> Result<String> {
+    locator.validate().map_err(format_error)?;
+    serde_json::to_string(locator).map_err(format_error)
+}
+
+fn insert_bookmark(
+    tx: &Transaction<'_>,
+    book: &BookId,
+    locator: &str,
+    title: &str,
+    created_at: i64,
+) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO bookmarks (book_id, locator, title, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![book.as_str(), locator, title, created_at],
+    )
+    .map_err(database_error)?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// 反序列化并校验 Locator，且要求它属于 `book`（防止存储记录与其 JSON 中的书不一致）。
+fn decode_locator(json: &str, book: &BookId) -> Result<Locator> {
+    let locator: Locator = serde_json::from_str(json).map_err(format_error)?;
+    if &locator.book != book {
+        return Err(format_error(format!(
+            "Locator 属于书 {}，但记录在书 {} 下",
+            locator.book.as_str(),
+            book.as_str()
+        )));
+    }
+    Ok(locator)
+}
+
+fn read_json_text(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl Params,
+) -> Result<Option<String>> {
+    connection
+        .query_row(sql, parameters, |row| row.get(0))
+        .optional()
+        .map_err(database_error)
+}
+
+fn read_json<T: DeserializeOwned>(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl Params,
+) -> Result<Option<T>> {
+    let json: Option<String> = connection
+        .query_row(sql, parameters, |row| row.get(0))
+        .optional()
+        .map_err(database_error)?;
+    json.map(|json| serde_json::from_str(&json).map_err(format_error))
+        .transpose()
+}
+
+fn read_settings(connection: &Connection) -> Result<Map<String, Value>> {
+    Ok(read_json(connection, "SELECT data FROM settings WHERE id = 1", [])?.unwrap_or_default())
+}
+
+fn write_settings(tx: &Transaction<'_>, settings: &Map<String, Value>) -> Result<()> {
+    let json = serde_json::to_string(settings).map_err(format_error)?;
+    tx.execute(
+        "INSERT INTO settings (id, data) VALUES (1, ?1) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
+        [json],
+    ).map_err(database_error)?;
+    Ok(())
+}
+
+fn unix_seconds(time: SystemTime) -> i64 {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i128::from(duration.as_secs()),
+        Err(err) => {
+            let duration = err.duration();
+            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
+        }
+    };
+    seconds.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn format_error(error: impl Display) -> StoreError {
+    StoreError::Format(error.to_string())
 }
