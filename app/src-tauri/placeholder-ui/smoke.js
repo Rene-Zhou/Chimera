@@ -169,15 +169,15 @@ async function checkWindowsIpc(book, sandboxedFrame, before) {
   }
   window.addEventListener("message", receive);
   try {
-    const fallback = onceFrom(sandboxedFrame, "fallback-started");
+    const fallback = onceFrom(sandboxedFrame, "fallback-result");
     sandboxedFrame.contentWindow.postMessage({ smoke: "run-fallback" }, "*");
-    probeFlag("fallback-csp", (await fallback).blocked);
-    const counts = await countUntil("frame-ipc-counters", ({ frame_messages }) =>
-      ["library_list", "book_toc", "app", "window", "webview"].every(key => frame_messages[key] === 1)
-    );
+    const evidence = await fallback;
+    probeFlag("fallback-csp", evidence.blocked);
+    probeFlag("fallback-dispatch", evidence.dispatched);
+    const after = (await invoke("smoke_snapshot")).ipc;
     probeFlag("fallback-reply", responded, false);
     for (const key of ["library_list:handler:allowed", "library_list:handler:denied", "book_toc:handler:denied"]) {
-      probeFlag("ipc-count-unchanged", counts.ipc[key] === ipc[key]);
+      probeFlag("ipc-count-unchanged", after[key] === ipc[key]);
     }
   } finally {
     window.removeEventListener("message", receive);

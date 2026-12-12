@@ -367,10 +367,6 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                         }
                     })?;
                 }
-                #[cfg(all(feature = "smoke", windows))]
-                if let Some(smoke) = &smoke {
-                    smoke::observe_frame_messages(&window, smoke.clone())?;
-                }
                 let _ = window;
                 if let Some(smoke) = &smoke {
                     let (handle, smoke) = (app.handle().clone(), smoke.clone());

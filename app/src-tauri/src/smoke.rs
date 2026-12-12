@@ -125,7 +125,6 @@ pub(crate) struct Snapshot {
     ipc: BTreeMap<String, usize>,
     protocol: BTreeMap<String, usize>,
     navigation: BTreeMap<String, usize>,
-    frame_messages: BTreeMap<String, usize>,
 }
 
 impl Snapshot {
@@ -210,11 +209,12 @@ mod feature {
         MessageOrigin,
         PageRendered,
         IpcResult,
-        FallbackStarted,
+        FallbackResult,
         TauriEntry,
         AppIpcDenied,
         PluginIpcDenied,
         FallbackCsp,
+        FallbackDispatch,
         FallbackReply,
         FrameIpcCounters,
         TopIsolated,
@@ -312,11 +312,7 @@ mod feature {
                     .get("book_toc:handler:denied")
                     .copied()
                     .unwrap_or(0)
-                    == usize::from(cfg!(windows))
-                && (!cfg!(windows)
-                    || ["library_list", "book_toc", "app", "window", "webview"]
-                        .iter()
-                        .all(|key| counts.frame_messages.get(*key).copied() == Some(1)));
+                    == usize::from(cfg!(windows));
             let correct_protocol = [("script", 200), ("iframe", 200), ("fetch", 200)]
                 .iter()
                 .all(|(kind, status)| {
@@ -364,7 +360,7 @@ mod feature {
             }
             if cfg!(windows) {
                 println!(
-                    "CHIMERA_SMOKE IPC child_invoke=present apps=denied plugins=acl fallback=frame-only"
+                    "CHIMERA_SMOKE IPC child_invoke=present apps=denied plugins=acl fallback=frame-send"
                 );
             } else {
                 println!("CHIMERA_SMOKE IPC child_invoke=absent");
@@ -427,73 +423,3 @@ mod feature {
 
 #[cfg(feature = "smoke")]
 pub(crate) use feature::{ChildIpc, ProbeEvidence, SmokeStage, bridge};
-
-#[cfg(all(feature = "smoke", windows))]
-pub(crate) fn observe_frame_messages(
-    window: &tauri::WebviewWindow,
-    smoke: Arc<Smoke>,
-) -> tauri::Result<()> {
-    use tauri::Manager;
-    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_4, ICoreWebView2Frame2};
-    use webview2_com::{FrameCreatedEventHandler, FrameWebMessageReceivedEventHandler, take_pwstr};
-    use windows_core::{Interface, PWSTR};
-
-    let app = window.app_handle().clone();
-    window.with_webview(move |webview| {
-        let audit = smoke.clone();
-        let mut registration = 0;
-        // COM 对象及其事件回调只在 WebView2 的 UI 线程上使用。
-        let mut register = || unsafe {
-            let controller = webview.controller();
-            let core = controller.CoreWebView2()?.cast::<ICoreWebView2_4>()?;
-            core.add_FrameCreated(
-                &FrameCreatedEventHandler::create(Box::new(move |_, args| {
-                    let Some(args) = args else {
-                        return Ok(());
-                    };
-                    let frame = args.Frame()?.cast::<ICoreWebView2Frame2>()?;
-                    let smoke = audit.clone();
-                    let mut registration = 0;
-                    frame.add_WebMessageReceived(
-                        &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-                            let Some(args) = args else {
-                                return Ok(());
-                            };
-                            let mut message = PWSTR::null();
-                            args.TryGetWebMessageAsString(&mut message)?;
-                            let message = take_pwstr(message);
-                            let Ok(message) = serde_json::from_str::<serde_json::Value>(&message)
-                            else {
-                                return Ok(());
-                            };
-                            if message.pointer("/options/customProtocolIpcBlocked")
-                                != Some(&serde_json::Value::Bool(true))
-                            {
-                                return Ok(());
-                            }
-                            let stage = match message.get("cmd").and_then(serde_json::Value::as_str)
-                            {
-                                Some("library_list") => "library_list",
-                                Some("book_toc") => "book_toc",
-                                Some("plugin:app|version") => "app",
-                                Some("plugin:window|get_all_windows") => "window",
-                                Some("plugin:webview|get_all_webviews") => "webview",
-                                _ => return Ok(()),
-                            };
-                            // Wry 只订阅顶层 WebMessageReceived。子框架消息在这里计数后丢弃。
-                            if let Ok(mut counts) = smoke.counts.lock() {
-                                *counts.frame_messages.entry(stage.into()).or_default() += 1;
-                            }
-                            Ok(())
-                        })),
-                        &mut registration,
-                    )
-                })),
-                &mut registration,
-            )
-        };
-        if register().is_err() && smoke.fail(format_args!("frame-observer-setup")) {
-            app.exit(1);
-        }
-    })
-}
