@@ -33,7 +33,7 @@ impl Smoke {
             return Some(Arc::new(Self {
                 a: root.join("cross-book-a.chm"),
                 b: root.join("cross-book-b.chm"),
-                benchmark: crate::env_path("CHIMERA_BENCHMARK_CHM"),
+                benchmark: crate::env_path("CHIMERA_BENCHMARK_CHM").filter(|path| path.is_file()),
                 ..Self::default()
             }));
         }
