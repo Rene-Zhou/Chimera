@@ -1,0 +1,342 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::time::SystemTime;
+
+use rusqlite::{Transaction, params};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Book, BookId, Locator, Result, V1ImportReport, book_params, database_error, encode_locator,
+    format_error, insert_bookmark, read_settings, unix_seconds, write_settings,
+};
+
+const COCOA_EPOCH: f64 = 978_307_200.0;
+
+#[derive(Default, Deserialize)]
+struct ReadingState {
+    recents: Vec<String>,
+    books: BTreeMap<String, BookState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BookState {
+    last_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyBookmark {
+    id: String,
+    path: String,
+    title: String,
+    added_at: f64,
+}
+
+struct ImportedBookmark {
+    legacy_id: String,
+    locator: String,
+    title: String,
+    created_at: i64,
+}
+
+struct ImportedBook {
+    book: Book,
+    position: Option<String>,
+    bookmarks: Vec<ImportedBookmark>,
+    toc_expansion: Option<Vec<String>>,
+}
+
+#[derive(Default)]
+pub(super) struct Import {
+    books: Vec<ImportedBook>,
+    settings: Map<String, Value>,
+    report: V1ImportReport,
+}
+
+impl Import {
+    pub(super) fn load(v1_dir: &Path, hash_book: &dyn Fn(&Path) -> io::Result<BookId>) -> Self {
+        let mut import = Self::default();
+        let reading_path = v1_dir.join("ReadingState.json");
+        let reading: ReadingState = import.read_json(&reading_path).unwrap_or_default();
+        import.settings = import
+            .read_json(&v1_dir.join("Settings.json"))
+            .unwrap_or_default();
+        let now = unix_seconds(SystemTime::now());
+        // v1 只有顺序，没有逐书打开时间。以状态文件的修改时间锚定列表。
+        let last_opened = reading_path
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_or(now, unix_seconds);
+        let mut seen = HashSet::new();
+        let mut legacy_keys = BTreeMap::new();
+        let recents = reading.recents.iter().enumerate().map(|(index, path)| {
+            (
+                path,
+                Some(last_opened.saturating_sub(i64::try_from(index).unwrap_or(i64::MAX))),
+            )
+        });
+        let archived = reading.books.keys().map(|path| (path, None));
+        for (path, last_opened_at) in recents.chain(archived) {
+            if !seen.insert(path) {
+                continue;
+            }
+            let book = match load_book(Path::new(path), hash_book, now, last_opened_at) {
+                Ok(book) => book,
+                Err(error) => {
+                    import.report.skipped.push(format!("{path}：{error}"));
+                    continue;
+                }
+            };
+            let position = reading
+                .books
+                .get(path)
+                .and_then(|state| state.last_path.as_deref())
+                .and_then(|path| import.page(&book, path));
+            legacy_keys.insert(legacy_key(path, book.size), import.books.len());
+            import.books.push(ImportedBook {
+                book,
+                position,
+                bookmarks: Vec::new(),
+                toc_expansion: None,
+            });
+        }
+
+        for (index, path) in import.sidecars(&v1_dir.join("Bookmarks"), &legacy_keys) {
+            let book = import.books[index].book.clone();
+            if let Some(bookmarks) = import.read_json::<Vec<LegacyBookmark>>(&path) {
+                import.books[index].bookmarks = bookmarks
+                    .into_iter()
+                    .filter_map(|bookmark| import.bookmark(&book, bookmark))
+                    .collect();
+            }
+        }
+
+        for (index, path) in import.sidecars(&v1_dir.join("TOCExpansion"), &legacy_keys) {
+            if let Some(expanded) = import.read_json::<Vec<String>>(&path) {
+                if !expanded.is_empty() {
+                    import.report.skipped.push(format!(
+                        "{}：已保留 v1 节点 ID，等待目录树换算先序序号",
+                        path.display()
+                    ));
+                }
+                import.books[index].toc_expansion = Some(expanded);
+            }
+        }
+
+        import
+    }
+
+    pub(super) fn save(mut self, tx: &Transaction<'_>) -> Result<V1ImportReport> {
+        for imported in self.books {
+            let book = &imported.book;
+            let id = book.id.as_str();
+            self.report.books += tx
+                .execute(
+                    "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
+                    book_params(book),
+                )
+                .map_err(database_error)?;
+            if let Some(last_opened_at) = book.last_opened_at {
+                tx.execute(
+                    "UPDATE books SET last_opened_at = ?2 WHERE id = ?1 AND last_opened_at IS NULL",
+                    params![id, last_opened_at],
+                )
+                .map_err(database_error)?;
+            }
+            if let Some(position) = imported.position {
+                self.report.positions += tx
+                    .execute(
+                        "INSERT INTO positions (book_id, locator) VALUES (?1, ?2)
+                     ON CONFLICT (book_id) DO NOTHING",
+                        params![id, position],
+                    )
+                    .map_err(database_error)?;
+            }
+            for bookmark in imported.bookmarks {
+                let inserted = tx
+                    .execute(
+                        "INSERT INTO v1_bookmark_imports (book_id, legacy_id) VALUES (?1, ?2)
+                     ON CONFLICT (book_id, legacy_id) DO NOTHING",
+                        params![id, bookmark.legacy_id],
+                    )
+                    .map_err(database_error)?;
+                if inserted != 0 {
+                    insert_bookmark(
+                        tx,
+                        &book.id,
+                        &bookmark.locator,
+                        &bookmark.title,
+                        bookmark.created_at,
+                    )?;
+                    self.report.bookmarks += 1;
+                }
+            }
+            if let Some(expanded) = imported.toc_expansion {
+                if expanded.is_empty() {
+                    tx.execute(
+                        "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, '[]')
+                         ON CONFLICT (book_id) DO NOTHING",
+                        [id],
+                    )
+                    .map_err(database_error)?;
+                } else {
+                    let node_ids = serde_json::to_string(&expanded).map_err(format_error)?;
+                    tx.execute(
+                        "INSERT INTO v1_toc_expansion (book_id, node_ids) VALUES (?1, ?2)
+                         ON CONFLICT (book_id) DO NOTHING",
+                        params![id, node_ids],
+                    )
+                    .map_err(database_error)?;
+                }
+            }
+        }
+        if !self.settings.is_empty() {
+            let settings = read_settings(tx)?;
+            let previous_len = settings.len();
+            self.settings.extend(settings);
+            if self.settings.len() > previous_len {
+                write_settings(tx, &self.settings)?;
+                self.report.settings = true;
+            }
+        }
+        Ok(self.report)
+    }
+
+    fn page(&mut self, book: &Book, path: &str) -> Option<String> {
+        let locator = Locator::page(book.id.clone(), path);
+        match encode_locator(&locator) {
+            Ok(json) => Some(json),
+            Err(error) => {
+                self.report
+                    .skipped
+                    .push(format!("{} 的页面 {path}：{error}", book.path.display()));
+                None
+            }
+        }
+    }
+
+    fn bookmark(&mut self, book: &Book, bookmark: LegacyBookmark) -> Option<ImportedBookmark> {
+        let created_at = (COCOA_EPOCH + bookmark.added_at).floor();
+        if !(i64::MIN as f64..-(i64::MIN as f64)).contains(&created_at) {
+            self.report.skipped.push(format!(
+                "{} 的书签 {}：创建时间超出范围",
+                book.path.display(),
+                bookmark.id
+            ));
+            return None;
+        }
+        Some(ImportedBookmark {
+            legacy_id: bookmark.id.to_ascii_lowercase(),
+            locator: self.page(book, &bookmark.path)?,
+            title: bookmark.title,
+            created_at: created_at as i64,
+        })
+    }
+
+    fn read_json<T: DeserializeOwned>(&mut self, path: &Path) -> Option<T> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::NotFound => return None,
+            Err(error) => {
+                self.report
+                    .skipped
+                    .push(format!("{}：{error}", path.display()));
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.report
+                    .skipped
+                    .push(format!("{}：{error}", path.display()));
+                None
+            }
+        }
+    }
+
+    fn sidecars(
+        &mut self,
+        dir: &Path,
+        legacy_keys: &BTreeMap<String, usize>,
+    ) -> Vec<(usize, std::path::PathBuf)> {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+            Err(error) => {
+                self.report
+                    .skipped
+                    .push(format!("{}：{error}", dir.display()));
+                return Vec::new();
+            }
+        };
+        let mut paths = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(entry) => paths.push(entry.path()),
+                Err(error) => self
+                    .report
+                    .skipped
+                    .push(format!("{}：{error}", dir.display())),
+            }
+        }
+        paths.sort_unstable();
+        let mut matched = Vec::new();
+        for path in paths {
+            if path.extension().is_none_or(|extension| extension != "json") {
+                continue;
+            }
+            let book = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|key| legacy_keys.get(key));
+            if let Some(&index) = book {
+                matched.push((index, path));
+            } else {
+                self.report
+                    .skipped
+                    .push(format!("{}：找不到匹配的书路径和大小", path.display()));
+            }
+        }
+        matched
+    }
+}
+
+fn load_book(
+    path: &Path,
+    hash_book: &dyn Fn(&Path) -> io::Result<BookId>,
+    now: i64,
+    last_opened_at: Option<i64>,
+) -> io::Result<Book> {
+    let metadata = path.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidData, "书路径不是普通文件"));
+    }
+    Ok(Book {
+        id: hash_book(path)?,
+        path: path.to_owned(),
+        title: path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        size: metadata.len(),
+        mtime: unix_seconds(metadata.modified()?),
+        added_at: now,
+        last_opened_at,
+    })
+}
+
+fn legacy_key(path: &str, size: u64) -> String {
+    let digest = Sha256::digest(format!("{path}|{size}").as_bytes());
+    digest[..12]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
