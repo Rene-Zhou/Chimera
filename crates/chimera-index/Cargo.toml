@@ -11,8 +11,9 @@ serde.workspace = true
 thiserror.workspace = true
 tantivy.workspace = true
 zhconv.workspace = true
-
-[dev-dependencies]
+memchr = "=2.8.4"
+unicode-normalization = "=0.1.26"
+tempfile = "=3.27.0"
 serde_json.workspace = true
 
 [lints]

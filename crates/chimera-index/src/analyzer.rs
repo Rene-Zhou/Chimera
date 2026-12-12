@@ -1,0 +1,196 @@
+//! 规范化只影响检索。命中后用同一套变换把规范化字符串的区间映射回原文。
+
+use std::iter::Peekable;
+use std::ops::Range;
+use std::str::CharIndices;
+
+use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
+use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+use zhconv::{Variant, get_builtin_converter};
+
+pub(super) fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3040..=0x30ff | 0x3100..=0x312f | 0x31a0..=0x31bf | 0x31f0..=0x31ff |
+        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff |
+        0x20000..=0x323af
+    )
+}
+
+pub(super) fn normalize(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    fold(text, |c, _| out.push(c));
+    out
+}
+
+// 简繁转换按最长词命中。字数相等的词逐字对齐，缩写/展开时引用完整原词。
+// ASCII 不变长，变音符和连字在此处折叠，避免分词和原文校验的口径不同。
+fn fold(text: &str, mut emit: impl FnMut(char, Range<usize>)) {
+    let mut push = |c: char, span: Range<usize>| {
+        if c.is_ascii() {
+            emit(c.to_ascii_lowercase(), span);
+        } else if is_cjk(c) {
+            emit(c, span);
+        } else {
+            decompose_compatible(c, |base| {
+                if !is_combining_mark(base) {
+                    for lower in base.to_lowercase() {
+                        match lower {
+                            'æ' => {
+                                emit('a', span.clone());
+                                emit('e', span.clone());
+                            }
+                            'œ' => {
+                                emit('o', span.clone());
+                                emit('e', span.clone());
+                            }
+                            'ß' => {
+                                emit('s', span.clone());
+                                emit('s', span.clone());
+                            }
+                            'ø' => emit('o', span.clone()),
+                            'ł' => emit('l', span.clone()),
+                            _ => emit(lower, span.clone()),
+                        }
+                    }
+                }
+            });
+        }
+    };
+    let mut last = 0;
+    for (from, to, replacement) in get_builtin_converter(Variant::ZhHans).search(text) {
+        for (i, c) in text[last..from].char_indices() {
+            push(c, last + i..last + i + c.len_utf8());
+        }
+        let source = &text[from..to];
+        if source.chars().count() == replacement.chars().count() {
+            for ((i, c), new) in source.char_indices().zip(replacement.chars()) {
+                push(new, from + i..from + i + c.len_utf8());
+            }
+        } else {
+            for c in replacement.chars() {
+                push(c, from..to);
+            }
+        }
+        last = to;
+    }
+    for (i, c) in text[last..].char_indices() {
+        push(c, last + i..last + i + c.len_utf8());
+    }
+}
+
+/// 只映射需要显示的几个区间，不为整本书存储逐字节偏移表。
+pub(super) fn original_ranges(text: &str, ranges: &mut [Range<usize>]) {
+    let mut offset = 0;
+    let mut i = 0;
+    let mut start = 0;
+    fold(text, |c, span| {
+        if let Some(r) = ranges.get_mut(i) {
+            if offset == r.start {
+                start = span.start;
+            }
+            if offset + c.len_utf8() == r.end {
+                *r = start..span.end;
+                i += 1;
+            }
+        }
+        offset += c.len_utf8();
+    });
+    // 分解形式的重音随基字符一起高亮（例如 e + U+0301）。
+    for range in ranges {
+        if let Some(rest) = text.get(range.end..) {
+            range.end += rest
+                .chars()
+                .take_while(|&c| is_combining_mark(c))
+                .map(char::len_utf8)
+                .sum::<usize>();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Analyzer {
+    Words,
+    Singles,
+    // 短字段同时存二元组和单字，单字查询也能按标题加权。
+    Both,
+}
+
+pub(super) struct Stream<'a> {
+    text: &'a str,
+    chars: Peekable<CharIndices<'a>>,
+    mode: Analyzer,
+    pending: Option<Range<usize>>,
+    token: Token,
+}
+
+impl Tokenizer for Analyzer {
+    type TokenStream<'a> = Stream<'a>;
+
+    fn token_stream<'a>(&'a mut self, text: &'a str) -> Stream<'a> {
+        Stream {
+            text,
+            chars: text.char_indices().peekable(),
+            mode: *self,
+            pending: None,
+            token: Token::default(),
+        }
+    }
+}
+
+impl Stream<'_> {
+    fn next_range(&mut self) -> Option<Range<usize>> {
+        if let Some(range) = self.pending.take() {
+            return Some(range);
+        }
+        while let Some((i, c)) = self.chars.next() {
+            if is_cjk(c) {
+                let end = i + c.len_utf8();
+                if !matches!(self.mode, Analyzer::Singles)
+                    && let Some(&(_, next)) = self.chars.peek()
+                    && is_cjk(next)
+                {
+                    if matches!(self.mode, Analyzer::Both) {
+                        self.pending = Some(i..end);
+                    }
+                    return Some(i..end + next.len_utf8());
+                }
+                if !matches!(self.mode, Analyzer::Words) {
+                    return Some(i..end);
+                }
+            } else if c.is_alphanumeric() && !matches!(self.mode, Analyzer::Singles) {
+                while self
+                    .chars
+                    .next_if(|&(_, ch)| !is_cjk(ch) && ch.is_alphanumeric())
+                    .is_some()
+                {}
+                let end = self.chars.peek().map_or(self.text.len(), |p| p.0);
+                // Tantivy 有词长限制，跳过异常连续串（例如嵌入文本的 base64）。
+                if end - i <= tantivy::tokenizer::MAX_TOKEN_LEN {
+                    return Some(i..end);
+                }
+            }
+        }
+        None
+    }
+}
+
+impl TokenStream for Stream<'_> {
+    fn advance(&mut self) -> bool {
+        let Some(range) = self.next_range() else {
+            return false;
+        };
+        self.token.position = self.token.position.wrapping_add(1);
+        self.token.offset_from = range.start;
+        self.token.offset_to = range.end;
+        self.token.text.clear();
+        self.token.text.push_str(&self.text[range]);
+        true
+    }
+
+    fn token(&self) -> &Token {
+        &self.token
+    }
+    fn token_mut(&mut self) -> &mut Token {
+        &mut self.token
+    }
+}

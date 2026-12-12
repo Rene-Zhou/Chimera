@@ -10,6 +10,7 @@ chimera-chm.workspace = true
 chimera-locator.workspace = true
 encoding_rs.workspace = true
 lol_html.workspace = true
+html-escape = "=0.2.13"
 thiserror.workspace = true
 
 [lints]
