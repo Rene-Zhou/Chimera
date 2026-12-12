@@ -7,13 +7,18 @@
 //! （用 `chimera_content::text::extract_text` 提取文本，用目录计算 `toc_ancestors`），
 //! 这样检索可以独立测试与评测（`tools/search-eval`）。
 
+mod analyzer;
+mod ranking;
+mod search;
+mod storage;
+
 use std::path::Path;
 
 use chimera_locator::{BookId, Locator};
 use serde::{Deserialize, Serialize};
 
 /// 索引 schema 版本。磁盘上的索引版本不一致时 [`BookIndex::open`] 返回 `None`，由调用方重建。
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+pub const INDEX_SCHEMA_VERSION: u32 = 3;
 
 /// 目录节点在"按先序遍历展开的目录"中的序号。
 pub type TocNodeId = u32;
@@ -145,7 +150,9 @@ pub type Progress<'a> = &'a (dyn Fn(usize, usize) + Sync);
 /// 一本书的索引（磁盘目录）。线程安全，可并发检索。
 #[derive(Debug)]
 pub struct BookIndex {
-    // WP1.4：tantivy Index、Reader、原文存储等。
+    book: BookId,
+    fields: storage::Fields,
+    searcher: tantivy::Searcher,
 }
 
 impl BookIndex {
@@ -161,25 +168,25 @@ impl BookIndex {
         total_pages: usize,
         progress: Progress<'_>,
     ) -> Result<Self, IndexError> {
-        let _ = (dir, book, pages.into_iter(), total_pages, progress);
-        todo!("WP1.4")
+        storage::create(dir, book, pages, total_pages, progress)
     }
 
     /// 打开已有索引。目录不存在或 schema 版本不一致时返回 `Ok(None)`。
     pub fn open(dir: &Path) -> Result<Option<Self>, IndexError> {
-        let _ = dir;
-        todo!("WP1.4")
+        storage::open(dir)
     }
 
     /// 索引所属的书。
     pub fn book(&self) -> &BookId {
-        todo!("WP1.4")
+        &self.book
     }
 
-    /// 检索。
+    /// 检索。正文必须通过规范化后的原文校验，标题、小标题和章节用于排序。
+    /// 相关性模式要求各词全部命中，拉丁词按词界匹配。若查询是一个 CJK 词与一个
+    /// 英文名称的组合，任一名称即可召回，英文按连续短语验证。精确模式要求连续子串。
+    /// 查询上限 4096 字节、去重后 512 个可检索字符。limit 为零时只统计匹配页数。
     pub fn search(&self, query: &SearchQuery) -> Result<SearchResults, IndexError> {
-        let _ = query;
-        todo!("WP1.4")
+        search::search(self, query)
     }
 }
 

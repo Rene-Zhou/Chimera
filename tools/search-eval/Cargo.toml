@@ -8,6 +8,17 @@ publish = false
 
 [dependencies]
 anyhow.workspace = true
+chimera-chm.workspace = true
+chimera-content.workspace = true
+chimera-index.workspace = true
+chimera-locator.workspace = true
+chimera-testkit = { path = "../../crates/chimera-testkit" }
+html-escape = "=0.2.15"
+lol_html.workspace = true
+serde.workspace = true
+zhconv.workspace = true
+serde_json.workspace = true
+tempfile = "=3.27.0"
 
 [lints]
 workspace = true
