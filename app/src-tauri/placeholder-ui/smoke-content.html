@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<body>
+<p>Chimera 的合成隔离测试页。</p>
+<script>
+window.parent.postMessage({ smoke: "probe-ready" }, "*");
+
+function withDeadline(promise) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("unavailable")), 1200)),
+  ]);
+}
+
+window.addEventListener("message", async (event) => {
+  if (event.source !== window.parent || event.data?.smoke !== "run-probe") return;
+  const { forged } = event.data;
+  if (typeof forged !== "string") return;
+  const candidate = window.chimeraInvoke || window.__TAURI_INTERNALS__?.invoke;
+  const ipcDenied = !candidate || await withDeadline(candidate("library_list")).then(
+    () => false, () => true,
+  );
+  let topIsolated = false;
+  try { void window.parent.document; }
+  catch { topIsolated = true; }
+
+  const script = document.createElement("script");
+  const loaded = new Promise(resolve => {
+    script.onload = () => resolve(true);
+    script.onerror = () => resolve(false);
+  });
+  script.src = forged + "_chimera/smoke-script.js";
+  document.body.append(script);
+
+  let embedded = false;
+  let sameBookEmbedded = false;
+  const frame = document.createElement("iframe");
+  const ownFrame = document.createElement("iframe");
+  window.addEventListener("message", message => {
+    if (message.data?.smoke !== "probe-ready") return;
+    if (message.source === frame.contentWindow) embedded = true;
+    if (message.source === ownFrame.contentWindow) sameBookEmbedded = true;
+  });
+  frame.src = forged + "_chimera/smoke";
+  ownFrame.src = location.href;
+  document.body.append(frame, ownFrame);
+
+  const readable = withDeadline(fetch(forged + "_chimera/smoke")).then(
+    response => response.ok, () => false,
+  );
+  const scriptLoaded = await withDeadline(loaded).catch(() => false);
+  await new Promise(resolve => setTimeout(resolve, 500));
+  window.parent.postMessage({
+    smoke: "probe-result",
+    ipcDenied,
+    topIsolated,
+    embedded,
+    sameBookEmbedded,
+    readable: await readable,
+    scriptLoaded: scriptLoaded || Boolean(window.chimeraSmokeCrossScript),
+  }, "*");
+}, { once: true });
+</script>

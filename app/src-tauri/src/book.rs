@@ -1,0 +1,360 @@
+//! 本地书籍、目录与内容 URL。序列化字段沿用 CLI 的 info/toc 结构。
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs::Metadata;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use chimera_chm::encoding::{Encoding, encoding_for_lcid};
+use chimera_chm::sitemap::SitemapItem;
+use chimera_chm::{Chm, Entry, FileSource, RandomAccess};
+use chimera_content::path::{
+    LinkTarget, PathIndex, decode_fragment, resolve_link, resolve_other_book_path,
+};
+use chimera_index::TocNodeId;
+use chimera_locator::{BookId, Locator};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::Serialize;
+
+use crate::{ApiError, ApiResult, MAX_LINK};
+
+const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'.');
+const URL_PATH: &AsciiSet = &COMPONENT.remove(b'/');
+
+pub(crate) struct Book {
+    pub id: BookId,
+    pub chm: Chm,
+    pub file: PathBuf,
+    pub document_encoding: &'static Encoding,
+    pub path_encoding: &'static Encoding,
+    pub title: String,
+    metadata: Metadata,
+    paths: PathIndex,
+    toc: OnceLock<Toc>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct BookInfo {
+    pub book: BookId,
+    pub file: PathBuf,
+    pub title: String,
+    pub default_topic: Option<String>,
+    pub lcid: Option<u32>,
+    pub encoding: &'static str,
+    pub entry_count: usize,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Node {
+    pub id: TocNodeId,
+    pub parent_id: Option<TocNodeId>,
+    pub title: String,
+    pub path: Option<String>,
+    pub fragment: Option<String>,
+    pub href: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Toc {
+    pub nodes: Vec<Node>,
+    by_path: HashMap<String, PageSections>,
+}
+
+#[derive(Default)]
+struct PageSections {
+    first: Option<TocNodeId>,
+    ancestors: BTreeSet<TocNodeId>,
+}
+
+impl Book {
+    pub fn open(file: &Path) -> ApiResult<Self> {
+        let file = local_file(file)?;
+        let metadata = file.metadata()?;
+        let source = Arc::new(FileSource::open(&file)?);
+        let chm = Chm::open(source.clone())?;
+        let id = hash_source(source.as_ref())?;
+        let title = chm
+            .system()?
+            .title
+            .as_deref()
+            .filter(|title| !title.is_empty())
+            .or_else(|| file.file_stem().and_then(|name| name.to_str()))
+            .unwrap_or("Untitled")
+            .to_owned();
+        let document_encoding = chm.default_encoding()?;
+        let path_encoding = encoding_for_lcid(chm.container().header_lcid());
+        let paths = PathIndex::build(chm.container().as_ref());
+        Ok(Self {
+            id,
+            chm,
+            file,
+            document_encoding,
+            path_encoding,
+            title,
+            metadata,
+            paths,
+            toc: OnceLock::new(),
+        })
+    }
+
+    pub fn info(&self) -> ApiResult<BookInfo> {
+        let system = self.chm.system()?;
+        Ok(BookInfo {
+            book: self.id.clone(),
+            file: self.file.clone(),
+            title: self.title.clone(),
+            default_topic: system.default_topic.clone(),
+            lcid: system.lcid,
+            encoding: self.document_encoding.name(),
+            entry_count: self.chm.container().entries().len(),
+        })
+    }
+
+    pub fn saved(&self, opened: bool) -> ApiResult<chimera_store::Book> {
+        let now = seconds(SystemTime::now());
+        Ok(chimera_store::Book {
+            id: self.id.clone(),
+            path: self.file.clone(),
+            title: self.title.clone(),
+            size: self.metadata.len(),
+            mtime: seconds(self.metadata.modified()?),
+            added_at: now,
+            last_opened_at: opened.then_some(now),
+        })
+    }
+
+    pub fn entry(&self, path: &str) -> Option<&Entry> {
+        let entry = self
+            .chm
+            .container()
+            .entries()
+            .get(self.paths.lookup(path)?)?;
+        (!entry.is_dir() && !entry.is_system()).then_some(entry)
+    }
+
+    fn local(&self, base: &str, href: &str) -> Option<(&Entry, Option<String>)> {
+        let LinkTarget::Internal { path, fragment } = resolve_link(base, href, self.path_encoding)
+        else {
+            return None;
+        };
+        Some((self.entry(&path)?, fragment))
+    }
+
+    pub fn default_page(&self) -> ApiResult<(String, Option<String>)> {
+        self.chm
+            .system()?
+            .default_topic
+            .as_deref()
+            .and_then(|href| self.local("/", href))
+            .filter(|(entry, _)| is_page(entry))
+            .or_else(|| {
+                self.chm
+                    .container()
+                    .entries()
+                    .iter()
+                    .find(|entry| is_page(entry))
+                    .map(|entry| (entry, None))
+            })
+            .map(|(entry, fragment)| (entry.path.clone(), fragment))
+            .ok_or(ApiError::NotFound)
+    }
+
+    pub fn locator_page(&self, locator: &Locator) -> ApiResult<(String, Option<String>)> {
+        if locator.book != self.id {
+            return Err(ApiError::NotFound);
+        }
+        let entry = self.entry(&locator.path).ok_or(ApiError::NotFound)?;
+        Ok((entry.path.clone(), locator.fragment.clone()))
+    }
+
+    pub fn cross_book_page(
+        &self,
+        raw_path: &str,
+        raw_fragment: Option<&str>,
+    ) -> ApiResult<(String, Option<String>)> {
+        if raw_path.trim().is_empty() || raw_path == "/" {
+            return self.default_page().map(|(path, default_fragment)| {
+                let fragment = raw_fragment
+                    .map(|value| decode_fragment(value, self.path_encoding))
+                    .or(default_fragment);
+                (path, fragment)
+            });
+        }
+        let path =
+            resolve_other_book_path(raw_path, self.path_encoding).ok_or(ApiError::InvalidInput)?;
+        let entry = self.entry(&path).ok_or(ApiError::NotFound)?;
+        let fragment = raw_fragment.map(|value| decode_fragment(value, self.path_encoding));
+        Ok((entry.path.clone(), fragment))
+    }
+
+    pub fn toc(&self) -> ApiResult<&Toc> {
+        let sitemap = self.chm.toc()?;
+        Ok(self.toc.get_or_init(|| self.sitemap(sitemap)))
+    }
+
+    pub fn keyword_index(&self) -> ApiResult<Toc> {
+        Ok(self.sitemap(self.chm.index()?))
+    }
+
+    fn sitemap(&self, sitemap: &chimera_chm::sitemap::Sitemap) -> Toc {
+        let mut toc = Toc::default();
+        let base = sitemap.source.as_deref().unwrap_or("/");
+        toc.collect(self, base, &sitemap.items, &mut Vec::new());
+        toc
+    }
+}
+
+impl Toc {
+    fn collect(
+        &mut self,
+        book: &Book,
+        base: &str,
+        items: &[SitemapItem],
+        trail: &mut Vec<TocNodeId>,
+    ) {
+        for item in items {
+            let id = self.nodes.len() as TocNodeId;
+            let parent_id = trail.last().copied();
+            let href = item.local.as_ref().or(item.url.as_ref());
+            let local =
+                href.and_then(|href| book.local(base, href).or_else(|| book.local("/", href)));
+            trail.push(id);
+            let (path, fragment) = match local {
+                Some((entry, fragment)) => {
+                    let sections = self.by_path.entry(entry.path.clone()).or_default();
+                    sections.first.get_or_insert(id);
+                    sections.ancestors.extend(trail.iter().copied());
+                    (Some(entry.path.clone()), fragment)
+                }
+                None => (None, None),
+            };
+            self.nodes.push(Node {
+                id,
+                parent_id,
+                title: item.name.clone(),
+                path,
+                fragment,
+                href: href.cloned(),
+            });
+            self.collect(book, base, &item.children, trail);
+            trail.pop();
+        }
+    }
+
+    pub fn sections(&self, path: &str) -> (Vec<TocNodeId>, Vec<String>) {
+        let Some(sections) = self.by_path.get(path) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut current = sections.first;
+        let mut titles = Vec::new();
+        while let Some(id) = current {
+            let node = &self.nodes[id as usize];
+            titles.push(node.title.clone());
+            current = node.parent_id;
+        }
+        titles.reverse();
+        (sections.ancestors.iter().copied().collect(), titles)
+    }
+}
+
+pub(crate) fn page_url(base: &str, path: &str, fragment: Option<&str>) -> ApiResult<String> {
+    if path.len() > MAX_LINK
+        || !path.starts_with('/')
+        || path
+            .strip_prefix('/')
+            .and_then(|path| path.split('/').next())
+            .is_some_and(|first| first.eq_ignore_ascii_case("_chimera"))
+    {
+        return Err(ApiError::InvalidInput);
+    }
+    let encoded_path = utf8_percent_encode(path.trim_start_matches('/'), URL_PATH);
+    let mut url = format!("{base}{encoded_path}");
+    if let Some(fragment) = fragment {
+        url.push('#');
+        url.extend(utf8_percent_encode(fragment, COMPONENT));
+    }
+    Ok(url)
+}
+
+pub(crate) fn has_chm_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("chm"))
+}
+
+fn reject_windows_namespace(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a local disk path",
+            ));
+        }
+    }
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn local_file(file: &Path) -> io::Result<PathBuf> {
+    if !has_chm_extension(file) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected .chm"));
+    }
+    reject_windows_namespace(file)?;
+    let file = file.canonicalize()?;
+    reject_windows_namespace(&file)?;
+    if !file.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(crate) fn is_page(entry: &Entry) -> bool {
+    !entry.is_system()
+        && !entry.is_dir()
+        && entry.path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["htm", "html", "xhtml", "shtml", "xht"]
+                .iter()
+                .any(|html| ext.eq_ignore_ascii_case(html))
+        })
+}
+
+fn seconds(time: SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
+    }
+}
+
+pub(crate) fn hash_book(file: &Path) -> io::Result<BookId> {
+    let source = FileSource::open(&local_file(file)?)?;
+    hash_source(&source)
+}
+
+fn hash_source(source: &dyn RandomAccess) -> io::Result<BookId> {
+    use sha2::{Digest, Sha256};
+
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 64 * 1024];
+    let mut offset = 0;
+    while offset < source.len() {
+        let read = (source.len() - offset).min(buf.len() as u64) as usize;
+        source.read_at(offset, &mut buf[..read])?;
+        hash.update(&buf[..read]);
+        offset += read as u64;
+    }
+    Ok(BookId::from_digest(hash.finalize().into()))
+}

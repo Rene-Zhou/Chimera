@@ -1,0 +1,21 @@
+{
+  "identifier": "io.github.rene.chimera",
+  "bundle": {
+    "active": true,
+    "fileAssociations": [
+      {
+        "ext": ["chm"],
+        "name": "CHM Help Book",
+        "role": "Viewer",
+        "mimeType": "application/vnd.ms-htmlhelp"
+      }
+    ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["chimera"]
+      }
+    }
+  }
+}

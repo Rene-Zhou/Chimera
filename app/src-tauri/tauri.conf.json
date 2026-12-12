@@ -1,0 +1,30 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Chimera",
+  "identifier": "io.github.rene.chimera.debug",
+  "build": {
+    "frontendDist": "placeholder-ui"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Chimera",
+        "create": false,
+        "width": 1000,
+        "height": 680,
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    ],
+    "security": {
+      "capabilities": ["main"],
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; frame-src chm: http://chm.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "fileAssociations": []
+  }
+}

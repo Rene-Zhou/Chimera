@@ -1,0 +1,33 @@
+{
+  "identifier": "main",
+  "description": "Chimera 本地应用界面",
+  "local": true,
+  "webviews": [
+    "main"
+  ],
+  "permissions": [
+    "allow-pick-book",
+    "allow-open-book",
+    "allow-close-session",
+    "allow-library-list",
+    "allow-library-add",
+    "allow-library-remove",
+    "allow-book-toc",
+    "allow-book-index",
+    "allow-search-start",
+    "allow-search-status",
+    "allow-bookmarks-list",
+    "allow-bookmark-add",
+    "allow-bookmark-remove",
+    "allow-position-get",
+    "allow-position-set",
+    "allow-settings-get",
+    "allow-settings-merge",
+    "allow-import-v1",
+    "allow-open-external",
+    "allow-resolve-open-book",
+    "allow-take-open-requests",
+    "allow-smoke-setup",
+    "allow-smoke-finish"
+  ]
+}
