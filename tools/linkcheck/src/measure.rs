@@ -2,58 +2,69 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use chimera_chm::ContainerRead;
 use chimera_chm::encoding::{Encoding, encoding_for_lcid};
+use chimera_chm::{Chm, sitemap::Sitemap};
+use chimera_content::path::{LinkTarget, PathIndex, decode_fragment, resolve_other_book_path};
 use chimera_testkit::{ChmlibReader, Expected};
+use clap::ValueEnum;
+use serde::Serialize;
+use url::Url;
 
-use crate::baseline::{self, LinkTarget, PathIndex, System};
-use crate::corpus::{Input, is_chm, name_is_chm};
+use crate::corpus::{Input, is_chm};
 use crate::html::{self, Decoded, ReferenceKind};
+use crate::policy::{self, Removed, Usage};
 use crate::report::{BookReport, Failure, ReferenceSource, SystemStatus};
+
+#[derive(Clone, Copy, Default, ValueEnum, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Reader {
+    #[default]
+    Rust,
+    Chmlib,
+}
 
 struct Book {
     path: PathBuf,
-    container: Box<dyn ContainerRead>,
+    chm: Chm,
     index: PathIndex,
     path_encoding: &'static Encoding,
     book_encoding: &'static Encoding,
-    system: System,
     anchors: RefCell<HashMap<usize, Option<HashSet<String>>>>,
 }
 
-fn open_container(path: &Path) -> chimera_chm::Result<Box<dyn ContainerRead>> {
-    Ok(Box::new(ChmlibReader::open(path)?))
-}
-
 impl Book {
-    fn open(path: &Path) -> Option<Self> {
-        let container = open_container(path).ok()?;
-        let system = baseline::read_system(container.as_ref());
-        let header_lcid = container.header_lcid();
-        let book_lcid = match system {
-            System::Readable { lcid: Some(lcid) } => lcid,
-            _ => header_lcid,
+    fn open(path: &Path, reader: Reader) -> Option<Self> {
+        let chm = match reader {
+            Reader::Rust => Chm::open_path(path).ok()?,
+            Reader::Chmlib => Chm::from_container(Arc::new(ChmlibReader::open(path).ok()?)),
         };
+        let container = chm.container();
+        let path_encoding = encoding_for_lcid(container.header_lcid());
         Some(Self {
             path: path.to_owned(),
-            path_encoding: encoding_for_lcid(header_lcid),
-            book_encoding: encoding_for_lcid(book_lcid),
+            path_encoding,
+            book_encoding: chm.default_encoding().unwrap_or(path_encoding),
             index: PathIndex::build(container.as_ref()),
-            container,
-            system,
+            chm,
             anchors: RefCell::default(),
         })
+    }
+
+    fn lookup(&self, path: &str) -> Option<(usize, bool)> {
+        let index = self.index.lookup(path)?;
+        Some((index, self.chm.container().entries()[index].path != path))
     }
 
     fn has_anchor(&self, index: usize, fragment: &str) -> bool {
         let mut cache = self.anchors.borrow_mut();
         let anchors = cache.entry(index).or_insert_with(|| {
-            let entry = self.container.entries().get(index)?;
+            let entry = self.chm.container().entries().get(index)?;
             if !is_html(&entry.path) {
                 return None;
             }
-            let bytes = self.container.read(entry).ok()?;
+            let bytes = self.chm.container().read(entry).ok()?;
             let decoded = Decoded::new(&bytes, self.book_encoding);
             html::parse(&decoded.text, false)
                 .ok()
@@ -65,8 +76,9 @@ impl Book {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Library {
+    reader: Reader,
+    origin: Url,
     books: HashMap<PathBuf, Option<Rc<Book>>>,
     neighbors: HashMap<PathBuf, Vec<PathBuf>>,
 }
@@ -81,6 +93,8 @@ struct Hit {
 enum Resolution {
     Found(Hit),
     External,
+    Embedded,
+    Removed(Removed),
     Mailto,
     Script,
     Broken(Failure),
@@ -105,10 +119,20 @@ impl CheckedLink {
 }
 
 impl Library {
+    pub(crate) fn new(reader: Reader) -> Self {
+        Self {
+            reader,
+            // 与 WP1.3 的离线语料测试使用同一 origin。
+            origin: Url::parse("http://chm.localhost/book/").expect("固定的语料 origin"),
+            books: HashMap::new(),
+            neighbors: HashMap::new(),
+        }
+    }
+
     fn book(&mut self, path: &Path) -> Option<Rc<Book>> {
         self.books
             .entry(path.to_owned())
-            .or_insert_with(|| Book::open(path).map(Rc::new))
+            .or_insert_with(|| Book::open(path, self.reader).map(Rc::new))
             .clone()
     }
 
@@ -147,38 +171,52 @@ impl Library {
         &mut self,
         book: &Rc<Book>,
         from: &str,
-        href: &str,
+        href: Option<&str>,
+        usage: Usage,
         kind: ReferenceSource,
     ) -> CheckedLink {
-        let book_ref;
-        let target = if kind == ReferenceSource::Object && name_is_chm(href) {
-            book_ref = format!("its:{href}");
-            &book_ref
-        } else {
-            href
-        };
-        let local = match baseline::resolve_link(from, target, book.path_encoding) {
-            LinkTarget::Internal { path, fragment } => match book.index.lookup(&path) {
-                Some((index, case_folded)) => Resolution::Found(Hit {
-                    book: Rc::clone(book),
-                    entry: Some(index),
-                    case_folded,
-                    fragment,
-                }),
+        let target = href
+            .ok_or(Removed::Local)
+            .and_then(|href| policy::classify(book.path_encoding, &self.origin, from, href, usage));
+
+        let local = match target {
+            Ok(LinkTarget::Internal { path, fragment }) => match book.lookup(&path) {
+                Some((index, case_folded))
+                    if !policy::reserved(&book.chm.container().entries()[index].path) =>
+                {
+                    Resolution::Found(Hit {
+                        book: Rc::clone(book),
+                        entry: Some(index),
+                        case_folded,
+                        fragment,
+                    })
+                }
+                Some(_) => Resolution::Removed(Removed::Local),
                 None => Resolution::Broken(missing_path(&path)),
             },
-            LinkTarget::OtherBook {
+            Ok(LinkTarget::OtherBook {
                 file,
                 raw_path,
-                fragment,
-            } => {
-                return self.resolve_cross(book, &file, &raw_path, fragment);
+                raw_fragment,
+            }) => {
+                return self.resolve_cross(book, &file, &raw_path, raw_fragment);
             }
-            LinkTarget::External => Resolution::External,
-            LinkTarget::Mailto => Resolution::Mailto,
-            LinkTarget::Script => Resolution::Script,
-            LinkTarget::Unsupported => Resolution::Broken(Failure::UnsupportedScheme),
-            LinkTarget::InvalidPath => Resolution::Broken(Failure::InvalidPath),
+            Ok(LinkTarget::External(href))
+                if href
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) =>
+            {
+                Resolution::Embedded
+            }
+            Ok(LinkTarget::External(_)) => Resolution::External,
+            Ok(LinkTarget::Mailto(_)) => Resolution::Mailto,
+            Ok(LinkTarget::Script) if kind == ReferenceSource::Object => {
+                // HHCtrl 调用 Links::url 时不提供 ContentService。
+                Resolution::Removed(Removed::External)
+            }
+            Ok(LinkTarget::Script) => Resolution::Script,
+            Ok(LinkTarget::Unsupported(_)) => Resolution::Removed(Removed::Local),
+            Err(removed) => Resolution::Removed(removed),
         };
         CheckedLink::local(local)
     }
@@ -188,7 +226,7 @@ impl Library {
         source: &Book,
         file: &str,
         raw_path: &str,
-        fragment: Option<Vec<u8>>,
+        fragment: Option<String>,
     ) -> CheckedLink {
         let mut link = CheckedLink {
             resolution: Resolution::Broken(Failure::MissingCrossBook),
@@ -205,12 +243,11 @@ impl Library {
             return link;
         };
         link.book_opened = true;
-        let Some(path) = baseline::decode_other_book_path(raw_path, book.path_encoding) else {
+        let Some(path) = resolve_other_book_path(raw_path, book.path_encoding) else {
             link.resolution = Resolution::Broken(Failure::InvalidPath);
             return link;
         };
-        let fragment =
-            fragment.map(|bytes| baseline::decode_path_bytes(&bytes, book.path_encoding));
+        let fragment = fragment.map(|raw| decode_fragment(&raw, book.path_encoding));
         link.resolution = if path == "/" && fragment.is_none() {
             Resolution::Found(Hit {
                 book,
@@ -218,7 +255,7 @@ impl Library {
                 case_folded: false,
                 fragment: None,
             })
-        } else if let Some((entry, case_folded)) = book.index.lookup(&path) {
+        } else if let Some((entry, case_folded)) = book.lookup(&path) {
             Resolution::Found(Hit {
                 book,
                 entry: Some(entry),
@@ -236,67 +273,104 @@ impl Library {
         let Some(book) = self.book(&input.path) else {
             return report;
         };
-        report.system = match book.system {
-            System::Readable { .. } => SystemStatus::Readable,
-            System::Absent => SystemStatus::Absent,
-            System::Invalid => SystemStatus::Invalid,
+        report.opened = true;
+        let container = book.chm.container();
+        report.system = match book.chm.system() {
+            Ok(_) if container.entry("/#SYSTEM").is_some() => SystemStatus::Readable,
+            Ok(_) => SystemStatus::Absent,
+            Err(_) => SystemStatus::Invalid,
         };
-        report.opened = !matches!(book.system, System::Invalid);
-        report.entries = book.container.entries().len();
-        for (index, entry) in book.container.entries().iter().enumerate() {
-            if is_html(&entry.path) {
-                report.html_pages += 1;
-                let Ok(bytes) = book.container.read(entry) else {
-                    report.html_errors += 1;
-                    continue;
+        report.entries = container.entries().len();
+        self.measure_sitemap(&book, book.chm.toc(), &mut report, ReferenceSource::Toc);
+        self.measure_sitemap(&book, book.chm.index(), &mut report, ReferenceSource::Index);
+
+        for (index, entry) in container.entries().iter().enumerate() {
+            if !is_html(&entry.path) || entry.is_dir() {
+                continue;
+            }
+            report.html_pages += 1;
+            let Ok(bytes) = container.read(entry) else {
+                report.html_errors += 1;
+                report.failure(
+                    ReferenceSource::Html,
+                    &entry.path,
+                    "",
+                    Failure::UnreadableHtml,
+                );
+                continue;
+            };
+            let decoded = Decoded::new(&bytes, book.book_encoding);
+            *report
+                .encoding
+                .distribution
+                .entry(decoded.encoding.name())
+                .or_default() += 1;
+            if decoded.too_many_replacements() {
+                report.encoding.replacement_pages += 1;
+                report.failure(
+                    ReferenceSource::Html,
+                    &entry.path,
+                    "",
+                    Failure::ReplacementChars,
+                );
+            }
+            let Ok(page) = html::parse(&decoded.text, true) else {
+                report.html_errors += 1;
+                report.failure(
+                    ReferenceSource::Html,
+                    &entry.path,
+                    "",
+                    Failure::UnreadableHtml,
+                );
+                continue;
+            };
+            report.encoding.gb2312_extension_pages +=
+                usize::from(decoded.uses_gb2312_extensions(&page, &bytes));
+            book.anchors.borrow_mut().insert(index, Some(page.anchors));
+            report.removed.subtree += page.removed_subtree;
+            report.removed.control_items_without_target += page.control_items_without_target;
+            for reference in page.links {
+                let kind = match reference.kind {
+                    ReferenceKind::Attribute => ReferenceSource::Html,
+                    ReferenceKind::ObjectParam => ReferenceSource::Object,
                 };
-                let decoded = Decoded::new(&bytes, book.book_encoding);
-                *report
-                    .encoding
-                    .distribution
-                    .entry(decoded.encoding.name())
-                    .or_default() += 1;
-                report.encoding.replacement_pages += usize::from(decoded.too_many_replacements());
-                let Ok(page) = html::parse(&decoded.text, true) else {
-                    report.html_errors += 1;
-                    continue;
-                };
-                report.encoding.gb2312_extension_pages +=
-                    usize::from(decoded.uses_gb2312_extensions(&page, &bytes));
-                book.anchors.borrow_mut().insert(index, Some(page.anchors));
-                for reference in page.links {
-                    let kind = match reference.kind {
-                        ReferenceKind::Attribute => ReferenceSource::Html,
-                        ReferenceKind::ObjectParam => ReferenceSource::Object,
-                    };
-                    let link = self.resolve(&book, &entry.path, &reference.href, kind);
-                    record(&mut report, link, kind, &entry.path, &reference.href);
-                }
-            } else if let Some(kind) = sitemap_kind(&entry.path) {
-                let sitemap = match kind {
-                    ReferenceSource::Toc => &mut report.toc,
-                    _ => &mut report.index,
-                };
-                sitemap.files += 1;
-                let locals = book.container.read(entry).ok().and_then(|bytes| {
-                    baseline::locals(&Decoded::new(&bytes, book.book_encoding).text).ok()
-                });
-                let Some(locals) = locals else {
-                    sitemap.errors += 1;
-                    continue;
-                };
-                sitemap.empty_files += usize::from(locals.is_empty());
-                for href in locals {
-                    let link = if href.trim().is_empty() {
-                        CheckedLink::local(Resolution::Broken(Failure::InvalidPath))
-                    } else {
-                        self.resolve(&book, &entry.path, &href, kind)
-                    };
-                    record(&mut report, link, kind, &entry.path, &href);
-                }
+                let href = reference.href.as_deref();
+                let link = self.resolve(&book, &entry.path, href, reference.usage, kind);
+                record(&mut report, link, kind, &entry.path, href.unwrap_or(""));
             }
         }
         report
+    }
+
+    fn measure_sitemap(
+        &mut self,
+        book: &Rc<Book>,
+        parsed: chimera_chm::Result<&Sitemap>,
+        report: &mut BookReport,
+        kind: ReferenceSource,
+    ) {
+        let Ok(sitemap) = parsed else {
+            report.sitemap_mut(kind).errors += 1;
+            return;
+        };
+        let mut pending: Vec<_> = sitemap.items.iter().rev().collect();
+        while let Some(item) = pending.pop() {
+            pending.extend(item.children.iter().rev());
+            let stats = report.sitemap_mut(kind);
+            stats.items += 1;
+            let Some(href) = item.local.as_deref().or(item.url.as_deref()) else {
+                stats.without_target += 1;
+                continue;
+            };
+            // Chm 的 Sitemap 不公开所选来源路径。Local/URL 以书根为基准。
+            let source = "/";
+            let link = if href.trim().is_empty() {
+                CheckedLink::local(Resolution::Broken(Failure::InvalidPath))
+            } else {
+                self.resolve(book, source, Some(href), Usage::Navigation, kind)
+            };
+            record(report, link, kind, source, href);
+        }
     }
 
     pub(crate) fn check_expected(&mut self, input: &Input, expected: &Expected) -> Vec<String> {
@@ -306,28 +380,36 @@ impl Library {
         let mut errors = Vec::new();
         let mut pages = HashMap::new();
         for link in &expected.links {
-            let href = html::unescape_attribute(link.href.clone());
+            let href = policy::decode_attribute(link.href.clone());
             let page = pages.entry(link.from.as_str()).or_insert_with(|| {
-                let bytes = book.container.read_path(&link.from).ok()?;
+                let bytes = book.chm.container().read_path(&link.from).ok()?;
                 html::parse(&Decoded::new(&bytes, book.book_encoding).text, true).ok()
             });
-            let found = page.as_ref().is_some_and(|page| {
-                page.links.iter().any(|reference| {
-                    reference.href == href && reference.kind == ReferenceKind::Attribute
+            let reference = page.as_ref().and_then(|page| {
+                page.links.iter().find(|reference| {
+                    href.is_some()
+                        && reference.href == href
+                        && reference.kind == ReferenceKind::Attribute
                 })
             });
-            if !found {
+            let Some(reference) = reference else {
                 errors.push(format!("{} 中缺少预期引用 {}", link.from, link.href));
                 continue;
-            }
-            let checked = self.resolve(&book, &link.from, &href, ReferenceSource::Html);
+            };
+            let checked = self.resolve(
+                &book,
+                &link.from,
+                href.as_deref(),
+                reference.usage,
+                ReferenceSource::Html,
+            );
             let matched = match checked.resolution {
                 Resolution::Found(hit) => {
                     let book_name = hit.book.path.file_stem().and_then(|name| name.to_str());
                     let actual_book = checked.cross_book.then_some(book_name).flatten();
                     let actual_path = hit
                         .entry
-                        .map(|index| hit.book.container.entries()[index].path.as_str());
+                        .map(|index| hit.book.chm.container().entries()[index].path.as_str());
                     actual_book == link.to.book.as_deref()
                         && actual_path == Some(link.to.path.as_str())
                         && hit.fragment == link.to.fragment
@@ -342,7 +424,7 @@ impl Library {
             }
         }
         for anchor in &expected.anchors {
-            let Some((index, _)) = book.index.lookup(&anchor.path) else {
+            let Some(index) = book.index.lookup(&anchor.path) else {
                 errors.push(format!("锚点预期的目标页缺失 {}", anchor.path));
                 continue;
             };
@@ -364,21 +446,20 @@ fn record(
     from: &str,
     href: &str,
 ) {
-    let sitemap = match kind {
-        ReferenceSource::Toc => Some(&mut report.toc),
-        ReferenceSource::Index => Some(&mut report.index),
-        _ => None,
-    };
-    if let Some(sitemap) = sitemap {
+    if matches!(kind, ReferenceSource::Toc | ReferenceSource::Index) {
+        let sitemap = report.sitemap_mut(kind);
         match &link.resolution {
             Resolution::Found(hit) if hit.entry.is_some() => {
                 sitemap.locals.record(true, hit.case_folded);
+            }
+            Resolution::External | Resolution::Mailto | Resolution::Removed(Removed::External) => {
+                sitemap.external += 1;
             }
             outcome => {
                 sitemap.locals.record(false, false);
                 match outcome {
                     Resolution::Found(_) => {
-                        report.failure(kind, from, href, Failure::MissingCrossPage)
+                        report.failure(kind, from, href, Failure::MissingCrossPage);
                     }
                     Resolution::Broken(_) => {}
                     _ => report.failure(kind, from, href, Failure::UnsupportedScheme),
@@ -392,9 +473,12 @@ fn record(
             report.cross_book.book_opened += usize::from(link.book_opened);
         }
         match &link.resolution {
-            Resolution::External => report.external.http_https_ftp += 1,
+            Resolution::External => report.external.http_https += 1,
+            Resolution::Embedded => report.external.data += 1,
             Resolution::Mailto => report.external.mailto += 1,
             Resolution::Script => report.external.javascript += 1,
+            Resolution::Removed(Removed::Local) => report.removed.local += 1,
+            Resolution::Removed(Removed::External) => report.removed.external += 1,
             Resolution::Found(hit) => {
                 report.links.record(true, hit.case_folded);
                 if link.cross_book {
@@ -466,15 +550,4 @@ fn is_html(path: &str) -> bool {
     ["htm", "html", "xhtml", "shtml"]
         .iter()
         .any(|ext| extension(path).eq_ignore_ascii_case(ext))
-}
-
-fn sitemap_kind(path: &str) -> Option<ReferenceSource> {
-    let ext = extension(path);
-    if ext.eq_ignore_ascii_case("hhc") {
-        Some(ReferenceSource::Toc)
-    } else if ext.eq_ignore_ascii_case("hhk") {
-        Some(ReferenceSource::Index)
-    } else {
-        None
-    }
 }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chimera_testkit::{Expected, fixtures_dir};
 use clap::ValueEnum;
+use serde::Deserialize;
 
 use crate::report::Tier;
 
@@ -49,6 +50,17 @@ impl Input {
 pub(crate) struct Inputs {
     pub(crate) books: Vec<Input>,
     pub(crate) skipped: Vec<Tier>,
+    pub(crate) missing_b: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    book: Vec<ManifestBook>,
+}
+
+#[derive(Deserialize)]
+struct ManifestBook {
+    id: String,
 }
 
 pub(crate) fn collect(paths: &[PathBuf], corpus: Option<Corpus>) -> Result<Inputs> {
@@ -96,11 +108,7 @@ pub(crate) fn collect(paths: &[PathBuf], corpus: Option<Corpus>) -> Result<Input
         walk(&path, private, &mut files)
             .map_err(|_| anyhow::anyhow!("无法遍历第 {} 个输入路径", index + 1))?;
     }
-    if files.is_empty() && skipped.is_empty() {
-        bail!("输入中未找到 CHM 文件");
-    }
 
-    let mut private_count = 0;
     let mut other_count = 0;
     let mut books = Vec::new();
     for (path, private) in files {
@@ -111,8 +119,7 @@ pub(crate) fn collect(paths: &[PathBuf], corpus: Option<Corpus>) -> Result<Input
             || in_conventional_private_dir(&path)
             || tier.is_some_and(|(tier, _)| *tier == Tier::C)
         {
-            private_count += 1;
-            (Tier::C, format!("C{private_count}"))
+            (Tier::C, String::new())
         } else if let Some((tier, root)) = tier {
             let name = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
             (*tier, name.replace(std::path::MAIN_SEPARATOR, "/"))
@@ -122,8 +129,44 @@ pub(crate) fn collect(paths: &[PathBuf], corpus: Option<Corpus>) -> Result<Input
         };
         books.push(Input { path, tier, id });
     }
+    if let Some(corpus) = corpus {
+        for &tier in corpus.tiers() {
+            if tier != Tier::A
+                && !skipped.contains(&tier)
+                && !books.iter().any(|book| book.tier == tier)
+            {
+                skipped.push(tier);
+            }
+        }
+    }
+    skipped.retain(|tier| !books.iter().any(|book| book.tier == *tier));
+    skipped.sort();
+    if books.is_empty() && skipped.is_empty() {
+        bail!("输入中未找到 CHM 文件");
+    }
     books.sort_by_key(|book| book.tier);
-    Ok(Inputs { books, skipped })
+    let mut missing_b = Vec::new();
+    if corpus.is_some_and(|selection| selection.tiers().contains(&Tier::B)) {
+        let manifest: Manifest = toml::from_str(include_str!("../../../fixtures/corpus-b.toml"))
+            .context("无法解析 B 层语料清单")?;
+        for book in manifest.book {
+            let name = format!("{}.chm", book.id);
+            if !books.iter().any(|input| {
+                input.tier == Tier::B
+                    && input
+                        .path
+                        .file_name()
+                        .is_some_and(|file| file.eq_ignore_ascii_case(&name))
+            }) {
+                missing_b.push(book.id);
+            }
+        }
+    }
+    Ok(Inputs {
+        books,
+        skipped,
+        missing_b,
+    })
 }
 
 fn walk(path: &Path, private: bool, files: &mut BTreeMap<PathBuf, bool>) -> std::io::Result<()> {
@@ -163,12 +206,4 @@ fn in_conventional_private_dir(path: &Path) -> bool {
 pub(crate) fn is_chm(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("chm"))
-}
-
-pub(crate) fn name_is_chm(path: &str) -> bool {
-    !path.contains(':')
-        && path
-            .rsplit(['/', '\\'])
-            .next()
-            .is_some_and(|name| is_chm(Path::new(name)))
 }

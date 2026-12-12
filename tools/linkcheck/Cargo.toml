@@ -9,10 +9,13 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 chimera-chm.workspace = true
+chimera-content.workspace = true
 chimera-testkit = { path = "../../crates/chimera-testkit" }
 clap.workspace = true
 encoding_rs.workspace = true
-htmlescape = "=0.3.1"
+html5gum = { version = "=0.9.2", default-features = false }
+toml = { version = "=0.9.8", default-features = false, features = ["parse", "serde", "std"] }
+url = "=2.5.7"
 lol_html.workspace = true
 serde.workspace = true
 serde_json.workspace = true
