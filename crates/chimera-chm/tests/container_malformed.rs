@@ -150,7 +150,8 @@ fn reset_table_with_or_without_end_marker() {
     let mut data = sample();
     let reset = metadata(&data, "/ResetTable");
     let with_marker = open(&data, Limits::default()).unwrap();
-    let expected = with_marker.read_path("/beacon.htm").unwrap();
+    let expected = fs::read(fixtures_dir().join("chm-src/basic-utf8/beacon.htm")).unwrap();
+    assert_eq!(with_marker.read_path("/beacon.htm").unwrap(), expected);
     let entry = with_marker
         .entries()
         .iter()
@@ -255,4 +256,186 @@ fn metadata_length_disagreements() {
         open(&data, Limits::default()),
         Err(ChmError::Corrupt { .. })
     ));
+}
+
+#[test]
+fn path_budget_charges_both_representations_including_added_slashes() {
+    let data = sample();
+    let book = open(&data, Limits::default()).unwrap();
+    let mut limits = Limits::default();
+    limits.max_total_path_bytes = book
+        .entries()
+        .iter()
+        .map(|e| (e.raw_path.len() + e.path.len()) as u64)
+        .sum();
+    open(&data, limits.clone()).unwrap();
+    limits.max_total_path_bytes -= 1;
+    assert!(matches!(
+        open(&data, limits),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+}
+
+fn append_pages(data: &mut Vec<u8>, pages: Vec<[u8; 4096]>) {
+    let base = u64_at(data, 0x58);
+    let itsp = u64_at(data, 0x48);
+    let count = pages.len();
+    data.splice(base..base, pages.into_iter().flatten());
+    let len = data.len() as u64;
+    data[0x68..0x70].copy_from_slice(&len.to_le_bytes());
+    for pos in [0x50, 0x58] {
+        let value = (u64_at(data, pos) + count * 4096) as u64;
+        data[pos..pos + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    data[itsp + 44..itsp + 48].copy_from_slice(&(count as u32 + 1).to_le_bytes());
+}
+
+fn leaf(prev: u32, next: u32) -> [u8; 4096] {
+    let mut page = [0; 4096];
+    page[..4].copy_from_slice(b"PMGL");
+    page[4..8].copy_from_slice(&4071u32.to_le_bytes());
+    page[12..16].copy_from_slice(&prev.to_le_bytes());
+    page[16..20].copy_from_slice(&next.to_le_bytes());
+    page[20..25].copy_from_slice(&[1, b'x', 0, 0, 1]);
+    page[4094..].copy_from_slice(&1u16.to_le_bytes());
+    page
+}
+
+#[test]
+fn predecessor_is_validated_and_charged_but_not_enumerated() {
+    let mut data = sample();
+    let before = open(&data, Limits::default()).unwrap();
+    let pred = u64_at(&data, 0x58);
+    let head = pred - 4096;
+    data[head + 12..head + 16].copy_from_slice(&1u32.to_le_bytes());
+    append_pages(&mut data, vec![leaf(u32::MAX, 0)]);
+    let book = open(&data, Limits::default()).unwrap();
+    assert_eq!(book.entries(), before.entries());
+    let mut limits = Limits::default();
+    limits.max_entries = book.entries().len() as u64;
+    assert!(matches!(
+        open(&data, limits),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+    let mut limits = Limits::default();
+    limits.max_total_path_bytes = book
+        .entries()
+        .iter()
+        .map(|e| (e.raw_path.len() + e.path.len()) as u64)
+        .sum::<u64>()
+        + 2;
+    assert!(matches!(
+        open(&data, limits),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+    reject(&data, pred + 4, &4096u32.to_le_bytes());
+    reject(&data, pred + 4094, &0u16.to_le_bytes());
+    reject(&data, pred + 20, &[7]);
+    data[pred + 4..pred + 8].copy_from_slice(&4075u32.to_le_bytes());
+    reject(&data, pred + 20, &[0x80]);
+}
+
+#[test]
+fn quickrefs_check_stride_boundaries_and_space_in_both_page_types() {
+    let mut data = sample();
+    let itsp = u64_at(&data, 0x48);
+    let base = u64_at(&data, 0x58);
+    reject(&data, itsp + 20, &u32::MAX.to_le_bytes());
+    reject(&data, base - 4, &u16::MAX.to_le_bytes());
+    reject(&data, base - 4, &1u16.to_le_bytes());
+    reject(&data, base - 4, &5u16.to_le_bytes()); // 是边界，但不是该组的起点。
+    // 6 个叶块，索引的第 6 条记录在 PMGI 数据区的偏移 15。
+    let mut pages: Vec<_> = (1..=5)
+        .map(|i| leaf(i - 1, if i == 5 { u32::MAX } else { i + 1 }))
+        .collect();
+    let mut index = [0; 4096];
+    index[..4].copy_from_slice(b"PMGI");
+    index[4..8].copy_from_slice(&4070u32.to_le_bytes());
+    for i in 0..6 {
+        index[8 + 3 * i..11 + 3 * i].copy_from_slice(&[1, b'/', i as u8]);
+    }
+    index[4092..4094].copy_from_slice(&15u16.to_le_bytes());
+    index[4094..].copy_from_slice(&6u16.to_le_bytes());
+    pages.push(index);
+    data[base - 4096 + 16..base - 4096 + 20].copy_from_slice(&1u32.to_le_bytes());
+    append_pages(&mut data, pages);
+    for (off, value) in [(24, 2u32), (28, 6), (36, 5)] {
+        data[itsp + off..itsp + off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    open(&data, Limits::default()).unwrap();
+    let pos = base + 5 * 4096;
+    reject(&data, pos + 4092, &u16::MAX.to_le_bytes());
+    reject(&data, pos + 4092, &14u16.to_le_bytes());
+    reject(&data, pos + 4, &2u32.to_le_bytes());
+}
+
+#[test]
+fn compressed_content_cannot_hide_an_extra_word_behind_updated_lengths() {
+    let mut data = sample();
+    let table = metadata(&data, "/ResetTable");
+    let content = metadata(&data, "/Content");
+    let length = u64_at(&data, table + 24);
+    assert_eq!(content + length, data.len());
+    let name = b"::DataSpace/Storage/MSCompressed/Content";
+    let mut pos = find(&data, name) + name.len() + 1;
+    while data[pos] & 0x80 != 0 {
+        pos += 1;
+    }
+    pos += 1;
+    assert_eq!(
+        data[pos..pos + 2],
+        [0x80 | (length >> 7) as u8, (length & 127) as u8]
+    );
+    data[pos + 1] += 2;
+    for offset in [24, 48] {
+        data[table + offset..table + offset + 8]
+            .copy_from_slice(&(length as u64 + 2).to_le_bytes());
+    }
+    data.extend_from_slice(&[0, 0]);
+    let file_len = data.len() as u64;
+    data[0x68..0x70].copy_from_slice(&file_len.to_le_bytes());
+    let book = open(&data, Limits::default()).unwrap();
+    assert!(matches!(
+        book.read_path("/index.htm"),
+        Err(ChmError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn one_based_quickrefs_include_the_last_record_of_an_exact_group() {
+    let mut data = sample();
+    let end = u64_at(&data, 0x58);
+    let page = &mut data[end - 4096..end];
+    page[20..].fill(0);
+    page[4..8].copy_from_slice(&4026u32.to_le_bytes());
+    for row in page[20..70].as_chunks_mut::<5>().0 {
+        row.copy_from_slice(&[1, b'x', 0, 0, 1]);
+    }
+    page[4090..4092].copy_from_slice(&45u16.to_le_bytes());
+    page[4092..4094].copy_from_slice(&20u16.to_le_bytes());
+    page[4094..].copy_from_slice(&10u16.to_le_bytes());
+    open(&data, Limits::default()).unwrap();
+    reject(&data, end - 6, &u16::MAX.to_le_bytes());
+    // 换成 0 起算时只有一项，余下的两个字节只是自由空间。
+    data[end - 4..end - 2].copy_from_slice(&25u16.to_le_bytes());
+    data[end - 6..end - 4].fill(0xff);
+    open(&data, Limits::default()).unwrap();
+}
+
+#[test]
+fn compressed_tail_verification_is_charged_to_the_read() {
+    let data = sample();
+    let mut limits = Limits::default();
+    // 单帧压缩流，主解码和末字复核各 32 KiB。
+    limits.max_extra_decode_bytes = 65534;
+    let book = open(&data, limits.clone()).unwrap();
+    let entry = book.entry("/index.htm").unwrap();
+    assert!(matches!(
+        book.read_range(entry, 0..1),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+    limits.max_extra_decode_bytes += 1;
+    let book = open(&data, limits).unwrap();
+    let expected = fs::read(fixtures_dir().join("chm-src/basic-utf8/index.htm")).unwrap();
+    assert_eq!(book.read_range(entry, 0..1).unwrap(), expected[..1]);
 }

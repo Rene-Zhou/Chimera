@@ -1,7 +1,7 @@
 //! MSCompressed 元数据和随机读取。只有 reset 边界可以从空字典开始解码。
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 use lzxd::{Lzxd, MAX_CHUNK_SIZE, WindowSize};
@@ -23,6 +23,9 @@ pub(super) struct Compressed {
     // 绝对文件偏移，统一包含流终点。
     offsets: Vec<u64>,
     cache: Mutex<Cache>,
+    extra: u64,
+    workers: usize,
+    prefetch: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -30,8 +33,7 @@ struct Cache {
     capacity: usize,
     frames: VecDeque<(usize, Vec<u8>)>,
     // 顺序读可直接续用上一次的解码状态，出错时整个状态丢弃。
-    decoder: Option<(usize, Lzxd)>,
-    input: Vec<u8>,
+    decoder: Option<(usize, Decoder)>,
     previous_end: Option<u64>,
 }
 
@@ -76,7 +78,7 @@ impl Compressed {
         }
         let missing = || corrupt("missing MSCompressed metadata", dir.data);
         let (ctrl, ctrl_len) = control.ok_or_else(missing)?;
-        let (window, interval) = control_data(src, ctrl, ctrl_len)?;
+        let (window, interval) = control_data(src, ctrl, ctrl_len, limits)?;
         let offsets = reset_table(
             src,
             reset.ok_or_else(missing)?,
@@ -89,11 +91,21 @@ impl Compressed {
             window,
             interval,
             offsets,
+            extra: limits.max_extra_decode_bytes,
+            workers: limits
+                .prefetch_workers
+                .unwrap_or_else(|| thread::available_parallelism().map_or(1, usize::from))
+                .min(8),
+            prefetch: Mutex::new(()),
             cache: Mutex::new(Cache {
                 capacity: limits.cache_blocks,
                 ..Cache::default()
             }),
         }))
+    }
+
+    fn cache(&self) -> Result<MutexGuard<'_, Cache>> {
+        self.cache.lock().map_err(|_| corrupt("LZX cache", 0))
     }
 
     pub fn read_into(
@@ -103,132 +115,309 @@ impl Compressed {
         mut buf: &mut [u8],
         full: bool,
     ) -> Result<()> {
-        let mut cache = self.cache.lock().map_err(|_| corrupt("LZX cache", start))?;
-        let sequential = full && cache.previous_end.take() == Some(start);
+        let sequential = full && self.cache()?.previous_end.take() == Some(start);
+        let mut state = ReadState {
+            remaining: self.extra.saturating_add(buf.len() as u64),
+            decoder: None,
+            input: Vec::new(),
+        };
         while !buf.is_empty() {
             let frame = usize::try_from(start / FRAME).map_err(|_| corrupt("LZX frame", start))?;
             let from = (start % FRAME) as usize;
             let n = buf.len().min(MAX_CHUNK_SIZE - from);
-            let (out, rest) = buf.split_at_mut(n);
-            if sequential && frame.is_multiple_of(self.interval) && !cache.contains(frame) {
-                self.read_ahead(src, &mut cache, frame);
+            if sequential && frame.is_multiple_of(self.interval) {
+                // 整帧计入起始偏移，给回退按需读取保留足额预算。
+                let requested = (buf.len() as u64).saturating_add(from as u64);
+                self.read_ahead(src, frame, &mut state, requested)?;
             }
-            self.copy_frame(src, &mut cache, frame, from, out)?;
+            let (out, rest) = buf.split_at_mut(n);
+            self.copy_frame(src, &mut state, frame, from, out)?;
             buf = rest;
             start = end(start, n as u64, u64::MAX, "LZX range")?;
         }
+        let mut cache = self.cache()?;
         cache.previous_end = full.then_some(start);
+        if state.decoder.is_some() {
+            cache.decoder = state.decoder;
+        }
         Ok(())
     }
 
-    // 只在连续整条读取时并行预取，最多用半个缓存和 64 帧。
-    // 按 reset 区间划分任务，预取失败的块留给正常按需读取报告错误。
-    fn read_ahead(&self, src: &dyn RandomAccess, cache: &mut Cache, first: usize) {
-        let count = (cache.capacity / 2)
+    // 同一容器最多一个预取批次，按需读取不等待其他调用的预取。
+    fn read_ahead(
+        &self,
+        src: &dyn RandomAccess,
+        first: usize,
+        state: &mut ReadState,
+        requested: u64,
+    ) -> Result<()> {
+        let Ok(_guard) = self.prefetch.try_lock() else {
+            return Ok(());
+        };
+        let capacity = {
+            let cache = self.cache()?;
+            if cache.contains(first) {
+                return Ok(());
+            }
+            cache.capacity
+        };
+        let count = (capacity / 2)
             .min(64)
-            .min(self.offsets.len() - 1 - first);
+            .min(self.offsets.len().saturating_sub(1).saturating_sub(first));
         let groups = count / self.interval;
-        if groups < 4 {
-            return;
-        }
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(8)
-            .min(groups);
-        if workers <= 1 {
-            return;
+        let workers = self.workers.min(groups);
+        if groups < 4 || workers <= 1 {
+            return Ok(());
         }
         let count = groups * self.interval;
+        // 预取失败也消耗预算。保留本次余下的按需读取额度（含末帧填充）。
+        let probe_bytes = if first + count == self.offsets.len() - 1 {
+            self.interval as u64 * FRAME
+        } else {
+            0
+        };
+        let cost = count as u64 * FRAME + probe_bytes;
+        // 若本次请求触及最后一个区间，回退时还需保留末字复核的开销。
+        let frames = requested.div_ceil(FRAME);
+        let last_reset = (self.offsets.len() - 2) / self.interval * self.interval;
+        let tail = frames.saturating_sub(last_reset.saturating_sub(first) as u64);
+        if state.remaining.saturating_sub(cost) / FRAME < frames + tail {
+            return Ok(());
+        }
         let offsets = &self.offsets[first..=first + count];
         let at = offsets[0];
-        // 表项已验证严格递增且每帧压缩长度 <= 64 KiB。
+        // 表项已验证严格递增且每帧压缩长度 <= 64 KiB，整个批次 <= 4 MiB。
         let mut input = vec![0; (offsets[count] - at) as usize];
         if read(src, at, &mut input).is_err() {
-            return;
+            return Ok(());
         }
+        state.remaining -= cost;
         let mut blocks = vec![Vec::new(); count];
         let batch = groups.div_ceil(workers) * self.interval;
-        let input = &input;
-        thread::scope(|scope| {
-            for (j, output) in blocks.chunks_mut(batch).enumerate() {
-                let start = j * batch;
-                let _ = thread::Builder::new().spawn_scoped(scope, move || {
-                    for (k, group) in output.chunks_mut(self.interval).enumerate() {
-                        let mut decoder = Lzxd::new(self.window);
-                        for (index, block) in group.iter_mut().enumerate() {
-                            let i = start + k * self.interval + index;
-                            let data =
-                                &input[(offsets[i] - at) as usize..(offsets[i + 1] - at) as usize];
-                            let Ok(frame) = decode(&mut decoder, data, offsets[i]) else {
-                                break;
-                            };
-                            block.extend_from_slice(frame);
-                        }
-                    }
-                });
+        let success = run_workers(&mut blocks, batch, |start, output| {
+            for (k, group) in output.chunks_mut(self.interval).enumerate() {
+                let mut decoder = Decoder::new(self.window);
+                // 只有最后一个区间会使用已预扣的复核额度。
+                let mut probe = probe_bytes;
+                for (index, block) in group.iter_mut().enumerate() {
+                    let i = start + k * self.interval + index;
+                    let Some(data) =
+                        input.get((offsets[i] - at) as usize..(offsets[i + 1] - at) as usize)
+                    else {
+                        break;
+                    };
+                    let Ok(frame) = self.decode(&mut decoder, data, first + i, &mut probe) else {
+                        break;
+                    };
+                    block.extend_from_slice(frame);
+                }
             }
         });
-        for (n, block) in (first..first + count).zip(blocks).rev() {
-            if !block.is_empty() && !cache.contains(n) {
-                cache.insert(n, block);
+        if success {
+            let mut cache = self.cache()?;
+            for (n, block) in (first..first + count).zip(blocks).rev() {
+                if !block.is_empty() && !cache.contains(n) {
+                    cache.insert(n, block);
+                }
             }
         }
+        Ok(())
     }
 
     fn copy_frame(
         &self,
         src: &dyn RandomAccess,
-        cache: &mut Cache,
+        state: &mut ReadState,
         frame: usize,
         from: usize,
         out: &mut [u8],
     ) -> Result<()> {
-        if let Some(pos) = cache.frames.iter().position(|(n, _)| *n == frame) {
-            let item = cache
-                .frames
-                .remove(pos)
-                .ok_or_else(|| corrupt("LZX cache", frame as u64))?;
-            out.copy_from_slice(&item.1[from..from + out.len()]);
-            cache.frames.push_front(item);
-            return Ok(());
-        }
         let reset = frame - frame % self.interval;
-        let (first, mut decoder) = cache
-            .decoder
-            .take()
-            .filter(|(next, _)| (reset..=frame).contains(next))
-            .unwrap_or_else(|| (reset, Lzxd::new(self.window)));
-        for i in first..=frame {
-            let at = self.offsets[i];
-            let len = (self.offsets[i + 1] - at) as usize;
-            cache.input.resize(len, 0);
-            read(src, at, &mut cache.input)?;
-            // CHM 最后一帧也填充到 32 KiB；只返回条目请求的部分。
-            let data = decode(&mut decoder, &cache.input, at)?;
-            if i == frame {
-                out.copy_from_slice(&data[from..from + out.len()]);
+        let reusable = {
+            let mut cache = self.cache()?;
+            if let Some(pos) = cache.frames.iter().position(|(n, _)| *n == frame) {
+                let item = cache
+                    .frames
+                    .remove(pos)
+                    .ok_or_else(|| corrupt("LZX cache", frame as u64))?;
+                copy_bytes(&item.1, from, out)?;
+                cache.frames.push_front(item);
+                return Ok(());
             }
+            state
+                .decoder
+                .take()
+                .filter(|(next, _)| (reset..=frame).contains(next))
+                .or_else(|| {
+                    cache
+                        .decoder
+                        .take()
+                        .filter(|(next, _)| (reset..=frame).contains(next))
+                })
+        };
+        let first = reusable.as_ref().map_or(reset, |(next, _)| *next);
+        let cost = (frame - first + 1) as u64 * FRAME;
+        self.charge(&mut state.remaining, cost)?;
+        let mut decoder =
+            reusable.map_or_else(|| Decoder::new(self.window), |(_, decoder)| decoder);
+        for i in first..=frame {
+            let pair = self
+                .offsets
+                .get(i..=i + 1)
+                .ok_or_else(|| corrupt("LZX frame", i as u64))?;
+            let at = pair[0];
+            state.input.resize((pair[1] - at) as usize, 0);
+            read(src, at, &mut state.input)?;
+            let data = self.decode(&mut decoder, &state.input, i, &mut state.remaining)?;
+            if i == frame {
+                copy_bytes(data, from, out)?;
+            }
+            let mut cache = self.cache()?;
             if cache.capacity > 0 && !cache.contains(i) {
                 cache.insert(i, data.to_vec());
             }
         }
-        if !(frame + 1).is_multiple_of(self.interval) {
-            cache.decoder = Some((frame + 1, decoder));
+        if frame + 1 < self.offsets.len() - 1 && !(frame + 1).is_multiple_of(self.interval) {
+            state.decoder = Some((frame + 1, decoder));
         }
         Ok(())
     }
+
+    fn charge(&self, remaining: &mut u64, cost: u64) -> Result<()> {
+        *remaining = remaining
+            .checked_sub(cost)
+            .ok_or(crate::ChmError::LimitExceeded {
+                what: "extra LZX decode bytes",
+                limit: self.extra,
+            })?;
+        Ok(())
+    }
+
+    fn decode<'a>(
+        &self,
+        decoder: &'a mut Decoder,
+        data: &[u8],
+        frame: usize,
+        remaining: &mut u64,
+    ) -> Result<&'a [u8]> {
+        let at = self.offsets[frame];
+        let bad = || corrupt("LZX frame", at);
+        if frame.is_multiple_of(self.interval) {
+            // lzxd 不公开块剩余长度和消耗的输入字节。reset 处可独立校验首块头。
+            // 先跳过 E8 标志及可选的 32 位参数，再取 3 位块类型和 24 位输出长度。
+            let skip = if data.get(1).is_some_and(|b| b & 0x80 != 0) {
+                4
+            } else {
+                0
+            };
+            let h = data.get(skip..skip + 4).ok_or_else(bad)?;
+            let header = u32_at(h, 0).rotate_left(16);
+            let kind = (header >> 28) & 7;
+            let size = u64::from((header >> 4) & 0xff_ffff);
+            let count = self.interval.min(self.offsets.len() - 1 - frame);
+            let padded = count as u64 * FRAME;
+            if size > padded {
+                return Err(bad());
+            }
+            // 未压缩块若覆盖整个区间，只有头、三个距离寄存器和原始数据，没有尾随字。
+            if kind == 3 && size == padded {
+                if self.offsets[frame + count] - at != 16 + skip as u64 + size {
+                    return Err(bad());
+                }
+            } else if frame + count == self.offsets.len() - 1 {
+                decoder.tail_probe = Some(Box::new(Lzxd::new(self.window)));
+            }
+        }
+        // lzxd 到达请求输出长度即停止。末帧允许最后一个 16 位字内的对齐位，
+        // 若去掉整个末字仍能解出完整帧，则 Content 含多余数据。复核同样计费。
+        if let Some(probe) = &mut decoder.tail_probe {
+            self.charge(remaining, FRAME)?;
+            let last = frame == self.offsets.len() - 2;
+            let input = if last {
+                data.split_last_chunk::<2>().ok_or_else(bad)?.0
+            } else {
+                data
+            };
+            let complete = catch_unwind(AssertUnwindSafe(|| {
+                probe
+                    .decompress_next(input, MAX_CHUNK_SIZE)
+                    .is_ok_and(|out| out.len() == MAX_CHUNK_SIZE)
+            }))
+            .map_err(|_| bad())?;
+            if complete == last {
+                return Err(bad());
+            }
+        }
+        // CHM 按 32 KiB 物理帧解码，逻辑末帧由 ResetTable 的长度和条目边界裁剪。
+        // 解码异常时调用方丢弃字典，不缓存部分结果。
+        let main = &mut decoder.main;
+        let output = catch_unwind(AssertUnwindSafe(move || {
+            let state = main;
+            state.decompress_next(data, MAX_CHUNK_SIZE)
+        }))
+        .map_err(|_| bad())?
+        .map_err(|_| bad())?;
+        if output.len() != MAX_CHUNK_SIZE {
+            return Err(bad());
+        }
+        Ok(output)
+    }
 }
 
-// 把外部解码器的异常限制在单帧。两个调用点在失败后都丢弃整个字典，
-// 不会把部分更新的状态交给下一次读取，也不会污染缓存锁。
-fn decode<'a>(decoder: &'a mut Lzxd, data: &[u8], at: u64) -> Result<&'a [u8]> {
-    let bad = || corrupt("LZX frame", at);
-    catch_unwind(AssertUnwindSafe(move || {
-        let state = decoder;
-        state.decompress_next(data, MAX_CHUNK_SIZE)
-    }))
-    .map_err(|_| bad())?
-    .map_err(|_| bad())
+struct Decoder {
+    main: Lzxd,
+    // 只在最后一个 reset 区间需要，和主解码器共享生命周期。
+    tail_probe: Option<Box<Lzxd>>,
+}
+
+impl Decoder {
+    fn new(window: WindowSize) -> Self {
+        Self {
+            main: Lzxd::new(window),
+            tail_probe: None,
+        }
+    }
+}
+
+struct ReadState {
+    remaining: u64,
+    decoder: Option<(usize, Decoder)>,
+    input: Vec<u8>,
+}
+
+fn copy_bytes(data: &[u8], from: usize, out: &mut [u8]) -> Result<()> {
+    let bytes = data
+        .get(from..)
+        .and_then(|s| s.get(..out.len()))
+        .ok_or_else(|| corrupt("LZX output", from as u64))?;
+    out.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn run_workers(
+    blocks: &mut [Vec<u8>],
+    batch: usize,
+    work: impl Fn(usize, &mut [Vec<u8>]) + Sync,
+) -> bool {
+    thread::scope(|scope| {
+        let mut handles = Vec::new();
+        let mut ok = true;
+        let work = &work;
+        for (j, output) in blocks.chunks_mut(batch).enumerate() {
+            match thread::Builder::new().spawn_scoped(scope, move || work(j * batch, output)) {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        // 不短路。所有线程都要显式 join，避免 scope 再次抛出子线程异常。
+        for handle in handles {
+            ok &= handle.join().is_ok();
+        }
+        ok
+    })
 }
 
 impl Cache {
@@ -326,7 +515,12 @@ fn reset_table(
     Ok(offsets)
 }
 
-fn control_data(src: &dyn RandomAccess, at: u64, length: u64) -> Result<(WindowSize, usize)> {
+fn control_data(
+    src: &dyn RandomAccess,
+    at: u64,
+    length: u64,
+    limits: &Limits,
+) -> Result<(WindowSize, usize)> {
     let bad = || corrupt("LZX ControlData", at);
     if !matches!(length, 24 | 28) {
         return Err(bad());
@@ -361,9 +555,40 @@ fn control_data(src: &dyn RandomAccess, at: u64, length: u64) -> Result<(WindowS
         return Err(bad());
     }
     // 与 chmlib 的 reset_blkcount 一致，ControlData 的最后一个参数以半窗口为单位。
-    let frames = (interval / (size / 2))
-        .checked_mul(windows)
+    let frames = u64::from(interval / (size / 2)) * u64::from(windows);
+    limit("LZX reset frames", frames, limits.max_reset_frames)?;
+    u32::try_from(frames)
+        .ok()
+        .and_then(|n| n.checked_mul(MAX_CHUNK_SIZE as u32))
         .ok_or_else(bad)?;
-    frames.checked_mul(MAX_CHUNK_SIZE as u32).ok_or_else(bad)?;
     Ok((window, frames as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_panic_discards_the_batch_and_joins_other_workers() {
+        let mut blocks = vec![Vec::new(); 4];
+        assert!(!run_workers(&mut blocks, 2, |first, output| {
+            if first == 0 {
+                panic!("模拟工作线程失败");
+            }
+            output[0].push(1);
+        }));
+        assert_eq!(blocks[2], [1]);
+    }
+
+    #[test]
+    fn a_short_cached_frame_returns_corrupt_instead_of_panicking() {
+        assert!(matches!(
+            copy_bytes(&[1], 1, &mut [0]),
+            Err(crate::ChmError::Corrupt { .. })
+        ));
+        assert!(matches!(
+            copy_bytes(&[1], usize::MAX, &mut [0]),
+            Err(crate::ChmError::Corrupt { .. })
+        ));
+    }
 }

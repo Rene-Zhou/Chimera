@@ -33,6 +33,10 @@ struct Sample {
 }
 
 fn sample() -> Sample {
+    variant(FRAMES * FRAME, 2, 65536, false, 0)
+}
+
+fn variant(logical: usize, version: u32, window: u32, marker: bool, trailing: usize) -> Sample {
     let mut data = fs::read(fixtures_dir().join("chm-built/chmcmd/basic-utf8.chm")).unwrap();
     let base = u64::from_le_bytes(data[0x58..0x60].try_into().unwrap()) as usize;
     data.truncate(base);
@@ -40,29 +44,43 @@ fn sample() -> Sample {
     let mut rows = Vec::new();
     record(&mut rows, "/a", 1, 0, 2 * FRAME);
     record(&mut rows, "/b", 1, 2 * FRAME, FRAME);
-    record(&mut rows, "/all", 1, 0, FRAMES * FRAME);
-    record(&mut rows, "/end", 1, FRAMES * FRAME - 1, 1);
+    record(&mut rows, "/all", 1, 0, logical);
+    record(&mut rows, "/end", 1, logical - 1, 1);
     record(&mut rows, &format!("{STORAGE}ControlData"), 0, 0, 28);
-    for field in [6u32, u32::from_le_bytes(*b"LZXC"), 2, 2, 2, 1, 0] {
+    let unit = if version == 1 { 1 } else { FRAME as u32 };
+    for field in [
+        6u32,
+        u32::from_le_bytes(*b"LZXC"),
+        version,
+        window / unit,
+        window / unit,
+        1,
+        0,
+    ] {
         data.extend_from_slice(&field.to_le_bytes());
     }
     let table = data.len();
+    let sixth = rows.len();
+    let count = FRAMES + usize::from(marker);
     record(
         &mut rows,
         &format!("{STORAGE}{TABLE}"),
         0,
         table - base,
-        40 + FRAMES * 8,
+        40 + count * 8,
     );
-    for field in [2, FRAMES as u32, 8, 40] {
+    for field in [2, count as u32, 8, 40] {
         data.extend_from_slice(&field.to_le_bytes());
     }
-    let compressed = FRAMES / 2 * STRIDE;
-    for field in [FRAMES * FRAME, compressed, FRAME] {
+    let compressed = FRAMES / 2 * STRIDE + trailing;
+    for field in [logical, compressed, FRAME] {
         data.extend_from_slice(&(field as u64).to_le_bytes());
     }
     for i in 0..FRAMES {
         data.extend_from_slice(&((i / 2 * STRIDE + i % 2 * (FRAME + 16)) as u64).to_le_bytes());
+    }
+    if marker {
+        data.extend_from_slice(&(compressed as u64).to_le_bytes());
     }
     let content = data.len();
     record(
@@ -79,7 +97,10 @@ fn sample() -> Sample {
         }
         data.resize(data.len() + FRAME, i as u8);
     }
+    data.resize(data.len() + trailing, 0);
     data[page + 20..base].fill(0);
+    // 第 6 条记录的偏移（hhc 的 quickref 约定）。
+    data[base - 4..base - 2].copy_from_slice(&(sixth as u16).to_le_bytes());
     data[page + 20..page + 20 + rows.len()].copy_from_slice(&rows);
     data[page + 4..page + 8].copy_from_slice(&((4096 - 20 - rows.len()) as u32).to_le_bytes());
     data[base - 2..base].copy_from_slice(&7u16.to_le_bytes());
@@ -96,6 +117,7 @@ struct Observed {
     source: BytesSource,
     content: u64,
     calls: Mutex<Vec<(u64, usize)>>,
+    fail_batch: std::sync::atomic::AtomicBool,
 }
 
 impl RandomAccess for Observed {
@@ -108,20 +130,27 @@ impl RandomAccess for Observed {
                 .lock()
                 .unwrap()
                 .push((offset - self.content, out.len()));
+            if out.len() > 2 * FRAME && self.fail_batch.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(std::io::Error::other("模拟预取失败"));
+            }
         }
         self.source.read_at(offset, out)
     }
 }
 
 fn observed(blocks: usize) -> (Container, Arc<Observed>) {
-    let sample = sample();
+    let mut limits = Limits::default();
+    limits.cache_blocks = blocks;
+    observe(sample(), limits)
+}
+
+fn observe(sample: Sample, limits: Limits) -> (Container, Arc<Observed>) {
     let src = Arc::new(Observed {
         source: BytesSource::new(sample.data),
         content: sample.content as u64,
         calls: Mutex::default(),
+        fail_batch: false.into(),
     });
-    let mut limits = Limits::default();
-    limits.cache_blocks = blocks;
     let reader = Container::open(src.clone(), limits).unwrap();
     assert!(src.calls.lock().unwrap().is_empty());
     (reader, src)
@@ -207,16 +236,26 @@ fn corrupt_later_reset_does_not_break_read_ahead_or_other_intervals() {
     let mut sample = sample();
     let at = sample.content + STRIDE * 4;
     sample.data[at..at + 4].fill(0);
-    let reader =
-        Container::open(Arc::new(BytesSource::new(sample.data)), Limits::default()).unwrap();
+    let mut limits = Limits::default();
+    limits.prefetch_workers = Some(2);
+    let (reader, src) = observe(sample, limits);
     assert_eq!(reader.read_path("/a").unwrap().len(), 2 * FRAME);
     assert_eq!(reader.read_path("/b").unwrap(), vec![2; FRAME]);
     let all = reader.entry("/all").unwrap();
+    let calls = src.calls.lock().unwrap().clone();
+    assert_eq!(calls.last(), Some(&(STRIDE as u64, 5 * STRIDE)));
+    assert_eq!(calls.len(), 3);
+    assert_eq!(reader.read_path("/end").unwrap(), [11]);
+    assert_eq!(src.calls.lock().unwrap().len(), 3);
     let start = 8 * FRAME as u64;
     assert!(matches!(
         reader.read_range(all, start..start + 1),
         Err(ChmError::Corrupt { .. })
     ));
+    assert_eq!(
+        src.calls.lock().unwrap()[3],
+        ((4 * STRIDE) as u64, FRAME + 16)
+    );
     assert_eq!(reader.read_path("/end").unwrap(), [11]);
 }
 
@@ -232,4 +271,217 @@ fn reset_offsets_must_increase_and_stay_in_content() {
             Err(ChmError::Corrupt { .. })
         ));
     }
+}
+
+#[test]
+fn short_logical_tail_across_resets_with_both_tables_and_control_versions() {
+    let logical = (FRAMES - 1) * FRAME + 17;
+    let expected: Vec<_> = (0..logical).map(|p| (p / FRAME) as u8).collect();
+    for marker in [false, true] {
+        for (version, window) in [(1, 32768), (1, 131072), (2, 65536), (2, 2097152)] {
+            let (book, _) = observe(
+                variant(logical, version, window, marker, 0),
+                Limits::default(),
+            );
+            let entry = book.entry("/all").unwrap();
+            let first = FRAME + 23;
+            assert_eq!(
+                book.read_range(entry, first as u64..u64::MAX).unwrap(),
+                expected[first..]
+            );
+            assert_eq!(book.read(entry).unwrap(), expected);
+            assert_eq!(book.read_path("/end").unwrap(), [11]);
+        }
+    }
+}
+
+#[test]
+fn overlong_lzx_block_and_trailing_uncompressed_words_are_rejected() {
+    let mut oversized = sample();
+    oversized.data[oversized.content + 2] = 0x20; // 65538 字节，跨过 reset 边界。
+    let (book, _) = observe(oversized, Limits::default());
+    assert!(matches!(
+        book.read_path("/a"),
+        Err(ChmError::Corrupt { .. })
+    ));
+    for marker in [false, true] {
+        let (book, _) = observe(
+            variant(FRAMES * FRAME, 2, 65536, marker, 2),
+            Limits::default(),
+        );
+        assert!(matches!(
+            book.read_path("/end"),
+            Err(ChmError::Corrupt { .. })
+        ));
+    }
+}
+
+#[test]
+fn reset_and_per_call_work_budgets_are_independent() {
+    let mut sample = sample();
+    let mut limits = Limits::default();
+    limits.max_reset_frames = 1;
+    assert!(matches!(
+        Container::open(Arc::new(BytesSource::new(sample.data.as_slice())), limits),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+    let at = sample.table - 28 + 12;
+    sample.data[at..at + 4].copy_from_slice(&131071u32.to_le_bytes());
+    assert!(matches!(
+        Container::open(Arc::new(BytesSource::new(sample.data)), Limits::default()),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+    for extra in [2 * FRAME - 2, 2 * FRAME - 1] {
+        let mut limits = Limits::default();
+        limits.max_extra_decode_bytes = extra as u64;
+        let (book, src) = observe(variant(FRAMES * FRAME, 2, 65536, false, 0), limits);
+        let result = book.read_path("/end");
+        if extra == 2 * FRAME - 2 {
+            assert!(matches!(result, Err(ChmError::LimitExceeded { .. })));
+            assert!(src.calls.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(result.unwrap(), [11]);
+        }
+    }
+}
+
+#[test]
+fn speculative_decoding_respects_the_same_budget() {
+    let mut limits = Limits::default();
+    limits.max_extra_decode_bytes = 0;
+    limits.prefetch_workers = Some(2);
+    let (reader, src) = observe(sample(), limits);
+    reader.read_path("/a").unwrap();
+    assert_eq!(reader.read_path("/b").unwrap(), vec![2; FRAME]);
+    assert_eq!(src.calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        reader
+            .read_range(reader.entry("/b").unwrap(), 1..2)
+            .unwrap(),
+        [2]
+    );
+    assert!(matches!(
+        reader.read_path("/end"),
+        Err(ChmError::LimitExceeded { .. })
+    ));
+}
+
+struct BlockingSource {
+    source: BytesSource,
+    at: u64,
+    entered: std::sync::mpsc::Sender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl RandomAccess for BlockingSource {
+    fn len(&self) -> u64 {
+        self.source.len()
+    }
+    fn read_at(&self, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        if offset == self.at {
+            self.entered.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        }
+        self.source.read_at(offset, out)
+    }
+}
+
+#[test]
+fn concurrent_reads_share_one_output_budget_without_holding_cache_across_io() {
+    let sample = sample();
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let src = Arc::new(BlockingSource {
+        source: BytesSource::new(sample.data),
+        at: sample.content as u64,
+        entered,
+        resume: Mutex::new(wait),
+    });
+    let mut limits = Limits::default();
+    limits.max_concurrent_read_bytes = (2 * FRAME + 1) as u64;
+    let book = Container::open(src, limits).unwrap();
+    let control = book
+        .entries()
+        .iter()
+        .find(|e| e.path.ends_with("/ControlData"))
+        .unwrap();
+    std::thread::scope(|scope| {
+        let long = scope.spawn(|| book.read_path("/a"));
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert!(matches!(
+            book.read(control),
+            Err(ChmError::LimitExceeded { .. })
+        ));
+        assert!(matches!(
+            book.read_path("/b"),
+            Err(ChmError::LimitExceeded { .. })
+        ));
+        assert_eq!(book.read_path("/end").unwrap(), [11]);
+        resume.send(()).unwrap();
+        assert_eq!(long.join().unwrap().unwrap().len(), 2 * FRAME);
+    });
+    assert_eq!(book.read(control).unwrap().len(), 28);
+    assert_eq!(book.read_path("/b").unwrap().len(), FRAME);
+}
+
+#[test]
+fn failed_prefetch_retries_only_the_requested_frame() {
+    let mut limits = Limits::default();
+    limits.prefetch_workers = Some(2);
+    let (reader, src) = observe(sample(), limits);
+    src.fail_batch
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    reader.read_path("/a").unwrap();
+    assert_eq!(reader.read_path("/b").unwrap(), vec![2; FRAME]);
+    assert_eq!(
+        &src.calls.lock().unwrap()[2..],
+        &[(STRIDE as u64, 5 * STRIDE), (STRIDE as u64, FRAME + 16)]
+    );
+}
+
+#[test]
+fn another_read_can_finish_while_a_batch_is_blocked() {
+    let sample = sample();
+    let (entered, blocked) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let src = Arc::new(BlockingSource {
+        source: BytesSource::new(sample.data),
+        at: (sample.content + STRIDE) as u64,
+        entered,
+        resume: Mutex::new(wait),
+    });
+    let mut limits = Limits::default();
+    limits.prefetch_workers = Some(2);
+    let book = Container::open(src, limits).unwrap();
+    book.read_path("/a").unwrap();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| book.read_path("/b"));
+        blocked
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(book.read_path("/end").unwrap(), [11]);
+        resume.send(()).unwrap();
+        assert_eq!(next.join().unwrap().unwrap(), vec![2; FRAME]);
+    });
+    assert_eq!(book.read_path("/end").unwrap(), [11]);
+}
+
+#[test]
+fn decode_errors_release_output_reservations() {
+    let mut sample = sample();
+    sample.data[sample.content..sample.content + 4].fill(0);
+    let mut limits = Limits::default();
+    limits.max_concurrent_read_bytes = (2 * FRAME) as u64;
+    let (book, _) = observe(sample, limits);
+    assert!(matches!(
+        book.read_path("/a"),
+        Err(ChmError::Corrupt { .. })
+    ));
+    assert_eq!(book.read_path("/b").unwrap(), vec![2; FRAME]);
 }

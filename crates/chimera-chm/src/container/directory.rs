@@ -11,6 +11,13 @@ pub(super) struct Directory {
     pub lcid: u32,
     pub data: u64,
     pub entries: Vec<Entry>,
+    by_identity: Vec<usize>,
+}
+
+#[derive(Default)]
+struct Budget {
+    entries: u64,
+    path_bytes: u64,
 }
 
 struct Layout {
@@ -78,14 +85,15 @@ impl Layout {
     fn parse_leaf(
         &self,
         mut rows: Rows<'_>,
-        entries: &mut Vec<Entry>,
-        total: &mut u64,
+        mut entries: Option<&mut Vec<Entry>>,
+        budget: &mut Budget,
         limits: &Limits,
     ) -> Result<()> {
         while let Some(raw) = rows.name()? {
-            limit("entry count", entries.len() as u64 + 1, limits.max_entries)?;
-            *total = end(*total, raw.len() as u64, u64::MAX, "path bytes")?;
-            limit("path bytes", *total, limits.max_total_path_bytes)?;
+            budget.entries = end(budget.entries, 1, u64::MAX, "entry count")?;
+            limit("entry count", budget.entries, limits.max_entries)?;
+            budget.path_bytes = end(budget.path_bytes, raw.len() as u64, u64::MAX, "path bytes")?;
+            limit("path bytes", budget.path_bytes, limits.max_total_path_bytes)?;
             let section = match rows.number()? {
                 0 => Section::Uncompressed,
                 1 => Section::Compressed,
@@ -117,25 +125,71 @@ impl Layout {
             if !path.starts_with('/') {
                 path.insert(0, '/');
             }
-            entries.push(Entry {
-                path,
-                raw_path: raw.into(),
-                section,
-                offset,
-                length,
-            });
+            budget.path_bytes = end(budget.path_bytes, path.len() as u64, u64::MAX, "path bytes")?;
+            limit("path bytes", budget.path_bytes, limits.max_total_path_bytes)?;
+            if let Some(entries) = &mut entries {
+                entries.push(Entry {
+                    path,
+                    raw_path: raw.into(),
+                    section,
+                    offset,
+                    length,
+                });
+            }
         }
         Ok(())
     }
 }
 
+fn compare_entries(a: &Entry, b: &Entry) -> std::cmp::Ordering {
+    let section = |s| match s {
+        Section::Uncompressed => (0, 0),
+        Section::Compressed => (1, 0),
+        Section::Other(n) => (2, n),
+    };
+    (&a.path, &a.raw_path, section(a.section), a.offset, a.length).cmp(&(
+        &b.path,
+        &b.raw_path,
+        section(b.section),
+        b.offset,
+        b.length,
+    ))
+}
+
 impl Directory {
+    fn new(lcid: u32, data: u64, mut entries: Vec<Entry>) -> Self {
+        entries.sort_by(|a, b| (&a.path, &a.raw_path).cmp(&(&b.path, &b.raw_path)));
+        // 相同路径和原始字节的条目仍按原始顺序枚举。另存下标以验证完整身份。
+        let mut by_identity: Vec<_> = (0..entries.len()).collect();
+        by_identity.sort_unstable_by(|&a, &b| compare_entries(&entries[a], &entries[b]));
+        Self {
+            lcid,
+            data,
+            entries,
+            by_identity,
+        }
+    }
+
+    fn find_by(&self, mut compare: impl FnMut(&Entry) -> std::cmp::Ordering) -> bool {
+        self.by_identity
+            .binary_search_by(|&i| compare(&self.entries[i]))
+            .is_ok()
+    }
+
+    pub fn contains(&self, entry: &Entry) -> bool {
+        self.find_by(|candidate| compare_entries(candidate, entry))
+    }
+
     pub fn parse(src: &dyn RandomAccess, limits: &Limits) -> Result<Self> {
         let layout = Layout::parse(src)?;
         let dir = layout.dir;
         let mut h = [0; ITSP_LEN as usize];
         read(src, dir, &mut h)?;
         let size = u32_at(&h, 16);
+        let stride = 1u32
+            .checked_shl(u32_at(&h, 20))
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| corrupt("ITSP quickref density", dir))? as usize;
         let depth = u32_at(&h, 24);
         let root = u32_at(&h, 28);
         let head = u32_at(&h, 32);
@@ -168,10 +222,10 @@ impl Directory {
             marks: bytes(count.into())?,
         };
         if root != NONE {
-            pages.check_index(root, depth)?;
+            pages.check_index(root, depth, stride)?;
         }
         let mut entries = Vec::new();
-        let mut total = 0;
+        let mut budget = Budget::default();
         let mut current = head;
         let mut previous = NONE;
         let mut before_head = NONE;
@@ -183,32 +237,38 @@ impl Directory {
             } else if prev != previous {
                 return Err(corrupt("PMGL previous", addr));
             }
-            layout.parse_leaf(Rows::new(page, 20, addr)?, &mut entries, &mut total, limits)?;
+            layout.parse_leaf(
+                Rows::new(page, 20, addr, stride)?,
+                Some(&mut entries),
+                &mut budget,
+                limits,
+            )?;
             previous = current;
             current = u32_at(page, 16);
         }
         if previous != tail {
             return Err(corrupt("ITSP tail", dir));
         }
-        // 某些书的 index_head 有前驱。和 chmlib 一样从 head 枚举，仍验证前驱链无环。
+        // 某些书的 index_head 有前驱。和 chmlib 一样从 head 枚举，前驱块也要完整解析并计费。
         let mut next = head;
         while before_head != NONE {
             let (addr, page) = pages.leaf(before_head)?;
             if u32_at(page, 16) != next {
                 return Err(corrupt("PMGL next", addr));
             }
+            layout.parse_leaf(
+                Rows::new(page, 20, addr, stride)?,
+                None,
+                &mut budget,
+                limits,
+            )?;
             next = before_head;
             before_head = u32_at(page, 12);
         }
         if pages.marks.iter().any(|&mark| mark != VISITED) {
             return Err(corrupt("unreachable directory chunk", dir));
         }
-        entries.sort_by(|a, b| (&a.path, &a.raw_path).cmp(&(&b.path, &b.raw_path)));
-        Ok(Self {
-            lcid: layout.lcid,
-            data: layout.data,
-            entries,
-        })
+        Ok(Self::new(layout.lcid, layout.data, entries))
     }
 }
 
@@ -232,7 +292,7 @@ impl Pages<'_> {
         Ok(addr)
     }
 
-    fn check_index(&mut self, root: u32, depth: u32) -> Result<()> {
+    fn check_index(&mut self, root: u32, depth: u32, stride: usize) -> Result<()> {
         let mut stack = Vec::new();
         let mark = self
             .marks
@@ -249,7 +309,7 @@ impl Pages<'_> {
             if !self.buf.starts_with(b"PMGI") {
                 return Err(corrupt("PMGI signature", addr));
             }
-            let mut rows = Rows::new(&self.buf, 8, addr)?;
+            let mut rows = Rows::new(&self.buf, 8, addr, stride)?;
             if rows.left == 0 {
                 return Err(corrupt("empty PMGI", addr));
             }
@@ -293,11 +353,17 @@ impl Pages<'_> {
 struct Rows<'a> {
     data: &'a [u8],
     left: u16,
+    stride: usize,
+    quickrefs: &'a [u8],
+    data_len: usize,
+    index: usize,
+    previous: usize,
+    one_based: Option<bool>,
     addr: u64,
 }
 
 impl<'a> Rows<'a> {
-    fn new(page: &'a [u8], header: usize, addr: u64) -> Result<Self> {
+    fn new(page: &'a [u8], header: usize, addr: u64, stride: usize) -> Result<Self> {
         let free = u32_at(page, 4) as usize;
         let data = page
             .len()
@@ -306,15 +372,58 @@ impl<'a> Rows<'a> {
             .and_then(|last| page.get(header..last))
             .ok_or_else(|| corrupt("directory free space", addr))?;
         let left = u16::from_le_bytes([page[page.len() - 2], page[page.len() - 1]]);
-        Ok(Self { data, left, addr })
+        // 尾部逆序排列 u16 偏移，首组起点隐含为 0，末尾两字节为记录数。
+        let count = usize::from(left).saturating_sub(1) / stride;
+        let quickrefs = &page[page.len() - free..page.len() - 2];
+        if count.checked_mul(2).is_none_or(|n| n > quickrefs.len()) {
+            return Err(corrupt("directory quickref space", addr));
+        }
+        Ok(Self {
+            data,
+            left,
+            addr,
+            stride,
+            quickrefs,
+            data_len: data.len(),
+            index: 0,
+            previous: 0,
+            one_based: None,
+        })
     }
     fn name(&mut self) -> Result<Option<&'a [u8]>> {
         if self.left == 0 {
             if !self.data.is_empty() {
                 return Err(corrupt("directory record count", self.addr));
             }
+            // 记录数恰好整除步长，且之前的偏移已确定采用 chmcmd 约定时，
+            // 末条记录还有一个 quickref。hhc 在此处可能只有任意填充。
+            if self.one_based == Some(true)
+                && self.index.is_multiple_of(self.stride)
+                && self
+                    .quickrefs
+                    .last_chunk::<2>()
+                    .map(|w| usize::from(u16::from_le_bytes(*w)))
+                    != Some(self.previous)
+            {
+                return Err(corrupt("directory final quickref", self.addr));
+            }
             return Ok(None);
         }
+        let offset = self.data_len - self.data.len();
+        if self.index != 0 && self.index.is_multiple_of(self.stride) {
+            let bad = || corrupt("directory quickref", self.addr);
+            let (rest, word) = self.quickrefs.split_last_chunk::<2>().ok_or_else(bad)?;
+            let reference = usize::from(u16::from_le_bytes(*word));
+            // hhc 按 0 起算（密度 2 对应下标 5、10…），chmcmd 按 1 起算（4、9…）。
+            // 同一页必须一致，且偏移相对记录区起点，不能落在记录中间。
+            let one_based = *self.one_based.get_or_insert(reference == self.previous);
+            if reference != if one_based { self.previous } else { offset } {
+                return Err(bad());
+            }
+            self.quickrefs = rest;
+        }
+        self.previous = offset;
+        self.index += 1;
         self.left -= 1;
         let len = self.number()?;
         let (raw, rest) = usize::try_from(len)
@@ -341,5 +450,37 @@ impl<'a> Rows<'a> {
             }
         }
         Err(corrupt("unterminated ENCINT", self.addr))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_names_take_logarithmic_comparisons_and_keep_enumeration_order() {
+        let entries: Vec<_> = (0..4096)
+            .rev()
+            .map(|offset| Entry {
+                path: "/same".to_owned(),
+                raw_path: b"/same".as_slice().into(),
+                section: Section::Uncompressed,
+                offset,
+                length: 1,
+            })
+            .collect();
+        let directory = Directory::new(0, 0, entries);
+        assert_eq!(directory.entries[0].offset, 4095);
+        for entry in &directory.entries {
+            let mut comparisons = 0;
+            assert!(directory.find_by(|candidate| {
+                comparisons += 1;
+                compare_entries(candidate, entry)
+            }));
+            assert!(comparisons <= 14);
+        }
+        let mut forged = directory.entries[0].clone();
+        forged.section = Section::Other(0);
+        assert!(!directory.contains(&forged));
     }
 }
