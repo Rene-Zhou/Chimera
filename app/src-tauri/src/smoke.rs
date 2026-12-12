@@ -206,6 +206,8 @@ mod feature {
         ProbeReady,
         ProbeResult,
         SameChild,
+        CrossChildBlocked,
+        MessageOrigin,
         PageRendered,
         IpcResult,
         FallbackStarted,
@@ -230,6 +232,9 @@ mod feature {
         NavigationCsp,
         TopNavigationBlocked,
         IpcCountUnchanged,
+        ProtocolCounters,
+        NavigationPolicy,
+        MissingPage,
     }
 
     #[derive(Deserialize)]
@@ -237,6 +242,13 @@ mod feature {
         check: ProbeCheck,
         expected: bool,
         actual: Option<bool>,
+    }
+
+    #[derive(Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    pub(crate) enum ChildIpc {
+        Absent,
+        WindowsDenied,
     }
 
     impl Smoke {
@@ -270,6 +282,7 @@ mod feature {
             stage: Option<SmokeStage>,
             probe: Option<ProbeEvidence>,
             benchmark: bool,
+            child_ipc: Option<ChildIpc>,
         ) -> bool {
             if let Some(stage) = stage {
                 if let Some(probe) = probe {
@@ -322,9 +335,20 @@ mod feature {
                 && !counts.navigation.contains_key("shell-probe:allowed")
                 && !counts.navigation.contains_key("offsite:allowed");
             let correct_benchmark = self.benchmark.is_some() == benchmark;
-            if !correct_ipc || !correct_protocol || !correct_navigation || !correct_benchmark {
+            let expected_child_ipc = if cfg!(windows) {
+                ChildIpc::WindowsDenied
+            } else {
+                ChildIpc::Absent
+            };
+            let correct_child_ipc = child_ipc == Some(expected_child_ipc);
+            if !(correct_ipc
+                && correct_protocol
+                && correct_navigation
+                && correct_benchmark
+                && correct_child_ipc)
+            {
                 self.fail(format_args!(
-                    "missing-evidence ipc={correct_ipc} protocol={correct_protocol} navigation={correct_navigation} benchmark={correct_benchmark}"
+                    "missing-evidence ipc={correct_ipc} protocol={correct_protocol} navigation={correct_navigation} benchmark={correct_benchmark} child_ipc={correct_child_ipc}"
                 ));
                 return false;
             }
@@ -337,6 +361,13 @@ mod feature {
                 println!("CHIMERA_SMOKE PASS benchmark=toc-and-two-pages");
             } else {
                 println!("CHIMERA_SMOKE SKIP benchmark");
+            }
+            if cfg!(windows) {
+                println!(
+                    "CHIMERA_SMOKE IPC child_invoke=present apps=denied plugins=acl fallback=frame-only"
+                );
+            } else {
+                println!("CHIMERA_SMOKE IPC child_invoke=absent");
             }
             println!(
                 "CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked"
@@ -395,20 +426,24 @@ mod feature {
 }
 
 #[cfg(feature = "smoke")]
-pub(crate) use feature::{ProbeEvidence, SmokeStage, bridge};
+pub(crate) use feature::{ChildIpc, ProbeEvidence, SmokeStage, bridge};
 
 #[cfg(all(feature = "smoke", windows))]
 pub(crate) fn observe_frame_messages(
     window: &tauri::WebviewWindow,
     smoke: Arc<Smoke>,
 ) -> tauri::Result<()> {
+    use tauri::Manager;
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_4, ICoreWebView2Frame2};
     use webview2_com::{FrameCreatedEventHandler, FrameWebMessageReceivedEventHandler, take_pwstr};
     use windows_core::{Interface, PWSTR};
 
+    let app = window.app_handle().clone();
     window.with_webview(move |webview| {
+        let audit = smoke.clone();
+        let mut registration = 0;
         // COM 对象及其事件回调只在 WebView2 的 UI 线程上使用。
-        let register = || unsafe {
+        let mut register = || unsafe {
             let controller = webview.controller();
             let core = controller.CoreWebView2()?.cast::<ICoreWebView2_4>()?;
             core.add_FrameCreated(
@@ -417,7 +452,8 @@ pub(crate) fn observe_frame_messages(
                         return Ok(());
                     };
                     let frame = args.Frame()?.cast::<ICoreWebView2Frame2>()?;
-                    let smoke = smoke.clone();
+                    let smoke = audit.clone();
+                    let mut registration = 0;
                     frame.add_WebMessageReceived(
                         &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
                             let Some(args) = args else {
@@ -430,6 +466,11 @@ pub(crate) fn observe_frame_messages(
                             else {
                                 return Ok(());
                             };
+                            if message.pointer("/options/customProtocolIpcBlocked")
+                                != Some(&serde_json::Value::Bool(true))
+                            {
+                                return Ok(());
+                            }
                             let stage = match message.get("cmd").and_then(serde_json::Value::as_str)
                             {
                                 Some("library_list") => "library_list",
@@ -445,14 +486,14 @@ pub(crate) fn observe_frame_messages(
                             }
                             Ok(())
                         })),
-                        &mut 0,
+                        &mut registration,
                     )
                 })),
-                &mut 0,
+                &mut registration,
             )
         };
-        if register().is_err() {
-            eprintln!("WebView2 frame message registration failed");
+        if register().is_err() && smoke.fail(format_args!("frame-observer-setup")) {
+            app.exit(1);
         }
     })
 }

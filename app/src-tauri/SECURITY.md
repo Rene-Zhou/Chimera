@@ -37,4 +37,8 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 ## 验证
 
-`--features smoke` 且 `CHIMERA_SMOKE=1` 时，Rust 按固定阶段统计协议的会话判定及 HTTP 状态、命令是否进入应用 handler 及授权判定、导航决定。统计不含书名、URL、请求参数、凭证或内容。同书 script、iframe 和 fetch 各有成功对照。跨书负例要求 Rust 收到请求并返回 403。应用 IPC 对照验证带授权调用成功、缺少授权调用在 Rust 入口被拒绝。内容 iframe 的 IPC fetch 需要具体的 CSP 报告、浏览器错误和 Rust handler 计数保持不变。任一超时导致失败。仅合成探针页的 CSP 放行跨会话请求，以便实测 Rust 协议拒绝，WebKitGTK 只在冒烟启用探针 fetch 所需的 scheme CORS。正常书页使用生产策略。三平台 CI 使用 A 层样本，本机可另外验证基准书。
+`--features smoke` 且 `CHIMERA_SMOKE=1` 时，Rust 按固定阶段统计协议的会话判定及 HTTP 状态、命令是否进入应用 handler 及授权判定、导航决定。统计不含书名、URL、请求参数、凭证或内容。同书 script、iframe 和 fetch 各有成功对照，跨书负例要求 Rust 收到请求并返回 403。导航检查同时要求书页的站外 CSP 拒绝，以及 Rust 拒绝合成的顶层导航并允许主界面重载。重载后复核原会话已经失效。
+
+应用 IPC 对照验证带授权调用成功、缺少授权调用被 Rust 拒绝。macOS 和 Linux 要求合成书页中不存在 Tauri 调用入口。Windows 用保留独立书页 origin 的合成子框架通过 Tauri 自定义协议调用应用和核心插件命令，分别核验 Rust 授权拒绝计数和 ACL 返回。另在保持生产 sandbox 的合成书页中触发 Tauri 原有的 postMessage 回退，要求 WebView2 子框架事件收到实际消息且应用 handler 计数保持不变。Wry 只给顶层消息事件注册 IPC handler，冒烟的子框架监听器仅计数。子框架测试用的 CSP 和 origin 设置仅用于合成探针，WebKitGTK 也仅在冒烟启用探针 fetch 所需的 scheme CORS。
+
+任一探针超时都判定失败。窗口提前销毁、事件循环提前结束或超时会输出固定原因并以非零状态退出。三平台 CI 同时要求退出码为 0、日志含完整最终 PASS 行且无 FAIL 行。CI 使用 A 层样本，本机可另外验证基准书。

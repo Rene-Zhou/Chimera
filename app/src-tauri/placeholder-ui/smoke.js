@@ -26,23 +26,20 @@ function onceFrom(frame, type, origin = "null") {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       window.removeEventListener("message", receive);
-      reject(new ProbeFailure({
-        "probe-ready": "probe-ready", "probe-result": "probe-result", "same-child": "same-child",
-        "page-rendered": "page-rendered", "ipc-result": "ipc-result", "fallback-started": "fallback-started",
-      }[type], true, false));
+      reject(new ProbeFailure(type, true, false));
     }, deadlineMs);
     function receive(event) {
       if (event.source !== frame.contentWindow) return;
       if (type === "same-child" && event.data?.smoke === "cross-child-unexpected") {
         clearTimeout(timer);
         window.removeEventListener("message", receive);
-        reject(new Error("cross child loaded"));
+        reject(new ProbeFailure("cross-child-blocked", true, false));
         return;
       }
       if (event.data?.smoke !== type) return;
       clearTimeout(timer);
       window.removeEventListener("message", receive);
-      if (event.origin !== origin) reject(new Error("unexpected origin"));
+      if (event.origin !== origin) reject(new ProbeFailure("message-origin", true, false));
       else resolve(event.data);
     }
     window.addEventListener("message", receive);
@@ -102,14 +99,14 @@ async function checkPlugins() {
   );
 }
 
-async function countUntil(condition) {
+async function countUntil(check, condition) {
   const deadline = performance.now() + deadlineMs;
   do {
     const counts = await invoke("smoke_snapshot");
     if (condition(counts)) return counts;
     await new Promise(resolve => setTimeout(resolve, 50));
   } while (performance.now() < deadline);
-  throw new Error("audit deadline");
+  throw new ProbeFailure(check, true, false);
 }
 
 async function checkProbe(a, b, frame) {
@@ -146,6 +143,7 @@ async function checkProbe(a, b, frame) {
   probeFlag("name-local", navigated.nameLocal);
   probeFlag("tauri-entry", navigated.tauriEntry, windows);
   if (windows) await checkWindowsIpc(a, frame, ipcAfter);
+  return windows ? "windows-denied" : "absent";
 }
 
 async function checkWindowsIpc(book, sandboxedFrame, before) {
@@ -174,7 +172,7 @@ async function checkWindowsIpc(book, sandboxedFrame, before) {
     const fallback = onceFrom(sandboxedFrame, "fallback-started");
     sandboxedFrame.contentWindow.postMessage({ smoke: "run-fallback" }, "*");
     probeFlag("fallback-csp", (await fallback).blocked);
-    const counts = await countUntil(({ frame_messages }) =>
+    const counts = await countUntil("frame-ipc-counters", ({ frame_messages }) =>
       ["library_list", "book_toc", "app", "window", "webview"].every(key => frame_messages[key] === 1)
     );
     probeFlag("fallback-reply", responded, false);
@@ -216,7 +214,10 @@ export async function runSmoke() {
       require(sessionStorage.getItem("smoke-reload") !== null);
       const rendered = await load(mount(), b.url, "page-rendered");
       require(rendered.noInvoke && rendered.freshName);
-      await invoke("smoke_finish", { benchmark: sessionStorage.getItem("smoke-reload") === "benchmark" });
+      await invoke("smoke_finish", {
+        benchmark: sessionStorage.getItem("smoke-reload") === "benchmark",
+        childIpc: sessionStorage.getItem("smoke-child-ipc"),
+      });
       return;
     }
 
@@ -234,23 +235,23 @@ export async function runSmoke() {
     await Promise.all([bridgeReady(aFrame), bridgeReady(bFrame)]);
 
     stage = "probe";
-    await checkProbe(a, b, aFrame);
+    const childIpc = await checkProbe(a, b, aFrame);
     const bNavigated = await load(bFrame, b.content_base + "_chimera/smoke", "probe-ready");
     probeFlag("top-isolated", bNavigated.topIsolated);
     probeFlag("no-shell-invoke", bNavigated.noInvoke);
     probeFlag("fresh-name", bNavigated.freshName);
 
     stage = "protocol-counts";
-    await countUntil(({ protocol }) =>
+    await countUntil("protocol-counters", ({ protocol }) =>
       ["script", "iframe", "fetch"].every(kind =>
         protocol[kind + ":Allowed:200"] && protocol[kind + ":WrongBook:403"]
       )
     );
     stage = "navigation";
     location.assign("/__chimera_smoke_denied__");
-    await countUntil(({ navigation }) => navigation["shell-probe:denied"]);
+    await countUntil("navigation-policy", ({ navigation }) => navigation["shell-probe:denied"]);
     aFrame.src = a.content_base + "chimera-smoke-absent.htm";
-    await countUntil(({ protocol }) => protocol["book-resource:Allowed:404"]);
+    await countUntil("missing-page", ({ protocol }) => protocol["book-resource:Allowed:404"]);
     aFrame.remove();
     bFrame.remove();
     const replacement = await load(mount(), b.url, "page-rendered");
@@ -263,6 +264,7 @@ export async function runSmoke() {
 
     stage = "reload";
     sessionStorage.setItem("smoke-reload", benchmark ? "benchmark" : "synthetic");
+    sessionStorage.setItem("smoke-child-ipc", childIpc);
     location.reload();
   } catch (error) {
     await invoke("smoke_finish", { code: stage, probe: error instanceof ProbeFailure ? error.evidence : null });

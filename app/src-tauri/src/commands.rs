@@ -615,7 +615,7 @@ pub(crate) use smoke_commands::*;
 #[cfg(feature = "smoke")]
 mod smoke_commands {
     use super::*;
-    use crate::smoke::{ProbeEvidence, SmokeStage, Snapshot};
+    use crate::smoke::{ChildIpc, ProbeEvidence, SmokeStage, Snapshot};
 
     #[derive(Serialize)]
     pub(crate) struct SmokeBooks {
@@ -666,9 +666,10 @@ mod smoke_commands {
         code: Option<SmokeStage>,
         probe: Option<ProbeEvidence>,
         benchmark: Option<bool>,
+        child_ipc: Option<ChildIpc>,
     ) -> ApiResult<()> {
         let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
-        let passed = smoke.finish(code, probe, benchmark.unwrap_or_default());
+        let passed = smoke.finish(code, probe, benchmark.unwrap_or_default(), child_ipc);
         app.exit(i32::from(!passed));
         Ok(())
     }
