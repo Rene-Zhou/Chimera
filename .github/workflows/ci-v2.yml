@@ -10,6 +10,10 @@ on:
       - 'rust-toolchain.toml'
       - 'tools/**'
       - 'fixtures/**'
+      - 'app/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/ci-v2.yml'
   pull_request:
     paths:
@@ -19,6 +23,10 @@ on:
       - 'rust-toolchain.toml'
       - 'tools/**'
       - 'fixtures/**'
+      - 'app/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - '.github/workflows/ci-v2.yml'
 
 concurrency:
@@ -36,6 +44,11 @@ jobs:
       - name: 安装 Rust 工具链
         run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
+      - name: 安装 Tauri 的 Linux 系统依赖
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
       - name: 检查格式
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
@@ -43,3 +56,23 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 运行测试
         run: cargo test --workspace
+
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+      - name: 安装 Playwright 浏览器
+        run: pnpm --filter @chimera/bridge exec playwright install --with-deps chromium webkit
+      - name: Lint
+        run: pnpm lint
+      - name: 类型检查
+        run: pnpm typecheck
+      - name: 测试
+        run: pnpm test

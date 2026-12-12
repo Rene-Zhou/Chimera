@@ -131,7 +131,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 
 | WP | 内容 | 模型 / 强度 | 验收 |
 |---|---|---|---|
-| 4.1 | iOS 与 Android 构建配置；文档类型与打开方式；Android SAF 的 `RandomAccess` 实现；生命周期与 WebView 状态恢复；CI 移动端构建 | Sol / high | 真机上能打开基准书；折叠屏展开或折叠后状态不丢失 |
+| 4.1 | **先解决移动端内容隔离**（WP2.2 安全评审 B1：Android 不支持 `DOCUMENT_START_SCRIPT` 时 Wry 会把含 IPC 授权值的初始化脚本注入自定义协议响应；Tauri 把 `chm` 协议也认作 `Local`。WP2.2 在移动端禁用了内容协议，本 WP 需给出经 Astra 安全评审的方案后再启用）；iOS 与 Android 构建配置；文档类型与打开方式；Android SAF 的 `RandomAccess` 实现；生命周期与 WebView 状态恢复；CI 移动端构建 | Sol / high | 真机上能打开基准书；折叠屏展开或折叠后状态不丢失 |
 | 4.2 | `shell-phone` 实现（PRD U2b）：书库首页、书籍主页、沉浸式阅读页、"最近页面"栈、全屏会话、底部工具栏与手势、返回行为规则；中屏浮层；折叠屏切换外壳时保持状态 | **Opus / high** | 👤 首要用户在 iPad、手机、Android 宽屏上验收 |
 | 4.3 | 移动端性能：内存上限、后台建索引、启动优化 | Astra / medium | 满足 PRD §8 的移动端指标 |
 
