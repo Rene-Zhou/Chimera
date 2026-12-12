@@ -18,3 +18,9 @@ export function shortcut(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | 
   if (e.shiftKey) return key === "+" || key === "=" || key === "g";
   return ["[", "]", "f", "g", "k", "t", "w", "0", "+", "=", "-"].includes(key);
 }
+
+/** 以 UTF-16 长度限制消息字段，不拆开代理对。 */
+export function clipped(text: string, limit: number) {
+  if (text.length <= limit) return text;
+  return text.slice(0, /[\uD800-\uDBFF]/.test(text[limit - 1]) ? limit - 1 : limit);
+}

@@ -6,7 +6,9 @@ settings:
 
 importers:
 
-  .:
+  .: {}
+
+  app/bridge:
     devDependencies:
       '@playwright/test':
         specifier: 1.61.1

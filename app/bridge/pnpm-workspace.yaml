@@ -1,5 +1,0 @@
-# 独立锁文件，便于单独构建注入脚本。
-packages:
-  - .
-allowBuilds:
-  esbuild: true

@@ -1,27 +1,58 @@
 import { BRIDGE_DOM_ATTRIBUTES as attr, type Heading, type PageLocator, type TextQuote } from "../protocol";
-import { all, atPoint, byId, byName, ElementType, escapeCss, one, rect, scroll, selection } from "./native";
+import { all, atPoint, byId, byName, ElementType, escapeCss, rect, scroll, selection, setAttr } from "./native";
+import { clipped } from "./input";
 import { bestQuote } from "./search";
 import { block, markMatches, textIndex } from "./text";
 
-function structure(element: Element) {
+// 生成和解析路径均使用同一组逻辑子节点，跳过宽表格的布局包裹器。
+function* children(parent: Element) {
+  for (const child of parent.children) {
+    if (child.hasAttribute(attr.tableWrap)) yield* child.children;
+    else yield child;
+  }
+}
+
+function structure(element: Element, ordinals = new WeakMap<Element, number>()) {
   const parts: string[] = [];
-  for (let el: Element | null = element; el && el !== document.body; el = el.parentElement) {
-    let n = 1;
-    for (let sib = el.previousElementSibling; sib; sib = sib.previousElementSibling) {
-      if (sib.localName === el.localName) n++;
+  let length = 4;
+  for (let el = element; el !== document.body;) {
+    let parent = el.parentElement;
+    if (parent?.hasAttribute(attr.tableWrap)) parent = parent.parentElement;
+    if (!parent) return;
+    if (!ordinals.has(el)) {
+      const counts = new Map<string, number>();
+      for (const child of children(parent)) {
+        const n = (counts.get(child.localName) ?? 0) + 1;
+        counts.set(child.localName, n);
+        ordinals.set(child, n);
+      }
     }
-    parts.push(escapeCss(el.localName) + ":nth-of-type(" + n + ")");
+    const n = ordinals.get(el);
+    if (!n) return;
+    const part = escapeCss(el.localName) + ":nth-of-type(" + n + ")";
+    length += part.length + 1;
+    if (length > 1024) return;
+    parts.push(part);
+    el = parent;
   }
   return ["body", ...parts.reverse()].join(">");
 }
 
-/** 目录同步使用书页的实际标题元素，包括没有 id 的旧书。 */
+/** 每个父元素只统计一次子节点。协议要求标题必须带有效的结构路径。 */
 export function headings(path: string): Heading[] {
-  return Array.from(all("h1,h2,h3,h4,h5,h6"), el => ({
-    level: Number(el.localName[1]) as Heading["level"],
-    text: el.textContent?.trim() ?? "",
-    locator: { path, css: structure(el), ...(el.id && { fragment: el.id }) },
-  }));
+  const result: Heading[] = [];
+  const ordinals = new WeakMap<Element, number>();
+  for (const el of all("h1,h2,h3,h4,h5,h6")) {
+    const css = structure(el, ordinals);
+    if (!css) continue;
+    result.push({
+      level: Number(el.localName[1]) as Heading["level"],
+      text: clipped(el.textContent?.trim() ?? "", 256),
+      locator: { path, css, ...(el.id && el.id.length <= 1024 && { fragment: el.id }) },
+    });
+    if (result.length === 2000) break;
+  }
+  return result;
 }
 
 function ratio(value: number) {
@@ -43,11 +74,11 @@ export function position(path: string): PageLocator {
       const { height, top } = rect.call(target);
       if (!height) continue;
       const text = (target.textContent ?? "").trim();
-      const exact = text.slice(0, 96);
+      const exact = clipped(text, 96);
+      const css = structure(target);
       return {
-        path, css: structure(target), progress: ratio(-top / height),
-        ...(target.id && { fragment: target.id }),
-        ...(exact && { quote: { exact, suffix: text.slice(96, 128) } }),
+        path, ...(css && { css }), progress: css ? ratio(-top / height) : ratio(scrollY / Math.max(1, pageHeight())),
+        ...(exact && { quote: { exact, suffix: clipped(text.slice(exact.length), 32) } }),
       };
     }
   }
@@ -57,27 +88,46 @@ export function position(path: string): PageLocator {
 /** 为选区附加实际选中的引用及相邻上下文。 */
 export function selected(path: string) {
   const s = selection();
-  const text = s?.toString() ?? "";
+  const full = s?.toString() ?? "";
+  const text = clipped(full, 16384);
   if (!s || !text || !s.rangeCount) return { text: "", locator: null };
   const range = s.getRangeAt(0);
   const node = range.startContainer;
-  const target = block(node instanceof ElementType ? node : node.parentElement ?? document.body);
+  const target = block(node instanceof ElementType ? node : node.parentElement ?? document.body ?? document.documentElement);
   const quote: TextQuote = { exact: text };
   const context = range.cloneRange();
   context.selectNodeContents(target);
   context.setEnd(node, range.startOffset);
-  quote.prefix = context.toString().slice(-40);
+  quote.prefix = context.toString().slice(-40).replace(/^[\uDC00-\uDFFF]/, "");
+  let suffix = full.slice(text.length, text.length + 41);
   if (target.contains(range.endContainer)) {
     context.selectNodeContents(target);
     context.setStart(range.endContainer, range.endOffset);
-    quote.suffix = context.toString().slice(0, 40);
+    suffix += context.toString().slice(0, 41);
   }
-  return { text, locator: { path, css: structure(target), quote } };
+  quote.suffix = clipped(suffix, 40);
+  const css = structure(target);
+  return { text, locator: { path, ...(css && { css }), quote } };
 }
 
 function cssTarget(css?: string) {
-  try { return css ? one(css) : null; }
-  catch { return null; }
+  if (!css || css.length > 1024 || !document.body) return null;
+  const [root, ...parts] = css.split(">");
+  if (root !== "body") return null;
+  let target: Element = document.body;
+  for (const part of parts) {
+    const match = /^(.+):nth-of-type\(([1-9]\d*)\)$/.exec(part);
+    if (!match) return null;
+    let n = Number(match[2]);
+    for (const child of children(target)) {
+      if (escapeCss(child.localName) === match[1] && --n === 0) {
+        target = child;
+        break;
+      }
+    }
+    if (n !== 0) return null;
+  }
+  return target;
 }
 
 function align(el: Element, progress = 0) {
@@ -88,7 +138,7 @@ function align(el: Element, progress = 0) {
 interface Resolution {
   by: "fragment" | "quote" | "css" | "progress";
   target?: Element;
-  clear?: () => void;
+  marks?: ReturnType<typeof markMatches>;
   align: () => void;
 }
 
@@ -106,12 +156,14 @@ export function resolve(locator: PageLocator, highlight: boolean): Resolution | 
     const span = bestQuote(index.text, quote, css ? offset => css.contains(run(offset)) : undefined);
     if (span) {
       const target = block(run(span.start).parentElement!);
-      const marks = highlight ? markMatches(index, [span]) : undefined;
-      for (const mark of marks?.hits[0] ?? []) mark.setAttribute(attr.hit, "current");
+      // 阅读位置的引用取自块首，即便请求闪烁也应保持块内偏移。
+      const readingPosition = css === target && progress !== undefined;
+      const marks = highlight && !readingPosition ? markMatches(index, [span]) : undefined;
+      for (const mark of marks?.hits[0] ?? []) setAttr.call(mark, attr.hit, "current");
       const first = marks?.hits[0][0];
       return {
-        by: "quote", target: first ?? target, clear: marks?.clear,
-        align: () => align(first ?? target, !first && css === target ? progress : 0),
+        by: "quote", target: first ?? target, marks,
+        align: () => align(first ?? target, readingPosition ? progress : 0),
       };
     }
   }

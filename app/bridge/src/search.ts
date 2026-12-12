@@ -5,10 +5,15 @@ export interface Span { start: number; end: number }
 /** 按字面量查找，使用原字符串的 UTF-16 偏移以便直接映射到 Text 节点。 */
 export function matches(text: string, query: string): Span[] {
   if (!query.trim()) return [];
-  const pattern = query.replace(/[.*+?^$()|[\]\\]/g, "\\$&").replace(/\s+/g, "\\s+");
-  return Array.from(text.matchAll(new RegExp(pattern, "giu")), m => ({
-    start: m.index, end: m.index + m[0].length,
-  }));
+  // Unicode 模式不接受字符类外的 \-，用十六进制表示连字符。
+  const pattern = query.replace(/[\\^$.*+?()[\]{}|/-]/g, c => c === "-" ? "\\x2d" : "\\" + c)
+    .replace(/\s+/g, "\\s+");
+  const spans: Span[] = [];
+  for (const m of text.matchAll(new RegExp(pattern, "giu"))) {
+    spans.push({ start: m.index, end: m.index + m[0].length });
+    if (spans.length === 5000) break;
+  }
+  return spans;
 }
 
 /** 忽略排版空白。重复项按左右连续相同的上下文长度选取，结构路径只打破平局。 */

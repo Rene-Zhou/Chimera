@@ -39,3 +39,10 @@ test("快捷键白名单排除系统组合及普通输入", () => {
   expect(shortcut({ ...key, metaKey: false })).toBe(false);
   expect(shortcut({ ...key, altKey: true })).toBe(false);
 });
+
+test("特殊符号按字面量查找，命中数封顶", () => {
+  for (const query of ["{", "}", "\\", "{2}", "-", "/", "[]"]) {
+    expect(matches("前" + query + "后", query)).toEqual([{ start: 1, end: 1 + query.length }]);
+  }
+  expect(matches("x".repeat(6000), "x")).toHaveLength(5000);
+});

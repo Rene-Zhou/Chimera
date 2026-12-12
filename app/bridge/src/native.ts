@@ -1,6 +1,7 @@
 // 在首个同步脚本执行时抓取引用。只减少与旧书脚本的冲突，不能作为授权依据。
 export const all = document.querySelectorAll.bind(document);
-export const one = document.querySelector.bind(document);
+export const NativeMutationObserver = MutationObserver;
+export const descendants = Element.prototype.querySelectorAll;
 export const byId = document.getElementById.bind(document);
 export const byName = document.getElementsByName.bind(document);
 export const atPoint = document.elementFromPoint.bind(document);
@@ -30,3 +31,12 @@ export const escapeCss = CSS.escape;
 export const closest = Element.prototype.closest;
 export const rect = Element.prototype.getBoundingClientRect;
 export const intoView = Element.prototype.scrollIntoView;
+export const setAttr = Element.prototype.setAttribute;
+export const removeAttr = Element.prototype.removeAttribute;
+export const replaceChild = Node.prototype.replaceChild;
+export const replaceElement = Element.prototype.replaceWith;
+export const observeResize = ResizeObserver.prototype.observe;
+export const disconnectResize = ResizeObserver.prototype.disconnect;
+export const messageSource = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "source")!.get!;
+export const messageData = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data")!.get!;
+export const messagePorts = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "ports")!.get!;

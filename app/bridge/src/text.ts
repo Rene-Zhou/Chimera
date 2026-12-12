@@ -1,5 +1,5 @@
 import { BRIDGE_DOM_ATTRIBUTES as attr } from "../protocol";
-import { closest, computed, create, fragment, showText, textNode, walker } from "./native";
+import { closest, computed, create, fragment, replaceChild, setAttr, showText, textNode, walker } from "./native";
 import type { Span } from "./search";
 
 const blocks = "p,h1,h2,h3,h4,h5,h6,li,dt,dd,td,th,pre,blockquote,section,article,div,body";
@@ -15,7 +15,7 @@ interface Run { node: Text; start: number; end: number }
 /** 只在查找/回跳时建立索引；块之间有分隔，行内元素之间不人为插空格。 */
 export function textIndex() {
   const runs: Run[] = [];
-  const tree = walker(document.body, showText);
+  const tree = walker(document.body ?? document.documentElement, showText);
   let text = "";
   let previous: Element | undefined;
   for (let node = tree.nextNode() as Text | null; node; node = tree.nextNode() as Text | null) {
@@ -46,7 +46,7 @@ type Index = ReturnType<typeof textIndex>;
 /** 每个逻辑命中可对应多个 mark。清除时放回原 Text 对象，不替换书页元素或事件监听器。 */
 export function markMatches(index: Index, spans: Span[]) {
   const hits = spans.map(() => [] as HTMLElement[]);
-  const restore: (() => void)[] = [];
+  const edits: { node: Text; parts: DocumentFragment; children: ChildNode[] }[] = [];
   let i = 0;
   for (const { node, start, end } of index.runs) {
     while (i < spans.length && spans[i].end <= start) i++;
@@ -59,19 +59,30 @@ export function markMatches(index: Index, spans: Span[]) {
       const to = Math.min(end, spans[j].end) - start;
       if (from > offset) parts.append(textNode(node.data.slice(offset, from)));
       const mark = create("mark");
-      mark.setAttribute(attr.hit, "");
+      setAttr.call(mark, attr.hit, "");
       mark.textContent = node.data.slice(from, to);
       hits[j].push(mark);
       parts.append(mark);
       offset = to;
     }
     if (offset < node.length) parts.append(textNode(node.data.slice(offset)));
-    const [first, ...rest] = parts.childNodes;
-    node.replaceWith(parts);
-    restore.push(() => {
-      first.replaceWith(node);
-      for (const part of rest) part.remove();
-    });
+    edits.push({ node, parts, children: Array.from(parts.childNodes) });
   }
-  return { hits, clear: () => { for (const undo of restore) undo(); } };
+  // 切换请求时先暂时移除旧标记。若新请求失败，仍可将同一组标记放回。
+  function clear() {
+    for (const { node, children } of edits) {
+      const [first, ...rest] = children;
+      if (first.parentNode) replaceChild.call(first.parentNode, node, first);
+      for (const part of rest) part.remove();
+    }
+  }
+  function apply() {
+    for (const { node, parts, children } of edits) {
+      if (!node.parentNode) continue;
+      if (!parts.firstChild) for (const child of children) parts.append(child);
+      replaceChild.call(node.parentNode, parts, node);
+    }
+  }
+  apply();
+  return { hits, clear, apply };
 }

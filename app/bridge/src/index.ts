@@ -1,11 +1,12 @@
 import {
   BRIDGE_DOM_ATTRIBUTES as attr, isHello, type ContentToHost, type HostToContent,
 } from "../protocol";
-import { pagePath } from "./input";
+import { clipped, pagePath } from "./input";
 import { gestures, navigation } from "./events";
 import { headings, position, resolve, selected } from "./locator";
 import {
-  cancel, intoView, later, listen, listenOn, nextFrame, now, reducedMotion, sendPort, startPort, stop,
+  cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
+  nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
 } from "./native";
 import { matches } from "./search";
 import { markMatches, textIndex } from "./text";
@@ -24,25 +25,26 @@ function send(message: ContentToHost) {
 function begin() {
   if (!port || ready || document.readyState === "loading") return;
   ready = true;
-  send({ type: "ready", payload: { path, title: document.title, headings: headings(path) } });
-  listenOn.call(port, "message", event => receive((event as MessageEvent<HostToContent>).data));
+  send({ type: "ready", payload: { path, title: clipped(document.title, 512), headings: headings(path) } });
+  listenOn.call(port, "message", event => receive(messageData.call(event)));
   startPort.call(port);
 }
 
 // 不透明 sandbox 的接收方仍能校验发送窗口。session 只标记本次握手，不参与授权。
-function fromParent(event: MessageEvent) {
-  return event.isTrusted && parentWindow !== window && event.source === parentWindow;
+// 内层 frame 没有主界面端口，保留其原生导航和键盘事件。
+if (parentWindow === window.top && parentWindow !== window) {
+  listen("message", event => {
+    if (port || !event.isTrusted || messageSource.call(event) !== parentWindow || !isHello(messageData.call(event))) return;
+    const ports: readonly MessagePort[] = messagePorts.call(event);
+    if (ports.length !== 1) return;
+    stop.call(event);
+    port = ports[0];
+    begin();
+  }, true);
+  listen("DOMContentLoaded", begin, { once: true });
+  navigation(send);
+  gestures(send);
 }
-listen("message", event => {
-  if (port || !fromParent(event) || !isHello(event.data) || event.ports.length !== 1) return;
-  stop.call(event);
-  port = event.ports[0];
-  begin();
-}, true);
-listen("DOMContentLoaded", begin, { once: true });
-
-navigation(send);
-gestures(send);
 
 let positionTimer = 0, lastPosition = -Infinity;
 function reportPosition() {
@@ -65,6 +67,7 @@ listen("scroll", onScroll, { passive: true });
 listen("pagehide", reportPosition);
 let selectionTimer = 0;
 listenOn.call(document, "selectionchange", () => {
+  if (!ready) return;
   cancel(selectionTimer);
   selectionTimer = later(() => send({ type: "selection", payload: selected(path) }), 120);
 });
@@ -75,7 +78,7 @@ function realign() { if (anchor) nextFrame(() => anchor?.()); }
 const observer = new ResizeObserver(realign);
 function release() {
   anchor = undefined;
-  observer.disconnect();
+  disconnectResize.call(observer);
 }
 for (const name of ["wheel", "touchstart", "pointerdown", "keydown"]) {
   listen(name, release, { capture: true, passive: true });
@@ -86,34 +89,46 @@ listenOn.call(document.fonts, "loadingdone", realign);
 let clearFlash: (() => void) | undefined;
 function flash(el: Element) {
   const original = el.getAttribute(attr.flash);
-  el.setAttribute(attr.flash, "");
+  setAttr.call(el, attr.flash, "");
   const hold = reducedMotion.matches ? 1200 : 700;
-  const fade = later(() => el.setAttribute(attr.flash, "done"), hold);
+  const fade = later(() => setAttr.call(el, attr.flash, "done"), hold);
   const finish = later(() => clearFlash?.(), hold + 1600);
   clearFlash = () => {
     cancel(fade);
     cancel(finish);
-    if (original === null) el.removeAttribute(attr.flash);
-    else el.setAttribute(attr.flash, original);
+    if (original === null) removeAttr.call(el, attr.flash);
+    else setAttr.call(el, attr.flash, original);
     clearFlash = undefined;
   };
 }
 
 let marks: ReturnType<typeof markMatches> | undefined;
-let clearQuote: (() => void) | undefined;
 let query = "", current = -1;
-function reset() {
-  release();
-  clearFlash?.();
-  clearQuote?.();
-  clearQuote = undefined;
+
+// 新请求成功后才更新缓存，失败仍可继续上一次查找。
+function replacingMarks<T>(prepare: () => T) {
   marks?.clear();
-  marks = undefined;
-  query = "";
-  current = -1;
+  try {
+    return prepare();
+  } catch (error) {
+    marks?.apply();
+    throw error;
+  }
 }
 
 function receive(message: HostToContent) {
+  try {
+    handle(message);
+  } catch {
+    if (message.type === "reveal") {
+      send({ type: "revealResult", payload: { requestId: message.payload.requestId, found: false, resolvedBy: "none" } });
+    } else if (message.type === "find") {
+      send({ type: "findResult", payload: { requestId: message.payload.requestId, index: 0, total: 0 } });
+    }
+  }
+}
+
+function handle(message: HostToContent) {
   switch (message.type) {
     case "theme":
       theme(message.payload.css, message.payload.remap);
@@ -123,14 +138,17 @@ function receive(message: HostToContent) {
       reportPosition();
       break;
     case "reveal": {
-      reset();
       const { requestId, locator, highlight } = message.payload;
-      const result = resolve(locator, highlight);
+      const result = replacingMarks(() => resolve(locator, highlight));
+      release();
+      clearFlash?.();
+      marks = result?.marks;
+      query = "";
+      current = -1;
       if (result) {
-        clearQuote = result.clear;
         anchor = result.align;
         anchor();
-        observer.observe(document.body);
+        observeResize.call(observer, document.body ?? document.documentElement);
         if (highlight && result.target) flash(result.target);
       }
       send({ type: "revealResult", payload: { requestId, found: !!result, resolvedBy: result?.by ?? "none" } });
@@ -139,21 +157,25 @@ function receive(message: HostToContent) {
     case "find": {
       const { requestId, query: next, direction } = message.payload;
       if (!next || next !== query) {
-        reset();
-        query = next;
-        if (query) {
+        const prepared = replacingMarks(() => {
+          if (!next) return;
           const index = textIndex();
-          marks = markMatches(index, matches(index.text, query));
-        }
+          return markMatches(index, matches(index.text, next));
+        });
+        release();
+        clearFlash?.();
+        marks = prepared;
+        query = next;
+        current = -1;
       }
       const hits = marks?.hits ?? [];
       const total = hits.length;
       if (total) {
-        for (const mark of hits[current] ?? []) mark.setAttribute(attr.hit, "");
-        if (direction === "next") current = (current + 1) % total;
-        else current = current <= 0 ? total - 1 : current - 1;
-        for (const mark of hits[current]) mark.setAttribute(attr.hit, "current");
-        intoView.call(hits[current][0], { block: "center", inline: "nearest" });
+        const target = direction === "next" ? (current + 1) % total : current <= 0 ? total - 1 : current - 1;
+        intoView.call(hits[target][0], { block: "center", inline: "nearest" });
+        for (const mark of hits[current] ?? []) setAttr.call(mark, attr.hit, "");
+        for (const mark of hits[target]) setAttr.call(mark, attr.hit, "current");
+        current = target;
       }
       send({ type: "findResult", payload: { requestId, total, index: current + 1 } });
       break;

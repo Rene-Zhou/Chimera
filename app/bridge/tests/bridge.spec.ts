@@ -11,6 +11,7 @@ const remap = { paper: "#112233", ink: "#dddddd", link: "#99ccff", dark: true };
 
 declare global {
   interface Window {
+    original: unknown[];
     port: MessagePort;
     received: ContentToHost[];
     duplicate: ContentToHost[];
@@ -23,6 +24,10 @@ async function book(page: Page, body: string, file = "page.htm", script = "") {
     const url = route.request().url();
     if (url === base + "_chimera/bridge.js") return route.fulfill({ path: "dist/_chimera/bridge.js" });
     if (url === base + "tall.png") return route.fulfill({ path: fixture + "/tall.png" });
+    if (url === base + "child.htm") return route.fulfill({ contentType: "text/html", body:
+      `<head><script>window.original = [open, HTMLFormElement.prototype.submit]</script>
+       <script src="${base}_chimera/bridge.js"></script></head><body><a href="next.htm">go</a><form></form>` });
+    if (url === base + "next.htm") return route.fulfill({ contentType: "text/html", body: "<p>next</p>" });
     if (url === base + file) {
       const html = body || readFileSync(fixture + "/" + file, "utf8");
       return route.fulfill({ contentType: "text/html; charset=utf-8", body: html.replace("<head>",
@@ -85,6 +90,11 @@ test("只接受父页的首次有效握手；书页在握手前替换原生 API"
     EventTarget.prototype.addEventListener = MessagePort.prototype.start =
       MessagePort.prototype.postMessage = Event.prototype.stopImmediatePropagation =
       window.matchMedia = document.createElement = document.createTreeWalker = document.querySelectorAll = window.getComputedStyle = window.setTimeout = () => { throw Error("replaced") };
+    for (const key of ["source", "data", "ports"]) {
+      Object.defineProperty(MessageEvent.prototype, key, { get() { throw Error("replaced getter") } });
+    }
+    ResizeObserver.prototype.observe = Element.prototype.setAttribute =
+      CharacterData.prototype.replaceWith = Element.prototype.replaceWith = () => { throw Error("replaced") };
     window.MessagePort = window.MessageChannel = null;
   </script>`);
   expect(ready).toMatchObject({ path: "/book.htm", title: "T", headings: [{ text: "x", level: 1 }] });
@@ -141,7 +151,7 @@ test("位置上报与重排后回跳到同一段，14/17/24px × 360/768/1280px"
 
 test("按上下文选择跨元素命中，并依次回退至 css、progress", async ({ page }) => {
   const { frame } = await book(page, "<!doctype html><head></head><body><p>甲法术</p><p>乙法<b>术</b>。</p><div style='height:2000px'></div>");
-  const loc = { path: "/page.htm", fragment: "bad", quote: { exact: "法术", prefix: "乙" }, css: "p", progress: 0.5 };
+  const loc = { path: "/page.htm", fragment: "bad", quote: { exact: "法术", prefix: "乙" }, css: "body>p:nth-of-type(1)", progress: 0.5 };
   expect((await reveal(page, loc)).resolvedBy).toBe("quote");
   expect(await frame.locator('p:nth-child(2) mark[data-chimera-hit="current"]').allTextContents()).toEqual(["法", "术"]);
   expect((await reveal(page, { ...loc, quote: undefined })).resolvedBy).toBe("css");
@@ -214,7 +224,9 @@ test("大页批量重映射与中途撤销", async ({ page, browserName }) => {
   }, theme);
   await frame.waitForFunction(() => getComputedStyle(document.body.lastElementChild!).color === "rgb(221, 221, 221)" &&
     getComputedStyle(document.body.lastElementChild!).backgroundColor === "rgb(17, 34, 51)");
-  console.log(browserName, "10000 段耗时 ms", Math.round(await page.evaluate(() => performance.now()) - ms));
+  const elapsed = await page.evaluate(() => performance.now()) - ms;
+  console.log(browserName, "10000 段耗时 ms", Math.round(elapsed));
+  expect(elapsed).toBeLessThan(1500);
   await send(page, undo);
   await expect(frame.locator("p[style='background:#fff;color:#000']")).toHaveCount(10000);
 });
@@ -247,7 +259,6 @@ test("选区及清除、按键白名单、水平滚动结束与 pagehide", async
     window.dispatchEvent(new Event("pagehide"));
   });
   expect(await receive(page, "key")).toMatchObject({ key: "f", ctrl: true });
-  expect(await receive(page, "swipe")).toEqual({ deltaX: 30, end: false });
   expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: false });
   expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: true });
   expect((await receive(page, "position")).locator.path).toBe("/page.htm");
@@ -284,4 +295,216 @@ test("滚动节流保留末次位置，主动请求和 pagehide 立即发送", a
     dispatchEvent(new Event("pagehide"));
   });
   expect((await receive(page, "position")).locator.progress).toBeCloseTo((800 - 8) / 3000);
+});
+
+test("书页可处理点击、javascript 链接和提交，后续监听器仍运行", async ({ page }) => {
+  const { frame } = await book(page, `<!doctype html><head></head><body>
+    <a href="#" onclick="this.textContent='toggled';return false">toggle</a>
+    <a href="javascript:void(document.title='ran')">run</a>
+    <form onsubmit="this.textContent='submitted';return false"><button>submit</button></form>
+    <script>window.addEventListener('click', () => document.body.dataset.clicked='yes')</script>`);
+  await frame.locator("a").first().click();
+  await expect(frame.locator("a").first()).toHaveText("toggled");
+  await expect(frame.locator("body")).toHaveAttribute("data-clicked", "yes");
+  // 在同一 sandbox 中用无 bridge 的页面作对照。各内核可能自行限制 javascript:。
+  await page.route(base + "native.htm", route => route.fulfill({
+    contentType: "text/html", body: `<a href="javascript:void(document.title='ran')">run</a>`,
+  }));
+  await page.evaluate(src => {
+    const control = document.createElement("iframe");
+    control.sandbox.add("allow-scripts");
+    control.src = src;
+    document.body.append(control);
+  }, base + "native.htm");
+  await page.frameLocator("iframe").last().locator("a").click();
+  await frame.evaluate(() => window.addEventListener("click", e => {
+    document.body.dataset.prevented = String(e.defaultPrevented);
+  }));
+  await frame.locator("a").last().click();
+  await expect(frame.locator("body")).toHaveAttribute("data-prevented", "false");
+  const nativeTitle = await page.frame({ url: base + "native.htm" })!.title();
+  await expect.poll(() => frame.title()).toBe(nativeTitle);
+  // Chromium 在无 allow-forms 的 sandbox 里可在产生 submit 事件前就阻止提交。
+  await frame.locator("form").dispatchEvent("submit", { bubbles: true, cancelable: true });
+  await expect(frame.locator("form")).toHaveText("submitted");
+  expect(await page.evaluate(() => window.received.filter(m => m.type === "navigate"))).toEqual([]);
+});
+
+for (const kind of ["frameset", "iframe"]) {
+  test(kind + " 子页面保持原生开窗、表单和链接导航", async ({ page }) => {
+    const { frame } = await book(page, "<!doctype html><head></head>" + (kind === "frameset"
+      ? '<frameset rows="*"><frame src="child.htm"></frameset>'
+      : '<body><iframe src="child.htm"></iframe>'));
+    const child = frame.childFrames()[0];
+    expect(await child.evaluate(() => {
+      const [originalOpen, submit] = window.original;
+      return originalOpen === open && submit === HTMLFormElement.prototype.submit &&
+        document.forms[0].dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    })).toBe(true);
+    await child.locator("a").click();
+    await expect(child.locator("p")).toHaveText("next");
+  });
+}
+
+test("带 id 的整页容器恢复块内进度", async ({ page }) => {
+  const { frame } = await book(page, '<!doctype html><head></head><body><div id="main">' + "文字<br>".repeat(400) + "</div>");
+  const offset = await frame.evaluate(() => { scrollTo(0, document.body.scrollHeight / 2); return scrollY; });
+  await send(page, { type: "requestPosition", payload: {} });
+  const { locator } = await receive(page, "position");
+  expect(locator).not.toHaveProperty("fragment");
+  for (const highlight of [false, true]) {
+    await frame.evaluate(() => scrollTo(0, 0));
+    expect((await reveal(page, locator, highlight)).found).toBe(true);
+    expect(Math.abs(await frame.evaluate(() => scrollY) - offset)).toBeLessThan(320);
+  }
+});
+
+test("宽表格包裹不改变表内标题、后续 div 的结构路径", async ({ page }) => {
+  const { frame, ready } = await book(page, `<!doctype html><head></head><body>
+    <div></div><table width="1000"><tr><td><h2>表内</h2></td></tr></table>
+    <div><h2>表外</h2></div>`);
+  expect(ready.headings[0].locator.css).toContain(">tbody:nth-of-type(1)>");
+  expect(ready.headings[1].locator.css).toBe("body>div:nth-of-type(2)>h2:nth-of-type(1)");
+  for (const width of [1280, 360, 1280]) {
+    await page.locator("iframe").evaluate((el, w) => el.setAttribute("width", String(w)), width);
+    await send(page, { type: "theme", payload: { css: "p{}", remap: null } });
+    await expect(frame.locator("[data-chimera-table-wrap]")).toHaveCount(width < 1000 ? 1 : 0);
+    for (const { locator, text } of ready.headings) {
+      expect((await reveal(page, locator)).resolvedBy).toBe("css");
+      await expect(frame.locator("[data-chimera-flash]")).toHaveText(text);
+      await frame.evaluate(() => getSelection()!.selectAllChildren(document.querySelector("[data-chimera-flash]")!));
+      expect((await receive(page, "selection")).locator?.css).toBe(locator.css);
+    }
+  }
+});
+
+test("限制标题、大纲、路径与选区，截断后引用上下文仍相邻", async ({ page }) => {
+  const { frame, ready } = await book(page, `<!doctype html><head><title>${"t".repeat(600)}</title></head><body>
+    <p id="main">前${"文".repeat(16384)}尾</p>
+    ${"<div>".repeat(80)}<h1>过深</h1>${"</div>".repeat(80)}
+    <h1 id="${"x".repeat(1025)}">${"字".repeat(300)}</h1>${"<h1>标题</h1>".repeat(2200)}`);
+  expect(ready.title).toHaveLength(512);
+  expect(ready.headings).toHaveLength(2000);
+  expect(ready.headings[0].text).toHaveLength(256);
+  expect(ready.headings[0].locator).not.toHaveProperty("fragment");
+  expect(ready.headings.at(-1)?.locator.css).toBe("body>h1:nth-of-type(2000)");
+  await frame.evaluate(() => {
+    const node = document.querySelector("p")!.firstChild!;
+    getSelection()!.setBaseAndExtent(node, 1, node, node.textContent!.length);
+  });
+  const { text, locator } = await receive(page, "selection");
+  expect(text).toHaveLength(16384);
+  expect(locator).not.toHaveProperty("fragment");
+  expect(locator?.quote).toEqual({ prefix: "前", exact: text, suffix: "尾" });
+  await frame.evaluate(() => getSelection()!.selectAllChildren(document.querySelector("h1")!));
+  const deep = await receive(page, "selection");
+  expect(deep.locator?.quote?.exact).toBe("过深");
+  expect(deep.locator).not.toHaveProperty("css");
+});
+
+test("页面移除 head 和 body 后仍能应用主题、回应查找与定位", async ({ page }) => {
+  const errors: Error[] = [];
+  page.on("pageerror", e => errors.push(e));
+  const { frame } = await book(page, "<!doctype html><head></head><body>正文");
+  await frame.evaluate(() => { document.head.remove(); document.body.remove(); });
+  await send(page, { type: "theme", payload: { css: "html{font-size:29px}", remap } });
+  await expect(frame.locator("html")).toHaveCSS("font-size", "29px");
+  await send(page, { type: "find", payload: { requestId: 9, query: "正文", direction: "next" } });
+  expect(await receive(page, "findResult")).toEqual({ requestId: 9, index: 0, total: 0 });
+  expect((await reveal(page, { path: "/page.htm", progress: 0 })).found).toBe(true);
+  expect(errors).toEqual([]);
+});
+
+test("查找和定位异常仍回应，恢复后可重试同一查询", async ({ page }) => {
+  const { frame } = await book(page, "<!doctype html><head></head><body><p>{}</p>");
+  const previous = { type: "find", payload: { requestId: 6, query: "}", direction: "next" } } as const;
+  await send(page, previous);
+  expect(await receive(page, "findResult")).toEqual({ requestId: 6, index: 1, total: 1 });
+  await frame.evaluate(() => {
+    document.querySelector("p")!.getClientRects = () => { throw Error("temporary"); };
+  });
+  const request = { type: "find", payload: { requestId: 8, query: "{", direction: "next" } } as const;
+  await send(page, request);
+  expect(await receive(page, "findResult")).toEqual({ requestId: 8, index: 0, total: 0 });
+  expect(await reveal(page, { path: "/page.htm", quote: { exact: "}" } })).toEqual({
+    requestId: 7, found: false, resolvedBy: "none",
+  });
+  await expect(frame.locator('mark[data-chimera-hit="current"]')).toHaveText("}");
+  await send(page, previous);
+  expect(await receive(page, "findResult")).toEqual({ requestId: 6, index: 1, total: 1 });
+  await frame.evaluate(() => { Reflect.deleteProperty(document.querySelector("p")!, "getClientRects"); });
+  await send(page, request);
+  expect(await receive(page, "findResult")).toEqual({ requestId: 8, index: 1, total: 1 });
+});
+
+test("深色映射保持对比度，移除背景纹理并覆盖动态内容，撤销还原", async ({ page }) => {
+  const { frame } = await book(page, `<!doctype html><html style="background:white"><head></head>
+    <body background="tall.png"><style>p{font-size:13px}</style><p style="color:#444">正文</p>
+    <table><tr><td style="background:#804000 linear-gradient(white,snow)"><font color="navy">蓝字</font></td></tr></table>`);
+  const original = await frame.content();
+  await send(page, { type: "theme", payload: { css: "p{font-size:26px}", remap } });
+  await expect(frame.locator("html")).toHaveCSS("background-color", "rgb(17, 34, 51)");
+  await expect(frame.locator("p")).toHaveCSS("font-size", "26px");
+  for (const selector of ["body", "td"]) await expect(frame.locator(selector)).toHaveCSS("background-image", "none");
+  await frame.evaluate(() => document.body.insertAdjacentHTML("beforeend",
+    '<div style="background:white"><span style="color:#000080">动态</span></div>'));
+  await expect(frame.locator("div")).toHaveCSS("background-color", "rgb(17, 34, 51)");
+  for (const [selector, parent] of [["p", "html"], ["font", "td"], ["span", "div"]]) {
+    const { contrast, blue } = await frame.evaluate(([sel, bg]) => {
+      function rgb(s: string) { return s.match(/\d+/g)!.map(Number); }
+      function luminance(c: number[]) {
+        const [r, g, b] = c.map(n => n / 255).map(v => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+        return .2126 * r + .7152 * g + .0722 * b;
+      }
+      const fg = rgb(getComputedStyle(document.querySelector(sel)!).color);
+      const paper = rgb(getComputedStyle(document.querySelector(bg)!).backgroundColor);
+      return { contrast: (luminance(fg) + .05) / (luminance(paper) + .05), blue: fg[2] > fg[0] };
+    }, [selector, parent]);
+    expect(contrast).toBeGreaterThanOrEqual(4.5);
+    if (selector !== "p") expect(blue).toBe(true);
+  }
+  await send(page, { type: "theme", payload: { css: "", remap: null } });
+  await expect(frame.locator("span")).toHaveAttribute("style", "color:#000080");
+  await frame.locator("div").evaluate(el => el.remove());
+  expect(await frame.content()).toBe(original);
+});
+
+test("横滑先交给起点祖先与整页，边缘才上报历史手势", async ({ page }) => {
+  const { frame } = await book(page, `<!doctype html><head></head><body>
+    <pre style="width:100px;overflow:auto"><span>${"W".repeat(100)}</span></pre>
+    <div style="width:1500px">宽页</div>`);
+  await frame.evaluate(() => {
+    const span = document.querySelector("span")!;
+    const wheel = (el: Element, deltaX: number) => el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaX }));
+    wheel(document.body, 100);
+    document.querySelector("div")!.remove();
+    wheel(span, 200);
+    wheel(span, -30);
+    wheel(span, -40);
+  });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: false });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: true });
+});
+
+test("触摸起点在可横滚的容器中时，手势滚到边缘也不翻页", async ({ page }) => {
+  const { frame } = await book(page, '<!doctype html><head></head><body><div style="overflow:auto;width:100px"><p style="width:400px">内容</p></div>');
+  await frame.evaluate(() => {
+    const target = document.querySelector("p")!;
+    const container = target.parentElement!;
+    function touch(type: string, clientX: number) {
+      const event = new Event(type, { bubbles: true });
+      Object.defineProperty(event, "touches", { value: type === "touchend" ? [] : [{ clientX, clientY: 0, target }] });
+      target.dispatchEvent(event);
+    }
+    touch("touchstart", 200);
+    touch("touchmove", 150);
+    container.scrollLeft = 300;
+    touch("touchmove", 100);
+    touch("touchend", 100);
+    touch("touchstart", 180);
+    touch("touchmove", 60);
+    touch("touchend", 60);
+  });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: 120, end: false });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: 120, end: true });
 });
