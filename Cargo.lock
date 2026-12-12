@@ -330,14 +330,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chimera-chm",
+ "chimera-content",
  "chimera-testkit",
  "clap",
  "encoding_rs",
- "htmlescape",
+ "html5gum",
  "lol_html",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
+ "url",
 ]
 
 [[package]]
