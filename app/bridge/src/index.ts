@@ -1,0 +1,184 @@
+import {
+  BRIDGE_DOM_ATTRIBUTES as attr, isHello, type ContentToHost, type HostToContent,
+} from "../protocol";
+import { clipped, pagePath } from "./input";
+import { gestures, navigation } from "./events";
+import { headings, position, resolve, selected } from "./locator";
+import {
+  cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
+  nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
+} from "./native";
+import { matches } from "./search";
+import { markMatches, textIndex } from "./text";
+import { theme } from "./theme";
+
+const script = document.currentScript as HTMLScriptElement;
+const path = pagePath(location.pathname, new URL(script.src).pathname);
+const parentWindow = window.parent;
+let port: MessagePort | undefined;
+let ready = false;
+
+function send(message: ContentToHost) {
+  if (port && ready) sendPort.call(port, message);
+}
+
+function begin() {
+  if (!port || ready || document.readyState === "loading") return;
+  ready = true;
+  send({ type: "ready", payload: { path, title: clipped(document.title, 512), headings: headings(path) } });
+  listenOn.call(port, "message", event => receive(messageData.call(event)));
+  startPort.call(port);
+}
+
+// 不透明 sandbox 的接收方仍能校验发送窗口。session 只标记本次握手，不参与授权。
+// 内层 frame 没有主界面端口，保留其原生导航和键盘事件。
+if (parentWindow === window.top && parentWindow !== window) {
+  listen("message", event => {
+    if (port || !event.isTrusted || messageSource.call(event) !== parentWindow || !isHello(messageData.call(event))) return;
+    const ports: readonly MessagePort[] = messagePorts.call(event);
+    if (ports.length !== 1) return;
+    stop.call(event);
+    port = ports[0];
+    begin();
+  }, true);
+  listen("DOMContentLoaded", begin, { once: true });
+  navigation(send);
+  gestures(send);
+}
+
+let positionTimer = 0, lastPosition = -Infinity;
+function reportPosition() {
+  cancel(positionTimer);
+  positionTimer = 0;
+  if (!ready) return;
+  lastPosition = now();
+  send({ type: "position", payload: { locator: position(path) } });
+}
+function onScroll() {
+  if (!ready || positionTimer) return;
+  const remaining = 400 - (now() - lastPosition);
+  if (remaining <= 0) reportPosition();
+  else positionTimer = later(() => {
+    positionTimer = 0;
+    onScroll();
+  }, Math.ceil(remaining));
+}
+listen("scroll", onScroll, { passive: true });
+listen("pagehide", reportPosition);
+let selectionTimer = 0;
+listenOn.call(document, "selectionchange", () => {
+  if (!ready) return;
+  cancel(selectionTimer);
+  selectionTimer = later(() => send({ type: "selection", payload: selected(path) }), 120);
+});
+
+// 懒加载图片、字体或主题变化可能使锚点移位。用户开始操作后停止跟随。
+let anchor: (() => void) | undefined;
+function realign() { if (anchor) nextFrame(() => anchor?.()); }
+const observer = new ResizeObserver(realign);
+function release() {
+  anchor = undefined;
+  disconnectResize.call(observer);
+}
+for (const name of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+  listen(name, release, { capture: true, passive: true });
+}
+listen("load", realign, true);
+listenOn.call(document.fonts, "loadingdone", realign);
+
+let clearFlash: (() => void) | undefined;
+function flash(el: Element) {
+  const original = el.getAttribute(attr.flash);
+  setAttr.call(el, attr.flash, "");
+  const hold = reducedMotion.matches ? 1200 : 700;
+  const fade = later(() => setAttr.call(el, attr.flash, "done"), hold);
+  const finish = later(() => clearFlash?.(), hold + 1600);
+  clearFlash = () => {
+    cancel(fade);
+    cancel(finish);
+    if (original === null) removeAttr.call(el, attr.flash);
+    else setAttr.call(el, attr.flash, original);
+    clearFlash = undefined;
+  };
+}
+
+let marks: ReturnType<typeof markMatches> | undefined;
+let query = "", current = -1;
+
+// 新请求成功后才更新缓存，失败仍可继续上一次查找。
+function replacingMarks<T>(prepare: () => T) {
+  marks?.clear();
+  try {
+    return prepare();
+  } catch (error) {
+    marks?.apply();
+    throw error;
+  }
+}
+
+function receive(message: HostToContent) {
+  try {
+    handle(message);
+  } catch {
+    if (message.type === "reveal") {
+      send({ type: "revealResult", payload: { requestId: message.payload.requestId, found: false, resolvedBy: "none" } });
+    } else if (message.type === "find") {
+      send({ type: "findResult", payload: { requestId: message.payload.requestId, index: 0, total: 0 } });
+    }
+  }
+}
+
+function handle(message: HostToContent) {
+  switch (message.type) {
+    case "theme":
+      theme(message.payload.css, message.payload.remap);
+      realign();
+      break;
+    case "requestPosition":
+      reportPosition();
+      break;
+    case "reveal": {
+      const { requestId, locator, highlight } = message.payload;
+      const result = replacingMarks(() => resolve(locator, highlight));
+      release();
+      clearFlash?.();
+      marks = result?.marks;
+      query = "";
+      current = -1;
+      if (result) {
+        anchor = result.align;
+        anchor();
+        observeResize.call(observer, document.body ?? document.documentElement);
+        if (highlight && result.target) flash(result.target);
+      }
+      send({ type: "revealResult", payload: { requestId, found: !!result, resolvedBy: result?.by ?? "none" } });
+      break;
+    }
+    case "find": {
+      const { requestId, query: next, direction } = message.payload;
+      if (!next || next !== query) {
+        const prepared = replacingMarks(() => {
+          if (!next) return;
+          const index = textIndex();
+          return markMatches(index, matches(index.text, next));
+        });
+        release();
+        clearFlash?.();
+        marks = prepared;
+        query = next;
+        current = -1;
+      }
+      const hits = marks?.hits ?? [];
+      const total = hits.length;
+      if (total) {
+        const target = direction === "next" ? (current + 1) % total : current <= 0 ? total - 1 : current - 1;
+        intoView.call(hits[target][0], { block: "center", inline: "nearest" });
+        for (const mark of hits[current] ?? []) setAttr.call(mark, attr.hit, "");
+        for (const mark of hits[target]) setAttr.call(mark, attr.hit, "current");
+        current = target;
+      }
+      send({ type: "findResult", payload: { requestId, total, index: current + 1 } });
+      break;
+    }
+  }
+}
