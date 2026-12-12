@@ -16,6 +16,7 @@
     "allow-book-index",
     "allow-search-start",
     "allow-search-status",
+    "allow-search-cancel",
     "allow-bookmarks-list",
     "allow-bookmark-add",
     "allow-bookmark-remove",
@@ -24,10 +25,9 @@
     "allow-settings-get",
     "allow-settings-merge",
     "allow-import-v1",
-    "allow-open-external",
+    "allow-prepare-external-link",
+    "allow-open-external-link",
     "allow-resolve-open-book",
-    "allow-take-open-requests",
-    "allow-smoke-setup",
-    "allow-smoke-finish"
+    "allow-take-open-requests"
   ]
 }

@@ -21,7 +21,7 @@ export function pageUrl(book, path, fragment) {
   return book.content_base + encodePath(path) + (fragment ? "#" + encodeURIComponent(fragment) : "");
 }
 
-export function populateToc(book, nodes, frame) {
+export function populateToc(book, nodes, open) {
   const children = new Map([[null, toc]]);
   const fragment = document.createDocumentFragment();
   children.set(null, fragment);
@@ -35,7 +35,7 @@ export function populateToc(book, nodes, frame) {
       link.href = pageUrl(book, node.path, node.fragment);
       link.addEventListener("click", event => {
         event.preventDefault();
-        frame.src = link.href;
+        open(link.href);
       });
       row.append(link);
     } else {
@@ -52,23 +52,100 @@ export function populateToc(book, nodes, frame) {
   toc.replaceChildren(fragment);
 }
 
-async function showBook(path, locator) {
-  status.textContent = "正在打开…";
-  const book = await invoke("open_book", { path, locator });
+export function hello(frame) {
+  const channel = new MessageChannel();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  const session = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  frame.contentWindow.postMessage({ chimera: "hello", v: 1, session }, "*", [channel.port2]);
+  return channel.port1;
+}
+
+function readerTab(book, frame) {
+  let port;
+  let lastRequest = -Infinity;
+  function disconnect() {
+    port?.close();
+    port = undefined;
+  }
+  function load(href) {
+    disconnect();
+    frame.src = href;
+  }
+  const tab = { book, disconnect, load };
+  frame.addEventListener("load", () => {
+    if (current !== tab) return;
+    disconnect();
+    const connection = hello(frame);
+    port = connection;
+    connection.onmessage = event => {
+      const payload = event.data?.payload;
+      if (
+        event.data?.type !== "navigate"
+        || typeof payload?.href !== "string"
+        || payload.href.length > 17 * 1024
+        || typeof payload.newTab !== "boolean"
+        || performance.now() - lastRequest < 400
+      ) return;
+      lastRequest = performance.now();
+      enqueue(async () => {
+        if (current !== tab || port !== connection) return;
+        await followLink(tab, payload.href);
+      });
+    };
+  });
+  return tab;
+}
+
+async function followLink(tab, href) {
+  const target = new URL(href);
+  const base = tab.book.content_base;
+  if (target.href.startsWith(base + "_chimera/open-book?")) {
+    const opened = await invoke("resolve_open_book", { session: tab.book.session, href: target.href });
+    await showOpenedBook(opened);
+    return;
+  }
+  if (target.href.startsWith(base)) {
+    const relative = target.href.slice(base.length).split(/[?#]/, 1)[0];
+    if (decodeURIComponent(relative).split("/")[0].toLowerCase() !== "_chimera") tab.load(target.href);
+    return;
+  }
+  if (["http:", "https:", "mailto:"].includes(target.protocol)
+      && target.host !== "chm.localhost" && target.host !== "ipc.localhost"
+      && target.host !== "tauri.localhost") {
+    const confirmation = await invoke("prepare_external_link", { url: target.href });
+    if (current === tab && window.confirm("在系统中打开此地址？\n" + confirmation.url)) {
+      await invoke("open_external_link", { token: confirmation.token });
+    }
+  }
+}
+
+async function showOpenedBook(book) {
   const frame = contentFrame();
   const previous = current;
+  const tab = readerTab(book, frame);
+  previous?.disconnect();
+  current = tab;
+  tab.load(book.url);
   reader.replaceChildren(frame);
-  current = book;
-  if (previous) await invoke("close_session", { session: previous.session });
-  document.querySelector("#title").textContent = book.title;
-  frame.src = book.url;
+  if (previous) await invoke("close_session", { session: previous.book.session });
+  document.querySelector("#title").textContent = book.info.title;
   const directory = await invoke("book_toc", { session: book.session });
-  populateToc(book, directory.nodes, frame);
+  populateToc(book, directory.nodes, tab.load);
   status.textContent = "";
 }
 
+async function showBook(path, locator) {
+  status.textContent = "正在打开…";
+  await showOpenedBook(await invoke("open_book", { path, locator }));
+}
+
 function reportError(error) {
-  status.textContent = error?.code === "not_found" ? "找不到书或页面。" : "打开失败。";
+  const messages = {
+    not_found: "找不到书或页面。",
+    invalid_input: "地址或定位参数无效。",
+    content_unavailable: "当前平台尚未启用书页内容协议。",
+  };
+  status.textContent = messages[error?.code] || "打开失败。";
 }
 
 function enqueue(work) {
@@ -80,6 +157,10 @@ async function pollOpenRequests() {
     const requests = await invoke("take_open_requests");
     for (const request of requests) {
       enqueue(async () => {
+        if (request.type === "rejected") {
+          reportError(request.error);
+          return;
+        }
         if (request.type === "file") {
           await showBook(request.path);
           return;

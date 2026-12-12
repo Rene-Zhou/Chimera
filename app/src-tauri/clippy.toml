@@ -1,0 +1,4 @@
+disallowed-types = [
+  { path = "tauri::ipc::Channel", reason = "Content IPC isolation requires review before enabling Tauri channels" },
+  { path = "tauri::ipc::JavaScriptChannelId", reason = "Content IPC isolation requires review before enabling Tauri channels" },
+]

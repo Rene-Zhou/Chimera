@@ -1,6 +1,6 @@
 // 统一 build.rs 的 ACL 清单与运行时的 handler 清单。
-macro_rules! app_commands {
-    ($callback:ident) => {
+macro_rules! production_commands {
+    ($callback:ident $(, $extra:ident)*) => {
         $callback!(
             pick_book,
             open_book,
@@ -12,6 +12,7 @@ macro_rules! app_commands {
             book_index,
             search_start,
             search_status,
+            search_cancel,
             bookmarks_list,
             bookmark_add,
             bookmark_remove,
@@ -20,11 +21,23 @@ macro_rules! app_commands {
             settings_get,
             settings_merge,
             import_v1,
-            open_external,
+            prepare_external_link,
+            open_external_link,
             resolve_open_book,
-            take_open_requests,
-            smoke_setup,
-            smoke_finish
+            take_open_requests
+            $(, $extra)*
         )
+    };
+}
+
+#[cfg(not(feature = "smoke"))]
+macro_rules! app_commands {
+    ($callback:ident) => { production_commands!($callback) };
+}
+
+#[cfg(feature = "smoke")]
+macro_rules! app_commands {
+    ($callback:ident) => {
+        production_commands!($callback, smoke_setup, smoke_finish, smoke_snapshot)
     };
 }

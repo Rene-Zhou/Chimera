@@ -1,0 +1,133 @@
+{
+  "opened": {
+    "info": {
+      "schema_version": 1,
+      "book": "0000000000000000000000000000000000000000000000000000000000000000",
+      "file": "sample.chm",
+      "title": "Sample",
+      "default_topic": null,
+      "lcid": null,
+      "entry_count": 4,
+      "keyword_count": 2,
+      "encoding": "UTF-8"
+    },
+    "session": "sample-session",
+    "content_base": "chm://localhost/sample/",
+    "url": "chm://localhost/sample/index.htm",
+    "locator": null
+  },
+  "search": [
+    {
+      "state": "running",
+      "progress": {
+        "books_done": 0,
+        "books_total": 2,
+        "pages_done": 1,
+        "pages_total": 3
+      }
+    },
+    {
+      "state": "finished",
+      "result": {
+        "schema_version": 1,
+        "groups": [
+          {
+            "book": "0000000000000000000000000000000000000000000000000000000000000000",
+            "total_pages": 2,
+            "hits": [
+              {
+                "book": "0000000000000000000000000000000000000000000000000000000000000000",
+                "path": "/index.htm",
+                "title": "Sample",
+                "section_path": [
+                  "Chapter"
+                ],
+                "snippet": {
+                  "text": "中😀word",
+                  "highlights": [
+                    [
+                      3,
+                      7
+                    ]
+                  ]
+                },
+                "locator": {
+                  "book": "0000000000000000000000000000000000000000000000000000000000000000",
+                  "path": "/index.htm",
+                  "quote": {
+                    "exact": "word"
+                  }
+                },
+                "match_count": 1,
+                "score": 2.5
+              }
+            ]
+          }
+        ],
+        "unavailable_books": [
+          "1111111111111111111111111111111111111111111111111111111111111111"
+        ]
+      }
+    },
+    {
+      "state": "failed",
+      "error": {
+        "code": "internal"
+      }
+    },
+    {
+      "state": "cancelled"
+    }
+  ],
+  "errors": [
+    {
+      "code": "invalid_input"
+    },
+    {
+      "code": "not_found"
+    },
+    {
+      "code": "ambiguous"
+    },
+    {
+      "code": "session_closed"
+    },
+    {
+      "code": "content_unavailable"
+    },
+    {
+      "code": "cancelled"
+    },
+    {
+      "code": "forbidden"
+    },
+    {
+      "code": "book"
+    },
+    {
+      "code": "storage"
+    },
+    {
+      "code": "search"
+    },
+    {
+      "code": "busy"
+    },
+    {
+      "code": "io"
+    },
+    {
+      "code": "internal"
+    }
+  ],
+  "external": {
+    "url": "https://example.invalid/",
+    "token": "sample-confirmation"
+  },
+  "rejected": {
+    "type": "rejected",
+    "error": {
+      "code": "invalid_input"
+    }
+  }
+}

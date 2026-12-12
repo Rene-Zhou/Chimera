@@ -18,7 +18,7 @@ use chimera_locator::{BookId, Locator};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 
-use crate::{ApiError, ApiResult, MAX_LINK};
+use crate::{ApiError, ApiResult, MAX_LINK, SCHEMA_VERSION};
 
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -41,6 +41,7 @@ pub(crate) struct Book {
 
 #[derive(Serialize)]
 pub(crate) struct BookInfo {
+    pub schema_version: u32,
     pub book: BookId,
     pub file: PathBuf,
     pub title: String,
@@ -48,6 +49,7 @@ pub(crate) struct BookInfo {
     pub lcid: Option<u32>,
     pub encoding: &'static str,
     pub entry_count: usize,
+    pub keyword_count: usize,
 }
 
 #[derive(Clone, Serialize)]
@@ -84,7 +86,7 @@ impl Book {
             .title
             .as_deref()
             .filter(|title| !title.is_empty())
-            .or_else(|| file.file_stem().and_then(|name| name.to_str()))
+            .or_else(|| file.file_name().and_then(|name| name.to_str()))
             .unwrap_or("Untitled")
             .to_owned();
         let document_encoding = chm.default_encoding()?;
@@ -105,14 +107,25 @@ impl Book {
 
     pub fn info(&self) -> ApiResult<BookInfo> {
         let system = self.chm.system()?;
+        let default_topic = system.default_topic.as_deref().map(|raw| {
+            self.local("/", raw).map_or_else(
+                || raw.to_owned(),
+                |(entry, fragment)| match fragment {
+                    Some(fragment) => format!("{}#{fragment}", entry.path),
+                    None => entry.path.clone(),
+                },
+            )
+        });
         Ok(BookInfo {
+            schema_version: SCHEMA_VERSION,
             book: self.id.clone(),
             file: self.file.clone(),
             title: self.title.clone(),
-            default_topic: system.default_topic.clone(),
+            default_topic,
             lcid: system.lcid,
             encoding: self.document_encoding.name(),
             entry_count: self.chm.container().entries().len(),
+            keyword_count: self.chm.index()?.items.len(),
         })
     }
 
@@ -166,6 +179,7 @@ impl Book {
     }
 
     pub fn locator_page(&self, locator: &Locator) -> ApiResult<(String, Option<String>)> {
+        validate_locator(locator)?;
         if locator.book != self.id {
             return Err(ApiError::NotFound);
         }
@@ -264,7 +278,7 @@ impl Toc {
 }
 
 pub(crate) fn page_url(base: &str, path: &str, fragment: Option<&str>) -> ApiResult<String> {
-    if path.len() > MAX_LINK
+    if !page_length_fits(path, fragment)
         || !path.starts_with('/')
         || path
             .strip_prefix('/')
@@ -279,7 +293,45 @@ pub(crate) fn page_url(base: &str, path: &str, fragment: Option<&str>) -> ApiRes
         url.push('#');
         url.extend(utf8_percent_encode(fragment, COMPONENT));
     }
+    if url.len().saturating_sub(base.len()) > MAX_LINK {
+        return Err(ApiError::InvalidInput);
+    }
     Ok(url)
+}
+
+fn page_length_fits(path: &str, fragment: Option<&str>) -> bool {
+    path.len() <= MAX_LINK && fragment.is_none_or(|fragment| fragment.chars().count() <= 1024)
+}
+
+pub(crate) fn validate_locator(locator: &Locator) -> ApiResult<()> {
+    let fragment = locator.fragment.as_deref();
+    if !page_length_fits(&locator.path, fragment)
+        || locator
+            .css
+            .as_ref()
+            .is_some_and(|css| css.chars().count() > 1024)
+        || locator.quote.as_ref().is_some_and(|quote| {
+            quote.exact.chars().count() > 2000
+                || quote.prefix.chars().count() > 256
+                || quote.suffix.chars().count() > 256
+        })
+        || locator.validate().is_err()
+    {
+        return Err(ApiError::InvalidInput);
+    }
+    // 包括百分号转义的扩张，与 page_url 使用同一预算。
+    page_url("", &locator.path, fragment)?;
+    Ok(())
+}
+
+pub(crate) fn validate_file_path(path: &Path) -> ApiResult<()> {
+    if path
+        .to_str()
+        .is_none_or(|path| path.is_empty() || path.len() > MAX_LINK || path.contains('\0'))
+    {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(())
 }
 
 pub(crate) fn has_chm_extension(path: &Path) -> bool {
@@ -307,11 +359,17 @@ fn reject_windows_namespace(path: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn local_file(file: &Path) -> io::Result<PathBuf> {
+    let check_length = |path: &Path| {
+        validate_file_path(path)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file path"))
+    };
+    check_length(file)?;
     if !has_chm_extension(file) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected .chm"));
     }
     reject_windows_namespace(file)?;
     let file = file.canonicalize()?;
+    check_length(&file)?;
     reject_windows_namespace(&file)?;
     if !file.is_file() {
         return Err(io::Error::new(

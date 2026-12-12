@@ -1,6 +1,11 @@
-// 仅 CHIMERA_SMOKE 运行时由 chm 协议提供。只上报 DOM 已渲染，无书页数据。
+
+// 仅冒烟构建在真实 bridge 后附加。只报告固定的 DOM 与隔离判定。
 window.addEventListener("DOMContentLoaded", () => {
   if (document.body?.childElementCount) {
-    window.parent.postMessage({ smoke: "page-rendered" }, "*");
+    window.parent.postMessage({
+      smoke: "page-rendered",
+      noInvoke: typeof window.chimeraInvoke === "undefined",
+      freshName: window.name === "",
+    }, "*");
   }
 }, { once: true });

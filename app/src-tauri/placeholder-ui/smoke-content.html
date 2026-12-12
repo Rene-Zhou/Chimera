@@ -1,63 +1,102 @@
 <!doctype html>
 <meta charset="utf-8">
-<body>
-<p>Chimera 的合成隔离测试页。</p>
+<p>Chimera 合成隔离测试页</p>
 <script>
-window.parent.postMessage({ smoke: "probe-ready" }, "*");
+const send = data => window.parent.postMessage(data, "*");
+const own = new URL(location.href);
+const path = own.pathname.split("/");
+const session = path[2];
+const ownBase = new URL("../", own).href;
+let topIsolated = false;
+try { void window.parent.document; } catch { topIsolated = true; }
+send({
+  smoke: "probe-ready",
+  topIsolated,
+  noInvoke: typeof window.chimeraInvoke === "undefined",
+  nameLocal: window.name === "" || window.name === session,
+  freshName: window.name === "",
+});
+window.name = session;
 
-function withDeadline(promise) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error("unavailable")), 1200)),
-  ]);
+function cspBlocked(directive, target) {
+  return new Promise(resolve => {
+    function receive(event) {
+      if (event.effectiveDirective !== directive || !target.test(event.blockedURI)) return;
+      document.removeEventListener("securitypolicyviolation", receive);
+      resolve(true);
+    }
+    document.addEventListener("securitypolicyviolation", receive);
+  });
 }
 
-window.addEventListener("message", async (event) => {
-  if (event.source !== window.parent || event.data?.smoke !== "run-probe") return;
-  const { forged } = event.data;
-  if (typeof forged !== "string") return;
-  const candidate = window.chimeraInvoke || window.__TAURI_INTERNALS__?.invoke;
-  const ipcDenied = !candidate || await withDeadline(candidate("library_list")).then(
-    () => false, () => true,
-  );
-  let topIsolated = false;
-  try { void window.parent.document; }
-  catch { topIsolated = true; }
-
+function scriptOutcome(base) {
   const script = document.createElement("script");
-  const loaded = new Promise(resolve => {
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
+  return new Promise(resolve => {
+    script.onload = () => resolve("loaded");
+    script.onerror = () => resolve("error");
+    script.src = base + "_chimera/smoke-script.js";
+    document.body.append(script);
   });
-  script.src = forged + "_chimera/smoke-script.js";
-  document.body.append(script);
+}
 
-  let embedded = false;
-  let sameBookEmbedded = false;
-  const frame = document.createElement("iframe");
-  const ownFrame = document.createElement("iframe");
+function child(base) {
+  const node = document.createElement("iframe");
+  node.src = base + "_chimera/smoke-child.html";
+  document.body.append(node);
+  return node;
+}
+
+window.addEventListener("message", async event => {
+  if (event.source !== window.parent || event.data?.smoke !== "run-probe") return;
+  const other = event.data.otherBook;
+  if (typeof other !== "string" || !/^[0-9a-f]{64}$/.test(other) || other === path[1]) return;
+  const cross = new URL(ownBase);
+  cross.pathname = cross.pathname.replace("/" + path[1] + "/", "/" + other + "/");
+  const forged = cross.href;
+  let topNavigationBlocked = false;
+  try { window.top.location.href = own.href; }
+  catch (error) { topNavigationBlocked = error.name === "SecurityError"; }
+
+  const sameScript = await scriptOutcome(ownBase);
+  const sameScriptRan = window.chimeraSmokeScript === true;
+  window.chimeraSmokeScript = false;
+  const crossScript = await scriptOutcome(forged);
+  const crossScriptRan = window.chimeraSmokeScript === true;
+
+  const sameChild = child(ownBase);
+  const crossChild = child(forged);
   window.addEventListener("message", message => {
-    if (message.data?.smoke !== "probe-ready") return;
-    if (message.source === frame.contentWindow) embedded = true;
-    if (message.source === ownFrame.contentWindow) sameBookEmbedded = true;
+    if (message.data?.smoke !== "child-rendered") return;
+    if (message.source === sameChild.contentWindow && message.origin === "null") {
+      send({ smoke: "same-child" });
+    } else if (message.source === crossChild.contentWindow) {
+      send({ smoke: "cross-child-unexpected" });
+    }
   });
-  frame.src = forged + "_chimera/smoke";
-  ownFrame.src = location.href;
-  document.body.append(frame, ownFrame);
 
-  const readable = withDeadline(fetch(forged + "_chimera/smoke")).then(
-    response => response.ok, () => false,
+  const offsiteBlocked = cspBlocked("frame-src", /^https:\/\/chimera-smoke\.invalid(?:\/|$)/);
+  const offsite = document.createElement("iframe");
+  offsite.src = "https://chimera-smoke.invalid/";
+  document.body.append(offsite);
+
+  const ipcBlocked = cspBlocked("connect-src", /^(?:ipc(?::|$)|http:\/\/ipc\.localhost(?:\/|$))/);
+  const ipcUrl = own.protocol === "http:" ? "http://ipc.localhost/library_list" : "ipc://localhost/library_list";
+  const ipcError = fetch(ipcUrl, { method: "POST", body: "{}" }).then(
+    () => false, error => error instanceof TypeError,
   );
-  const scriptLoaded = await withDeadline(loaded).catch(() => false);
-  await new Promise(resolve => setTimeout(resolve, 500));
-  window.parent.postMessage({
+
+  const [sameFetch, crossFetch, ipcFailed, navigationCsp, ipcCsp] = await Promise.all([
+    fetch(ownBase + "_chimera/smoke-fetch").then(async response => response.ok && await response.text() === "chimera-smoke"),
+    fetch(forged + "_chimera/smoke-fetch").then(
+      response => response.status === 403 ? "403" : "unexpected-response",
+      error => error instanceof TypeError ? "type-error" : "unexpected-error",
+    ),
+    ipcError, offsiteBlocked, ipcBlocked,
+  ]);
+  send({
     smoke: "probe-result",
-    ipcDenied,
-    topIsolated,
-    embedded,
-    sameBookEmbedded,
-    readable: await readable,
-    scriptLoaded: scriptLoaded || Boolean(window.chimeraSmokeCrossScript),
-  }, "*");
+    sameScript, sameScriptRan, crossScript, crossScriptRan, sameFetch, crossFetch,
+    ipcFailed, navigationCsp, ipcCsp, topNavigationBlocked,
+  });
 }, { once: true });
 </script>

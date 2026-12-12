@@ -5,6 +5,7 @@ mod commands;
 mod open_requests;
 mod protocol;
 mod search;
+mod smoke;
 include!("command_names.rs");
 
 #[cfg(test)]
@@ -25,6 +26,7 @@ use url::Url;
 
 use crate::open_requests::OpenRequests;
 use crate::protocol::{Sessions, WorkerQueue, random_token};
+use crate::smoke::Smoke;
 
 const SCHEMA_VERSION: u32 = 1;
 const MAIN: &str = "main";
@@ -35,6 +37,7 @@ const APP_ORIGIN: &str = if cfg!(any(windows, target_os = "android")) {
     "tauri://localhost"
 };
 const MAX_LINK: usize = 16 * 1024;
+const CONTENT_ENABLED: bool = !cfg!(any(target_os = "android", target_os = "ios"));
 
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -49,6 +52,10 @@ enum ApiError {
     Ambiguous,
     #[error("内容会话已关闭")]
     SessionClosed,
+    #[error("当前平台尚未启用书页内容协议")]
+    ContentUnavailable,
+    #[error("检索已取消")]
+    Cancelled,
     #[error("当前请求未授权")]
     Forbidden,
     #[error("无法解析 CHM 文件")]
@@ -90,13 +97,14 @@ impl From<chimera_store::StoreError> for ApiError {
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
-    db_path: Option<PathBuf>,
     library_writes: Arc<Mutex<()>>,
     index_root: PathBuf,
     v1_dir: Option<PathBuf>,
     sessions: Arc<Sessions>,
     jobs: Arc<search::Jobs>,
     pending: Arc<OpenRequests>,
+    external: Arc<commands::ExternalLinks>,
+    #[cfg(feature = "smoke")]
     smoke: Option<Arc<Smoke>>,
 }
 
@@ -133,13 +141,14 @@ impl AppState {
         };
         Ok(Self {
             store: Arc::new(store),
-            db_path,
             library_writes: Arc::new(Mutex::new(())),
             index_root,
             v1_dir,
             sessions,
             jobs: Arc::new(search::Jobs::default()),
             pending,
+            external: Arc::new(commands::ExternalLinks::default()),
+            #[cfg(feature = "smoke")]
             smoke,
         })
     }
@@ -161,45 +170,18 @@ impl AppState {
 
     fn remove_book(&self, book: &BookId) -> ApiResult<()> {
         let _guard = self.library_writes.lock().map_err(|_| ApiError::Internal)?;
-        // 现有 Store 没有删除方法；此处沿用其迁移定义的外键级联。
-        let path = self.db_path.as_deref().ok_or(ApiError::Forbidden)?;
-        let remove = || -> rusqlite::Result<()> {
-            let conn = rusqlite::Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-            )?;
-            conn.busy_timeout(Duration::from_secs(5))?;
-            conn.pragma_update(None, "foreign_keys", true)?;
-            conn.execute("DELETE FROM books WHERE id = ?1", [book.as_str()])?;
-            Ok(())
-        };
-        remove().map_err(|_| ApiError::Storage)
+        Ok(self.store.remove_from_library(book)?)
     }
-}
 
-struct Smoke {
-    a: PathBuf,
-    b: PathBuf,
-    benchmark: Option<PathBuf>,
-}
-
-impl Smoke {
-    fn from_env() -> Option<Arc<Self>> {
-        if !cfg!(debug_assertions)
-            || std::env::var_os("CHIMERA_SMOKE").as_deref() != Some("1".as_ref())
-        {
-            return None;
+    fn reset_window(&self) {
+        if let Some(generation) = self.sessions.clear() {
+            self.jobs.cancel_window(generation);
+            self.external.clear(generation);
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chm-built/chmcmd");
-        Some(Arc::new(Self {
-            a: root.join("cross-book-a.chm"),
-            b: root.join("cross-book-b.chm"),
-            benchmark: env_path("CHIMERA_BENCHMARK_CHM").filter(|path| path.is_file()),
-        }))
     }
 }
 
-fn env_path(name: &str) -> Option<PathBuf> {
+pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -248,7 +230,7 @@ pub fn run() -> anyhow::Result<()> {
     let sessions = Arc::new(Sessions::default());
     let pending = Arc::new(OpenRequests::default());
     let smoke = Smoke::from_env();
-    let workers = WorkerQueue::start(sessions.clone(), smoke.is_some())?;
+    let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some());
 
@@ -257,6 +239,20 @@ pub fn run() -> anyhow::Result<()> {
     }
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = app_commands!(handler);
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "android")]
+    let builder = builder.invoke_system(
+        r#"
+        (() => {
+            const key = __INVOKE_KEY__;
+            Object.defineProperty(window.__TAURI_INTERNALS__, 'postMessage', {
+                value: ({ cmd, callback, error, payload, options }) => window.ipc.postMessage(
+                    JSON.stringify({ cmd, callback, error, payload, __TAURI_INVOKE_KEY__: key,
+                        options: { headers: options?.headers, customProtocolIpcBlocked: true } })
+                )
+            });
+        })();
+    "#,
+    );
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let builder = if smoke.is_some() {
@@ -272,24 +268,47 @@ pub fn run() -> anyhow::Result<()> {
             .plugin(tauri_plugin_window_state::Builder::default().build())
     };
 
+    let ipc_audit = smoke.clone();
     let app = builder
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .register_asynchronous_uri_scheme_protocol("chm", move |context, request, responder| {
-            workers.submit(context.webview_label(), request, responder);
+            if !CONTENT_ENABLED {
+                let mut response = protocol::empty(tauri::http::StatusCode::NOT_IMPLEMENTED);
+                response.headers_mut().insert(
+                    tauri::http::header::CONTENT_TYPE,
+                    tauri::http::HeaderValue::from_static("text/plain; charset=utf-8"),
+                );
+                responder.respond(response);
+                return;
+            }
+            workers.submit(context.webview_label(), request, move |response| {
+                responder.respond(response)
+            });
         })
         .invoke_handler(move |request| {
-            if !ipc_authorized(
+            let authorized = ipc_authorized(
                 request.message.webview_ref().label(),
                 request.message.headers(),
                 &secret,
-            ) {
+            );
+            if let Some(smoke) = &ipc_audit {
+                smoke.ipc(request.message.command(), authorized);
+            }
+            if !authorized {
                 request.resolver.reject(ApiError::Forbidden);
                 return true;
             }
             invoke(request)
         })
         .setup(move |app| {
+            if !app.handle().remove_plugin("__TAURI_CHANNEL__") {
+                return Err("Tauri channel plugin registration changed".into());
+            }
             let state = AppState::setup(app, sessions.clone(), pending.clone(), smoke.clone())?;
             let cwd = std::env::current_dir()?;
             state.pending.args(std::env::args_os().skip(1), &cwd);
@@ -301,24 +320,46 @@ pub fn run() -> anyhow::Result<()> {
                 .iter()
                 .find(|window| window.label == MAIN)
                 .context("缺少主窗口配置")?;
-            let page_load = sessions.clone();
-            WebviewWindowBuilder::from_config(app, config)?
+            let navigation_sessions = sessions.clone();
+            let navigation_audit = smoke.clone();
+            let window = WebviewWindowBuilder::from_config(app, config)?
                 .initialization_script(script)
                 .on_navigation(move |url| {
-                    is_shell_url(url) || Sessions::allows_navigation(url.as_str())
+                    // WebView2 只将顶层导航交给这个回调。WebKit 不传目标 frame。
+                    let allowed = is_shell_url(url)
+                        || (!cfg!(windows) && navigation_sessions.allows_navigation(url.as_str()));
+                    if let Some(smoke) = &navigation_audit {
+                        smoke.navigation(url, allowed);
+                    }
+                    allowed
                 })
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_page_load(move |_, payload| {
-                    if payload.event() == PageLoadEvent::Started && is_shell_url(payload.url()) {
-                        page_load.clear();
+                .on_page_load(move |webview, payload| {
+                    if payload.event() == PageLoadEvent::Started {
+                        webview.state::<AppState>().reset_window();
                     }
                 })
                 .build()?;
+            #[cfg(all(feature = "smoke", target_os = "linux"))]
             if smoke.is_some() {
-                let handle = app.handle().clone();
+                use webkit2gtk::{SecurityManagerExt, WebContextExt, WebViewExt};
+                window.with_webview(|webview| {
+                    // Wry 将 scheme 登记为安全上下文。WebKitGTK 的冒烟 fetch 还需允许 CORS。
+                    if let Some(manager) = webview
+                        .inner()
+                        .context()
+                        .and_then(|context| context.security_manager())
+                    {
+                        manager.register_uri_scheme_as_cors_enabled("chm");
+                    }
+                })?;
+            }
+            let _ = window;
+            if let Some(smoke) = &smoke {
+                let (handle, smoke) = (app.handle().clone(), smoke.clone());
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(30));
-                    println!("CHIMERA_SMOKE FAIL timeout");
+                    std::thread::sleep(Duration::from_secs(60));
+                    smoke.timeout();
                     handle.exit(1);
                 });
             }
@@ -331,7 +372,7 @@ pub fn run() -> anyhow::Result<()> {
         RunEvent::Opened { urls } => {
             if let Some(state) = app.try_state::<AppState>() {
                 for url in urls {
-                    state.pending.url(&url);
+                    state.pending.url(url.as_str());
                 }
             }
             focus_main(app);
@@ -343,7 +384,7 @@ pub fn run() -> anyhow::Result<()> {
             event: tauri::WindowEvent::Destroyed,
             ..
         } if label == MAIN => {
-            app.state::<AppState>().sessions.clear();
+            app.state::<AppState>().reset_window();
         }
         _ => {}
     });

@@ -167,7 +167,7 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -577,4 +577,35 @@ fn v1_import_matches_sidecars_for_symlinked_books() {
         "{:?}",
         report.skipped
     );
+}
+
+#[test]
+fn library_removal_preserves_reading_state_across_reopen_and_add() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let entry = book("removed", Some(20));
+    let locator = Locator::page(entry.id.clone(), "/a.htm");
+    let store = Store::open(&db).unwrap();
+    store.upsert_book(&entry).unwrap();
+    let bookmark = store.add_bookmark(&locator, "saved").unwrap();
+    store.set_position(&locator).unwrap();
+    store.set_toc_expansion(&entry.id, &[2, 3]).unwrap();
+    store.remove_from_library(&entry.id).unwrap();
+    store.remove_from_library(&entry.id).unwrap();
+    assert!(store.books().unwrap().is_empty());
+    drop(store);
+    assert!(
+        Store::open_read_only(&db)
+            .unwrap()
+            .books()
+            .unwrap()
+            .is_empty()
+    );
+
+    let store = Store::open(&db).unwrap();
+    store.upsert_book(&entry).unwrap();
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&entry));
+    assert_eq!(store.bookmarks(&entry.id).unwrap()[0].id, bookmark);
+    assert_eq!(store.position(&entry.id).unwrap(), Some(locator));
+    assert_eq!(store.toc_expansion(&entry.id).unwrap(), [2, 3]);
 }

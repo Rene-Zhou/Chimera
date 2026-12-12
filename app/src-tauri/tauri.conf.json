@@ -3,6 +3,7 @@
   "productName": "Chimera",
   "identifier": "io.github.rene.chimera.debug",
   "build": {
+    "beforeBuildCommand": "pnpm --filter @chimera/bridge build",
     "frontendDist": "placeholder-ui"
   },
   "app": {

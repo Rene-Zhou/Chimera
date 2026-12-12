@@ -1,7 +1,9 @@
 //! 所有应用 IPC 经过 lib.rs 的主界面校验，再到达这里。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chimera_locator::{BookId, Locator};
 use serde::Serialize;
@@ -11,16 +13,16 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::book::{Book, BookInfo, Node, hash_book, local_file, page_url};
+use crate::book::{
+    Book, BookInfo, Node, hash_book, local_file, page_url, validate_file_path, validate_locator,
+};
 use crate::open_requests::OpenRequest;
-use crate::protocol::Session;
+use crate::protocol::{Session, random_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
 #[derive(Serialize)]
 pub(crate) struct OpenedBook {
-    schema_version: u32,
-    #[serde(flatten)]
     info: BookInfo,
     session: String,
     content_base: String,
@@ -95,13 +97,19 @@ pub(crate) async fn open_book(
 ) -> ApiResult<OpenedBook> {
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
+    if !crate::CONTENT_ENABLED {
+        return Err(ApiError::ContentUnavailable);
+    }
+    if let Some(locator) = &locator {
+        validate_locator(locator)?;
+    }
     blocking(move || {
         let book = Book::open(&path)?;
         let page = match &locator {
             Some(locator) => book.locator_page(locator)?,
             None => book.default_page()?,
         };
-        activate(&state, book, page, locator, generation)
+        activate(&state, book, page, locator, generation, None)
     })
     .await
 }
@@ -112,15 +120,15 @@ fn activate(
     (path, fragment): (String, Option<String>),
     locator: Option<Locator>,
     generation: u64,
+    source: Option<&Session>,
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
     let saved = book.saved(true)?;
-    let session = state.sessions.open(Arc::new(book), generation)?;
+    let session = state.sessions.open(Arc::new(book), generation, source)?;
     let opened = (|| {
         let url = page_url(&session.base, &path, fragment.as_deref())?;
         state.save_book(saved)?;
         Ok(OpenedBook {
-            schema_version: SCHEMA_VERSION,
             info,
             session: session.token.clone(),
             content_base: session.base.clone(),
@@ -136,7 +144,9 @@ fn activate(
 
 #[tauri::command]
 pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
-    state.sessions.close(&session)
+    state.sessions.close(&session)?;
+    state.jobs.cancel_session(&session);
+    Ok(())
 }
 
 #[tauri::command]
@@ -202,12 +212,14 @@ pub(crate) async fn search_start(
     request: SearchInput,
 ) -> ApiResult<String> {
     let state = state.inner().clone();
+    let generation = state.sessions.generation()?;
     blocking(move || {
         state.jobs.start(
             request,
             &state.sessions,
             &state.store,
             state.index_root.clone(),
+            generation,
         )
     })
     .await
@@ -215,7 +227,18 @@ pub(crate) async fn search_start(
 
 #[tauri::command]
 pub(crate) fn search_status(state: State<'_, AppState>, job: String) -> ApiResult<Status> {
-    state.jobs.status(&job)
+    let generation = state.sessions.generation()?;
+    state
+        .sessions
+        .while_current(generation, None, || state.jobs.status(&job, generation))
+}
+
+#[tauri::command]
+pub(crate) fn search_cancel(state: State<'_, AppState>, job: String) -> ApiResult<()> {
+    let generation = state.sessions.generation()?;
+    state
+        .sessions
+        .while_current(generation, None, || state.jobs.cancel(&job, generation))
 }
 
 #[tauri::command]
@@ -233,6 +256,7 @@ pub(crate) async fn bookmark_add(
     locator: Locator,
     title: String,
 ) -> ApiResult<i64> {
+    validate_locator(&locator)?;
     let store = state.store.clone();
     blocking(move || Ok(store.add_bookmark(&locator, &title)?)).await
 }
@@ -254,6 +278,7 @@ pub(crate) async fn position_get(
 
 #[tauri::command]
 pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -> ApiResult<()> {
+    validate_locator(&locator)?;
     let store = state.store.clone();
     blocking(move || Ok(store.set_position(&locator)?)).await
 }
@@ -281,6 +306,7 @@ pub(crate) async fn import_v1(
     let directory = directory
         .or_else(|| state.v1_dir.clone())
         .ok_or(ApiError::InvalidInput)?;
+    validate_file_path(&directory)?;
     let store = state.store.clone();
     blocking(move || {
         if !directory.is_dir() {
@@ -291,12 +317,88 @@ pub(crate) async fn import_v1(
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn open_external(app: AppHandle, url: String, confirmed: bool) -> ApiResult<()> {
-    if !confirmed {
-        return Err(ApiError::Forbidden);
+const LINK_CONFIRMATION_TTL: Duration = Duration::from_secs(120);
+const MAX_CONFIRMATIONS: usize = 32;
+
+struct PendingLink {
+    url: Url,
+    generation: u64,
+    created: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ExternalLinks(Mutex<HashMap<String, PendingLink>>);
+
+impl ExternalLinks {
+    fn prepare(&self, url: Url, generation: u64) -> ApiResult<ExternalConfirmation> {
+        let mut records = self.0.lock().map_err(|_| ApiError::Internal)?;
+        records.retain(|_, link| link.created.elapsed() < LINK_CONFIRMATION_TTL);
+        if records.len() >= MAX_CONFIRMATIONS {
+            return Err(ApiError::Busy);
+        }
+        let token = random_token()?;
+        let confirmation = ExternalConfirmation {
+            url: url.to_string(),
+            token: token.clone(),
+        };
+        records.insert(
+            token,
+            PendingLink {
+                url,
+                generation,
+                created: Instant::now(),
+            },
+        );
+        Ok(confirmation)
     }
+
+    fn consume(&self, token: &str, generation: u64) -> ApiResult<Url> {
+        self.0
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .remove(token)
+            .filter(|link| {
+                link.generation == generation && link.created.elapsed() < LINK_CONFIRMATION_TTL
+            })
+            .map(|link| link.url)
+            .ok_or(ApiError::Forbidden)
+    }
+
+    pub fn clear(&self, generation: u64) {
+        if let Ok(mut records) = self.0.lock() {
+            records.retain(|_, link| link.generation != generation);
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct ExternalConfirmation {
+    url: String,
+    token: String,
+}
+
+#[tauri::command]
+pub(crate) fn prepare_external_link(
+    state: State<'_, AppState>,
+    url: String,
+) -> ApiResult<ExternalConfirmation> {
     let url = external_url(&url)?;
+    let generation = state.sessions.generation()?;
+    state
+        .sessions
+        .while_current(generation, None, || state.external.prepare(url, generation))
+}
+
+#[tauri::command]
+pub(crate) async fn open_external_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    token: String,
+) -> ApiResult<()> {
+    let generation = state.sessions.generation()?;
+    let url = state.sessions.while_current(generation, None, || {
+        state.external.consume(&token, generation)
+    })?;
     blocking(move || {
         app.opener()
             .open_url(url.as_str(), None::<String>)
@@ -310,6 +412,9 @@ fn external_url(value: &str) -> ApiResult<Url> {
         return Err(ApiError::InvalidInput);
     }
     let url = Url::parse(value).map_err(|_| ApiError::InvalidInput)?;
+    if url.as_str().len() > MAX_LINK {
+        return Err(ApiError::InvalidInput);
+    }
     match url.scheme() {
         "http" | "https"
             if url.has_host() && url.username().is_empty() && url.password().is_none() =>
@@ -334,9 +439,7 @@ pub(crate) async fn resolve_open_book(
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;
-        // 解析期间用户有可能关闭来源标签。
-        state.sessions.get(&session)?;
-        activate(&state, book, page, None, generation)
+        activate(&state, book, page, None, generation, Some(&source))
     })
     .await
 }
@@ -348,7 +451,7 @@ struct CrossLink {
 }
 
 fn parse_cross_link(session: &Session, href: &str) -> ApiResult<CrossLink> {
-    if href.len() > MAX_LINK * 8 {
+    if href.len().saturating_sub(session.base.len()) > MAX_LINK {
         return Err(ApiError::InvalidInput);
     }
     let query = href
@@ -431,69 +534,68 @@ pub(crate) fn take_open_requests(state: State<'_, AppState>) -> Vec<OpenRequest>
     state.pending.drain()
 }
 
-#[derive(Serialize)]
-pub(crate) struct SmokeBooks {
-    a: OpenedBook,
-    b: OpenedBook,
-    benchmark: Option<OpenedBook>,
-}
+#[cfg(feature = "smoke")]
+pub(crate) use smoke_commands::*;
 
-#[tauri::command]
-pub(crate) async fn smoke_setup(state: State<'_, AppState>) -> ApiResult<SmokeBooks> {
-    let state = state.inner().clone();
-    let generation = state.sessions.generation()?;
-    blocking(move || {
-        let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
-        let open = |path: &Path| {
-            let book = Book::open(path)?;
-            let page = book.default_page()?;
-            activate(&state, book, page, None, generation)
-        };
-        Ok(SmokeBooks {
-            a: open(&smoke.a)?,
-            b: open(&smoke.b)?,
-            benchmark: smoke.benchmark.as_deref().map(open).transpose()?,
-        })
-    })
-    .await
-}
+#[cfg(feature = "smoke")]
+mod smoke_commands {
+    use super::*;
+    use crate::smoke::{SmokeStage, Snapshot};
 
-#[tauri::command]
-pub(crate) fn smoke_finish(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    code: Option<String>,
-    benchmark: Option<bool>,
-) -> ApiResult<()> {
-    let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
-    let stage = code.as_deref().map(|code| {
-        if !code.is_empty()
-            && code.len() <= 48
-            && code
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
-        {
-            code
-        } else {
-            "invalid-stage"
-        }
-    });
-    if let Some(stage) = stage {
-        println!("CHIMERA_SMOKE FAIL {stage}");
-        app.exit(1);
-    } else if smoke.benchmark.is_some() != benchmark.unwrap_or_default() {
-        println!("CHIMERA_SMOKE FAIL benchmark-not-verified");
-        app.exit(1);
-    } else {
-        println!("CHIMERA_SMOKE PASS ipc=denied cross_book=denied");
-        if smoke.benchmark.is_some() {
-            println!("CHIMERA_SMOKE PASS benchmark=toc-and-two-pages");
-        } else {
-            println!("CHIMERA_SMOKE SKIP benchmark");
-        }
-        app.exit(0);
+    #[derive(Serialize)]
+    pub(crate) struct SmokeBooks {
+        a: OpenedBook,
+        b: OpenedBook,
+        benchmark: Option<OpenedBook>,
+        reloaded: bool,
     }
-    Ok(())
+
+    #[tauri::command]
+    pub(crate) async fn smoke_setup(state: State<'_, AppState>) -> ApiResult<SmokeBooks> {
+        let state = state.inner().clone();
+        let generation = state.sessions.generation()?;
+        blocking(move || {
+            let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
+            let reloaded = smoke.check_reload(&state.sessions, generation)?;
+            let mut open = |path: &Path| {
+                let book = Book::open(path)?;
+                let page = book.default_page()?;
+                activate(&state, book, page, None, generation, None)
+            };
+            let a = open(&smoke.a)?;
+            let b = open(&smoke.b)?;
+            smoke.remember_setup(generation, &a.session, &b.session)?;
+            Ok(SmokeBooks {
+                a,
+                b,
+                benchmark: if reloaded {
+                    None
+                } else {
+                    smoke.benchmark.as_deref().map(&mut open).transpose()?
+                },
+                reloaded,
+            })
+        })
+        .await
+    }
+
+    #[tauri::command]
+    pub(crate) fn smoke_snapshot(state: State<'_, AppState>) -> ApiResult<Snapshot> {
+        state.smoke.as_ref().ok_or(ApiError::Forbidden)?.snapshot()
+    }
+
+    #[tauri::command]
+    pub(crate) fn smoke_finish(
+        app: AppHandle,
+        state: State<'_, AppState>,
+        code: Option<SmokeStage>,
+        benchmark: Option<bool>,
+    ) -> ApiResult<()> {
+        let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
+        let passed = smoke.finish(code, benchmark.unwrap_or_default());
+        app.exit(i32::from(!passed));
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -506,7 +608,7 @@ mod tests {
         let first = Book::open(&dir.join("cross-book-a.chm")).unwrap();
         let sessions = crate::Sessions::new(false);
         let session = sessions
-            .open(Arc::new(first), sessions.generation().unwrap())
+            .open(Arc::new(first), sessions.generation().unwrap(), None)
             .unwrap();
         let query = "_chimera/open-book?file=cross-book-b.chm&path=%2Findex.htm&fragment=%2541";
         let link = parse_cross_link(&session, &format!("{}{query}", session.base)).unwrap();
@@ -527,5 +629,90 @@ mod tests {
             find_other_book(&session.book, &[], "../cross-book-b.chm"),
             Err(ApiError::InvalidInput)
         ));
+    }
+
+    #[test]
+    fn external_confirmation_is_canonical_generation_bound_and_single_use() {
+        let pending = ExternalLinks::default();
+        let confirmation = pending
+            .prepare(external_url("HTTPS://Example.Invalid:443").unwrap(), 2)
+            .unwrap();
+        assert_eq!(confirmation.url, "https://example.invalid/");
+        assert_eq!(
+            pending.consume(&confirmation.token, 2).unwrap().as_str(),
+            confirmation.url
+        );
+        assert_eq!(
+            pending.consume(&confirmation.token, 2),
+            Err(ApiError::Forbidden)
+        );
+        let stale = pending
+            .prepare(external_url("mailto:reader@example.invalid").unwrap(), 2)
+            .unwrap();
+        assert_eq!(pending.consume(&stale.token, 3), Err(ApiError::Forbidden));
+        let expired = pending
+            .prepare(external_url("mailto:reader@example.invalid").unwrap(), 3)
+            .unwrap();
+        pending
+            .0
+            .lock()
+            .unwrap()
+            .get_mut(&expired.token)
+            .unwrap()
+            .created -= LINK_CONFIRMATION_TTL;
+        assert_eq!(pending.consume(&expired.token, 3), Err(ApiError::Forbidden));
+    }
+
+    #[test]
+    fn rust_serialization_matches_checked_typescript_samples() {
+        use serde_json::json;
+
+        let book: BookId = "00".repeat(32).parse().unwrap();
+        let opened = OpenedBook {
+            info: BookInfo {
+                schema_version: SCHEMA_VERSION,
+                book: book.clone(),
+                file: "sample.chm".into(),
+                title: "Sample".into(),
+                default_topic: None,
+                lcid: None,
+                entry_count: 4,
+                keyword_count: 2,
+                encoding: "UTF-8",
+            },
+            session: "sample-session".into(),
+            content_base: "chm://localhost/sample/".into(),
+            url: "chm://localhost/sample/index.htm".into(),
+            locator: None,
+        };
+        let external = ExternalConfirmation {
+            url: "https://example.invalid/".into(),
+            token: "sample-confirmation".into(),
+        };
+        let errors = [
+            ApiError::InvalidInput,
+            ApiError::NotFound,
+            ApiError::Ambiguous,
+            ApiError::SessionClosed,
+            ApiError::ContentUnavailable,
+            ApiError::Cancelled,
+            ApiError::Forbidden,
+            ApiError::Book,
+            ApiError::Storage,
+            ApiError::Search,
+            ApiError::Busy,
+            ApiError::Io,
+            ApiError::Internal,
+        ];
+        let actual = json!({
+            "opened": opened,
+            "search": crate::search::wire_sample(&book),
+            "errors": errors,
+            "external": external,
+            "rejected": OpenRequest::Rejected { error: ApiError::InvalidInput },
+        });
+        let expected: Value =
+            serde_json::from_str(include_str!("../../ipc/wire-samples.json")).unwrap();
+        assert_eq!(actual, expected);
     }
 }

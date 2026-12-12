@@ -1,24 +1,40 @@
 # Tauri 外壳安全设计
 
-## 请求归属与撤销
+## 内容会话
 
-主界面通过 `open_book` 打开一个本地文件。Rust 计算 BookId，并为每次打开生成独立的 256 位随机地址凭证。协议地址为 `chm://<book-id>/<凭证>/<path>`，Windows 和 Android 映射为 `http://chm.localhost/<book-id>/<凭证>/<path>`。BookId 可以公开。凭证只交给对应的主界面标签，书页能读到自己的地址。主界面不得把其他标签的地址或凭证经消息、DOM 可见数据、链接或日志传给任何内容页。
+内容地址前缀为 `chm://localhost/<BookId>/<会话凭证>/`，Windows 在 WebView 中使用 `http://chm.localhost/<BookId>/<会话凭证>/`。每次打开都生成独立的 256 位随机凭证。BookId 可以公开。地址凭证是持有者凭证，书页能从自己的 URL 读取它。主界面只将前缀用于对应标签，禁止通过消息、DOM、其他标签、外链、持久化或日志传播。协议层以 WebView 标签、BookId、凭证和当前登记校验请求归属，不使用 Referer、Origin 或自定义请求头作授权依据。
 
-Tauri 提供可信的 WebView 标签，但没有可靠的请求发起 frame 标识。处理器校验 WebView 标签、URL 中的完整 BookId 和地址凭证，并只向该记录绑定的 `ContentService` 转发书内路径。请求头只用于读取 Range。即使两本书同时打开，去掉凭证、用 A 的凭证请求 B、修改 BookId 或伪造请求头，均无法取得 B 的内容。凭证是持有者凭证，必须保持跨标签保密。拒绝响应没有重定向、CORS 放行或书页内容。所有协议响应禁止缓存，文档与 iframe 均采用 `no-referrer`。关闭标签时，主界面移除 iframe 并调用 `close_session`。队列中的请求在读取前和交付响应前都检查登记。已交付的响应随 iframe 移除而丢弃。主界面重载时也清空登记。固定数量的工作线程执行读取和改写，队列满时返回 503。
+主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及主界面确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。外链确认显示 Rust 返回的最终 URL，确认凭证一次性使用、两分钟过期、绑定到窗口加载代次。
 
-## WebView 和 IPC
+关闭会话或重载主界面的撤销生效点是持注册表写锁删除记录。协议响应在读取前确认会话，在交付给 WebView 的 responder 前持同一注册表的读锁复核会话并交付。先撤销时，以 403 替代未交付的内容。先交付时，关闭标签会移除已收到内容的 iframe。跨书打开在注册目标会话的同一次写锁内复核来源和窗口代次。两个工作线程处理读取与改写，队列满时返回 503。所有响应含 `no-store`、`no-referrer` 与 `nosniff`，授权拒绝的响应体为空。
 
-正文 iframe 的 sandbox 值恰为 `allow-scripts`。浏览器给文档分配不透明 origin，隔离 DOM、存储和父界面，禁止弹窗、表单、下载和顶层导航。内容 CSP 仅允许当前会话的资源地址以及必要的 data/blob 资源，禁止 fetch/XHR、对象与表单。应用 WebView 的导航回调拒绝站外导航，并拒绝新窗口。外链命令只接受 http、https 或 mailto，且须由应用界面确认后才能调用。
+## 平台与导航
 
-Tauri ACL 只启用本地 `main` WebView 的应用命令。因为 Linux 和 Android 的 Tauri IPC 可能无法区分 iframe 与主页面，Rust 的入口额外要求进程随机生成的授权值。初始化脚本只在地址匹配且 `window === window.top` 的应用文档中封装该值。正文 URL、消息端口和内容脚本均不持有 IPC 授权值。插件只由 Rust 调用，前端 capabilities 不授予插件权限。
+| 平台 | Wry 0.58.2 的初始化脚本 | 导航拦截 |
+| --- | --- | --- |
+| macOS WKWebView | 使用 `WKUserScript` 的 main-frame-only 参数。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WK navigation delegate 将顶层和子框架以 URL 传给同一回调，Tauri 没有目标 frame 字段。回调允许主界面文档与格式正确的内容地址，拒绝其他地址。依靠 iframe sandbox 阻止正文发起顶层导航，并以主界面 CSP 限定 iframe 来源。 |
+| Linux WebKitGTK | 使用 `UserContentInjectedFrames::TopFrame`。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WebKitGTK navigation-action 回调也只传 URL。采用与 macOS 相同的过滤、CSP 和 sandbox。 |
+| Windows WebView2 | Wry 对初始化脚本调用 `AddScriptToExecuteOnDocumentCreated`，子框架也会执行。脚本在 `window === window.top` 和精确主界面地址两项检查后才安装 IPC 函数。WebView2 注册脚本，无 HTML 响应注入。 | Wry 回调绑定顶层 `NavigationStarting`，仅允许主界面文档。子框架的离线限制由主界面和书页 CSP、iframe sandbox 与内容改写共同执行。 |
+| Android / iOS | 移动端内容协议在第 4 阶段的隔离方案通过安全评审前返回 501，打开书页返回 `content_unavailable`。Android 缺少 `DOCUMENT_START_SCRIPT` 时，Wry 的 HTML 回退会在自定义协议响应中内嵌初始化脚本。Tauri 2.13.0 也会将注册的 `chm` 协议分类为 Local。 | 移动端只允许主界面文档导航。 |
 
-| 平台 | 边界与验证 |
+三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。opener 的 JavaScript 点击处理关闭，外链只由主界面的确认命令交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
+
+## IPC 与 Tauri 内置命令
+
+唯一 capability 限于本地 `main` WebView，逐条列出应用命令。因为注册的协议可能被视为 Local，应用在 Rust `invoke_handler` 中额外检查主窗口标签和随机 IPC 授权值。该值由初始化脚本封装在可信应用文档的函数中。协议层不使用该值，测试覆盖书页、保留资源、错误和拒绝响应体。调用文件相关命令需要主界面的用户操作。生产 capability、命令表和 TypeScript 契约均无冒烟命令。
+
+Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 capability 未授予任何插件权限。
+
+| 入口 | 当前行为 |
 | --- | --- |
-| macOS WKWebView | 正文使用 `chm://`，应用使用 `tauri://localhost`。用本机 WebView 冒烟验证实际 IPC 拒绝、正文脚本执行和协议回调。 |
-| Windows WebView2 | 正文使用共享的 `http://chm.localhost`。BookId 及凭证仍逐请求校验，不透明 origin 阻止同 host 的 DOM 与存储共享。Wry 的导航回调在 WebView2 上接入顶层导航事件，子框架的站外导航还须在实机验证 CSP 和 sandbox 的拦截行为。 |
-| Linux WebKitGTK | 正文使用 `chm://`。IPC 授权值独立于 Tauri 报告的 frame 来源。与 Windows 一样，在本机 WebView 执行冒烟程序。 |
-| Android | URL 采用与 Windows 相同的映射。初始化脚本的顶层和应用地址检查独立于平台的注入范围。移动端应用和 SAF 文件接入由第 4 阶段验证。 |
+| `plugin:__TAURI_CHANNEL__\|fetch` | Tauri 唯一绕过常规插件 ACL 的内置命令。Tauri 自身也可能为部分传输的大响应使用 Channel。应用在创建窗口前移除此插件，无法从它读取队列。桌面默认 IPC 使用自定义协议，回退到 postMessage 时 Tauri 禁用 Channel 提速。Android 显式用 postMessage 并禁用这条响应路径。冒烟要求返回插件不存在。 |
+| 其他 `plugin:__TAURI_*` | Tauri 2.13.0 无其他注册在该命名空间的内置插件，未知命令走普通 ACL 判定。 |
+| `plugin:event\|*`、`plugin:app\|*`、`plugin:path\|*` | 无监听、发送事件、读取应用状态或路径操作权限，冒烟验证代表命令的 ACL 拒绝。 |
+| `plugin:window\|*`、`plugin:webview\|*`、`plugin:resources\|*`、`plugin:image\|*`、`plugin:menu\|*`、`plugin:tray\|*` | Tauri 内置插件均无 capability。冒烟覆盖窗口、WebView、资源、图像和菜单的代表命令。 |
+| `plugin:dialog\|*`、`plugin:opener\|*`、`plugin:deep-link\|*`、`plugin:window-state\|*` | Rust 侧可调用已登记的插件。前端均无 capability。冒烟验证 dialog 与 opener 被拒绝。单实例通知走系统事件，无前端命令权限。 |
 
-## 提议给 WP2.3 / WP2.4 的握手调整
+应用禁止使用 `tauri::ipc::Channel` 和 `tauri::ipc::JavaScriptChannelId`。检索用轮询。若将来引入 Channel，必须先确保 frame 级隔离，再做安全评审。
 
-不透明 origin 序列化为 `"null"`。父界面应向刚触发 load 的 iframe 的 `contentWindow` 发送 hello，使用 `targetOrigin = "*"` 并转移新端口。内容侧仍检查 `event.source === window.parent`、父界面 origin 和结构。主界面把端口绑定到 iframe 元素、加载代次和 Rust 登记的 BookId，导航或删除 iframe 时立即销毁旧端口。只发送端口及随机握手 ID，且依然逐条校验端口消息。握手 ID 与 URL 凭证、IPC 授权值互相独立。正因 hello 可能到达 iframe 导航后的文档，端口不证明文档地址或消息的用户意图，外链与跨书操作始终走主界面的授权规则。请同时把协议文档的地址匹配从 origin 扩展成完整的会话地址前缀。
+## 验证
+
+`--features smoke` 且 `CHIMERA_SMOKE=1` 时，Rust 按固定阶段统计协议的会话判定及 HTTP 状态、命令是否进入应用 handler 及授权判定、导航决定。统计不含书名、URL、请求参数、凭证或内容。同书 script、iframe 和 fetch 各有成功对照。跨书负例要求 Rust 收到请求并返回 403。应用 IPC 对照验证带授权调用成功、缺少授权调用在 Rust 入口被拒绝。内容 iframe 的 IPC fetch 需要具体的 CSP 报告、浏览器错误和 Rust handler 计数保持不变。任一超时导致失败。仅合成探针页的 CSP 放行跨会话请求，以便实测 Rust 协议拒绝，WebKitGTK 只在冒烟启用探针 fetch 所需的 scheme CORS。正常书页使用生产策略。三平台 CI 使用 A 层样本，本机可另外验证基准书。
