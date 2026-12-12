@@ -153,10 +153,9 @@ fn search_rebuilds_stale_cache_and_respects_scope() {
         cli.json(&["search", book, query, "--scope", "2"])["total_pages"],
         0
     );
-    assert_eq!(
-        cli.json(&["search", book, query, "--limit", "0"])["hits"],
-        json!([])
-    );
+    let count = cli.json(&["search", book, query, "--limit", "0"]);
+    assert_eq!(count["hits"], json!([]));
+    assert_eq!(count["total_pages"], hits["total_pages"]);
 
     let current = cli
         .tmp
@@ -335,4 +334,190 @@ fn exit_codes_distinguish_usage_open_missing_and_index_errors() {
         assert!(out.stdout.is_empty());
         assert!(!out.stderr.is_empty());
     }
+}
+
+#[test]
+fn oversized_arguments_fail_with_usage_before_opening_a_book() {
+    let cli = Cli::new();
+    let missing = "no-such-book.chm";
+    let long = "界".repeat(4097);
+    #[cfg(not(windows))]
+    let locator = "x".repeat(40001);
+    #[cfg(not(windows))]
+    let deep_link = format!("chimera://open?loc={}", "a".repeat(40001));
+    let quote = "界".repeat(501);
+    let range = "0".repeat(33);
+    let book_id = BookId::from_content(b"fixture");
+    let locator_with_long_path = Locator::page(book_id, format!("/{long}"));
+    let locator_json = serde_json::to_string(&locator_with_long_path).unwrap();
+    let long_path_link = locator_with_long_path.to_deep_link().unwrap();
+    for (args, message) in [
+        (vec!["info", &long], "book"),
+        (vec!["toc", &long], "book"),
+        (vec!["search", missing, &long], "query"),
+        (vec!["search", missing, "text", "--scope", &long], "scope"),
+        (vec!["search", missing, "text", "--limit", "101"], "limit"),
+        (vec!["read", missing, &long], "target"),
+        #[cfg(not(windows))]
+        (vec!["read", "--locator", &locator], "locator"),
+        #[cfg(not(windows))]
+        (vec!["read", "--locator", &deep_link], "deep link"),
+        (vec!["read", "--locator", &locator_json], "locator.path"),
+        (vec!["read", "--locator", &long_path_link], "locator.path"),
+        (
+            vec!["read", missing, "/page.htm", "--offset", "16777217"],
+            "offset",
+        ),
+        (
+            vec!["read", missing, "/page.htm", "--max-chars", "20001"],
+            "max_chars",
+        ),
+        (vec!["resolve", missing, &long], "href"),
+        (
+            vec!["resolve", missing, "/page.htm", "--base", &long],
+            "base",
+        ),
+        (vec!["cite", missing, &long, "--quote", "x"], "target"),
+        (
+            vec!["cite", missing, "/page.htm", "--quote", &quote],
+            "quote",
+        ),
+        (
+            vec!["cite", missing, "/page.htm", "--range", &range],
+            "range",
+        ),
+        (
+            vec!["cite", missing, "/page.htm", "--range", "0:501"],
+            "500",
+        ),
+        (
+            vec!["cite", missing, "/page.htm", "--range", "16777216:16777217"],
+            "16777216",
+        ),
+    ] {
+        let out = cli.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{message}: {out:?}");
+        assert!(out.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn citation_uses_quote_when_requested_fragment_is_after_the_excerpt() {
+    let cli = Cli::new();
+    let path = fixture("anchors");
+    let book = path.to_str().unwrap();
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../fixtures/chm-src/anchors/expected.json"
+    ))
+    .unwrap();
+    let target = expected["toc"][1]["local"].as_str().unwrap();
+    let read = cli.json(&["read", book, target]);
+    assert_eq!(read["locator"]["fragment"], "after-image");
+
+    let cite = cli.json(&["cite", book, target, "--quote", "Legacy target"]);
+    assert_eq!(cite["locator"]["path"], "/chapter.htm");
+    assert!(cite["locator"].get("fragment").is_none());
+    let link = cite["deep_link"].as_str().unwrap();
+    let locator = Locator::from_deep_link(link).unwrap();
+    assert!(locator.fragment.is_none());
+    assert_eq!(locator.quote.unwrap().exact, "Legacy target");
+
+    let range = format!("{}:{}", cite["start"], cite["end"]);
+    assert_eq!(cli.json(&["cite", book, target, "--range", &range]), cite);
+}
+
+#[test]
+fn rejects_windows_network_and_device_paths_from_arguments_and_library() {
+    let cli = Cli::new();
+    let state = cli.tmp.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let store = Store::open(&state.join("store.sqlite")).unwrap();
+    for path in [
+        r"\\server\share\book.chm",
+        r"\\?\UNC\server\share\book.chm",
+        r"\\.\device",
+    ] {
+        let id = BookId::from_content(path.as_bytes());
+        let title = format!("Registered {id}");
+        store
+            .upsert_book(&Book {
+                id: id.clone(),
+                size: 0,
+                path: PathBuf::from(path),
+                title: title.clone(),
+                mtime: 0,
+                added_at: 0,
+                last_opened_at: None,
+            })
+            .unwrap();
+        let locator = Locator::page(id.clone(), "/index.htm")
+            .to_deep_link()
+            .unwrap();
+        for args in [
+            vec!["info", path],
+            vec!["info", &title],
+            vec!["info", id.as_str()],
+            vec!["read", "--locator", &locator],
+        ] {
+            let out = cli.run(&args);
+            assert_eq!(out.status.code(), Some(2), "{out:?}");
+            assert!(String::from_utf8_lossy(&out.stderr).contains("network or device"));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_rejects_symlinked_index_components_even_inside_the_cache() {
+    use std::os::unix::fs::symlink;
+
+    let path = fixture("basic-utf8");
+    let book = path.to_str().unwrap();
+    let id = BookId::from_content(&std::fs::read(&path).unwrap());
+    for (component, target) in [
+        ("indexes".to_owned(), "outside"),
+        (format!("indexes/{id}"), "outside"),
+        (format!("indexes/{id}"), "cache/inside"),
+        ("indexes".to_owned(), "missing"),
+    ] {
+        let cli = Cli::new();
+        let cache = cli.tmp.path().join("cache");
+        let link = cache.join(component);
+        let target = cli.tmp.path().join(target);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if !target.ends_with("missing") {
+            std::fs::create_dir_all(&target).unwrap();
+        }
+        symlink(&target, link).unwrap();
+        let out = cli.run(&["search", book, "brass shutter"]);
+        assert_eq!(out.status.code(), Some(5), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("symbolic link"));
+        if target.exists() {
+            assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn search_uses_the_canonical_cache_root() {
+    use std::os::unix::fs::symlink;
+
+    let cli = Cli::new();
+    let root = cli.tmp.path().join("real-cache");
+    std::fs::create_dir(&root).unwrap();
+    symlink(&root, cli.tmp.path().join("cache")).unwrap();
+    let path = fixture("basic-utf8");
+    let book = path.to_str().unwrap();
+    let result = cli.json(&["search", book, "brass shutter", "--limit", "100"]);
+    assert!(
+        root.join("indexes")
+            .join(result["book"].as_str().unwrap())
+            .join("CURRENT")
+            .is_file()
+    );
 }

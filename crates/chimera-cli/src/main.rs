@@ -38,6 +38,9 @@ enum Command {
     /// Resolve an href or path using the book's link rules.
     Resolve(ResolveArgs),
     /// Create a locator and deep link for a passage verified with read.
+    #[command(
+        after_help = "Citation context has up to 32 characters on each side. The generated deep link has at most 40000 characters."
+    )]
     Cite(CiteArgs),
     /// List books registered in the app's library.
     Library,

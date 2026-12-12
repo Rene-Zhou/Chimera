@@ -1,11 +1,11 @@
 //! 书库选择、本地页读取与目录节点映射。
 
 use std::collections::{BTreeSet, HashMap};
-use std::env;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, fs};
 
 use anyhow::{Context, anyhow};
 use chimera_chm::encoding::{Encoding, decode, detect_page_encoding, encoding_for_lcid};
@@ -19,7 +19,7 @@ use chimera_store::{Book as SavedBook, Store};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::commands::{Failure, Result};
+use crate::commands::{Failure, MAX_ARG_CHARS, Result, check_length};
 
 const APP_ID: &str = "io.github.rene.chimera";
 const MAX_HTML_BYTES: u64 = 16 * 1024 * 1024;
@@ -66,7 +66,109 @@ pub(crate) fn index_path(id: &BookId) -> anyhow::Result<PathBuf> {
     let dir = env_path("CHIMERA_CACHE_DIR")
         .or_else(|| platform_dir(true))
         .context("Cannot locate the app cache directory. Set CHIMERA_CACHE_DIR.")?;
-    Ok(dir.join("indexes").join(id.as_str()))
+    fs::create_dir_all(&dir).context("Cannot create the cache root")?;
+    let root = dir
+        .canonicalize()
+        .context("Cannot resolve the cache root")?;
+    let indexes = cache_subdirectory(&root, &root, "indexes")?;
+    cache_subdirectory(&root, &indexes, id.as_str())
+}
+
+fn cache_subdirectory(root: &Path, parent: &Path, name: &str) -> anyhow::Result<PathBuf> {
+    let path = parent.join(name);
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Err(error) = fs::create_dir(&path)
+                && error.kind() != io::ErrorKind::AlreadyExists
+            {
+                return Err(error)
+                    .with_context(|| format!("Cannot create cache directory {}", path.display()));
+            }
+            path.symlink_metadata()?
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Cannot inspect {}", path.display()));
+        }
+    };
+    anyhow::ensure!(
+        !metadata.file_type().is_symlink() && !is_reparse_point(&metadata),
+        "Cache directory must not be a symbolic link or reparse point: {}",
+        path.display()
+    );
+    anyhow::ensure!(
+        metadata.is_dir(),
+        "Cache path is not a directory: {}",
+        path.display()
+    );
+    let canonical = path.canonicalize()?;
+    anyhow::ensure!(
+        canonical.starts_with(root),
+        "Cache directory escapes the cache root: {}",
+        path.display()
+    );
+    Ok(canonical)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
+// 在调用文件系统之前识别 Windows 命名空间，测试不依赖宿主平台。
+fn is_windows_network_or_device_path(path: &str) -> bool {
+    fn separator(byte: u8) -> bool {
+        matches!(byte, b'/' | b'\\')
+    }
+    let bytes = path.as_bytes();
+    // Windows canonicalize 会给本地盘符路径加上扩展前缀。这是唯一允许的双分隔符形式。
+    if matches!(bytes, [b'\\', b'\\', b'?', b'\\', drive, b':', b'\\', ..] if drive.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    matches!(bytes, [a, b, ..] if separator(*a) && separator(*b))
+        || matches!(bytes, [a, b'?', b'?', b, ..] if separator(*a) && separator(*b))
+}
+
+fn has_dos_device_name(path: &str) -> bool {
+    let path = match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    path.split(['/', '\\']).any(|component| {
+        let name = component
+            .split(['.', ':'])
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+            .iter()
+            .any(|device| name.eq_ignore_ascii_case(device))
+            || name.get(..3).is_some_and(|prefix| {
+                (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                    && matches!(
+                        &name[3..],
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+            })
+    })
+}
+
+fn check_book_path(path: &str) -> Result<()> {
+    check_length("book", path, MAX_ARG_CHARS)?;
+    if is_windows_network_or_device_path(path) || (cfg!(windows) && has_dos_device_name(path)) {
+        return Err(Failure::Usage(
+            "The book must be local. Windows network or device paths are unsupported.".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) struct Book {
@@ -80,6 +182,7 @@ pub(crate) struct Book {
 
 impl Book {
     pub(crate) fn open(selector: &str) -> Result<Self> {
+        check_book_path(selector)?;
         let path = Path::new(selector);
         match path.metadata() {
             Ok(_) => Self::from_path(path, open_store().ok().as_ref()),
@@ -97,7 +200,7 @@ impl Book {
                         anyhow!(error).context(format!("Cannot open {selector}")),
                     ))
                 } else {
-                    Err(Failure::Missing(format!(
+                    Err(Failure::MissingBook(format!(
                         "No library book matches {selector:?}"
                     )))
                 }
@@ -114,14 +217,14 @@ impl Book {
         let book = books
             .iter()
             .find(|book| &book.id == id)
-            .ok_or_else(|| Failure::Missing(format!("No library book has BookId {id}")))?;
+            .ok_or_else(|| Failure::MissingBook(format!("No library book has BookId {id}")))?;
         Self::from_saved(book, &store)
     }
 
     fn from_saved(book: &SavedBook, store: &Store) -> Result<Self> {
         let opened = Self::from_path(&book.path, Some(store))?;
         if opened.id != book.id {
-            return Err(Failure::Missing(
+            return Err(Failure::MissingBook(
                 "The registered file's BookId has changed".into(),
             ));
         }
@@ -129,8 +232,14 @@ impl Book {
     }
 
     fn from_path(path: &Path, store: Option<&Store>) -> Result<Self> {
+        check_book_path(&path.to_string_lossy())?;
+        let context = || format!("Cannot open {}", path.display());
+        let file = path
+            .canonicalize()
+            .with_context(context)
+            .map_err(Failure::Book)?;
+        check_book_path(&file.to_string_lossy())?;
         let open = || -> anyhow::Result<Self> {
-            let file = path.canonicalize()?;
             let metadata = file.metadata()?;
             anyhow::ensure!(metadata.is_file(), "The book path must be a regular file");
             let source = Arc::new(FileSource::open(&file)?);
@@ -153,9 +262,7 @@ impl Book {
                 document_encoding,
             })
         };
-        open()
-            .with_context(|| format!("Cannot open {}", path.display()))
-            .map_err(Failure::Book)
+        open().with_context(context).map_err(Failure::Book)
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<&Entry> {
@@ -418,5 +525,52 @@ impl Toc {
             ));
         }
         id.ok_or_else(|| Failure::Missing(format!("No TOC node matches {scope:?}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_path_namespaces_are_classified_without_io() {
+        for path in [
+            r"\\server\share\book.chm",
+            r"//server/share/book.chm",
+            r"\/server/share/book.chm",
+            r"\\?\uNc\server\share\book.chm",
+            r"\\.\PhysicalDrive0",
+            r"\\.\pipe\name",
+            r"\\?\GLOBALROOT\Device\name",
+            r"\??\C:\books\book.chm",
+            r"\\?\C:book.chm",
+        ] {
+            assert!(is_windows_network_or_device_path(path), "{path}");
+        }
+        for path in [
+            "My Book",
+            "/local/book.chm",
+            r"books\book.chm",
+            r"C:\books\book.chm",
+            r"\\?\C:\books\book.chm",
+        ] {
+            assert!(!is_windows_network_or_device_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_classified_without_io() {
+        for path in [
+            r"C:\books\NUL.chm",
+            "COM¹.chm",
+            "LPT9",
+            "C:ConOut$",
+            "aux .chm",
+        ] {
+            assert!(has_dos_device_name(path), "{path}");
+        }
+        for path in ["books.chm", "NUL-guide.chm", "COM12.chm", "COMP.chm"] {
+            assert!(!has_dos_device_name(path), "{path}");
+        }
     }
 }

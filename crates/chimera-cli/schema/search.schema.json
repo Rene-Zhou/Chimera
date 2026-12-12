@@ -8,7 +8,7 @@
     "schema_version": {"const": 1},
     "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
     "total_pages": {"type": "integer", "minimum": 0},
-    "hits": {"type": "array", "items": {"$ref": "#/$defs/hit"}}
+    "hits": {"type": "array", "maxItems": 100, "items": {"$ref": "#/$defs/hit"}}
   },
   "$defs": {
     "hit": {

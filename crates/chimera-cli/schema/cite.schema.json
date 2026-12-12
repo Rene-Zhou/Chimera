@@ -6,11 +6,29 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {"const": 1},
-    "locator": {"$ref": "https://github.com/Rene-Zhou/Chimera/schema/locator.v1.json"},
-    "deep_link": {"type": "string", "pattern": "^chimera://open\\?loc=[A-Za-z0-9_-]+$"},
+    "locator": {
+      "$ref": "https://github.com/Rene-Zhou/Chimera/schema/locator.v1.json",
+      "required": ["quote"],
+      "properties": {
+        "path": {"maxLength": 4096},
+        "quote": {
+          "properties": {
+            "exact": {"maxLength": 500},
+            "prefix": {"maxLength": 32},
+            "suffix": {"maxLength": 32}
+          }
+        }
+      }
+    },
+    "deep_link": {"type": "string", "maxLength": 40000, "pattern": "^chimera://open\\?loc=[A-Za-z0-9_-]+$"},
     "title": {"type": "string"},
     "section_path": {"type": "array", "items": {"type": "string"}},
-    "start": {"type": "integer", "minimum": 0},
-    "end": {"type": "integer", "minimum": 0}
+    "start": {"type": "integer", "minimum": 0, "maximum": 16777215},
+    "end": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16777216,
+      "description": "Exclusive Unicode character offset, at most 500 characters after start."
+    }
   }
 }

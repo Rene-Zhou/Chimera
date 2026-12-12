@@ -21,6 +21,15 @@ use crate::book::{Book, Toc, index_path, is_page, open_store};
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_LIMIT: usize = 20;
 const DEFAULT_MAX_CHARS: usize = 4000;
+const MAX_LIMIT: usize = 100;
+const MAX_READ_CHARS: usize = 20_000;
+// extract_text 只扫描前 16 MiB；该上限覆盖可继续分页的正文。
+const MAX_OFFSET: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_ARG_CHARS: usize = 4096;
+const MAX_LOCATOR_CHARS: usize = 40_000;
+const MAX_QUOTE_CHARS: usize = 500;
+const QUOTE_CONTEXT_CHARS: usize = 32;
+const MAX_RANGE_CHARS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Failure {
@@ -30,6 +39,8 @@ pub(crate) enum Failure {
     Book(anyhow::Error),
     #[error("{0}")]
     Missing(String),
+    #[error("{0}")]
+    MissingBook(String),
     #[error("{0:#}")]
     Index(anyhow::Error),
     #[error("{0:#}")]
@@ -42,8 +53,19 @@ impl Failure {
             Self::Other(_) => 1,
             Self::Usage(_) => 2,
             Self::Book(_) => 3,
-            Self::Missing(_) => 4,
+            Self::Missing(_) | Self::MissingBook(_) => 4,
             Self::Index(_) => 5,
+        }
+    }
+
+    pub(crate) fn category(&self) -> &'static str {
+        match self {
+            Self::Other(_) => "internal_error",
+            Self::Usage(_) => "invalid_argument",
+            Self::Book(_) => "book_open_error",
+            Self::Missing(_) => "not_found",
+            Self::MissingBook(_) => "book_not_found",
+            Self::Index(_) => "index_error",
         }
     }
 }
@@ -65,27 +87,32 @@ impl Report {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BookArgs {
-    /// CHM file path, library BookId, or exact library title.
+    /// CHM file path, library BookId, or exact library title (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     book: String,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SearchArgs {
-    /// CHM file path, library BookId, or exact library title.
+    /// CHM file path, library BookId, or exact library title (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     book: String,
-    /// Text to find in the book.
+    /// Nonempty text to find in the book (at most 4096 UTF-8 bytes).
+    #[schemars(length(min = 1, max = MAX_ARG_CHARS))]
     query: String,
-    /// TOC node ID, exact title, or /Parent/Child breadcrumb from toc.
+    /// TOC node ID, title, or /Parent/Child breadcrumb (at most 4096 characters).
     #[arg(long, value_name = "NODE")]
+    #[schemars(length(max = MAX_ARG_CHARS))]
     scope: Option<String>,
     /// Require a contiguous phrase, ignoring case and simplified/traditional differences.
     #[arg(long)]
     #[serde(default)]
     exact: bool,
-    /// Maximum hits to return (0 counts matching pages only).
+    /// Maximum hits to return, from 0 to 100 (0 counts matching pages only).
     #[arg(long, default_value_t = DEFAULT_LIMIT)]
     #[serde(default = "default_limit")]
+    #[schemars(range(min = 0, max = MAX_LIMIT))]
     limit: usize,
 }
 
@@ -96,19 +123,26 @@ fn default_limit() -> usize {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReadArgs {
-    /// CHM file path, library BookId, or exact title; omit when using a registered locator's BookId.
+    /// Book selector (at most 4096 characters). May be omitted for a registered Locator.
+    #[schemars(length(max = MAX_ARG_CHARS))]
     book: Option<String>,
-    /// Internal page path, optionally followed by #fragment.
+    /// Internal page path with optional #fragment (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     target: Option<String>,
-    /// Locator JSON or chimera://open deep link. Use instead of a page path.
+    /// Locator JSON or chimera://open deep link (at most 40000 characters). Replaces the page path.
+    ///
+    /// Decoded path, fragment, CSS and each quote field may contain up to 4096 characters.
     #[arg(long, conflicts_with = "target")]
+    #[schemars(length(max = MAX_LOCATOR_CHARS))]
     locator: Option<String>,
-    /// Maximum Unicode characters to return.
+    /// Maximum Unicode characters to return, from 1 to 20000.
     #[arg(long, default_value_t = DEFAULT_MAX_CHARS)]
     #[serde(default = "default_max_chars")]
+    #[schemars(range(min = 1, max = MAX_READ_CHARS))]
     max_chars: usize,
-    /// Page offset in Unicode characters. Defaults to the locator's position or the page start.
+    /// Page offset from 0 to 16777216 characters. Defaults to the Locator position or page start.
     #[arg(long)]
+    #[schemars(range(min = 0, max = MAX_OFFSET))]
     offset: Option<usize>,
 }
 
@@ -119,28 +153,44 @@ fn default_max_chars() -> usize {
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResolveArgs {
-    /// CHM file path, library BookId, or exact library title.
+    /// CHM file path, library BookId, or exact library title (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     book: String,
-    /// Href or internal path to resolve.
+    /// Href or internal path to resolve (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     href: String,
-    /// Containing page for a relative href.
+    /// Containing page for a relative href (at most 4096 characters).
     #[arg(long)]
+    #[schemars(length(max = MAX_ARG_CHARS))]
     base: Option<String>,
 }
 
 #[derive(Args, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CiteArgs {
-    /// CHM file path, library BookId, or exact library title.
+    /// CHM file path, library BookId, or exact library title (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     book: String,
-    /// Internal page path, optionally followed by #fragment.
+    /// Internal page path with optional #fragment (at most 4096 characters).
+    #[schemars(length(max = MAX_ARG_CHARS))]
     target: String,
-    /// Verbatim text copied from read; use --range to distinguish repeated passages.
+    /// Verbatim text from read (1 to 500 characters). Use --range for repeated passages.
     #[arg(long, required_unless_present = "range", conflicts_with = "range")]
+    #[schemars(length(min = 1, max = MAX_QUOTE_CHARS))]
     quote: Option<String>,
-    /// Page character range START:END from read (zero-based, end exclusive).
+    /// START:END from read (end exclusive, max offset 16777216, max span 500, max length 32).
     #[arg(long, value_name = "START:END")]
+    #[schemars(length(max = MAX_RANGE_CHARS))]
     range: Option<String>,
+}
+
+pub(crate) fn check_length(name: &str, value: &str, max: usize) -> Result<()> {
+    if value.chars().nth(max).is_some() {
+        return Err(Failure::Usage(format!(
+            "{name} must be at most {max} characters"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn info(args: BookArgs) -> Result<Report> {
@@ -220,11 +270,21 @@ pub(crate) fn toc(args: BookArgs) -> Result<Report> {
 }
 
 pub(crate) fn search(args: SearchArgs) -> Result<Report> {
-    if args.query.trim().is_empty() || args.query.len() > 4096 {
-        return Err(Failure::Usage(
-            "Query must be nonempty and at most 4096 bytes".into(),
-        ));
+    if args.query.len() > MAX_ARG_CHARS || args.query.trim().is_empty() {
+        return Err(Failure::Usage(format!(
+            "query must be nonempty and at most {MAX_ARG_CHARS} UTF-8 bytes"
+        )));
     }
+    if args.limit > MAX_LIMIT {
+        return Err(Failure::Usage(format!(
+            "limit must be between 0 and {MAX_LIMIT}"
+        )));
+    }
+    check_length(
+        "scope",
+        args.scope.as_deref().unwrap_or_default(),
+        MAX_ARG_CHARS,
+    )?;
     let book = Book::open(&args.book)?;
     let mut toc = None;
     let scope = if let Some(scope) = args.scope.as_deref() {
@@ -323,18 +383,55 @@ fn address(path: &str, fragment: Option<&str>) -> String {
 }
 
 fn parse_locator(input: &str) -> Result<Locator> {
-    if input.starts_with(DEEP_LINK_PREFIX) {
-        Locator::from_deep_link(input).map_err(|error| Failure::Usage(error.to_string()))
+    let deep_link = input.starts_with(DEEP_LINK_PREFIX);
+    let name = if deep_link { "deep link" } else { "locator" };
+    check_length(name, input, MAX_LOCATOR_CHARS)?;
+    let locator = if deep_link {
+        Locator::from_deep_link(input).map_err(|error| Failure::Usage(error.to_string()))?
     } else {
         serde_json::from_str(input)
-            .map_err(|error| Failure::Usage(format!("Invalid Locator JSON: {error}")))
+            .map_err(|error| Failure::Usage(format!("Invalid Locator JSON: {error}")))?
+    };
+    check_locator_lengths(&locator)?;
+    Ok(locator)
+}
+
+fn check_locator_lengths(locator: &Locator) -> Result<()> {
+    check_length("locator.path", &locator.path, MAX_ARG_CHARS)?;
+    check_length(
+        "locator.fragment",
+        locator.fragment.as_deref().unwrap_or_default(),
+        MAX_ARG_CHARS,
+    )?;
+    check_length(
+        "locator.css",
+        locator.css.as_deref().unwrap_or_default(),
+        MAX_ARG_CHARS,
+    )?;
+    if let Some(quote) = &locator.quote {
+        check_length("locator.quote.exact", &quote.exact, MAX_ARG_CHARS)?;
+        check_length("locator.quote.prefix", &quote.prefix, MAX_ARG_CHARS)?;
+        check_length("locator.quote.suffix", &quote.suffix, MAX_ARG_CHARS)?;
     }
+    Ok(())
 }
 
 pub(crate) fn read(args: ReadArgs) -> Result<Report> {
-    if args.max_chars == 0 {
-        return Err(Failure::Usage("max_chars must be greater than zero".into()));
+    if !(1..=MAX_READ_CHARS).contains(&args.max_chars) {
+        return Err(Failure::Usage(format!(
+            "max_chars must be between 1 and {MAX_READ_CHARS}"
+        )));
     }
+    if args.offset.is_some_and(|offset| offset > MAX_OFFSET) {
+        return Err(Failure::Usage(format!(
+            "offset must be between 0 and {MAX_OFFSET}"
+        )));
+    }
+    check_length(
+        "target",
+        args.target.as_deref().unwrap_or_default(),
+        MAX_ARG_CHARS,
+    )?;
     let locator = args.locator.as_deref().map(parse_locator).transpose()?;
     let (book, entry, fragment) = match (
         args.book.as_deref(),
@@ -385,6 +482,7 @@ pub(crate) fn read(args: ReadArgs) -> Result<Report> {
     let section = Toc::load(&book)?.section_path(&entry.path, fragment.as_deref());
     let mut page_locator = Locator::page(book.id.clone(), &entry.path);
     page_locator.fragment = fragment;
+    check_locator_lengths(&page_locator)?;
     page_locator
         .validate()
         .map_err(|error| Failure::Other(error.into()))?;
@@ -446,6 +544,12 @@ fn char_byte(text: &str, offset: usize) -> usize {
 }
 
 pub(crate) fn cite(args: CiteArgs) -> Result<Report> {
+    check_length("target", &args.target, MAX_ARG_CHARS)?;
+    check_length(
+        "quote",
+        args.quote.as_deref().unwrap_or_default(),
+        MAX_QUOTE_CHARS,
+    )?;
     let selection = match (args.quote.as_deref(), args.range.as_deref()) {
         (Some(quote), None) if !quote.trim().is_empty() => Selection::Quote(quote),
         (None, Some(range)) => Selection::Range(parse_range(range)?),
@@ -495,30 +599,29 @@ pub(crate) fn cite(args: CiteArgs) -> Result<Report> {
     let prefix = page.text[..first]
         .char_indices()
         .rev()
-        .nth(31)
+        .nth(QUOTE_CONTEXT_CHARS - 1)
         .map_or(0, |(byte, _)| byte);
-    let suffix = last + char_byte(&page.text[last..], 32);
+    let suffix = last + char_byte(&page.text[last..], QUOTE_CONTEXT_CHARS);
     let section = Toc::load(&book)?.section_path(&entry.path, fragment.as_deref());
     let mut locator = Locator::page(book.id.clone(), &entry.path);
-    locator.fragment = fragment;
+    // extract_text 不提供锚点位置。保留 fragment 会让 App 跳过文本引文匹配。
     locator.progress = Some(start as f32 / total as f32);
     locator.quote = Some(TextQuote {
         prefix: page.text[prefix..first].to_owned(),
         exact: exact.to_owned(),
         suffix: page.text[last..suffix].to_owned(),
     });
+    check_locator_lengths(&locator)?;
     let deep_link = locator
         .to_deep_link()
         .map_err(|e| Failure::Other(e.into()))?;
+    check_length("deep link", &deep_link, MAX_LOCATOR_CHARS)?;
     // 使用与深链接相同的序列化，避免将 progress 从 f32 提升为 f64 后输出不同的十进制值。
     let locator_json: Value = serde_json::from_slice(
         &serde_json::to_vec(&locator).context("Cannot serialize citation Locator")?,
     )
     .context("Cannot read serialized citation Locator")?;
-    let human = format!(
-        "{title}  {}\n“{exact}”\n{deep_link}",
-        address(&entry.path, locator.fragment.as_deref())
-    );
+    let human = format!("{title}  {}\n“{exact}”\n{deep_link}", entry.path);
     Ok(Report::new(
         json!({
             "locator": locator_json, "deep_link": deep_link, "title": title, "section_path": section,
@@ -534,16 +637,35 @@ enum Selection<'a> {
 }
 
 fn parse_range(raw: &str) -> Result<Range<usize>> {
+    check_length("range", raw, MAX_RANGE_CHARS)?;
     let parse = || {
         let (start, end) = raw.split_once(':')?;
         let start = start.parse::<usize>().ok()?;
         let end = end.parse::<usize>().ok()?;
         (start < end).then_some(start..end)
     };
-    parse().ok_or_else(|| Failure::Usage("Range must be START:END with START < END".into()))
+    let range =
+        parse().ok_or_else(|| Failure::Usage("Range must be START:END with START < END".into()))?;
+    if range.end > MAX_OFFSET {
+        return Err(Failure::Usage(format!(
+            "Range end must be at most {MAX_OFFSET}"
+        )));
+    }
+    if range.len() > MAX_QUOTE_CHARS {
+        return Err(Failure::Usage(format!(
+            "Range must span at most {MAX_QUOTE_CHARS} characters"
+        )));
+    }
+    Ok(range)
 }
 
 pub(crate) fn resolve(args: ResolveArgs) -> Result<Report> {
+    check_length("href", &args.href, MAX_ARG_CHARS)?;
+    check_length(
+        "base",
+        args.base.as_deref().unwrap_or_default(),
+        MAX_ARG_CHARS,
+    )?;
     let book = Book::open(&args.book)?;
     let base = match args.base.as_deref() {
         Some(path) => book.target(path)?.0.path.as_str(),

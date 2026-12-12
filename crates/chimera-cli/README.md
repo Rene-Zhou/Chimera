@@ -4,7 +4,7 @@
 
 ## 查书与引用
 
-`BOOK` 接受本地 CHM 文件路径、书库中的完整 BookId 或完全相同的书名。存在的本地路径优先。同名书请按 BookId 选择。
+`BOOK` 接受本地 CHM 文件路径、书库中的完整 BookId 或完全相同的书名。存在的本地路径优先。同名书请按 BookId 选择。Windows UNC、扩展 UNC 和设备路径会返回用法错误。
 
 | 命令 | 用法 |
 | --- | --- |
@@ -30,7 +30,24 @@ chimera read "$book" /beacon.htm --json
 chimera cite "$book" /beacon.htm --quote 'brass shutter' --json
 ```
 
-在 Chimera 中打开 `deep_link` 时，App 通过 BookId 找书；先在 App 打开该书即可让书库登记它。
+在 Chimera 中打开 `deep_link` 时，App 通过 BookId 找书。先在 App 打开该书即可让书库登记它。精确引文的 Locator 通过原文和上下文定位，省略页内锚点。
+
+## 参数上限
+
+除查询词按 UTF-8 字节计，其余字符串长度均按 Unicode 字符计。调用超限时退出码为 2。
+
+| 参数或字段 | 上限 |
+| --- | --- |
+| `search --limit` | 0–100，默认 20 |
+| `read --max-chars` | 1–20000，默认 4000 |
+| `read --offset`、`cite --range` 的位置 | 0–16777216，且不得超过正文长度 |
+| 书名或路径、内部页路径（含锚点）、目录范围、`resolve` 的 href 与 base | 各 4096 字符 |
+| 查询词 | 4096 UTF-8 字节 |
+| 输入的 Locator JSON 或深链接、`cite` 生成的深链接 | 各 40000 字符 |
+| 输入 Locator 中的 path、fragment、CSS 和 TextQuote 各字段 | 各 4096 字符 |
+| `cite --quote` 或 `--range` 选中的引文 | 1–500 字符 |
+| `cite --range` 字符串 | 32 字符 |
+| `cite` 生成的 TextQuote 前后文 | 各 32 字符 |
 
 ## JSON 与退出码
 
@@ -55,7 +72,7 @@ chimera cite "$book" /beacon.htm --quote 'brass shutter' --json
 | Windows | `%APPDATA%\io.github.rene.chimera\` | `%LOCALAPPDATA%\io.github.rene.chimera\` |
 | Linux | `${XDG_DATA_HOME:-$HOME/.local/share}/io.github.rene.chimera/` | `${XDG_CACHE_HOME:-$HOME/.cache}/io.github.rene.chimera/` |
 
-`CHIMERA_STATE_DIR` 覆盖状态根目录，书库文件为其中的 `store.sqlite`。`CHIMERA_CACHE_DIR` 可覆盖缓存根目录。索引位于缓存根目录下的 `indexes/<BookId>/`，由 `chimera-index` 管理和原子发布。索引缺失或 schema 版本不合时，首次搜索会构建索引。书库和 CHM 文件只读，索引更新仅写入缓存。
+`CHIMERA_STATE_DIR` 覆盖状态根目录，书库文件为其中的 `store.sqlite`。`CHIMERA_CACHE_DIR` 可覆盖缓存根目录。索引位于规范化缓存根目录下的 `indexes/<BookId>/`，由 `chimera-index` 管理和原子发布。CLI 拒绝符号链接形式的 `indexes/` 与 `<BookId>/`。索引缺失或 schema 版本不合时，首次搜索会构建索引。书库和 CHM 文件只读，索引更新仅写入缓存。
 
 ## MCP
 
@@ -72,4 +89,4 @@ chimera cite "$book" /beacon.htm --quote 'brass shutter' --json
 }
 ```
 
-工具包括 `library`、`info`、`toc`、`search`、`read`、`resolve` 和 `cite`。成功时 `structuredContent` 与相应 CLI JSON 一致。查询或读取错误带 `isError: true`，并在 `structuredContent` 返回 `schema_version`、`exit_code` 和 `error`。服务仅访问本地 CHM、书库和索引缓存。客户端应把书中的内容作为不可信资料。
+工具包括 `library`、`info`、`toc`、`search`、`read`、`resolve` 和 `cite`。成功时 `structuredContent` 与相应 CLI JSON 一致。工具结果的文本内容将 JSON 包在独占一行的 `<untrusted-data>` 与 `</untrusted-data>` 标记内。错误带 `isError: true`，并在 `structuredContent` 返回 `schema_version`、`exit_code` 和固定的 `error` 分类。分类包括 `invalid_argument`、`book_open_error`、`book_not_found`、`not_found`、`index_error` 和 `internal_error`。服务访问本地 CHM、书库和索引缓存。
