@@ -1,0 +1,88 @@
+use chimera_content::path::{LinkTarget, decode_path_bytes, resolve_link, resolve_other_book_path};
+use encoding_rs::{GBK, UTF_8};
+
+#[test]
+fn split_then_decode_once() {
+    for (href, path, fragment) in [
+        (r"..\.\星图/%81%5C.htm?x#f%20g", "/星图/乗.htm", Some("f g")),
+        ("./%23%3F%2520.htm", "/目录/#?%20.htm", None),
+        ("a%2Fb%5C..%5Cz/", "/目录/a/z/", None),
+        ("%zz%", "/目录/%zz%", None),
+        ("#%D0%C7", "/目录/a%20.htm", Some("星")),
+        ("?v=1#?", "/目录/a%20.htm", Some("?")),
+        ("ms-its:::/p.htm#x", "/p.htm", Some("x")),
+    ] {
+        assert_eq!(
+            resolve_link("/目录/a%20.htm", href, GBK),
+            LinkTarget::Internal {
+                path: path.into(),
+                fragment: fragment.map(str::to_owned)
+            }
+        );
+    }
+    assert_eq!(decode_path_bytes("星".as_bytes(), GBK), "星");
+    assert_eq!(decode_path_bytes(&[0x81, 0x5c], GBK), "乗");
+}
+
+#[test]
+fn defer_other_book_path_decoding() {
+    for prefix in ["ms-ITS:", "MK:@mSiTsToRe:", "ItS:"] {
+        let href = format!(r"{prefix}C:\书\%D0%C7.CHM::\目录\%81%5C.htm?q#x");
+        assert_eq!(
+            resolve_link("/a", &href, GBK),
+            LinkTarget::OtherBook {
+                file: "C:/书/星.CHM".into(),
+                raw_path: r"\目录\%81%5C.htm".into(),
+                fragment: Some("x".into())
+            }
+        );
+    }
+    assert_eq!(
+        resolve_other_book_path("/%81%5C.htm", GBK).as_deref(),
+        Some("/乗.htm")
+    );
+    assert_eq!(
+        resolve_other_book_path(r"目录\子\..\%81%5C.htm", GBK).as_deref(),
+        Some("/目录/乗.htm")
+    );
+    assert_eq!(resolve_other_book_path("", GBK).as_deref(), Some("/"));
+    assert_eq!(
+        resolve_link("/a", "its:b.chm", UTF_8),
+        LinkTarget::OtherBook {
+            file: "b.chm".into(),
+            raw_path: String::new(),
+            fragment: None
+        }
+    );
+}
+
+#[test]
+fn invalid_paths_and_schemes() {
+    for href in ["../a", "%2e%2E%2fpage", "/a/../../x", "x%00y"] {
+        assert_eq!(resolve_other_book_path(href, GBK), None);
+        assert_eq!(
+            resolve_link("/x", href, GBK),
+            LinkTarget::Unsupported(href.into())
+        );
+    }
+    for href in ["file:///x", "its:x::/a", "mk:invalid", "ms-its:"] {
+        assert_eq!(
+            resolve_link("/x", href, GBK),
+            LinkTarget::Unsupported(href.into())
+        );
+    }
+    for href in ["hTTp://x", "https://x", "//x", "Ftp://x"] {
+        assert_eq!(
+            resolve_link("/x", href, GBK),
+            LinkTarget::External(href.into())
+        );
+    }
+    assert_eq!(
+        resolve_link("/x", "MailTO:x", GBK),
+        LinkTarget::Mailto("MailTO:x".into())
+    );
+    assert_eq!(
+        resolve_link("/x", "JAVASCRIPT:foo()", GBK),
+        LinkTarget::Script
+    );
+}

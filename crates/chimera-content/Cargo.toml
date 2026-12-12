@@ -12,5 +12,14 @@ encoding_rs.workspace = true
 lol_html.workspace = true
 thiserror.workspace = true
 
+html-escape = "=0.2.15"
+mime_guess = "=2.0.5"
+percent-encoding = "=2.3.2"
+unicode-case-mapping = "=1.0.0"
+
+[dev-dependencies]
+chimera-testkit = { path = "../chimera-testkit", version = "=0.1.0" }
+insta = { version = "=1.49.0", default-features = false }
+
 [lints]
 workspace = true

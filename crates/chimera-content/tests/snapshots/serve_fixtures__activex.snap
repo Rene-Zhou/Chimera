@@ -1,0 +1,15 @@
+---
+source: crates/chimera-content/tests/serve_fixtures.rs
+expression: "html(&service, \"index.htm\")"
+---
+<!doctype html>
+<html><head><script src="chm://abc/_chimera/bridge.js"></script><link rel="stylesheet" href="chm://abc/_chimera/theme.css"><meta charset="utf-8"><title>Reading Room Controls</title></head>
+<body>
+<h1>Reading Room Controls</h1>
+<details><summary>Related reading</summary><ul><li><a href="chm://abc/room.htm">Reading Room</a></li></ul></details>
+<a href="chm://abc/_chimera/klink?type=alink&amp;file=activex.chm&amp;keyword=reading-room&amp;default=chm%3A%2F%2Fabc%2Froom.htm">Associated topics</a>
+<a href="chm://abc/_chimera/klink?type=klink&amp;file=activex.chm&amp;keyword=reading-room">Find reading-room</a>
+<details><summary>Close the guide</summary>请使用阅读器的关闭标签页命令。</details>
+<details><summary>Splash</summary><a href="chm://abc/sign.png"><img src="chm://abc/sign.png" alt="Splash"></a></details>
+<details><summary>Open the printed guide reference</summary>WinHelp · reading-room.hlp · 101</details>
+</body></html>

@@ -1,0 +1,11 @@
+---
+source: crates/chimera-content/tests/serve_fixtures.rs
+expression: "html(&service, \"index.htm\")"
+---
+<!doctype html>
+<html><head><script src="chm://abc/_chimera/bridge.js"></script><link rel="stylesheet" href="chm://abc/_chimera/theme.css"><meta charset="utf-8"><title>Cross-book A</title></head>
+<body>
+<h1 id="port-a">Port A</h1>
+<a href="chm://abc/_chimera/open-book?file=cross-book-b.chm&amp;path=%2Findex.htm#port-b">Port B</a>
+<a href="chm://abc/_chimera/open-book?file=cross-book-b.chm&amp;path=%2Findex.htm#port-b">Port B</a>
+</body></html>
