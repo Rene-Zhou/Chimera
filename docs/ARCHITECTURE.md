@@ -141,6 +141,12 @@ pub struct Locator {
 
 - 主 WebView 只加载应用自身的资源；Tauri capabilities 只把 IPC 授权给主窗口的应用 origin，**内容 origin 不能调用任何 IPC**。
 - 内容页的 http(s) 子资源一律拦截（CSP 加协议层双重保证），沿用 v1 的离线策略。
+- **书与书之间隔离**：在 Windows/Android 上所有书共享 `http://chm.localhost`，CSP 的 `'self'` 无法区分书。
+  内容管线（WP1.3）在改写时删除指向其他 BookId 的直接引用，但页面脚本仍可动态构造请求，因此 **WP2.2 必须在请求层强制隔离**
+  （例如：内容 iframe 使用不含 `allow-same-origin` 的 `sandbox` 以获得不透明 origin，阻止跨书 DOM 与存储访问；协议处理器只为
+  该 iframe 当前会话的书提供内容，依据由主界面登记的会话而非页面可控的请求头）。具体方案在 WP2.2 设计时确定，并由 Astra 做安全评审；
+  验收需包含"书 A 的页面无法加载、嵌入或脚本访问书 B 的内容"的自动化测试。
+- 页面内的跨书锚点（`ms-its:b.chm::/p.htm#frag`）的 `#frag` 按**目标书**的编码解码（与跨书路径相同）。
 - CHM 是不可信输入：解析器 `forbid(unsafe_code)`，加模糊测试，所有长度做上限检查。
 - AI 工具只读；书的内容进入提示词时做隔离标注（PRD §7）。
 
