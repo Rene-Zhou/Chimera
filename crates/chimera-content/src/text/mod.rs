@@ -44,7 +44,16 @@ fn extract_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> PageText {
                 || el
                     .get_attribute("style")
                     .is_some_and(|style| hidden_style(&style))
-                || matches!(name.as_str(), "template" | "script" | "style");
+                || matches!(
+                    name.as_str(),
+                    "template"
+                        | "script"
+                        | "style"
+                        | "iframe"
+                        | "noembed"
+                        | "noframes"
+                        | "noscript"
+                );
             let heading = matches!(name.as_str(), "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
             let block = heading
                 || matches!(

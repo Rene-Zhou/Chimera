@@ -18,7 +18,7 @@ use chimera_locator::{BookId, Locator};
 use serde::{Deserialize, Serialize};
 
 /// 索引 schema 版本。磁盘上的索引版本不一致时 [`BookIndex::open`] 返回 `None`，由调用方重建。
-pub const INDEX_SCHEMA_VERSION: u32 = 2;
+pub const INDEX_SCHEMA_VERSION: u32 = 3;
 
 /// 目录节点在"按先序遍历展开的目录"中的序号。
 pub type TocNodeId = u32;
@@ -182,7 +182,8 @@ impl BookIndex {
     }
 
     /// 检索。正文必须通过规范化后的原文校验，标题、小标题和章节用于排序。
-    /// 相关性模式要求各词全部命中，拉丁词按词界匹配。精确模式要求连续子串。
+    /// 相关性模式要求各词全部命中，拉丁词按词界匹配。若查询是一个 CJK 词与一个
+    /// 英文名称的组合，任一名称即可召回，英文按连续短语验证。精确模式要求连续子串。
     /// 查询上限 4096 字节、去重后 512 个可检索字符。limit 为零时只统计匹配页数。
     pub fn search(&self, query: &SearchQuery) -> Result<SearchResults, IndexError> {
         search::search(self, query)

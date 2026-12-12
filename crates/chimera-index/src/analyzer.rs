@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::str::CharIndices;
 
 use tantivy::tokenizer::{Token, TokenStream, Tokenizer};
-use unicode_normalization::char::{decompose_compatible, is_combining_mark};
+use unicode_normalization::char::{compose, decompose_compatible, is_combining_mark};
 use zhconv::{Variant, get_builtin_converter};
 
 pub(super) fn is_cjk(c: char) -> bool {
@@ -28,16 +28,20 @@ pub(super) fn normalize(text: &str) -> String {
 pub(super) struct Normalized {
     pub text: String,
     pub interior: Vec<u8>,
+    pub aligned: bool,
 }
 
 impl Normalized {
     pub fn new(text: &str, by_char: bool) -> Self {
         let mut result = Self {
             text: String::with_capacity(text.len()),
+            aligned: true,
             ..Self::default()
         };
         let mut previous = None;
         fold(text, by_char, |c, span| {
+            // 等字节的繁简转换可直接使用命中区间，避免再次遍历原文。
+            result.aligned &= result.text.len() == span.start && span.len() == c.len_utf8();
             if previous == Some(span.start) {
                 let pos = result.text.len();
                 result.interior.resize(pos / 8 + 1, 0);
@@ -46,6 +50,7 @@ impl Normalized {
             previous = Some(span.start);
             result.text.push(c);
         });
+        result.aligned &= result.text.len() == text.trim_end().len();
         result
     }
 }
@@ -100,11 +105,30 @@ fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
             });
         }
     };
+    // 假名浊点和半浊点是有语义的组合符。在通用的重音折叠之前按 NFC
+    // 合成，并让合成后的字覆盖原文中的两个码点。
+    let mut kana: Option<(char, Range<usize>)> = None;
+    let mut push_kana = |c: char, span: Range<usize>| {
+        if let Some((base, range)) = kana.take() {
+            if matches!(c, '\u{3099}' | '\u{309a}')
+                && let Some(composed) = compose(base, c)
+            {
+                push(composed, range.start..span.end);
+                return;
+            }
+            push(base, range);
+        }
+        if matches!(c, '\u{3040}'..='\u{30ff}') {
+            kana = Some((c, span));
+        } else {
+            push(c, span);
+        }
+    };
     let mut last = 0;
     let converter = get_builtin_converter(Variant::ZhHans);
     for (from, to, replacement) in converter.search(text) {
         for (i, c) in text[last..from].char_indices() {
-            push(c, last + i..last + i + c.len_utf8());
+            push_kana(c, last + i..last + i + c.len_utf8());
         }
         let source = &text[from..to];
         if by_char && source.chars().nth(1).is_some() {
@@ -116,22 +140,25 @@ fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
                     .next()
                     .map_or(single, |(_, _, v)| v);
                 for new in mapped.chars() {
-                    push(new, from + i..from + i + c.len_utf8());
+                    push_kana(new, from + i..from + i + c.len_utf8());
                 }
             }
         } else if source.chars().count() == replacement.chars().count() {
             for ((i, c), new) in source.char_indices().zip(replacement.chars()) {
-                push(new, from + i..from + i + c.len_utf8());
+                push_kana(new, from + i..from + i + c.len_utf8());
             }
         } else {
             for c in replacement.chars() {
-                push(c, from..to);
+                push_kana(c, from..to);
             }
         }
         last = to;
     }
     for (i, c) in text[last..].char_indices() {
-        push(c, last + i..last + i + c.len_utf8());
+        push_kana(c, last + i..last + i + c.len_utf8());
+    }
+    if let Some((base, span)) = kana {
+        push(base, span);
     }
 }
 

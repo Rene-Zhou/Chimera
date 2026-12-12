@@ -107,3 +107,13 @@ fn references_survive_every_chunk_boundary() {
         assert_eq!(page.text, "aé!A©B &lt;");
     }
 }
+
+#[test]
+fn excludes_browser_fallback_but_keeps_raw_visible_text() {
+    let html = "<h1>A<iframe>hidden</iframe><noembed>hidden</noembed><noframes>hidden</noframes><noscript><h2>hidden</h2></noscript>B</h1><xmp>raw</xmp><listing>list</listing><plaintext>plain";
+    for size in [1, 17, html.len()] {
+        let page = super::extract_chunks(html.as_bytes().chunks(size));
+        assert_eq!(page.text, "AB raw list plain");
+        assert_eq!(page.headings, ["AB"]);
+    }
+}

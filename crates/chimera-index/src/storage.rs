@@ -19,13 +19,14 @@ pub(super) struct Fields {
     pub path: Field,
     pub title: Field,
     pub headings: Field,
+    pub display_headings: Field,
     pub section: Field,
     pub ancestors: Field,
     pub body: Field,
     pub singles: Field,
     pub stable: Field,
     pub interior: Field,
-    pub stable_interior: Field,
+    pub stable_expanded: Field,
     pub original: Field,
     pub display: Field,
     pub trail: Field,
@@ -43,15 +44,16 @@ fn schema() -> (Schema, Fields) {
     let fields = Fields {
         book: builder.add_text_field("book", STRING),
         path: builder.add_text_field("path", STORED),
-        title: builder.add_text_field("title", tokens("both") | STORED),
-        headings: builder.add_text_field("headings", tokens("both") | STORED),
+        title: builder.add_text_field("title", tokens("both")),
+        headings: builder.add_text_field("headings", tokens("both")),
+        display_headings: builder.add_text_field("display_headings", STORED),
         section: builder.add_text_field("section_title", tokens("both")),
         ancestors: builder.add_facet_field("toc_ancestors", ()),
         body: builder.add_text_field("body", tokens("words") | STORED),
         singles: builder.add_text_field("singles", tokens("singles")),
-        stable: builder.add_text_field("stable", tokens("both") | STORED),
+        stable: builder.add_text_field("stable", tokens("both")),
         interior: builder.add_bytes_field("interior", STORED),
-        stable_interior: builder.add_bytes_field("stable_interior", STORED),
+        stable_expanded: builder.add_bool_field("stable_expanded", STORED),
         original: builder.add_text_field("original", STORED),
         display: builder.add_text_field("display_title", STORED),
         trail: builder.add_text_field("section_path", STORED),
@@ -79,6 +81,7 @@ impl Fields {
         doc.add_text(self.display, page.title);
         for h in page.headings {
             doc.add_text(self.headings, normalize(&h));
+            doc.add_text(self.display_headings, h);
         }
         for id in page.toc_ancestors {
             doc.add_facet(self.ancestors, facet(id));
@@ -89,12 +92,10 @@ impl Fields {
         }
         let body = Normalized::new(&page.text, false);
         let stable = Normalized::new(&page.text, true);
-        // 词级字段保留 BM25 统计，只有字级转换不同的页面才额外存储召回字段。
+        // 字级转换只建补充倒排，不存第二份正文。命中回退时再从原文计算区间。
         if stable.text != body.text || stable.interior != body.interior {
             doc.add_text(self.stable, &stable.text);
-            if !stable.interior.is_empty() {
-                doc.add_bytes(self.stable_interior, &stable.interior);
-            }
+            doc.add_bool(self.stable_expanded, !stable.interior.is_empty());
         }
         if !body.interior.is_empty() {
             doc.add_bytes(self.interior, &body.interior);
@@ -112,8 +113,11 @@ pub(super) fn corrupt(e: impl std::fmt::Display) -> IndexError {
     IndexError::Corrupt(e.to_string())
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct Current {
+    // 仅在发布锁内递增。临时目录名随机，不能依赖目录时间或文件名判断新旧。
+    #[serde(default)]
+    sequence: u64,
     version: u32,
     generation: String,
     book: BookId,
@@ -164,7 +168,48 @@ pub(super) fn open(dir: &Path) -> Result<Option<BookIndex>, IndexError> {
     if meta.version != INDEX_SCHEMA_VERSION {
         return Ok(None);
     }
-    load(&dir.join(meta.generation).join("data"), meta.book).map(Some)
+    resolve(dir, meta).map(|(_, index)| Some(index))
+}
+
+fn completed(path: &Path) -> Option<Current> {
+    let marker: Current = serde_json::from_slice(&fs::read(path.join("COMPLETE")).ok()?).ok()?;
+    (marker.version == INDEX_SCHEMA_VERSION
+        && path.file_name()?.to_str()? == marker.generation
+        && is_generation(&marker.generation))
+    .then_some(marker)
+}
+
+// 先信任已发布的指针。只有当前代缺失、标记不一致或数据无法打开时才扫描旧代。
+// 排除尚未发布的更高序号，回退时使用被恢复代自己的书标识。
+fn resolve(dir: &Path, meta: Current) -> Result<(Current, BookIndex), IndexError> {
+    let path = dir.join(&meta.generation);
+    if completed(&path).as_ref() == Some(&meta)
+        && let Ok(index) = load(&path.join("data"), meta.book.clone())
+    {
+        return Ok((meta, index));
+    }
+    let mut older = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(is_generation)
+            && entry.file_type()?.is_dir()
+            && let Some(marker) = completed(&entry.path())
+            && marker.sequence <= meta.sequence
+            && marker.generation != meta.generation
+        {
+            older.push(marker);
+        }
+    }
+    older.sort_unstable_by_key(|m| std::cmp::Reverse(m.sequence));
+    for marker in older {
+        if let Ok(index) = load(
+            &dir.join(&marker.generation).join("data"),
+            marker.book.clone(),
+        ) {
+            return Ok((marker, index));
+        }
+    }
+    Err(corrupt("没有可用的完整索引代"))
 }
 
 fn is_generation(name: &str) -> bool {
@@ -181,7 +226,7 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn sync_dir(_: &Path) -> std::io::Result<()> {
     // Windows 没有可移植的目录 fsync。先 FlushFileBuffers 全部数据文件，
-    // 再在同卷替换已刷盘的 CURRENT，最后通过仍打开的句柄再次刷盘才允许清理。
+    // 再同卷替换 CURRENT。不能假定目录项已持久化，仍需保留上一完整代。
     Ok(())
 }
 
@@ -204,7 +249,12 @@ fn sync_tree(dir: &Path) -> std::io::Result<()> {
 
 // 只有持独占锁的发布者会创建或删除 gen-*。清理失败（例如 Windows 映射
 // 仍在使用）不影响已发布的索引，下一次成功发布会再次尝试。
-fn collect_orphans(dir: &Path, active: &str, remove: impl Fn(&Path) -> std::io::Result<()>) {
+fn collect_orphans(
+    dir: &Path,
+    active: &str,
+    previous: Option<&str>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -212,6 +262,7 @@ fn collect_orphans(dir: &Path, active: &str, remove: impl Fn(&Path) -> std::io::
         if let Some(name) = entry.file_name().to_str()
             && is_generation(name)
             && name != active
+            && Some(name) != previous
             && entry.file_type().is_ok_and(|t| t.is_dir())
         {
             let _ = remove(&entry.path());
@@ -282,6 +333,18 @@ fn create_with_cleanup(
         .truncate(false)
         .open(dir.join("LOCK"))?;
     lock.lock()?;
+    // 若上次发布中断，保留实际可打开的那一代，不保留损坏的指针目标。
+    let previous = match current(dir) {
+        Ok(Some(meta)) if meta.version == INDEX_SCHEMA_VERSION => match resolve(dir, meta) {
+            Ok((marker, _)) => Some(marker),
+            Err(IndexError::Corrupt(_)) => None,
+            Err(e) => return Err(e),
+        },
+        // 即使升级索引版本，首次发布时也保留旧版本指针所引用的目录。
+        Ok(meta) => meta,
+        Err(IndexError::Corrupt(_)) => None,
+        Err(e) => return Err(e),
+    };
     let generation = tempfile::Builder::new()
         .prefix("gen-")
         .rand_bytes(16)
@@ -291,6 +354,11 @@ fn create_with_cleanup(
     let _ = tmp.keep();
     let index = load(&dest, book.clone())?;
     let meta = Current {
+        sequence: previous
+            .as_ref()
+            .map_or(0, |p| p.sequence)
+            .checked_add(1)
+            .ok_or_else(|| corrupt("代序号溢出"))?,
         version: INDEX_SCHEMA_VERSION,
         book,
         generation: generation
@@ -301,11 +369,17 @@ fn create_with_cleanup(
             .to_owned(),
     };
     // 自下而上落盘。跨目录 rename 还改变了临时目录所在的父目录。
-    sync_tree(generation.path())?;
+    sync_tree(&dest)?;
+    let bytes = serde_json::to_vec(&meta).map_err(corrupt)?;
+    let mut marker = File::create(generation.path().join("COMPLETE"))?;
+    marker.write_all(&bytes)?;
+    marker.sync_all()?;
+    drop(marker);
+    sync_dir(generation.path())?;
     sync_dir(dir)?;
     sync_dir(parent)?;
     let mut pointer = NamedTempFile::new_in(dir)?;
-    pointer.write_all(&serde_json::to_vec(&meta).map_err(corrupt)?)?;
+    pointer.write_all(&bytes)?;
     pointer.as_file().sync_all()?;
     let published = pointer.persist(dir.join("CURRENT")).map_err(|e| e.error)?;
     // 替换后即使刷盘失败也不能再由 TempDir 删除新代，旧代同样保留。
@@ -314,7 +388,12 @@ fn create_with_cleanup(
     published.sync_all()?;
     drop(published);
     sync_dir(dir)?;
-    collect_orphans(dir, &meta.generation, remove);
+    collect_orphans(
+        dir,
+        &meta.generation,
+        previous.as_ref().map(|p| p.generation.as_str()),
+        remove,
+    );
     Ok(index)
 }
 
@@ -384,7 +463,50 @@ mod tests {
         publish("last", false);
         assert!(!incomplete.exists());
         check("last");
-        assert!(!old.exists() && !active.exists());
+        assert!(!old.exists() && active.exists());
         assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn open_recovers_previous_generation_when_current_is_missing_or_incomplete() {
+        for fault in ["missing", "unfinished", "broken-data"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("index");
+            let publish = |text: &str| {
+                BookIndex::create(
+                    &dir,
+                    BookId::from_content(text.as_bytes()),
+                    [Ok(PageInput {
+                        path: "/entry".into(),
+                        text: text.into(),
+                        ..Default::default()
+                    })],
+                    1,
+                    &|_, _| {},
+                )
+                .unwrap();
+                dir.join(current(&dir).unwrap().unwrap().generation)
+            };
+            publish("first");
+            let previous = publish("previous");
+            let active = publish("active");
+            match fault {
+                "missing" => fs::remove_dir_all(&active).unwrap(),
+                "unfinished" => fs::remove_file(active.join("COMPLETE")).unwrap(),
+                _ => fs::remove_dir_all(active.join("data")).unwrap(),
+            }
+            let recovered = BookIndex::open(&dir).unwrap().unwrap();
+            assert_eq!(recovered.book(), &BookId::from_content(b"previous"));
+            let query = crate::SearchQuery {
+                text: "previous".into(),
+                mode: Default::default(),
+                scope: Default::default(),
+                limit: 1,
+            };
+            assert_eq!(recovered.search(&query).unwrap().total_pages, 1);
+            drop(recovered);
+            publish("next");
+            assert!(previous.exists());
+        }
     }
 }

@@ -376,3 +376,192 @@ fn punctuation_and_size_limits() {
         ));
     }
 }
+
+#[test]
+fn fallback_frequency_never_displaces_a_direct_hit() {
+    let mut pages = vec![page("target", "干")];
+    let repeated = "乾坤 乾隆 ".repeat(600);
+    pages.extend((1..750).map(|i| page(&i.to_string(), &repeated)));
+    let (dir, index) = build(pages);
+    let mut q = query("干");
+    q.limit = 10;
+    if !cfg!(debug_assertions) {
+        fn size(path: &std::path::Path) -> u64 {
+            if path.is_file() {
+                return path.metadata().unwrap().len();
+            }
+            std::fs::read_dir(path)
+                .unwrap()
+                .map(|e| size(&e.unwrap().path()))
+                .sum()
+        }
+        let mut times = Vec::new();
+        for _ in 0..40 {
+            let start = std::time::Instant::now();
+            index.search(&q).unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        eprintln!("合成索引 {} bytes p95 {:?}", size(dir.path()), times[37]);
+    }
+    let results = index.search(&q).unwrap();
+    assert_eq!(results.total_pages, 750);
+    assert_eq!(results.hits[0].path, "/target.htm");
+    assert!(results.hits[0].score > results.hits[1].score);
+    let results = index.search(&query("乾")).unwrap();
+    assert_eq!(results.hits[0].locator.quote.as_ref().unwrap().exact, "乾");
+    assert_eq!(results.hits[0].match_count, 1200);
+}
+
+#[test]
+fn contextual_word_precedes_character_fold_and_controls_highlights() {
+    let (_dir, index) = build(vec![page("a", "乾坤 干"), page("b", "干坤 干坤 干坤")]);
+    for mode in [MatchMode::ExactPhrase, MatchMode::Relevance] {
+        let mut q = query("乾坤");
+        q.mode = mode;
+        let hits = index.search(&q).unwrap().hits;
+        assert_eq!(hits[0].path, "/a.htm");
+        assert_eq!(hits[0].locator.quote.as_ref().unwrap().exact, "乾坤");
+        q.text = "干".into();
+        let hits = index.search(&q).unwrap().hits;
+        let direct = hits.iter().find(|h| h.path == "/a.htm").unwrap();
+        assert_eq!(direct.match_count, 1);
+        assert_eq!(direct.locator.quote.as_ref().unwrap().exact, "干");
+    }
+}
+
+#[test]
+fn decomposed_kana_keeps_voicing_and_original_span() {
+    let (_dir, index) = build(vec![
+        page("a", "前か\u{3099} は\u{309a}後"),
+        page("b", "前が ぱ後"),
+        page("c", "前か は後"),
+    ]);
+    for mode in [MatchMode::ExactPhrase, MatchMode::Relevance] {
+        for (needle, quote) in [
+            ("が", "か\u{3099}"),
+            ("か\u{3099}", "か\u{3099}"),
+            ("ぱ後", "は\u{309a}後"),
+        ] {
+            let mut q = query(needle);
+            q.mode = mode;
+            let result = index.search(&q).unwrap();
+            assert_eq!(result.total_pages, 2);
+            let h = result.hits.iter().find(|h| h.path == "/a.htm").unwrap();
+            assert_eq!(h.locator.quote.as_ref().unwrap().exact, quote);
+            let (start, end) = h.snippet.highlights[0];
+            assert_eq!(&h.snippet.text[start..end], quote);
+        }
+    }
+    assert_eq!(index.search(&query("か")).unwrap().total_pages, 1);
+}
+
+#[test]
+fn exact_short_fields_respect_expansion_boundaries() {
+    let mut special = page("a", "s");
+    special.title = "ß".into();
+    special.headings = vec!["ß".into()];
+    special.section_path = vec!["ß".into(), "ß".into()];
+    let mut plain = page("b", "s");
+    plain.title = "x".into();
+    plain.section_path = vec!["x".into(), "x".into()];
+    let mut real = page("c", "s");
+    real.title = "s".into();
+    let (_dir, index) = build(vec![special, plain, real]);
+    let mut q = query("s");
+    q.mode = MatchMode::ExactPhrase;
+    let hits = index.search(&q).unwrap().hits;
+    assert_eq!(hits[0].path, "/c.htm");
+    assert_eq!(hits[1].score, hits[2].score);
+}
+
+#[test]
+fn bilingual_recall_uses_alternatives_but_keeps_english_phrase_intact() {
+    let mut both = page("both", "星图（Star Map）");
+    both.title = "星图".into();
+    let mut list = page("list", &"星图（Star Map） ".repeat(60));
+    list.headings = (0..80).map(|i| format!("章节{i}")).collect();
+    let (_dir, index) = build(vec![
+        both,
+        list,
+        page("zh", "星圖"),
+        page("en", "Star Map"),
+        page("apart", "Map and Star"),
+        page("partial", "starmap"),
+    ]);
+    for term in ["星图 Star Map", "Star Map 星圖", "星圖Star Map"] {
+        let mut q = query(term);
+        let r = index.search(&q).unwrap();
+        assert_eq!(r.total_pages, 4);
+        assert_eq!(r.hits[0].path, "/both.htm");
+        let en = r.hits.iter().find(|h| h.path == "/en.htm").unwrap();
+        assert_eq!(en.locator.quote.as_ref().unwrap().exact, "Star Map");
+        q.mode = MatchMode::ExactPhrase;
+        assert_eq!(index.search(&q).unwrap().total_pages, 0);
+    }
+    assert_eq!(index.search(&query("Star Map")).unwrap().total_pages, 4);
+}
+
+#[test]
+fn topic_title_beats_repeated_incidental_mentions() {
+    let mut entry = page("entry", "海图集 定义");
+    entry.title = "海圖集".into();
+    entry.section_path = vec!["第一卷".into(), "航海".into(), "海圖集".into()];
+    let mut other = page("other", &"海图集 ".repeat(100));
+    other.title = "古代海图集汇编".into();
+    other.section_path = vec![other.title.clone()];
+    other.headings = vec!["海图集".into(), "条目".into()];
+    let (_dir, index) = build(vec![other, entry]);
+    for term in ["海图集", "海圖集"] {
+        assert_eq!(
+            index.search(&query(term)).unwrap().hits[0].path,
+            "/entry.htm"
+        );
+    }
+}
+
+#[test]
+fn inline_bilingual_entry_on_a_long_page_beats_references() {
+    let entry = format!("{} 星圖集（Star Atlas） 说明", "其他章节。".repeat(2000));
+    let (_tmp, index) = build(vec![
+        page("entry", &entry),
+        page("links", &"另见星图集、".repeat(10)),
+    ]);
+    for q in ["星图集", "星圖集", "星图集 Star Atlas"] {
+        assert_eq!(index.search(&query(q)).unwrap().hits[0].path, "/entry.htm");
+    }
+}
+
+#[test]
+fn bilingual_definitions_outrank_inline_citations() {
+    let mut entry = page(
+        "entry",
+        &format!("{} 星图 （Star Map） 用来导航。", "背景。".repeat(2000)),
+    );
+    entry.section_path = vec!["手册".into(), "图例".into()];
+    let (_dir, index) = build(vec![
+        page("list", "参考 星图 Star Map，另见 星图（Star Map）、星图。"),
+        entry,
+    ]);
+    for term in ["星图", "星图 Star Map"] {
+        assert_eq!(
+            index.search(&query(term)).unwrap().hits[0].path,
+            "/entry.htm"
+        );
+    }
+}
+
+#[test]
+fn fallback_remaps_only_original_spans_also_with_expansions() {
+    let (_dir, index) = build(vec![
+        page("shifted", "ß 前か\u{3099} 乾坤"),
+        page("aligned", "图 乾坤 "),
+    ]);
+    let r = index.search(&query("干")).unwrap();
+    assert_eq!(r.total_pages, 2);
+    for h in r.hits {
+        assert_eq!(h.locator.quote.unwrap().exact, "乾");
+        let (a, b) = h.snippet.highlights[0];
+        assert_eq!(&h.snippet.text[a..b], "乾");
+    }
+}
