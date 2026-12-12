@@ -111,6 +111,8 @@ impl Store {
     /// 以读写方式打开（不存在则创建），并执行迁移。
     pub fn open(db_path: &Path) -> Result<Self> {
         let mut connection = Connection::open(db_path).map_err(database_error)?;
+        // 先拒绝更新版本的数据库，再改动日志模式等持久化设置。
+        check_supported_version(&connection)?;
         connection
             .pragma_update(None, "foreign_keys", true)
             .map_err(database_error)?;
@@ -134,10 +136,15 @@ impl Store {
                 let connection =
                     Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
                         .map_err(database_error)?;
-                connection
-                    .pragma_update(None, "foreign_keys", true)
-                    .map_err(database_error)?;
-                Some(Mutex::new(connection))
+                // 版本 0 表示从未迁移过（没有业务表），按空存储处理；更新的版本拒绝读取。
+                if check_supported_version(&connection)? == 0 {
+                    None
+                } else {
+                    connection
+                        .pragma_update(None, "foreign_keys", true)
+                        .map_err(database_error)?;
+                    Some(Mutex::new(connection))
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(err.into()),
@@ -167,16 +174,26 @@ impl Store {
     /// 按 `(路径, 大小, 修改时间)` 查找已缓存的 BookId，避免重复哈希。
     pub fn cached_book_id(&self, path: &Path, size: u64, mtime: i64) -> Result<Option<BookId>> {
         self.read(|connection| {
-            let id: Option<String> = connection
-                .query_row(
-                    "SELECT id FROM books WHERE path = ?1 AND size = ?2 AND mtime = ?3
-                 ORDER BY last_opened_at DESC, added_at DESC, id LIMIT 1",
-                    params![encode_path(path), size.to_be_bytes(), mtime],
-                    |row| row.get(0),
+            // 同一 (路径, 大小, 修改时间) 对应多个不同 BookId 时（例如同路径的文件被等大小的
+            // 另一本书替换且修改时间相同），缓存有歧义，返回 None 让调用方重新哈希。
+            let mut statement = connection
+                .prepare(
+                    "SELECT DISTINCT id FROM books WHERE path = ?1 AND size = ?2 AND mtime = ?3
+                 LIMIT 2",
                 )
-                .optional()
                 .map_err(database_error)?;
-            id.map(|id| id.parse().map_err(format_error)).transpose()
+            let ids = statement
+                .query_map(
+                    params![encode_path(path), size.to_be_bytes(), mtime],
+                    |row| row.get::<_, String>(0),
+                )
+                .map_err(database_error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(database_error)?;
+            match ids.as_slice() {
+                [id] => id.parse().map(Some).map_err(format_error),
+                _ => Ok(None),
+            }
         })
     }
 
@@ -213,7 +230,7 @@ impl Store {
                 let locator: String = row.get(1).map_err(database_error)?;
                 bookmarks.push(Bookmark {
                     id: row.get(0).map_err(database_error)?,
-                    locator: serde_json::from_str(&locator).map_err(format_error)?,
+                    locator: decode_locator(&locator, book)?,
                     title: row.get(2).map_err(database_error)?,
                     created_at: row.get(3).map_err(database_error)?,
                 });
@@ -248,11 +265,12 @@ impl Store {
     /// 读取一本书的阅读位置。
     pub fn position(&self, book: &BookId) -> Result<Option<Locator>> {
         self.read(|connection| {
-            read_json(
+            let json: Option<String> = read_json_text(
                 connection,
                 "SELECT locator FROM positions WHERE book_id = ?1",
                 [book.as_str()],
-            )
+            )?;
+            json.map(|json| decode_locator(&json, book)).transpose()
         })
     }
 
@@ -366,6 +384,22 @@ fn database_error(error: rusqlite::Error) -> StoreError {
     StoreError::Database(error.to_string())
 }
 
+/// 读取 `user_version`，高于本版本支持的最新迁移时返回错误。
+fn check_supported_version(connection: &Connection) -> Result<u32> {
+    let version: u32 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(database_error)?;
+    if MIGRATIONS
+        .last()
+        .is_some_and(|&(latest, _)| version > latest)
+    {
+        return Err(StoreError::Database(format!(
+            "不支持的数据库版本：{version}"
+        )));
+    }
+    Ok(version)
+}
+
 fn migrate(connection: &mut Connection) -> Result<()> {
     // 在取得写锁后读取版本，以便多个进程同时打开时只迁移一次。
     let tx = connection
@@ -467,6 +501,30 @@ fn insert_bookmark(
     )
     .map_err(database_error)?;
     Ok(tx.last_insert_rowid())
+}
+
+/// 反序列化并校验 Locator，且要求它属于 `book`（防止存储记录与其 JSON 中的书不一致）。
+fn decode_locator(json: &str, book: &BookId) -> Result<Locator> {
+    let locator: Locator = serde_json::from_str(json).map_err(format_error)?;
+    if &locator.book != book {
+        return Err(format_error(format!(
+            "Locator 属于书 {}，但记录在书 {} 下",
+            locator.book.as_str(),
+            book.as_str()
+        )));
+    }
+    Ok(locator)
+}
+
+fn read_json_text(
+    connection: &Connection,
+    sql: &str,
+    parameters: impl Params,
+) -> Result<Option<String>> {
+    connection
+        .query_row(sql, parameters, |row| row.get(0))
+        .optional()
+        .map_err(database_error)
 }
 
 fn read_json<T: DeserializeOwned>(

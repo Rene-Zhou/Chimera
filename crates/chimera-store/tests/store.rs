@@ -392,3 +392,189 @@ fn v1_import_uses_swift_formats_and_can_be_repeated() {
     assert_eq!(store.position(&id).unwrap(), Some(newer));
     assert!(store.bookmarks(&id).unwrap().is_empty());
 }
+
+#[test]
+fn ambiguous_cache_key_requires_rehash() {
+    let dir = tempdir().unwrap();
+    let store = Store::open(&dir.path().join("store.sqlite")).unwrap();
+    // 同一路径的书被等大小、同修改时间的另一本书替换：两条记录的三元组相同。
+    let old = book("old", Some(30));
+    let new = Book {
+        id: BookId::from_content(b"new"),
+        last_opened_at: Some(10),
+        ..old.clone()
+    };
+    store.upsert_book(&old).unwrap();
+    assert_eq!(
+        store
+            .cached_book_id(&old.path, old.size, old.mtime)
+            .unwrap(),
+        Some(old.id.clone())
+    );
+    store.upsert_book(&new).unwrap();
+    assert_eq!(
+        store
+            .cached_book_id(&old.path, old.size, old.mtime)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn locator_must_belong_to_requested_book() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let a = book("a", None);
+    let b = book("b", None);
+    store.upsert_book(&a).unwrap();
+    store.upsert_book(&b).unwrap();
+    store
+        .set_position(&Locator::page(a.id.clone(), "/a.htm"))
+        .unwrap();
+    store
+        .add_bookmark(&Locator::page(a.id.clone(), "/a.htm"), "a")
+        .unwrap();
+    // 直接篡改记录：把 A 的位置和书签挂到 B 下。
+    let sql = Connection::open(&db).unwrap();
+    sql.execute("UPDATE positions SET book_id = ?1", [b.id.as_str()])
+        .unwrap();
+    sql.execute("UPDATE bookmarks SET book_id = ?1", [b.id.as_str()])
+        .unwrap();
+    assert!(matches!(store.position(&b.id), Err(StoreError::Format(_))));
+    assert!(matches!(store.bookmarks(&b.id), Err(StoreError::Format(_))));
+}
+
+#[test]
+fn unsupported_and_unmigrated_versions() {
+    let dir = tempdir().unwrap();
+    // 版本 0（从未迁移、没有业务表）只读打开时视为空存储。
+    let empty = dir.path().join("empty.sqlite");
+    Connection::open(&empty)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (x)")
+        .unwrap();
+    let store = Store::open_read_only(&empty).unwrap();
+    assert!(store.books().unwrap().is_empty());
+    assert!(store.settings().unwrap().as_object().unwrap().is_empty());
+
+    // 来自更新版本的数据库：两种打开方式都拒绝，且读写打开不改动日志模式。
+    let future = dir.path().join("future.sqlite");
+    let sql = Connection::open(&future).unwrap();
+    sql.pragma_update(None, "user_version", 999).unwrap();
+    drop(sql);
+    assert!(matches!(
+        Store::open_read_only(&future),
+        Err(StoreError::Database(_))
+    ));
+    assert!(matches!(Store::open(&future), Err(StoreError::Database(_))));
+    let mode: String = Connection::open(&future)
+        .unwrap()
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_ne!(mode, "wal");
+}
+
+#[test]
+fn v1_import_tolerates_partially_invalid_json() {
+    let dir = tempdir().unwrap();
+    let v1 = dir.path().join("legacy");
+    fs::create_dir_all(v1.join("Bookmarks")).unwrap();
+    let good = dir.path().join("good.chm");
+    let odd = dir.path().join("odd.chm");
+    fs::write(&good, b"good").unwrap();
+    fs::write(&odd, b"odd").unwrap();
+    let (good_s, odd_s) = (good.to_str().unwrap(), odd.to_str().unwrap());
+    let reading = json!({
+        "recents": [good_s, 42, odd_s],
+        "books": {
+            good_s: { "lastPath": "/p.htm" },
+            odd_s: { "lastPath": 7 }
+        }
+    });
+    fs::write(
+        v1.join("ReadingState.json"),
+        serde_json::to_vec(&reading).unwrap(),
+    )
+    .unwrap();
+    let digest = BookId::from_content(format!("{good_s}|4").as_bytes());
+    let bookmarks = json!([
+        { "id": "A", "path": "/p.htm", "title": "ok", "addedAt": 0.0 },
+        { "id": "B", "path": "/q.htm", "title": "missing date" }
+    ]);
+    fs::write(
+        v1.join("Bookmarks")
+            .join(format!("{}.json", &digest.as_str()[..24])),
+        serde_json::to_vec(&bookmarks).unwrap(),
+    )
+    .unwrap();
+    fs::write(v1.join("Settings.json"), b"{ not json").unwrap();
+
+    let store = Store::open(&dir.path().join("store.sqlite")).unwrap();
+    let hash = |path: &Path| fs::read(path).map(|bytes| BookId::from_content(&bytes));
+    let report = store.import_v1(&v1, &hash).unwrap();
+    assert_eq!(
+        (
+            report.books,
+            report.bookmarks,
+            report.positions,
+            report.settings
+        ),
+        (2, 1, 1, false)
+    );
+    // 最近列表中的非字符串、类型错误的阅读状态、缺字段的书签、损坏的设置各记一条。
+    assert!(report.skipped.len() >= 4, "{:?}", report.skipped);
+
+    // 哈希回调失败的书被跳过，不影响其他书。
+    let failing = |path: &Path| {
+        if path.ends_with("odd.chm") {
+            Err(std::io::Error::other("boom"))
+        } else {
+            hash(path)
+        }
+    };
+    let store = Store::open(&dir.path().join("second.sqlite")).unwrap();
+    let report = store.import_v1(&v1, &failing).unwrap();
+    assert_eq!(report.books, 1);
+    assert!(report.skipped.iter().any(|s| s.contains("boom")));
+}
+
+#[cfg(unix)]
+#[test]
+fn v1_import_matches_sidecars_for_symlinked_books() {
+    let dir = tempdir().unwrap();
+    let v1 = dir.path().join("legacy");
+    fs::create_dir_all(v1.join("Bookmarks")).unwrap();
+    let target = dir.path().join("target.chm");
+    fs::write(&target, b"a longer book body").unwrap();
+    let link = dir.path().join("link.chm");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let link_s = link.to_str().unwrap();
+    fs::write(
+        v1.join("ReadingState.json"),
+        serde_json::to_vec(&json!({ "recents": [link_s], "books": {} })).unwrap(),
+    )
+    .unwrap();
+    // v1 按链接自身的大小（不跟随链接）计算摘要。
+    let link_size = link.symlink_metadata().unwrap().len();
+    assert_ne!(link_size, fs::metadata(&target).unwrap().len());
+    let digest = BookId::from_content(format!("{link_s}|{link_size}").as_bytes());
+    fs::write(
+        v1.join("Bookmarks")
+            .join(format!("{}.json", &digest.as_str()[..24])),
+        serde_json::to_vec(&json!([
+            { "id": "A", "path": "/p.htm", "title": "t", "addedAt": 0.0 }
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let store = Store::open(&dir.path().join("store.sqlite")).unwrap();
+    let hash = |path: &Path| fs::read(path).map(|bytes| BookId::from_content(&bytes));
+    let report = store.import_v1(&v1, &hash).unwrap();
+    assert_eq!(
+        (report.books, report.bookmarks),
+        (1, 1),
+        "{:?}",
+        report.skipped
+    );
+}

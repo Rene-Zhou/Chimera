@@ -16,10 +16,64 @@ use super::{
 
 const COCOA_EPOCH: f64 = 978_307_200.0;
 
-#[derive(Default, Deserialize)]
+/// v1 `ReadingState.json` 的宽松解读：单个条目类型错误只跳过该条目，不影响其他条目。
+#[derive(Default)]
 struct ReadingState {
     recents: Vec<String>,
-    books: BTreeMap<String, BookState>,
+    /// 书路径 → 最后阅读的页面。
+    books: BTreeMap<String, Option<String>>,
+}
+
+impl ReadingState {
+    fn from_value(value: Value, report: &mut V1ImportReport, source: &Path) -> Self {
+        let mut state = Self::default();
+        let Value::Object(mut root) = value else {
+            report
+                .skipped
+                .push(format!("{}：顶层不是对象", source.display()));
+            return state;
+        };
+        match root.remove("recents") {
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item {
+                        Value::String(path) => state.recents.push(path),
+                        other => report.skipped.push(format!(
+                            "{}：最近列表中的条目不是字符串：{other}",
+                            source.display()
+                        )),
+                    }
+                }
+            }
+            None | Some(Value::Null) => {}
+            Some(_) => report
+                .skipped
+                .push(format!("{}：recents 不是数组", source.display())),
+        }
+        match root.remove("books") {
+            Some(Value::Object(books)) => {
+                for (path, book) in books {
+                    match serde_json::from_value::<BookState>(book) {
+                        Ok(book) => {
+                            state.books.insert(path, book.last_path);
+                        }
+                        Err(error) => {
+                            report.skipped.push(format!(
+                                "{} 中 {path} 的阅读状态：{error}",
+                                source.display()
+                            ));
+                            state.books.insert(path, None);
+                        }
+                    }
+                }
+            }
+            None | Some(Value::Null) => {}
+            Some(_) => report
+                .skipped
+                .push(format!("{}：books 不是对象", source.display())),
+        }
+        state
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,7 +116,10 @@ impl Import {
     pub(super) fn load(v1_dir: &Path, hash_book: &dyn Fn(&Path) -> io::Result<BookId>) -> Self {
         let mut import = Self::default();
         let reading_path = v1_dir.join("ReadingState.json");
-        let reading: ReadingState = import.read_json(&reading_path).unwrap_or_default();
+        let reading = match import.read_json::<Value>(&reading_path) {
+            Some(value) => ReadingState::from_value(value, &mut import.report, &reading_path),
+            None => ReadingState::default(),
+        };
         import.settings = import
             .read_json(&v1_dir.join("Settings.json"))
             .unwrap_or_default();
@@ -95,9 +152,16 @@ impl Import {
             let position = reading
                 .books
                 .get(path)
-                .and_then(|state| state.last_path.as_deref())
+                .and_then(|last_path| last_path.as_deref())
                 .and_then(|path| import.page(&book, path));
+            // v1 用 `attributesOfItem(atPath:)` 取大小，不跟随符号链接；`book.size` 是目标文件
+            // 的大小。两者不同时两个键都登记，兼容 v1 用符号链接路径打开过的书。
             legacy_keys.insert(legacy_key(path, book.size), import.books.len());
+            if let Ok(link) = Path::new(path).symlink_metadata()
+                && link.len() != book.size
+            {
+                legacy_keys.insert(legacy_key(path, link.len()), import.books.len());
+            }
             import.books.push(ImportedBook {
                 book,
                 position,
@@ -108,11 +172,19 @@ impl Import {
 
         for (index, path) in import.sidecars(&v1_dir.join("Bookmarks"), &legacy_keys) {
             let book = import.books[index].book.clone();
-            if let Some(bookmarks) = import.read_json::<Vec<LegacyBookmark>>(&path) {
-                import.books[index].bookmarks = bookmarks
-                    .into_iter()
-                    .filter_map(|bookmark| import.bookmark(&book, bookmark))
-                    .collect();
+            if let Some(items) = import.read_json::<Vec<Value>>(&path) {
+                // 逐条解码：单个书签字段缺失或类型错误时只跳过它。
+                let mut bookmarks = Vec::new();
+                for item in items {
+                    match serde_json::from_value::<LegacyBookmark>(item) {
+                        Ok(bookmark) => bookmarks.extend(import.bookmark(&book, bookmark)),
+                        Err(error) => import
+                            .report
+                            .skipped
+                            .push(format!("{} 中的书签：{error}", path.display())),
+                    }
+                }
+                import.books[index].bookmarks = bookmarks;
             }
         }
 
