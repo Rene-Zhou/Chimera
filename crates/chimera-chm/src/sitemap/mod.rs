@@ -7,6 +7,7 @@
 //! 真实文件常有未闭合标签、大小写混用、属性无引号等问题，解析必须容错且不得 panic。
 
 use crate::encoding::{Encoding, decode, detect_page_encoding, html};
+use crate::meta::MAX_TOC_NODES;
 
 /// 解析结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -42,10 +43,10 @@ pub struct SitemapItem {
 
 pub(crate) const MAX_SITEMAP_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
-const MAX_ITEMS: usize = 100_000;
 const MAX_PARAMS: usize = 500_000;
 
 /// 解析 sitemap 字节。`fallback` 为没有声明 charset 时使用的编码（通常是书的默认编码）。
+/// 忽略没有显示名称和导航目标的条目，其有效子条目提升到上一层。
 /// 在深度或条目预算耗尽时保留已经解析出的节点。超过字节预算的输入返回空目录。
 pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
     if bytes.len() > MAX_SITEMAP_BYTES {
@@ -54,7 +55,7 @@ pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
 
     let text = decode(bytes, detect_page_encoding(bytes, fallback));
     let mut sitemap = Sitemap::default();
-    let mut levels = vec![Vec::new()];
+    let mut levels = vec![Level::default()];
     let mut pending = PendingItem::default();
     let mut site_properties = false;
     let mut item_count = 0;
@@ -89,10 +90,11 @@ pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
         if list || object || item_start {
             if let Some(item) = std::mem::take(&mut pending).finish() {
                 if let Some(level) = levels.last_mut() {
-                    level.push(item);
+                    level.items.push(item);
+                    level.attach_children = true;
                 }
                 item_count += 1;
-                if item_count == MAX_ITEMS {
+                if item_count == MAX_TOC_NODES {
                     break;
                 }
             }
@@ -102,6 +104,11 @@ pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
                     kind.trim_ascii()
                         .eq_ignore_ascii_case(b"text/site properties")
                 });
+            if (item_start || (object && !tag.closing && !site_properties))
+                && let Some(level) = levels.last_mut()
+            {
+                level.attach_children = false;
+            }
         }
         if list {
             if tag.closing {
@@ -109,7 +116,7 @@ pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
             } else if levels.len() == MAX_DEPTH {
                 break;
             } else {
-                levels.push(Vec::new());
+                levels.push(Level::default());
             }
         }
     }
@@ -117,25 +124,34 @@ pub fn parse_sitemap(bytes: &[u8], fallback: &'static Encoding) -> Sitemap {
     if let Some(item) = pending.finish()
         && let Some(level) = levels.last_mut()
     {
-        level.push(item);
+        level.items.push(item);
     }
     while levels.len() > 1 {
         close_level(&mut levels);
     }
-    sitemap.items = levels.pop().unwrap_or_default();
+    sitemap.items = levels.pop().unwrap_or_default().items;
     sitemap
 }
 
-fn close_level(levels: &mut Vec<Vec<SitemapItem>>) {
+#[derive(Default)]
+struct Level {
+    items: Vec<SitemapItem>,
+    attach_children: bool,
+}
+
+fn close_level(levels: &mut Vec<Level>) {
     if levels.len() > 1
         && let Some(level) = levels.pop()
         && let Some(parent) = levels.last_mut()
     {
         // HTML Help encodes a node's children with a list after that node's object.
-        if let Some(item) = parent.last_mut() {
-            item.children.extend(level);
+        if parent.attach_children
+            && let Some(item) = parent.items.last_mut()
+        {
+            item.children.extend(level.items);
         } else {
-            parent.extend(level);
+            // 空的父条目被忽略时，该列表提升到父层，保持原有条目顺序。
+            parent.items.extend(level.items);
         }
     }
 }
@@ -168,21 +184,44 @@ impl PendingItem {
     }
 
     fn finish(mut self) -> Option<SitemapItem> {
-        if self.item == SitemapItem::default() && self.keyword.is_none() {
-            return None;
-        }
         self.item.name = self
             .keyword
+            .filter(|value| !value.trim().is_empty())
             .or_else(|| {
-                self.item
+                let mut names = self
+                    .item
                     .names
                     .iter()
+                    .filter(|name| !name.trim().is_empty());
+                let first = names.next()?;
+                std::iter::once(first)
+                    .chain(names)
                     .find(|name| !name.contains('\\'))
-                    .or_else(|| self.item.names.first())
+                    .or(Some(first))
                     .cloned()
             })
             .unwrap_or_default();
-        Some(self.item)
+
+        if !self.item.name.is_empty() {
+            return Some(self.item);
+        }
+        let targets = [
+            &self.item.local,
+            &self.item.url,
+            &self.item.merge,
+            &self.item.see_also,
+        ];
+        let has_target = targets
+            .into_iter()
+            .flatten()
+            .any(|value| !value.trim().is_empty())
+            || self.item.params.iter().any(|(name, value)| {
+                !value.trim().is_empty()
+                    && ["local", "url", "merge", "see also"]
+                        .iter()
+                        .any(|target| name.eq_ignore_ascii_case(target))
+            });
+        has_target.then_some(self.item)
     }
 }
 

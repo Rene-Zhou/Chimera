@@ -103,3 +103,51 @@ fn decodes_legacy_sitemap_with_a_different_declared_encoding() {
     hhc.extend(b"'></OBJECT></UL>");
     assert_eq!(parse_sitemap(&hhc, GB18030).items[0].name, "法術");
 }
+
+#[test]
+fn decorative_entries_do_not_take_children_from_their_own_list() {
+    let sitemap = parse_sitemap(
+        br#"
+        <UL>
+        <LI><OBJECT><param name=Name value=First></OBJECT>
+        <LI><OBJECT><param name=ImageNumber value=1></OBJECT>
+        <UL><LI><OBJECT><param name=Name value=Second></OBJECT></UL>
+        <LI><OBJECT><param name=Name value=Third></OBJECT>
+        </UL>
+        "#,
+        UTF_8,
+    );
+    assert_eq!(
+        sitemap
+            .items
+            .iter()
+            .map(|item| item.name.as_str())
+            .collect::<Vec<_>>(),
+        ["First", "Second", "Third"]
+    );
+    assert!(sitemap.items.iter().all(|item| item.children.is_empty()));
+}
+
+#[test]
+fn parses_four_nested_levels_in_order() {
+    let sitemap = parse_sitemap(
+        br#"
+        <UL><LI><OBJECT><param name=Name value=Chapter></OBJECT>
+        <UL><LI><OBJECT><param name=Name value=Section></OBJECT>
+        <UL><LI><OBJECT><param name=Name value=Topic></OBJECT>
+        <UL><LI><OBJECT><param name=Name value=Detail><param name=Local value=detail.htm></OBJECT>
+        <LI><OBJECT><param name=Name value=Next></OBJECT></UL></UL></UL></UL>
+        "#,
+        UTF_8,
+    );
+    let mut level = sitemap.items.as_slice();
+    for name in ["Chapter", "Section", "Topic"] {
+        assert_eq!(level.len(), 1);
+        assert_eq!(level[0].name, name);
+        level = level[0].children.as_slice();
+    }
+    assert_eq!(level.len(), 2);
+    assert_eq!(level[0].name, "Detail");
+    assert_eq!(level[0].local.as_deref(), Some("detail.htm"));
+    assert_eq!(level[1].name, "Next");
+}

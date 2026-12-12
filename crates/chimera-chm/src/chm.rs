@@ -11,7 +11,7 @@ use crate::container::{Container, ContainerRead, Entry, Limits};
 use crate::encoding::{Encoding, encoding_for_lcid};
 use crate::error::Result;
 use crate::meta::{
-    SystemInfo, TocNode, WindowDef, read_binary_toc, read_system, read_topics, read_windows,
+    SystemInfo, TocNode, WindowDef, read_binary_toc, read_system, read_toc_topics, read_windows,
     root_path,
 };
 use crate::sitemap::{MAX_SITEMAP_BYTES, Sitemap, SitemapItem, parse_sitemap};
@@ -75,8 +75,8 @@ impl Chm {
 
     /// 目录（首次调用时解析并缓存）。来源依次尝试（`docs/CHM_COMPAT.md` C6）：
     ///
-    /// 1. `#SYSTEM` 指定的 `.hhc`；2. 默认窗口（`#WINDOWS`）指定的 `.hhc`；3. 容器中按路径排序的第一个 `.hhc`；
-    /// 4. `#TOCIDX` 二进制目录（转换为 [`Sitemap`]）；5. 由 `#TOPICS` 生成的扁平目录（按主题序号）。
+    /// 1. `#SYSTEM` 指定的 `.hhc`；2. 默认窗口（`#WINDOWS`）指定的 `.hhc`；3. 容器中按路径排序的第一个尚未尝试的 `.hhc`；
+    /// 4. `#TOCIDX` 二进制目录（转换为 [`Sitemap`]）；5. 由 `#TOPICS` 生成的扁平目录（按主题序号保留前 10 万个有目标的条目）。
     ///
     /// | 当前来源的情况 | 处理 |
     /// |---|---|
@@ -112,10 +112,9 @@ impl Chm {
                 _ => {}
             }
 
-            let items = match read_topics(container) {
+            let items = match read_toc_topics(container) {
                 Ok(topics) => topics
                     .into_iter()
-                    .filter(|topic| !topic.local.is_empty())
                     .map(|topic| {
                         let name = topic.title.unwrap_or_else(|| topic.local.clone());
                         named_item(name, Some(topic.local))
@@ -133,7 +132,7 @@ impl Chm {
         }))
     }
 
-    /// 索引：`#SYSTEM` 指定的 `.hhk` → 默认窗口指定的 `.hhk` → 容器中第一个 `.hhk`，
+    /// 索引：`#SYSTEM` 指定的 `.hhk` → 默认窗口指定的 `.hhk` → 容器中第一个尚未尝试的 `.hhk`，
     /// 处理规则同 [`Chm::toc`]。v2.0 不解析二进制关键词索引（`$WWKeywordLinks` 等），全部缺失时为空。
     pub fn index(&self) -> Result<&Sitemap> {
         let system = self.system()?;
@@ -191,13 +190,13 @@ impl Chm {
         self.container
             .entries()
             .iter()
+            .filter(|entry| Some(*entry) != configured && Some(*entry) != from_window)
             .find(|entry| {
                 entry
                     .path
                     .rsplit_once('.')
                     .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case(suffix))
             })
-            .filter(|entry| Some(*entry) != configured && Some(*entry) != from_window)
             .and_then(|entry| self.read_sitemap(entry, encoding))
     }
 

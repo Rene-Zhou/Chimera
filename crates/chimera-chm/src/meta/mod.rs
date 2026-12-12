@@ -3,7 +3,7 @@
 //! **实现归属：WP1.2**。所有函数只依赖 [`ContainerRead`]，因此可以在 WP1.1 完成前
 //! 基于 chmlib 参考读取器开发。移植 v1 的 `CHMSystemInfo` 及其测试。
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
 use crate::container::ContainerRead;
 use crate::encoding::{Encoding, encoding_for_lcid};
@@ -85,7 +85,7 @@ const MAX_DECODED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOPICS: usize = 1_000_000;
 const MAX_WINDOWS: usize = 4096;
 const MAX_MERGES: usize = (4096 - 0x50) / 4;
-const MAX_TOC_NODES: usize = 100_000;
+pub(crate) const MAX_TOC_NODES: usize = 100_000;
 const MAX_TOC_DEPTH: usize = 128;
 const TOPIC_ROW_LEN: usize = 16;
 const TOC_HEADER_LEN: usize = 4096;
@@ -119,13 +119,21 @@ pub fn read_system(c: &dyn ContainerRead) -> Result<SystemInfo> {
     let default_window = text(5)?;
     let compiler = text(9)?;
     let default_font = text(16)?;
-    let merged_files = match records[13] {
-        Some(data) => read_merges(c, Bytes::new(SYSTEM, data), &mut decoder)?,
-        None => match read_stream(c, IDXHDR)? {
-            Some(data) => read_merges(c, Bytes::new(IDXHDR, &data), &mut decoder)?,
-            None => Vec::new(),
-        },
+    let merges = match records[13] {
+        Some(data) => read_merges(c, Bytes::new(SYSTEM, data), &mut decoder),
+        None => read_stream(c, IDXHDR).and_then(|data| match data {
+            Some(data) => read_merges(c, Bytes::new(IDXHDR, &data), &mut decoder),
+            None => Ok(Vec::new()),
+        }),
     };
+    let merged_files = merges.unwrap_or_else(|_| {
+        if records[13].is_some() {
+            log::debug!("Could not read CHM merge declarations from #SYSTEM record 13");
+        } else {
+            log::debug!("Could not read CHM merge declarations from #IDXHDR");
+        }
+        Vec::new()
+    });
     let has_content = |path| c.entry(path).is_some_and(|entry| entry.length > 0);
     Ok(SystemInfo {
         version,
@@ -247,16 +255,22 @@ pub fn read_windows(c: &dyn ContainerRead) -> Result<Vec<WindowDef>> {
 /// `#TOPICS` 每项给出标题在 `#STRINGS` 中的偏移和 `#URLTBL` 中的偏移；`#URLTBL` 项再给出
 /// 路径字符串在 **`#URLSTR`** 中的偏移（不要把 `#URLTBL` 的偏移当作字符串）。所有偏移都要做越界检查。
 pub fn read_topics(c: &dyn ContainerRead) -> Result<Vec<Topic>> {
-    let Some(rows) = read_stream(c, TOPICS)? else {
-        return Ok(Vec::new());
-    };
-    if rows.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut tables = TopicTables::load(c, rows)?;
-    (0..tables.rows.len() / TOPIC_ROW_LEN)
-        .map(|index| tables.topic(index as u32))
+    topics(c)?.collect()
+}
+
+pub(crate) fn read_toc_topics(c: &dyn ContainerRead) -> Result<Vec<Topic>> {
+    topics(c)?
+        .filter(|topic| !matches!(topic, Ok(topic) if topic.local.is_empty()))
+        .take(MAX_TOC_NODES)
         .collect()
+}
+
+fn topics(c: &dyn ContainerRead) -> Result<impl Iterator<Item = Result<Topic>>> {
+    let rows = read_stream(c, TOPICS)?.filter(|rows| !rows.is_empty());
+    let tables = rows.map(|rows| TopicTables::load(c, rows)).transpose()?;
+    Ok(tables.into_iter().flat_map(|mut tables| {
+        (0..tables.rows.len() / TOPIC_ROW_LEN).map(move |index| tables.topic(index as u32))
+    }))
 }
 
 struct TopicTables {
@@ -344,25 +358,38 @@ pub fn read_binary_toc(c: &dyn ContainerRead) -> Result<Option<Vec<TocNode>>> {
 
     let rows = read_stream(c, TOPICS)?.unwrap_or_default();
     let mut tables = TopicTables::load(c, rows)?;
-    binary_level(nodes, start, 1, &mut HashSet::new(), &mut tables).map(Some)
+    binary_level(nodes, start, 1, &mut BTreeMap::new(), &mut tables).map(Some)
 }
 
 fn binary_level(
     nodes: Bytes<'_>,
     mut offset: usize,
     depth: usize,
-    visited: &mut HashSet<usize>,
+    visited: &mut BTreeMap<usize, usize>,
     tables: &mut TopicTables,
 ) -> Result<Vec<TocNode>> {
     let mut level = Vec::new();
     while offset != 0 {
         check_limit("binary TOC depth", depth, MAX_TOC_DEPTH)?;
         check_limit("binary TOC nodes", visited.len() + 1, MAX_TOC_NODES)?;
-        if offset < TOC_HEADER_LEN || !offset.is_multiple_of(4) || !visited.insert(offset) {
+        if offset < TOC_HEADER_LEN || !offset.is_multiple_of(4) {
             return Err(nodes.corrupt());
         }
-        let node = Bytes::new(TOCIDX, nodes.slice(offset, 20)?);
-        let flags = node.u32(4)?;
+        let flags = nodes.u32(nodes.add(offset, 4)?)?;
+        let has_children = flags & TOC_HAS_CHILDREN != 0;
+        // 带子节点的记录末尾还有首个子节点的偏移和一个保留字段。
+        let width = if has_children { 28 } else { 20 };
+        let node = Bytes::new(TOCIDX, nodes.slice(offset, width)?);
+        let end = nodes.add(offset, width)?;
+        // 目录深度优先遍历的顺序可以不同于记录在流中的顺序。
+        if visited
+            .range(..end)
+            .next_back()
+            .is_some_and(|(_, &previous_end)| previous_end > offset)
+        {
+            return Err(nodes.corrupt());
+        }
+        visited.insert(offset, end);
         let reference = node.u32(8)?;
         let (title, local) = if flags & TOC_HAS_LOCAL != 0 {
             let Topic { title, local, .. } = tables.topic(reference)?;
@@ -372,8 +399,8 @@ fn binary_level(
         } else {
             (tables.title(reference)?.unwrap_or_default(), None)
         };
-        let children = if flags & TOC_HAS_CHILDREN != 0 {
-            let first = nodes.u32(nodes.add(offset, 20)?)? as usize;
+        let children = if has_children {
+            let first = node.u32(20)? as usize;
             binary_level(nodes, first, depth + 1, visited, tables)?
         } else {
             Vec::new()
