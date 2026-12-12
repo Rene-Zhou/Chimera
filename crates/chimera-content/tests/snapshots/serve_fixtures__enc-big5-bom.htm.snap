@@ -1,0 +1,7 @@
+---
+source: crates/chimera-content/tests/serve_fixtures.rs
+expression: page
+---
+<!doctype html>
+<html><head><script src="chm://abc/_chimera/bridge.js"></script><link rel="stylesheet" href="chm://abc/_chimera/theme.css"><meta charset="utf-8"><title>UTF-8 BOM</title></head>
+<body><h1>潮汐圖</h1><p>值班員用潮汐圖記錄港灣的水位。</p></body></html>
