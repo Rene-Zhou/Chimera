@@ -214,6 +214,7 @@ dependencies = [
  "log",
  "lzxd",
  "once_cell",
+ "sha2 0.11.3",
  "thiserror",
 ]
 

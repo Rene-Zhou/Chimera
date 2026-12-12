@@ -3,8 +3,13 @@
 //! **实现归属：WP1.1**（`docs/DEV_PLAN.md`）。本文件中的公开类型与签名是契约，修改前须经编排者同意；
 //! 内部实现（私有字段、子模块）由 WP1.1 自由组织在 `container/` 目录下。
 
+mod binary;
+mod compressed;
+mod directory;
+
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::Result;
 use crate::source::RandomAccess;
@@ -65,9 +70,9 @@ pub const MAX_DIRECTORY_CHUNK_SIZE: u32 = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
-    /// 目录条目数上限。
+    /// PMGL 条目数上限（含 index_head 的前驱块）。
     pub max_entries: u64,
-    /// 全部条目路径的累计字节数上限（约束目录占用的内存）。
+    /// 全部 PMGL 路径的原始字节与解码后 UTF-8 字节之和（含补入的 / 和前驱块）。
     pub max_total_path_bytes: u64,
     /// 单个条目长度上限（字节）。
     pub max_entry_length: u64,
@@ -77,6 +82,14 @@ pub struct Limits {
     pub max_reset_table_entries: u64,
     /// 第 1 节声明的解压后总长度上限（字节）。
     pub max_uncompressed_length: u64,
+    /// 每个 LZX reset 区间的最大帧数，每帧 32 KiB。
+    pub max_reset_frames: u64,
+    /// 单次读取允许在请求长度之外解压的字节数，包含回放、帧填充、末字复核和预取。
+    pub max_extra_decode_bytes: u64,
+    /// 同一容器正在读取的输出缓冲区总字节上限，覆盖两个内容节，返回后释放额度。
+    pub max_concurrent_read_bytes: u64,
+    /// 并行预取的线程数，None 自动检测，最多 8 个。0 或 1 关闭预取。
+    pub prefetch_workers: Option<usize>,
     /// LZX 解压块 LRU 缓存的块数（性能参数，不是安全上限）。
     pub cache_blocks: usize,
 }
@@ -90,6 +103,10 @@ impl Default for Limits {
             max_directory_chunks: 1_000_000,
             max_reset_table_entries: 4_000_000,
             max_uncompressed_length: 4 * 1024 * 1024 * 1024,
+            max_reset_frames: 64,
+            max_extra_decode_bytes: 4 * 1024 * 1024,
+            max_concurrent_read_bytes: 512 * 1024 * 1024,
+            prefetch_workers: None,
             cache_blocks: 128,
         }
     }
@@ -129,8 +146,11 @@ pub trait ContainerRead: Send + Sync {
 
 /// 纯 Rust 的 CHM 容器。`Send + Sync`，内部持有 LZX 块的 LRU 缓存。
 pub struct Container {
-    _src: Arc<dyn RandomAccess>,
-    // WP1.1：目录、节信息、reset table、块缓存等私有字段。
+    src: Arc<dyn RandomAccess>,
+    directory: directory::Directory,
+    compressed: Option<compressed::Compressed>,
+    output_limit: u64,
+    in_flight: AtomicU64,
 }
 
 impl std::fmt::Debug for Container {
@@ -143,33 +163,87 @@ impl Container {
     /// 打开容器：校验 ITSF 头、解析 ITSP 目录、读取第 1 节的 ControlData 与 ResetTable。
     /// 不解压任何内容（内容按需解压）。
     pub fn open(src: Arc<dyn RandomAccess>, limits: Limits) -> Result<Self> {
-        let _ = (src, limits);
-        todo!("WP1.1")
+        let directory = directory::Directory::parse(src.as_ref(), &limits)?;
+        let compressed = compressed::Compressed::parse(src.as_ref(), &directory, &limits)?;
+        Ok(Self {
+            src,
+            directory,
+            compressed,
+            output_limit: limits.max_concurrent_read_bytes,
+            in_flight: AtomicU64::new(0),
+        })
+    }
+
+    fn read_entry(&self, entry: &Entry, range: Range<u64>, full: bool) -> Result<Vec<u8>> {
+        // Entry 的字段公开，先验证它确实来自本目录（包括同名条目）。
+        if !self.directory.contains(entry) {
+            return Err(crate::ChmError::NotFound(entry.path.clone()));
+        }
+        if let Section::Other(n) = entry.section {
+            return Err(crate::ChmError::Unsupported(format!("CHM section {n}")));
+        }
+        let len = range.end.min(entry.length).saturating_sub(range.start);
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let start = binary::end(entry.offset, range.start, u64::MAX, "entry range")?;
+        // 分配前占用额度。超限立即返回，避免调用方持有其他资源时互相等待。
+        self.in_flight
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(len).filter(|&n| n <= self.output_limit)
+            })
+            .map_err(|_| crate::ChmError::LimitExceeded {
+                what: "concurrent read bytes",
+                limit: self.output_limit,
+            })?;
+        let _reservation = Reservation(&self.in_flight, len);
+        let mut out = binary::bytes(len)?;
+        if entry.section == Section::Uncompressed {
+            let at = binary::end(self.directory.data, start, self.src.len(), "section 0")?;
+            binary::read(self.src.as_ref(), at, &mut out)?;
+        } else {
+            self.compressed
+                .as_ref()
+                .ok_or_else(|| binary::corrupt("section 1", start))?
+                .read_into(self.src.as_ref(), start, &mut out, full)?;
+        }
+        Ok(out)
+    }
+
+    fn lower_bound(&self, path: &str) -> usize {
+        self.entries().partition_point(|e| e.path.as_str() < path)
+    }
+}
+
+struct Reservation<'a>(&'a AtomicU64, u64);
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
 impl ContainerRead for Container {
     fn entries(&self) -> &[Entry] {
-        todo!("WP1.1")
+        &self.directory.entries
     }
 
     fn entry(&self, path: &str) -> Option<&Entry> {
-        let _ = path;
-        todo!("WP1.1")
+        self.entries()
+            .get(self.lower_bound(path))
+            .filter(|e| e.path == path)
     }
 
     fn header_lcid(&self) -> u32 {
-        todo!("WP1.1")
+        self.directory.lcid
     }
 
     fn read(&self, entry: &Entry) -> Result<Vec<u8>> {
-        let _ = entry;
-        todo!("WP1.1")
+        self.read_entry(entry, 0..entry.length, true)
     }
 
     fn read_range(&self, entry: &Entry, range: Range<u64>) -> Result<Vec<u8>> {
-        let _ = (entry, range);
-        todo!("WP1.1")
+        self.read_entry(entry, range, false)
     }
 }
 
