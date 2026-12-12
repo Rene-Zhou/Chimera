@@ -9,60 +9,73 @@
  *   - 密度：默认按指针类型（pointer: coarse 为触控密度）；可在 <html> 上设 data-density="compact" | "touch" 强制。
  *
  * 命名：所有变量以 --ch- 为前缀，避免与 Tailwind 默认变量冲突。
- * 这些令牌只用于应用界面（应用 origin）。书的内容在 chm:// origin 中，内容主题见 content-themes.ts。
+ * 颜色是默认配色方案 Nord 的取值；方案的唯一来源是 schemes.ts。选其他方案时，应用注入
+ * buildUiSchemeCss() 生成的样式并在 <html> 上设 data-scheme="<id>"。
+ * 这些令牌只用于应用界面（应用 origin）。书的内容在 chm:// origin 中，书页配色见 content-themes.ts。
  */
 
 :root {
   color-scheme: light;
 
-  /* ── 颜色：界面（浅色） ─────────────────────────────────────────────
-   * 中性色带一点黛紫偏色，与图标的深梅色 #403746 同源。 */
-  --ch-bg-chrome: #f3f2f6;      /* 标题栏、活动栏、侧栏、状态栏 */
-  --ch-bg-surface: #ffffff;     /* 文档区底色、激活标签、卡片 */
-  --ch-bg-elevated: #ffffff;    /* 弹出层、对话框、菜单（配合阴影） */
-  --ch-bg-sunken: #ebe9ef;      /* 侧栏中的输入框、代码块、引用块 */
-  --ch-bg-hover: #e9e7ee;
-  --ch-bg-active: #e1dee7;      /* 按下 */
-  --ch-bg-selected: #ece6f4;    /* 当前项（目录当前页、选中结果），= accent 的浅底 */
-  --ch-border: #e2e0e7;         /* 发丝线：分隔面板、列表分组 */
-  --ch-border-strong: #cfcbd6;  /* 卡片、弹出层描边 */
-  --ch-border-control: #8e8999; /* 复选框、单选、开关、输入框外沿；≥ 3:1 */
+  /* ── 颜色：界面（默认方案 Nord · 浅色） ───────────────────────────────
+   * Snow Storm 作底、Polar Night 作字、Frost 作强调色、Aurora 作语义色与命中色。
+   * 取值与 schemes.ts 的 presetSchemes.nord.light 相同（tokens.test.ts 校验）。
+   * 其他方案由 schemes.ts 的 buildUiSchemeCss() 生成，挂在 :root[data-scheme="…"] 上覆盖这里的值。 */
+  --ch-bg-chrome: #e5e9f0;      /* nord5：标题栏、活动栏、侧栏、状态栏 */
+  --ch-bg-surface: #eceff4;     /* nord6：文档区底色、激活标签、卡片 */
+  --ch-bg-elevated: #f6f7fa;    /* nord6 提亮：弹出层、对话框、菜单（配合阴影） */
+  --ch-bg-sunken: #dee3ed;      /* 分段控件底、代码块、计数徽标 */
+  --ch-bg-hover: #e0e5ee;
+  --ch-bg-active: #d8dee9;      /* nord4：按下 */
+  --ch-bg-selected: #d4dde9;    /* 当前项（目录当前页、选中结果），= accent 的浅底 */
+  --ch-border: #d8dee9;         /* nord4：发丝线 */
+  --ch-border-strong: #bac1ce;  /* 卡片、弹出层描边 */
+  --ch-border-control: #7e8696; /* 复选框、单选、开关、输入框外沿；≥ 3:1 */
 
-  --ch-fg: #1f1c24;             /* 主文字 */
-  --ch-fg-muted: #5b5664;       /* 次要文字；在所有界面底色上 ≥ 4.5:1 */
-  --ch-fg-subtle: #7c7787;      /* 占位符、禁用、装饰性图标；≥ 3:1，不用于必须阅读的信息 */
+  --ch-fg: #2e3440;             /* nord0：主文字 */
+  --ch-fg-muted: #4c566a;       /* nord3：次要文字；在所有界面底色上 ≥ 4.5:1 */
+  --ch-fg-subtle: #798191;      /* 占位符、禁用、装饰性图标；≥ 3:1，不用于必须阅读的信息 */
 
-  --ch-accent: #5c4676;         /* 黛紫：位置（当前页、激活标签）、焦点、引用 */
-  --ch-accent-hover: #4d3a64;
-  --ch-accent-soft: #ece6f4;
-  --ch-fg-on-accent: #ffffff;
-  --ch-focus-ring: #7b5fa6;
+  --ch-accent: #42638d;         /* nord10 压暗（原色作文字只有 3.5:1）：位置、焦点、引用、主按钮 */
+  --ch-accent-hover: #32527b;
+  --ch-accent-soft: #d4dde9;
+  --ch-fg-on-accent: #eceff4;
+  --ch-focus-ring: #5d7faa;
 
-  --ch-mark: #fce7a1;           /* 搜索命中（藤黄）：只表示"命中"，不与 accent 混用 */
-  --ch-mark-current: #f5c451;   /* 当前命中 */
-  --ch-mark-fg: #1f1c24;
-  --ch-cite-flash: rgb(92 70 118 / 0.22); /* 引用回跳闪烁（黛紫），1.6s 内淡出 */
+  --ch-mark: #ecd9b4;           /* 搜索命中（nord13 浅底）：只表示"命中"，不与 accent 混用 */
+  --ch-mark-current: #ebcb8b;   /* nord13：当前命中 */
+  --ch-mark-fg: #2e3440;
+  --ch-cite-flash: rgb(94 129 172 / 0.22); /* 引用回跳闪烁（nord10），1.6s 内淡出 */
 
-  --ch-danger: #9f2f28;
-  --ch-danger-soft: #fbe9e7;
-  --ch-warning: #8a5a00;
-  --ch-warning-soft: #fbf1dc;
-  --ch-success: #2f6b45;
-  --ch-success-soft: #e6f2ea;
+  --ch-danger: #9e444e;         /* nord11 压暗 */
+  --ch-danger-soft: #e7d8dd;
+  --ch-warning: #95513c;        /* nord12 压暗 */
+  --ch-warning-soft: #e9dede;
+  --ch-success: #566e40;        /* nord14 压暗 */
+  --ch-success-soft: #e0e7e3;
 
-  --ch-scrim: rgb(24 20 30 / 0.32); /* 浮层面板与对话框的遮罩 */
-  --ch-shadow-color: 32 24 44;      /* 阴影 RGB 三元组，配合 --ch-shadow-* 使用 */
+  --ch-scrim: rgb(46 52 64 / 0.32); /* 浮层面板与对话框的遮罩 */
+  --ch-shadow-color: 46 52 64;      /* 阴影 RGB 三元组，配合 --ch-shadow-* 使用 */
+
+  /* 书页颜色在应用 origin 中的副本：手机阅读页工具栏、页末导航、书页加载前的占位底色使用。
+   * 默认等于当前方案的书页颜色；书页单独指定阅读方案时，外壳在阅读页容器上用 pageCssVars() 覆盖。 */
+  --ch-page-paper: #eceff4;
+  --ch-page-ink: #2e3440;
+  --ch-page-ink-muted: #4c566a;
+  --ch-page-link: #42638d;
+  --ch-page-hairline: #d8dee9;
+  --ch-page-bar: rgb(236 239 244 / 0.86);
 
   /* 书脊色：每本书按 BookId 哈希取一个，用于封面、标签上的书标记、手机书籍主页页头。
-   * 浅色下作为底色时其上文字用白色（≥ 4.5:1）。 */
-  --ch-spine-1: #5c4676; /* 黛紫 */
-  --ch-spine-2: #3d5a80; /* 靛青 */
-  --ch-spine-3: #2f6b5a; /* 松绿 */
-  --ch-spine-4: #8a5a2b; /* 赭石 */
-  --ch-spine-5: #9a3d3d; /* 朱砂（降饱和） */
-  --ch-spine-6: #8c7322; /* 藤黄（降明度） */
-  --ch-spine-7: #56606b; /* 苍灰 */
-  --ch-spine-8: #6b4a3a; /* 檀褐 */
+   * 取自 Nord 的 Frost / Aurora / Polar Night，与配色方案无关。浅色下其上文字用白色（≥ 4.7:1）。 */
+  --ch-spine-1: #5376a0; /* 霜蓝 nord10 */
+  --ch-spine-2: #507b7b; /* 冰青 nord7 */
+  --ch-spine-3: #b35760; /* 绯红 nord11 */
+  --ch-spine-4: #a7614c; /* 暮橙 nord12 */
+  --ch-spine-5: #8d6f30; /* 麦黄 nord13 */
+  --ch-spine-6: #637b4c; /* 苔绿 nord14 */
+  --ch-spine-7: #8d6886; /* 藕紫 nord15 */
+  --ch-spine-8: #4c566a; /* 岩灰 nord3 */
   --ch-fg-on-spine: #ffffff;
 
   /* ── 字体 ────────────────────────────────────────────────────────
@@ -170,95 +183,107 @@
   --ch-tree-indent: 14px;
 }
 
-/* ── 深色界面 ─────────────────────────────────────────────────────── */
+/* ── 深色界面（Nord · 深色：Polar Night 作底、Snow Storm 作字、nord8 作强调色） ───── */
 /* 跟随系统（未显式选择浅色时） */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --ch-bg-chrome: #18171c;
-    --ch-bg-surface: #1e1d23;
-    --ch-bg-elevated: #26252c;
-    --ch-bg-sunken: #131217;
-    --ch-bg-hover: #24232a;
-    --ch-bg-active: #2c2b33;
-    --ch-bg-selected: #2d2639;
-    --ch-border: #2e2c35;
-    --ch-border-strong: #403d48;
-    --ch-border-control: #747080;
-    --ch-fg: #e8e6ed;
-    --ch-fg-muted: #a8a3b2;
-    --ch-fg-subtle: #8a8594;
-    --ch-accent: #b9a6da;
-    --ch-accent-hover: #cbbbe6;
-    --ch-accent-soft: #2d2639;
-    --ch-fg-on-accent: #1a1520;
-    --ch-focus-ring: #c6b3e6;
-    --ch-mark: #5a4714;
-    --ch-mark-current: #8c6a12;
-    --ch-mark-fg: #f4f1f7;
-    --ch-cite-flash: rgb(185 166 218 / 0.24);
-    --ch-danger: #f08a80;
-    --ch-danger-soft: #3a2523;
-    --ch-warning: #e0b55c;
-    --ch-warning-soft: #3a3020;
-    --ch-success: #7fc79a;
-    --ch-success-soft: #1f3328;
-    --ch-scrim: rgb(6 5 9 / 0.56);
+    --ch-bg-chrome: #242933;
+    --ch-bg-surface: #2e3440;
+    --ch-bg-elevated: #3b4252;
+    --ch-bg-sunken: #1c2028;
+    --ch-bg-hover: #363c4b;
+    --ch-bg-active: #434c5e;
+    --ch-bg-selected: #384350;
+    --ch-border: #3b4252;
+    --ch-border-strong: #434c5e;
+    --ch-border-control: #838d9f;
+    --ch-fg: #eceff4;
+    --ch-fg-muted: #a6aebd;
+    --ch-fg-subtle: #838d9e;
+    --ch-accent: #88c0d0;
+    --ch-accent-hover: #98d0e0;
+    --ch-accent-soft: #384350;
+    --ch-fg-on-accent: #2e3440;
+    --ch-focus-ring: #88c0d0;
+    --ch-mark: #5b4b28;
+    --ch-mark-current: #705a2c;
+    --ch-mark-fg: #eceff4;
+    --ch-cite-flash: rgb(136 192 208 / 0.24);
+    --ch-danger: #f59199;
+    --ch-danger-soft: #4a3e49;
+    --ch-warning: #eda189;
+    --ch-warning-soft: #4c444a;
+    --ch-success: #a8c390;
+    --ch-success-soft: #434d4f;
+    --ch-scrim: rgb(15 17 22 / 0.6);
     --ch-shadow-color: 0 0 0;
-    --ch-spine-1: #b9a6da;
-    --ch-spine-2: #93b3db;
-    --ch-spine-3: #86c2ae;
-    --ch-spine-4: #d9a877;
-    --ch-spine-5: #e39a93;
-    --ch-spine-6: #d8c06c;
-    --ch-spine-7: #aab4bf;
-    --ch-spine-8: #c9a48f;
-    --ch-fg-on-spine: #1a1520;
+    --ch-page-paper: #2e3440;
+    --ch-page-ink: #d8dee9;
+    --ch-page-ink-muted: #a6aebd;
+    --ch-page-link: #88c0d0;
+    --ch-page-hairline: #434c5e;
+    --ch-page-bar: rgb(46 52 64 / 0.86);
+    --ch-spine-1: #82a7d3;
+    --ch-spine-2: #8fbcbb;
+    --ch-spine-3: #ea888f;
+    --ch-spine-4: #dc927a;
+    --ch-spine-5: #ebcb8b;
+    --ch-spine-6: #a3be8c;
+    --ch-spine-7: #bf99b8;
+    --ch-spine-8: #9aa5b8;
+    --ch-fg-on-spine: #2e3440;
   }
 }
 
 /* 显式选择深色（与上面取值相同，保证两种方式都能覆盖） */
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ch-bg-chrome: #18171c;
-  --ch-bg-surface: #1e1d23;
-  --ch-bg-elevated: #26252c;
-  --ch-bg-sunken: #131217;
-  --ch-bg-hover: #24232a;
-  --ch-bg-active: #2c2b33;
-  --ch-bg-selected: #2d2639;
-  --ch-border: #2e2c35;
-  --ch-border-strong: #403d48;
-  --ch-border-control: #747080;
-  --ch-fg: #e8e6ed;
-  --ch-fg-muted: #a8a3b2;
-  --ch-fg-subtle: #8a8594;
-  --ch-accent: #b9a6da;
-  --ch-accent-hover: #cbbbe6;
-  --ch-accent-soft: #2d2639;
-  --ch-fg-on-accent: #1a1520;
-  --ch-focus-ring: #c6b3e6;
-  --ch-mark: #5a4714;
-  --ch-mark-current: #8c6a12;
-  --ch-mark-fg: #f4f1f7;
-  --ch-cite-flash: rgb(185 166 218 / 0.24);
-  --ch-danger: #f08a80;
-  --ch-danger-soft: #3a2523;
-  --ch-warning: #e0b55c;
-  --ch-warning-soft: #3a3020;
-  --ch-success: #7fc79a;
-  --ch-success-soft: #1f3328;
-  --ch-scrim: rgb(6 5 9 / 0.56);
+  --ch-bg-chrome: #242933;
+  --ch-bg-surface: #2e3440;
+  --ch-bg-elevated: #3b4252;
+  --ch-bg-sunken: #1c2028;
+  --ch-bg-hover: #363c4b;
+  --ch-bg-active: #434c5e;
+  --ch-bg-selected: #384350;
+  --ch-border: #3b4252;
+  --ch-border-strong: #434c5e;
+  --ch-border-control: #838d9f;
+  --ch-fg: #eceff4;
+  --ch-fg-muted: #a6aebd;
+  --ch-fg-subtle: #838d9e;
+  --ch-accent: #88c0d0;
+  --ch-accent-hover: #98d0e0;
+  --ch-accent-soft: #384350;
+  --ch-fg-on-accent: #2e3440;
+  --ch-focus-ring: #88c0d0;
+  --ch-mark: #5b4b28;
+  --ch-mark-current: #705a2c;
+  --ch-mark-fg: #eceff4;
+  --ch-cite-flash: rgb(136 192 208 / 0.24);
+  --ch-danger: #f59199;
+  --ch-danger-soft: #4a3e49;
+  --ch-warning: #eda189;
+  --ch-warning-soft: #4c444a;
+  --ch-success: #a8c390;
+  --ch-success-soft: #434d4f;
+  --ch-scrim: rgb(15 17 22 / 0.6);
   --ch-shadow-color: 0 0 0;
-  --ch-spine-1: #b9a6da;
-  --ch-spine-2: #93b3db;
-  --ch-spine-3: #86c2ae;
-  --ch-spine-4: #d9a877;
-  --ch-spine-5: #e39a93;
-  --ch-spine-6: #d8c06c;
-  --ch-spine-7: #aab4bf;
-  --ch-spine-8: #c9a48f;
-  --ch-fg-on-spine: #1a1520;
+  --ch-page-paper: #2e3440;
+  --ch-page-ink: #d8dee9;
+  --ch-page-ink-muted: #a6aebd;
+  --ch-page-link: #88c0d0;
+  --ch-page-hairline: #434c5e;
+  --ch-page-bar: rgb(46 52 64 / 0.86);
+  --ch-spine-1: #82a7d3;
+  --ch-spine-2: #8fbcbb;
+  --ch-spine-3: #ea888f;
+  --ch-spine-4: #dc927a;
+  --ch-spine-5: #ebcb8b;
+  --ch-spine-6: #a3be8c;
+  --ch-spine-7: #bf99b8;
+  --ch-spine-8: #9aa5b8;
+  --ch-fg-on-spine: #2e3440;
 }
 
 /* ── 触控密度 ─────────────────────────────────────────────────────── */
