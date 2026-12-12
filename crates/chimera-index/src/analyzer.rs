@@ -9,22 +9,66 @@ use unicode_normalization::char::{decompose_compatible, is_combining_mark};
 use zhconv::{Variant, get_builtin_converter};
 
 pub(super) fn is_cjk(c: char) -> bool {
-    matches!(c as u32,
-        0x3040..=0x30ff | 0x3100..=0x312f | 0x31a0..=0x31bf | 0x31f0..=0x31ff |
-        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff |
-        0x20000..=0x323af
-    )
+    c.is_alphanumeric()
+        && matches!(c as u32,
+            0x3040..=0x30ff | 0x3100..=0x312f | 0x31a0..=0x31bf | 0x31f0..=0x31ff |
+            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff |
+            0x20000..=0x323af
+        )
 }
 
 pub(super) fn normalize(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    fold(text, |c, _| out.push(c));
+    fold(text, false, |c, _| out.push(c));
     out
+}
+
+// 标记一个原字符展开后不可切开的 UTF-8 字节边界。通常没有展开，不分配位图。
+#[derive(Default)]
+pub(super) struct Normalized {
+    pub text: String,
+    pub interior: Vec<u8>,
+}
+
+impl Normalized {
+    pub fn new(text: &str, by_char: bool) -> Self {
+        let mut result = Self {
+            text: String::with_capacity(text.len()),
+            ..Self::default()
+        };
+        let mut previous = None;
+        fold(text, by_char, |c, span| {
+            if previous == Some(span.start) {
+                let pos = result.text.len();
+                result.interior.resize(pos / 8 + 1, 0);
+                result.interior[pos / 8] |= 1 << (pos % 8);
+            }
+            previous = Some(span.start);
+            result.text.push(c);
+        });
+        result
+    }
 }
 
 // 简繁转换按最长词命中。字数相等的词逐字对齐，缩写/展开时引用完整原词。
 // ASCII 不变长，变音符和连字在此处折叠，避免分词和原文校验的口径不同。
-fn fold(text: &str, mut emit: impl FnMut(char, Range<usize>)) {
+fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
+    // 与正文抽取使用相同的 Unicode 空白规则。保留整段空白的原文范围。
+    let mut space: Option<Range<usize>> = None;
+    let mut started = false;
+    let mut emit = |c: char, span: Range<usize>| {
+        if c.is_whitespace() {
+            if started {
+                space.get_or_insert(span.clone()).end = span.end;
+            }
+            return;
+        }
+        if let Some(range) = space.take() {
+            output(' ', range);
+        }
+        started = true;
+        output(c, span);
+    };
     let mut push = |c: char, span: Range<usize>| {
         if c.is_ascii() {
             emit(c.to_ascii_lowercase(), span);
@@ -57,12 +101,25 @@ fn fold(text: &str, mut emit: impl FnMut(char, Range<usize>)) {
         }
     };
     let mut last = 0;
-    for (from, to, replacement) in get_builtin_converter(Variant::ZhHans).search(text) {
+    let converter = get_builtin_converter(Variant::ZhHans);
+    for (from, to, replacement) in converter.search(text) {
         for (i, c) in text[last..from].char_indices() {
             push(c, last + i..last + i + c.len_utf8());
         }
         let source = &text[from..to];
-        if source.chars().count() == replacement.chars().count() {
+        if by_char && source.chars().nth(1).is_some() {
+            // 只需拆开多字词条，例如「乾坤」中的「乾」必须和单查时一致。
+            for (i, c) in source.char_indices() {
+                let single = &source[i..i + c.len_utf8()];
+                let mapped = converter
+                    .search(single)
+                    .next()
+                    .map_or(single, |(_, _, v)| v);
+                for new in mapped.chars() {
+                    push(new, from + i..from + i + c.len_utf8());
+                }
+            }
+        } else if source.chars().count() == replacement.chars().count() {
             for ((i, c), new) in source.char_indices().zip(replacement.chars()) {
                 push(new, from + i..from + i + c.len_utf8());
             }
@@ -79,11 +136,11 @@ fn fold(text: &str, mut emit: impl FnMut(char, Range<usize>)) {
 }
 
 /// 只映射需要显示的几个区间，不为整本书存储逐字节偏移表。
-pub(super) fn original_ranges(text: &str, ranges: &mut [Range<usize>]) {
+pub(super) fn original_ranges(text: &str, by_char: bool, ranges: &mut [Range<usize>]) {
     let mut offset = 0;
     let mut i = 0;
     let mut start = 0;
-    fold(text, |c, span| {
+    fold(text, by_char, |c, span| {
         if let Some(r) = ranges.get_mut(i) {
             if offset == r.start {
                 start = span.start;

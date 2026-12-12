@@ -281,3 +281,98 @@ fn concurrent_queries_use_a_stable_snapshot() {
     });
     assert_eq!(index.search(&query("中")).unwrap().hits[0].path, "/a.htm");
 }
+
+#[test]
+fn single_character_recall_is_independent_of_surrounding_words() {
+    let (_tmp, index) = build(vec![
+        page("a", "乾坤 瞭臺 法術"),
+        page("b", "干 了 台 法术"),
+    ]);
+    for mode in [MatchMode::Relevance, MatchMode::ExactPhrase] {
+        for (q, original) in [
+            ("乾", "乾"),
+            ("干", "乾"),
+            ("瞭", "瞭"),
+            ("了", "瞭"),
+            ("台", "臺"),
+            ("臺", "臺"),
+            ("术", "術"),
+            ("術", "術"),
+        ] {
+            let mut request = query(q);
+            request.mode = mode;
+            let hits = index.search(&request).unwrap().hits;
+            assert_eq!(hits.len(), 2, "{mode:?} {q}");
+            let hit = hits.iter().find(|h| h.path == "/a.htm").unwrap();
+            assert_eq!(hit.match_count, 1);
+            assert_eq!(hit.locator.quote.as_ref().unwrap().exact, original);
+        }
+    }
+    assert_eq!(index.search(&query("乾坤")).unwrap().total_pages, 1);
+    assert_eq!(index.search(&query("乾 法術")).unwrap().total_pages, 2);
+}
+
+#[test]
+fn exact_whitespace_preserves_original_bytes() {
+    let text = "前 Save\t \n as 后";
+    let (_tmp, index) = build(vec![page("a", text)]);
+    for term in ["Save as", "Save  as", "Save\tas", "Save\nas"] {
+        let mut q = query(term);
+        q.mode = MatchMode::ExactPhrase;
+        let hit = index.search(&q).unwrap().hits.remove(0);
+        assert_eq!(hit.locator.quote.unwrap().exact, "Save\t \n as");
+        assert_eq!(hit.snippet.highlights, [(4, 4 + "Save\t \n as".len())]);
+    }
+}
+
+#[test]
+fn exact_must_cover_whole_expansions() {
+    let (_tmp, index) = build(vec![
+        page("one", "ß"),
+        page("two", "ßs"),
+        page("three", "sß"),
+        page("many", "ß ß"),
+    ]);
+    let mut q = query("s");
+    q.mode = MatchMode::ExactPhrase;
+    let results = index.search(&q).unwrap();
+    assert_eq!(results.total_pages, 2);
+    for hit in results.hits {
+        assert_eq!(hit.match_count, 1);
+        assert_eq!(hit.locator.quote.unwrap().exact, "s");
+    }
+    q.text = "ss".into();
+    let hits = index.search(&q).unwrap().hits;
+    assert_eq!(hits.len(), 4);
+    for hit in hits {
+        assert_eq!(hit.locator.quote.unwrap().exact, "ß");
+        if hit.path == "/many.htm" {
+            assert_eq!(hit.match_count, 2);
+            assert_eq!(hit.snippet.highlights, [(0, 2), (3, 5)]);
+        } else {
+            assert_eq!(hit.match_count, 1);
+        }
+    }
+}
+
+#[test]
+fn punctuation_and_size_limits() {
+    let (_tmp, index) = build(vec![page(
+        "a",
+        &format!("{} ・ ･ 。 ，,.!? かな", "z".repeat(100_000)),
+    )]);
+    for mode in [MatchMode::Relevance, MatchMode::ExactPhrase] {
+        for term in ["・", "･", "。！？？", "，,．。", "!?"] {
+            let mut q = query(term);
+            q.mode = mode;
+            assert_eq!(index.search(&q).unwrap().total_pages, 0);
+        }
+    }
+    assert_eq!(index.search(&query("かな")).unwrap().total_pages, 1);
+    for term in ["a".repeat(513), "法".repeat(2000), "x ".repeat(2049)] {
+        assert!(matches!(
+            index.search(&query(&term)),
+            Err(IndexError::InvalidQuery(_))
+        ));
+    }
+}

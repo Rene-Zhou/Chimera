@@ -271,19 +271,13 @@ fn corpus_root() -> PathBuf {
         .unwrap_or_else(|| chimera_testkit::fixtures_dir().join("corpus-c"))
 }
 
-fn run(root: &Path) -> Result<Report> {
-    let dir = root.join("gold");
-    if !dir.try_exists()? {
-        println!("跳过，未安装 C 层金标");
-        return Ok(Report::default());
-    }
+fn read_gold(dir: &Path) -> Result<Vec<Gold>> {
     let mut paths = fs::read_dir(dir)?
         .map(|entry| entry.map(|e| e.path()))
         .collect::<std::io::Result<Vec<_>>>()?;
     paths.retain(|p| p.to_string_lossy().ends_with(".gold.json"));
     paths.sort();
-    let mut report = Report::default();
-    println!("组别 n Top-1 Top-3 Top-10 grade2@3 nDCG@10 p50(ms) p95(ms)");
+    let mut books = Vec::new();
     for path in paths {
         let gold: Gold = serde_json::from_slice(&fs::read(&path)?)
             .map_err(|_| anyhow::anyhow!("金标 JSON 无效"))?;
@@ -291,9 +285,18 @@ fn run(root: &Path) -> Result<Report> {
             path.file_name().and_then(|s| s.to_str()) == Some(&format!("{}.gold.json", gold.book)),
             "金标文件名与书名不符"
         );
+        books.push(gold);
+    }
+    Ok(books)
+}
+
+fn evaluate(root: &Path, books: Vec<Gold>) -> Result<Report> {
+    let mut report = Report::default();
+    println!("组别 n Top-1 Top-3 Top-10 grade2@3 nDCG@10 p50(ms) p95(ms)");
+    for gold in books {
         let book = root.join(&gold.book);
         if !book.try_exists()? {
-            println!("跳过，缺少对应书籍");
+            println!("SKIPPED（缺少 {}）", gold.book);
             continue;
         }
         report.evaluate(&book, gold)?;
@@ -301,8 +304,29 @@ fn run(root: &Path) -> Result<Report> {
     Ok(report)
 }
 
+fn run(root: &Path, gold_dir: Option<&Path>) -> Result<Report> {
+    let default = root.join("gold");
+    let dir = gold_dir.unwrap_or(&default);
+    if gold_dir.is_none() && !dir.try_exists()? {
+        println!("SKIPPED（缺少 C 层金标目录）");
+        return Ok(Report::default());
+    }
+    let books = read_gold(dir)?;
+    ensure!(!books.is_empty(), "目录中没有金标");
+    if gold_dir.is_some() {
+        println!("独立评测（不参与门控）");
+    }
+    evaluate(root, books)
+}
+
 fn main() -> Result<()> {
-    let report = run(&corpus_root())?;
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    let gold_dir = match args.as_slice() {
+        [] => None,
+        [flag, path] if flag == "--gold-dir" => Some(Path::new(path)),
+        _ => anyhow::bail!("用法 chimera-search-eval [--gold-dir <目录>]"),
+    };
+    let report = run(&corpus_root(), gold_dir)?;
     if report.books == 0 {
         println!("没有可评测的书");
         return Ok(());

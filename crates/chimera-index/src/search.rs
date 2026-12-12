@@ -6,29 +6,67 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, Query, TermQuery
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{DocAddress, TantivyDocument, Term};
 
-use super::analyzer::{is_cjk, normalize, original_ranges};
+use super::analyzer::{Normalized, is_cjk, normalize, original_ranges};
+use super::ranking;
 use super::storage::{Fields, corrupt, facet};
 use super::{
     BookIndex, IndexError, MatchMode, Scope, SearchHit, SearchQuery, SearchResults, Snippet,
 };
 
-// 正文校验、计数与高亮共用相同的词界。精确短语还允许单词内部的子串。
-fn occurrences<'a>(
+#[derive(Clone, Copy)]
+struct Body<'a> {
     text: &'a str,
-    term: &'a str,
-    exact: bool,
-) -> impl Iterator<Item = Range<usize>> + 'a {
-    let latin = |c: char| c.is_alphanumeric() && !is_cjk(c);
-    let left = !exact && term.starts_with(latin);
-    let right = !exact && term.ends_with(latin);
-    memchr::memmem::find_iter(text.as_bytes(), term).filter_map(move |i| {
-        let end = i + term.len();
-        if (left && text[..i].ends_with(latin)) || (right && text[end..].starts_with(latin)) {
-            None
+    interior: &'a [u8],
+}
+
+impl<'a> Body<'a> {
+    fn read(doc: &'a TantivyDocument, fields: &Fields, stable: bool) -> Result<Self, IndexError> {
+        let alternate = stable && doc.get_first(fields.stable).is_some();
+        let (text, interior) = if alternate {
+            (fields.stable, fields.stable_interior)
         } else {
-            Some(i..end)
-        }
-    })
+            (fields.body, fields.interior)
+        };
+        Ok(Self {
+            text: value(doc, text)?,
+            interior: doc
+                .get_first(interior)
+                .and_then(|v| v.as_bytes())
+                .unwrap_or_default(),
+        })
+    }
+
+    fn boundary(self, pos: usize) -> bool {
+        self.interior
+            .get(pos / 8)
+            .is_none_or(|byte| byte & (1 << (pos % 8)) == 0)
+    }
+
+    // 原文校验、计数与高亮共用相同的词界。精确短语允许单词内部的子串。
+    fn occurrences(self, term: &'a str, exact: bool) -> impl Iterator<Item = Range<usize>> + 'a {
+        let latin = |c: char| c.is_alphanumeric() && !is_cjk(c);
+        let left = !exact && term.starts_with(latin);
+        let right = !exact && term.ends_with(latin);
+        let finder = memchr::memmem::Finder::new(term);
+        let mut cursor = 0;
+        std::iter::from_fn(move || {
+            loop {
+                let i = cursor + finder.find(&self.text.as_bytes()[cursor..])?;
+                let end = i + term.len();
+                if !self.boundary(i) || !self.boundary(end) {
+                    // 例如 sß 中第一个 ss 截断了 ß，仍须检查从第二个 s 开始的匹配。
+                    cursor = i + 1;
+                    continue;
+                }
+                cursor = end;
+                if !(left && self.text[..i].ends_with(latin)
+                    || right && self.text[end..].starts_with(latin))
+                {
+                    return Some(i..end);
+                }
+            }
+        })
+    }
 }
 
 struct Request {
@@ -38,15 +76,17 @@ struct Request {
 }
 
 impl Request {
-    fn parse(query: &SearchQuery) -> Result<Self, IndexError> {
-        let input = query.text.trim();
-        if input.len() > 4096 {
+    fn parse(query: &SearchQuery, stable: bool) -> Result<Self, IndexError> {
+        if query.text.len() > 4096 {
             return Err(IndexError::InvalidQuery("查询超过 4096 字节".into()));
         }
-        let phrase = normalize(input);
+        if query.text.trim().is_empty() {
+            return Err(IndexError::InvalidQuery("查询为空".into()));
+        }
+        let phrase = Normalized::new(&query.text, stable).text;
         let mut parts = Vec::new();
         // 中西文交界也当作词界。普通模式要求每个连续词在正文中出现。
-        for word in phrase.split(|c: char| !c.is_alphanumeric() && !is_cjk(c)) {
+        for word in phrase.split(|c: char| !c.is_alphanumeric()) {
             let mut rest = word;
             while let Some(first) = rest.chars().next() {
                 let end = rest
@@ -59,7 +99,7 @@ impl Request {
         }
         parts.sort();
         parts.dedup();
-        if parts.is_empty() || parts.iter().map(|s| s.chars().count()).sum::<usize>() > 512 {
+        if parts.iter().map(|s| s.chars().count()).sum::<usize>() > 512 {
             return Err(IndexError::InvalidQuery(
                 "需要 1 到 512 个可检索字符".into(),
             ));
@@ -71,7 +111,7 @@ impl Request {
         })
     }
 
-    fn recall(&self, fields: &Fields, scope: &Scope) -> BooleanQuery {
+    fn recall(&self, fields: &Fields, alternate: bool) -> BooleanQuery {
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
         let mut terms = Vec::new();
         for word in &self.parts {
@@ -94,7 +134,13 @@ impl Request {
         terms.sort_unstable();
         terms.dedup();
         for (text, single, cjk) in terms {
-            let primary = if single { fields.singles } else { fields.body };
+            let primary = if alternate {
+                fields.stable
+            } else if single {
+                fields.singles
+            } else {
+                fields.body
+            };
             let term = |field| {
                 Box::new(TermQuery::new(
                     Term::from_field_text(field, text),
@@ -110,13 +156,13 @@ impl Request {
             clauses.push((occur, term(primary)));
             // 短语的部分二元组出现在标题中并不能说明短语命中标题。
             // 精确模式只在下方按完整短语加权。
-            if self.exact {
+            if self.exact || alternate {
                 continue;
             }
             for (field, weight) in [
-                (fields.title, 2.0),
-                (fields.headings, 1.5),
-                (fields.section, 0.65),
+                (fields.title, ranking::TITLE_TERM),
+                (fields.headings, ranking::HEADING_TERM),
+                (fields.section, ranking::SECTION_TERM),
             ] {
                 clauses.push((
                     Occur::Should,
@@ -127,48 +173,42 @@ impl Request {
         if !clauses.iter().any(|(occur, _)| *occur == Occur::Must) {
             clauses.push((Occur::Must, Box::new(AllQuery)));
         }
-        if let Scope::TocSubtree(node) = scope {
-            let term = Term::from_facet(fields.ancestors, &facet(*node));
-            clauses.push((
-                Occur::Must,
-                Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
-            ));
-        }
         BooleanQuery::new(clauses)
+    }
+
+    fn count(&self, body: Body<'_>) -> usize {
+        if self.exact {
+            return body.occurrences(&self.phrase, true).count();
+        }
+        let mut count = 0;
+        for part in &self.parts {
+            let n = body.occurrences(part, false).count();
+            if n == 0 {
+                return 0;
+            }
+            count += n;
+        }
+        count
     }
 
     fn score(
         &self,
         doc: &TantivyDocument,
         f: &Fields,
-        body: &str,
+        body: Body<'_>,
         bm25: f32,
-    ) -> Result<Option<f32>, IndexError> {
-        let mut count = 0;
-        if self.exact {
-            count = occurrences(body, &self.phrase, true).count();
-            if count == 0 {
-                return Ok(None);
-            }
-        } else {
-            for part in &self.parts {
-                let n = occurrences(body, part, false).count();
-                if n == 0 {
-                    return Ok(None);
-                }
-                count += n;
-            }
-        }
+        count: usize,
+    ) -> Result<f32, IndexError> {
         let quality = |s: &str| {
             if s == self.phrase {
-                1.0
+                ranking::WHOLE
             } else if let Some(found) = s.find(&self.phrase) {
                 if found == 0 && !s[self.phrase.len()..].starts_with(char::is_alphanumeric) {
-                    0.95
+                    ranking::PREFIX_BOUNDARY
                 } else if found == 0 {
-                    0.65
+                    ranking::PREFIX
                 } else {
-                    0.4
+                    ranking::SUBSTRING
                 }
             } else {
                 0.0
@@ -201,38 +241,39 @@ impl Request {
         };
         // BM25 对高频词很快饱和。用对数词频区分同名条目，目录较浅的主题页优先于细目。
         let overview = if depth > 0 && title > 0.0 {
-            24.0 / depth.saturating_sub(1).max(1) as f32
+            ranking::OVERVIEW / depth.saturating_sub(1).max(1) as f32
         } else {
             0.0
         };
         let phrase = if self.parts.len() > 1
-            && occurrences(body, &self.phrase, self.exact).next().is_some()
+            && body.occurrences(&self.phrase, self.exact).next().is_some()
         {
-            1.5
+            ranking::PHRASE
         } else {
             1.0
         };
         // 单字很容易碰巧是小标题的首字，降低这种前缀命中的影响。
         let heading_weight = if self.phrase.chars().count() == 1 {
-            8.0
+            ranking::SINGLE_HEADING
         } else {
-            22.0
+            ranking::HEADING
         };
         // 防止大型附录仅凭篇幅霸占前列；对超长页的额外词频奖励做长度归一。
-        let frequency = (count as f32 / (1.0 + body.len() as f32 / 65536.0)).ln_1p();
-        let score = bm25.sqrt() * 2.0
-            + title * 16.0
+        let frequency =
+            (count as f32 / (1.0 + body.text.len() as f32 / ranking::LENGTH_BYTES)).ln_1p();
+        let score = bm25.sqrt() * ranking::BM25
+            + title * ranking::TITLE
             + heading * heading_weight
             + overview
-            + parent * 12.0
-            + frequency * 2.0;
-        Ok(Some(score * phrase))
+            + parent * ranking::PARENT
+            + frequency * ranking::FREQUENCY;
+        Ok(score * phrase)
     }
 
-    fn locations(&self, body: &str) -> (u32, Vec<Range<usize>>) {
+    fn locations(&self, body: Body<'_>) -> (u32, Vec<Range<usize>>) {
         // 短语优先。多词散布在正文中时分别高亮，引用只截取实际存在的连续文本。
         let parts = if self.exact
-            || (self.parts.len() > 1 && occurrences(body, &self.phrase, false).next().is_some())
+            || (self.parts.len() > 1 && body.occurrences(&self.phrase, false).next().is_some())
         {
             std::slice::from_ref(&self.phrase)
         } else {
@@ -241,7 +282,7 @@ impl Request {
         let mut count = 0u32;
         let mut ranges = Vec::new();
         for part in parts {
-            for (i, range) in occurrences(body, part, self.exact).enumerate() {
+            for (i, range) in body.occurrences(part, self.exact).enumerate() {
                 count = count.saturating_add(1);
                 if i < 128 {
                     ranges.push(range);
@@ -282,6 +323,7 @@ fn after(s: &str, start: usize, n: usize) -> usize {
 fn hit(
     index: &BookIndex,
     request: &Request,
+    stable: bool,
     score: f32,
     addr: DocAddress,
 ) -> Result<SearchHit, IndexError> {
@@ -291,14 +333,15 @@ fn hit(
         .map_err(corrupt)?;
     let f = &index.fields;
     let path = value(&doc, f.path)?.to_owned();
-    let body = value(&doc, f.body)?;
+    let body = Body::read(&doc, f, stable)?;
     let (match_count, mut ranges) = request.locations(body);
     let original = doc
         .get_first(f.original)
         .and_then(|v| v.as_str())
-        .unwrap_or(body);
-    if original != body {
-        original_ranges(original, &mut ranges);
+        .unwrap_or(value(&doc, f.body)?);
+    if original != body.text || !body.interior.is_empty() {
+        original_ranges(original, stable, &mut ranges);
+        ranges.dedup();
     }
     let focus = ranges.first().ok_or_else(|| corrupt("找不到命中位置"))?;
     let exact = original
@@ -339,8 +382,40 @@ fn hit(
 }
 
 pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchResults, IndexError> {
-    let request = Request::parse(query)?;
-    let recall = request.recall(&index.fields, &query.scope);
+    let request = Request::parse(query, false)?;
+    if request.parts.is_empty() {
+        return Ok(SearchResults {
+            total_pages: 0,
+            hits: vec![],
+        });
+    }
+    let stable = Request::parse(query, true)?;
+    let fields = &index.fields;
+    let different = request.phrase != stable.phrase;
+    let mut alternatives: Vec<Box<dyn Query>> = vec![Box::new(request.recall(fields, false))];
+    if stable.phrase.chars().any(is_cjk) {
+        alternatives.push(Box::new(BoostQuery::new(
+            Box::new(stable.recall(fields, true)),
+            ranking::STABLE_RECALL,
+        )));
+        if different {
+            // 没有字级副本的页面，两种正文相同。
+            alternatives.push(Box::new(BoostQuery::new(
+                Box::new(stable.recall(fields, false)),
+                ranking::STABLE_RECALL,
+            )));
+        }
+    }
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> =
+        vec![(Occur::Must, Box::new(BooleanQuery::union(alternatives)))];
+    if let Scope::TocSubtree(node) = query.scope {
+        let term = Term::from_facet(fields.ancestors, &facet(node));
+        clauses.push((
+            Occur::Must,
+            Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+        ));
+    }
+    let recall = BooleanQuery::new(clauses);
     let searcher = &index.searcher;
     let limit = (searcher.num_docs() as usize).max(1);
     let mut candidates = searcher
@@ -351,9 +426,19 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
     let mut ranked = Vec::new();
     for (bm25, addr) in candidates {
         let doc = searcher.doc::<TantivyDocument>(addr).map_err(corrupt)?;
-        let body = value(&doc, index.fields.body)?;
-        if let Some(score) = request.score(&doc, &index.fields, body, bm25)? {
-            ranked.push((score, addr, value(&doc, index.fields.path)?.to_owned()));
+        let body = Body::read(&doc, fields, false)?;
+        let mut count = 0;
+        let mut by_char = false;
+        if different || doc.get_first(fields.stable).is_some() {
+            count = stable.count(Body::read(&doc, fields, true)?);
+            by_char = count != 0;
+        }
+        if count == 0 {
+            count = request.count(body);
+        }
+        if count != 0 {
+            let score = request.score(&doc, fields, body, bm25, count)?;
+            ranked.push((score, addr, value(&doc, fields.path)?.to_owned(), by_char));
         }
     }
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
@@ -361,7 +446,15 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
     let hits = ranked
         .into_iter()
         .take(query.limit)
-        .map(|(score, addr, _)| hit(index, &request, score, addr))
+        .map(|(score, addr, _, by_char)| {
+            hit(
+                index,
+                if by_char { &stable } else { &request },
+                by_char,
+                score,
+                addr,
+            )
+        })
         .collect::<Result<_, _>>()?;
     Ok(SearchResults { total_pages, hits })
 }

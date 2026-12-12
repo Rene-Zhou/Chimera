@@ -4,6 +4,8 @@
 //! 移植 v1 的 `CHMTextExtractor`（`Sources/ChimeraCore/CHMSearchIndex.swift` 中的 `title`、
 //! `headings`、`plainText`，含单趟 script/style 剥离与实体解码）及其测试。
 
+mod references;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -28,6 +30,10 @@ const MAX_HEADINGS: usize = 8192;
 /// 从已解码为 UTF-8 的 HTML 中提取文本。对任意输入都不得 panic。
 /// 只扫描前 16 MiB（截到字符边界），解析预算耗尽时返回已取得的文本，最多保留 8192 条小标题。
 pub fn extract_text(html: &str) -> PageText {
+    extract_chunks([&html.as_bytes()[..html.floor_char_boundary(MAX_HTML)]])
+}
+
+fn extract_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> PageText {
     let state = Rc::new(RefCell::new(Extractor::default()));
     let settings = Settings::new()
         .with_strict(false)
@@ -65,6 +71,9 @@ pub fn extract_text(html: &str) -> PageText {
                         | "header"
                         | "hr"
                         | "li"
+                        | "listing"
+                        | "xmp"
+                        | "plaintext"
                         | "main"
                         | "nav"
                         | "ol"
@@ -127,34 +136,21 @@ pub fn extract_text(html: &str) -> PageText {
         }))
         .append_document_content_handler(doc_text!(|chunk| {
             let mut s = state.borrow_mut();
-            if s.hidden || matches!(chunk.text_type(), TextType::ScriptData | TextType::RawText) {
+            if s.hidden || chunk.text_type() == TextType::ScriptData {
                 return Ok(());
             }
-            let text = chunk.as_str();
-            if chunk.text_type().allows_html_entities() && text.contains('&') {
-                // 独立解码，避免字面量 & 吞掉后一个实体。只对当前文本节点解码一次。
-                let mut parts = text.split('&');
-                s.push(parts.next().unwrap_or_default());
-                for part in parts {
-                    if let Some((entity, rest)) =
-                        part.split_once(';').filter(|(name, _)| name.len() <= 32)
-                    {
-                        let encoded = format!("&{entity};");
-                        s.push(&html_escape::decode_html_entities(&encoded));
-                        s.push(rest);
-                    } else {
-                        s.push("&");
-                        s.push(part);
-                    }
-                }
+            if chunk.text_type().allows_html_entities() {
+                s.decoded(chunk.as_str(), chunk.last_in_text_node());
             } else {
-                s.push(text);
+                s.push(chunk.as_str());
             }
             Ok(())
         }));
     let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
-    let input = &html[..html.floor_char_boundary(MAX_HTML)];
-    if rewriter.write(input.as_bytes()).is_ok() {
+    if chunks
+        .into_iter()
+        .all(|input| rewriter.write(input).is_ok())
+    {
         let _ = rewriter.end();
     }
     let mut s = state.borrow_mut();
@@ -185,6 +181,7 @@ struct Extractor {
     heading: Option<Words>,
     in_title: bool,
     hidden: bool,
+    reference: references::Reference,
 }
 
 impl Extractor {

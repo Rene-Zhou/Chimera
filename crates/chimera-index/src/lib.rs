@@ -8,6 +8,7 @@
 //! 这样检索可以独立测试与评测（`tools/search-eval`）。
 
 mod analyzer;
+mod ranking;
 mod search;
 mod storage;
 
@@ -17,7 +18,7 @@ use chimera_locator::{BookId, Locator};
 use serde::{Deserialize, Serialize};
 
 /// 索引 schema 版本。磁盘上的索引版本不一致时 [`BookIndex::open`] 返回 `None`，由调用方重建。
-pub const INDEX_SCHEMA_VERSION: u32 = 1;
+pub const INDEX_SCHEMA_VERSION: u32 = 2;
 
 /// 目录节点在"按先序遍历展开的目录"中的序号。
 pub type TocNodeId = u32;

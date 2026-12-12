@@ -69,3 +69,41 @@ fn skips_inline_hidden_content_and_recovers_after_limits() {
     assert_eq!(page.headings.len(), 8192);
     assert_eq!(page.text.split_whitespace().count(), 8200);
 }
+
+#[test]
+fn numeric_named_and_split_references_in_text() {
+    let html = "caf&#233 noir &#xE9! &#128 &#0; &#xD800 &#1114112; &amp &ltb &copycat &bogus; &#x &# &#65<b>2</b>";
+    assert_eq!(
+        extract_text(html).text,
+        "café noir é! € � � � & <b ©cat &bogus; &#x &# A2"
+    );
+    let html = format!("&#{}65; &amp;lt;", "0".repeat(100_000));
+    assert_eq!(extract_text(&html).text, "A &lt;");
+}
+
+#[test]
+fn visible_raw_and_preformatted_text() {
+    let html = "A<xmp><a>&amp;</a></xmp><listing>caf&#233</listing><style>bad</style><script>bad</script>B";
+    assert_eq!(extract_text(html).text, "A <a>&amp;</a> café B");
+}
+
+#[test]
+fn deep_nesting_is_bounded() {
+    let html = format!(
+        "start{}end{}",
+        "<div>".repeat(100_000),
+        "</div>".repeat(100_000)
+    );
+    let text = extract_text(&html).text;
+    assert!(matches!(text.as_str(), "start" | "start end"));
+}
+
+#[test]
+fn references_survive_every_chunk_boundary() {
+    let html = "<title>&lt;X</title><p>a&#233!&#x41;&copy;&#66</p><p>&amp;lt;</p>";
+    for size in 1..html.len() {
+        let page = super::extract_chunks(html.as_bytes().chunks(size));
+        assert_eq!(page.title.as_deref(), Some("<X"));
+        assert_eq!(page.text, "aé!A©B &lt;");
+    }
+}

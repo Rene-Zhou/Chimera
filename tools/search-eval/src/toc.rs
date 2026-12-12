@@ -56,10 +56,16 @@ impl Toc {
             .iter()
             .map(|e| e.path.to_lowercase())
             .collect();
-        Self::parse(&html, &paths, encoding)
+        Self::parse(&html, &entry.path, &paths, encoding)
     }
 
-    fn parse(html: &str, paths: &HashSet<String>, encoding: &'static Encoding) -> Result<Self> {
+    fn parse(
+        html: &str,
+        sitemap: &str,
+        paths: &HashSet<String>,
+        encoding: &'static Encoding,
+    ) -> Result<Self> {
+        let base = sitemap.rsplit_once('/').map_or("", |(dir, _)| dir);
         let mut toc = Self::default();
         let depth = Rc::new(Cell::new(0usize));
         let nodes = RefCell::new(Vec::<Node>::new());
@@ -115,7 +121,7 @@ impl Toc {
                 .and_modify(|v| *v = None)
                 .or_insert(Some(id));
             for href in node.links {
-                if let Some(path) = local(&href, paths, encoding) {
+                if let Some(path) = local(&href, base, paths, encoding) {
                     let page = toc.pages.entry(path).or_default();
                     if page.titles.is_empty() {
                         page.titles.clone_from(&trail.titles);
@@ -132,14 +138,20 @@ impl Toc {
     }
 }
 
-fn local(raw: &str, paths: &HashSet<String>, encoding: &'static Encoding) -> Option<String> {
+fn local(
+    raw: &str,
+    base: &str,
+    paths: &HashSet<String>,
+    encoding: &'static Encoding,
+) -> Option<String> {
     let href = raw.split(['#', '?']).next()?.trim().replace('\\', "/");
-    if href.starts_with("//") || href.split('/').next()?.contains(':') {
+    if href.is_empty() || href.starts_with("//") || href.split('/').next()?.contains(':') {
         return None;
     }
     let resolve = |s: &str| {
         let mut parts = Vec::new();
-        for part in s.split('/') {
+        let prefix = if s.starts_with('/') { "" } else { base };
+        for part in prefix.split('/').chain(s.split('/')) {
             match part {
                 "" | "." => {}
                 ".." => {
@@ -187,9 +199,34 @@ mod tests {
         <ul><li><object type="text/sitemap"><param name=Name value=C><param name=Local value="a\B%20C.HTM#x"></object></ul>
         <li><object type="text/sitemap"><param name=Name value=D><param name=Local value="/a/b c.htm"></object></ul>"#;
         let paths = HashSet::from(["/a/b c.htm".into()]);
-        let toc = Toc::parse(html, &paths, chimera_chm::encoding::encoding_for_lcid(2052)).unwrap();
+        let toc = Toc::parse(
+            html,
+            "/toc.hhc",
+            &paths,
+            chimera_chm::encoding::encoding_for_lcid(2052),
+        )
+        .unwrap();
         assert_eq!(toc.scope("/A&B/C").unwrap(), 1);
         assert_eq!(toc.scope("/D").unwrap(), 2);
         assert_eq!(toc.pages["/a/b c.htm"].ids, [0, 1, 2]);
+    }
+
+    #[test]
+    fn resolve_relative_to_sitemap() {
+        let paths = HashSet::from(["/guide/topic.htm".into(), "/topic.htm".into()]);
+        let encoding = chimera_chm::encoding::encoding_for_lcid(2052);
+        for (href, expected) in [
+            ("topic.htm", "/guide/topic.htm"),
+            ("./TOPIC.htm#x", "/guide/topic.htm"),
+            ("/topic.htm", "/topic.htm"),
+            ("../topic.htm", "/topic.htm"),
+            ("top%69c.htm", "/guide/topic.htm"),
+        ] {
+            let html = format!(
+                r#"<ul><object type="text/sitemap"><param name=Name value=A><param name=Local value="{href}"></object></ul>"#
+            );
+            let toc = Toc::parse(&html, "/guide/toc.hhc", &paths, encoding).unwrap();
+            assert_eq!(toc.pages[expected].ids, [toc.scope("/A").unwrap()]);
+        }
     }
 }

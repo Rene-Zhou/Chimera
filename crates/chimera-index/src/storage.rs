@@ -10,7 +10,7 @@ use tantivy::schema::{
 use tantivy::{Index, ReloadPolicy, TantivyDocument};
 use tempfile::{NamedTempFile, TempDir};
 
-use super::analyzer::{Analyzer, normalize};
+use super::analyzer::{Analyzer, Normalized, normalize};
 use super::{BookIndex, INDEX_SCHEMA_VERSION, IndexError, PageInput, PageSourceError, Progress};
 
 #[derive(Debug)]
@@ -23,6 +23,9 @@ pub(super) struct Fields {
     pub ancestors: Field,
     pub body: Field,
     pub singles: Field,
+    pub stable: Field,
+    pub interior: Field,
+    pub stable_interior: Field,
     pub original: Field,
     pub display: Field,
     pub trail: Field,
@@ -46,6 +49,9 @@ fn schema() -> (Schema, Fields) {
         ancestors: builder.add_facet_field("toc_ancestors", ()),
         body: builder.add_text_field("body", tokens("words") | STORED),
         singles: builder.add_text_field("singles", tokens("singles")),
+        stable: builder.add_text_field("stable", tokens("both") | STORED),
+        interior: builder.add_bytes_field("interior", STORED),
+        stable_interior: builder.add_bytes_field("stable_interior", STORED),
         original: builder.add_text_field("original", STORED),
         display: builder.add_text_field("display_title", STORED),
         trail: builder.add_text_field("section_path", STORED),
@@ -81,12 +87,23 @@ impl Fields {
             doc.add_text(self.section, normalize(&title));
             doc.add_text(self.trail, title);
         }
-        let body = normalize(&page.text);
-        if body != page.text {
+        let body = Normalized::new(&page.text, false);
+        let stable = Normalized::new(&page.text, true);
+        // 词级字段保留 BM25 统计，只有字级转换不同的页面才额外存储召回字段。
+        if stable.text != body.text || stable.interior != body.interior {
+            doc.add_text(self.stable, &stable.text);
+            if !stable.interior.is_empty() {
+                doc.add_bytes(self.stable_interior, &stable.interior);
+            }
+        }
+        if !body.interior.is_empty() {
+            doc.add_bytes(self.interior, &body.interior);
+        }
+        if body.text != page.text {
             doc.add_text(self.original, page.text);
         }
-        doc.add_text(self.body, &body);
-        doc.add_text(self.singles, &body);
+        doc.add_text(self.body, &body.text);
+        doc.add_text(self.singles, &body.text);
         Ok(doc)
     }
 }
@@ -109,9 +126,7 @@ fn current(dir: &Path) -> Result<Option<Current>, IndexError> {
         Err(e) => return Err(e.into()),
     };
     let meta: Current = serde_json::from_slice(&bytes).map_err(corrupt)?;
-    if !meta.generation.strip_prefix("gen-").is_some_and(|suffix| {
-        suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-    }) {
+    if !is_generation(&meta.generation) {
         return Err(corrupt("无效的索引目录名"));
     }
     Ok(Some(meta))
@@ -152,12 +167,77 @@ pub(super) fn open(dir: &Path) -> Result<Option<BookIndex>, IndexError> {
     load(&dir.join(meta.generation).join("data"), meta.book).map(Some)
 }
 
+fn is_generation(name: &str) -> bool {
+    name.strip_prefix("gen-").is_some_and(|suffix| {
+        suffix.len() == 16 && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
+    })
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_dir(_: &Path) -> std::io::Result<()> {
+    // Windows 没有可移植的目录 fsync。先 FlushFileBuffers 全部数据文件，
+    // 再在同卷替换已刷盘的 CURRENT，最后通过仍打开的句柄再次刷盘才允许清理。
+    Ok(())
+}
+
+fn sync_tree(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            sync_tree(&entry.path())?;
+        } else if kind.is_file() {
+            File::options()
+                .read(true)
+                .write(cfg!(windows))
+                .open(entry.path())?
+                .sync_all()?;
+        }
+    }
+    sync_dir(dir)
+}
+
+// 只有持独占锁的发布者会创建或删除 gen-*。清理失败（例如 Windows 映射
+// 仍在使用）不影响已发布的索引，下一次成功发布会再次尝试。
+fn collect_orphans(dir: &Path, active: &str, remove: impl Fn(&Path) -> std::io::Result<()>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str()
+            && is_generation(name)
+            && name != active
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            let _ = remove(&entry.path());
+        }
+    }
+}
+
 pub(super) fn create(
     dir: &Path,
     book: BookId,
     pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
     total: usize,
     progress: Progress<'_>,
+) -> Result<BookIndex, IndexError> {
+    create_with_cleanup(dir, book, pages, total, progress, |path| {
+        fs::remove_dir_all(path)
+    })
+}
+
+fn create_with_cleanup(
+    dir: &Path,
+    book: BookId,
+    pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
+    total: usize,
+    progress: Progress<'_>,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<BookIndex, IndexError> {
     let parent = dir
         .parent()
@@ -202,7 +282,6 @@ pub(super) fn create(
         .truncate(false)
         .open(dir.join("LOCK"))?;
     lock.lock()?;
-    let old = current(dir).ok().flatten();
     let generation = tempfile::Builder::new()
         .prefix("gen-")
         .rand_bytes(16)
@@ -221,14 +300,21 @@ pub(super) fn create(
             .ok_or_else(|| corrupt("无效目录名"))?
             .to_owned(),
     };
+    // 自下而上落盘。跨目录 rename 还改变了临时目录所在的父目录。
+    sync_tree(generation.path())?;
+    sync_dir(dir)?;
+    sync_dir(parent)?;
     let mut pointer = NamedTempFile::new_in(dir)?;
     pointer.write_all(&serde_json::to_vec(&meta).map_err(corrupt)?)?;
     pointer.as_file().sync_all()?;
-    pointer.persist(dir.join("CURRENT")).map_err(|e| e.error)?;
+    let published = pointer.persist(dir.join("CURRENT")).map_err(|e| e.error)?;
+    // 替换后即使刷盘失败也不能再由 TempDir 删除新代，旧代同样保留。
     let _ = generation.keep();
-    if let Some(previous) = old {
-        let _ = fs::remove_dir_all(dir.join(previous.generation));
-    }
+    #[cfg(windows)]
+    published.sync_all()?;
+    drop(published);
+    sync_dir(dir)?;
+    collect_orphans(dir, &meta.generation, remove);
     Ok(index)
 }
 
@@ -245,5 +331,60 @@ mod tests {
         meta.version += 1;
         fs::write(dir.join("CURRENT"), serde_json::to_vec(&meta).unwrap()).unwrap();
         assert!(BookIndex::open(&dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn interrupted_publication_preserves_snapshot_and_retries_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("index");
+        let publish = |name: &str, fail_cleanup: bool| {
+            create_with_cleanup(
+                &dir,
+                BookId::from_content(name.as_bytes()),
+                [Ok(PageInput {
+                    path: "/page".into(),
+                    text: name.into(),
+                    ..Default::default()
+                })],
+                1,
+                &|_, _| {},
+                |path| {
+                    if fail_cleanup {
+                        Err(ErrorKind::PermissionDenied.into())
+                    } else {
+                        fs::remove_dir_all(path)
+                    }
+                },
+            )
+            .unwrap();
+            dir.join(current(&dir).unwrap().unwrap().generation)
+        };
+        let check = |name: &str| {
+            let index = BookIndex::open(&dir).unwrap().unwrap();
+            assert_eq!(index.book(), &BookId::from_content(name.as_bytes()));
+            let query = crate::SearchQuery {
+                text: name.into(),
+                mode: Default::default(),
+                scope: Default::default(),
+                limit: 1,
+            };
+            assert_eq!(index.search(&query).unwrap().total_pages, 1);
+        };
+        let old = publish("old", false);
+        // 发布前中断，留下不完整的新一代。
+        let incomplete = dir.join("gen-0000000000000000");
+        fs::create_dir(&incomplete).unwrap();
+        check("old");
+        let unrelated = dir.join("gen-user");
+        fs::create_dir(&unrelated).unwrap();
+        // 模拟替换后旧代未删除，下一次构建重试。
+        let active = publish("new", true);
+        assert!(old.exists() && incomplete.exists());
+        check("new");
+        publish("last", false);
+        assert!(!incomplete.exists());
+        check("last");
+        assert!(!old.exists() && !active.exists());
+        assert!(unrelated.exists());
     }
 }

@@ -57,7 +57,7 @@ fn grades_ranks_and_denominators() {
 fn missing_books_are_skipped_and_questions_are_separate() -> Result<()> {
     let root = tempfile::tempdir()?;
     let dir = root.path().join("gold");
-    assert!(run(root.path())?.acceptance.times.is_empty());
+    assert!(run(root.path(), None)?.acceptance.times.is_empty());
     fs::create_dir(&dir)?;
     let fixture = built_fixtures("chmcmd")?
         .into_iter()
@@ -77,27 +77,120 @@ fn missing_books_are_skipped_and_questions_are_separate() -> Result<()> {
         dir.join("example.chm.gold.json"),
         serde_json::to_vec(&gold)?,
     )?;
-    assert!(run(root.path())?.acceptance.times.is_empty());
+    assert!(run(root.path(), None)?.acceptance.times.is_empty());
     fs::write(root.path().join("example.chm"), file)?;
-    let result = run(root.path())?;
+    let result = run(root.path(), None)?;
     assert_eq!(result.acceptance.top, [1; 4]);
     assert_eq!(result.acceptance.times.len(), 1);
     assert_eq!(result.questions.times.len(), 1);
     assert_eq!(result.questions.top, [0; 4]);
     assert_eq!(result.missed, [("ex-002".into(), "question".into())]);
+    let holdout = dir.join("holdout");
+    fs::create_dir(&holdout)?;
+    let mut separate = gold;
+    separate["queries"].as_array_mut().unwrap().remove(0);
+    fs::write(
+        holdout.join("example.chm.gold.json"),
+        serde_json::to_vec(&separate)?,
+    )?;
+    let independent = run(root.path(), Some(&holdout))?;
+    assert!(independent.acceptance.times.is_empty());
+    assert_eq!(independent.questions.times.len(), 1);
+    assert_eq!(run(root.path(), None)?.acceptance.times.len(), 1);
     Ok(())
 }
 
-// 只在 release 的完整 C 层上检查总体命中率，单本书不能代替全部金标的分母。
+fn validate_manifest(actual: &[(&str, usize)], expected: &[(&str, usize)]) -> Result<()> {
+    let mut got = actual.to_vec();
+    let mut want = expected.to_vec();
+    got.sort_unstable();
+    want.sort_unstable();
+    ensure!(got == want, "金标书清单或逐书查询数与 CHM_COMPAT §1.4 不符");
+    Ok(())
+}
+
+// 只在 release 的完整 C 层上检查总体命中率，独立留出集不进入分母。
 #[cfg(not(debug_assertions))]
 #[test]
 fn release_gold_top_three() -> Result<()> {
-    let report = run(&corpus_root())?;
-    if report.books < 5 {
-        eprintln!("跳过，未安装完整 C 层");
+    const EXPECTED: [(&str, usize); 5] = [
+        ("DND.26.09.13.chm", 30),
+        ("Pathfinder.v3.1.0.SC.chm", 12),
+        ("PF2 不全书 V1.4（修复版）.chm", 12),
+        ("3R手册-玩家手册.chm", 12),
+        ("3r三宝书.CHM", 12),
+    ];
+    let root = corpus_root();
+    let mut missing = Vec::new();
+    for (name, _) in EXPECTED {
+        if !root.join(name).try_exists()? {
+            missing.push(name);
+        }
+    }
+    if !missing.is_empty() {
+        use std::io::Write;
+        writeln!(
+            std::io::stderr().lock(),
+            "SKIPPED（缺少 {}）",
+            missing.join("、")
+        )?;
         return Ok(());
     }
-    assert!(!report.acceptance.times.is_empty());
+    let books = read_gold(&root.join("gold"))?;
+    let actual = books
+        .iter()
+        .map(|g| (g.book.as_str(), g.queries.len()))
+        .collect::<Vec<_>>();
+    validate_manifest(&actual, &EXPECTED)?;
+    let report = evaluate(&root, books)?;
+    assert_eq!(report.books, EXPECTED.len());
+    assert_eq!(
+        (report.acceptance.times.len(), report.questions.times.len()),
+        (71, 7)
+    );
+    report.acceptance.print("非question");
     assert!(report.acceptance.top[1] * 10 >= report.acceptance.times.len() * 9);
     Ok(())
+}
+
+#[test]
+fn exact_phrases_across_elements_and_paragraphs() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let page = PageInput {
+        text: extract_text("<p>Save <b>as</b></p><p>Save</p><p>as</p>").text,
+        path: "/a".into(),
+        ..Default::default()
+    };
+    let index = BookIndex::create(
+        &tmp.path().join("index"),
+        BookId::from_content(b"a"),
+        [Ok(page)],
+        1,
+        &|_, _| {},
+    )?;
+    for term in ["Save  as", "Save\tas", "Save\nas"] {
+        let result = index.search(&SearchQuery {
+            text: term.into(),
+            mode: MatchMode::ExactPhrase,
+            scope: Scope::Book,
+            limit: 10,
+        })?;
+        assert_eq!(result.hits[0].match_count, 2);
+        assert_eq!(result.hits[0].snippet.highlights, [(0, 7), (8, 15)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_rejects_wrong_book_or_query_count() {
+    let expected = [("a.chm", 2), ("b.chm", 1)];
+    assert!(validate_manifest(&expected, &expected).is_ok());
+    for actual in [
+        [("a.chm", 1), ("b.chm", 2)],
+        [("a.chm", 2), ("c.chm", 1)],
+        [("b.chm", 1), ("b.chm", 1)],
+    ] {
+        assert!(validate_manifest(&actual, &expected).is_err());
+    }
+    assert!(validate_manifest(&expected[..1], &expected).is_err());
 }
