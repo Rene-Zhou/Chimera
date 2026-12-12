@@ -31,7 +31,11 @@
  * - `navigate`：先把 href 解析为结构化目标，**按以下顺序**判断（顺序重要：跨书请求必须先于普通同源规则匹配，
  *   否则在共享 origin 的平台上会被当作普通页面导航放行）：
  *   1. `<内容 origin>/_chimera/open-book?…`（跨书）→ 只能打开书库中已有的书，或与当前书同目录的文件；
- *      目标书由主界面按文件名或 BookId 查找，不信任 href 中的其他参数；
+ *      目标书由主界面按文件名或 BookId 查找，不信任 href 中的其他参数。
+ *      参数格式（由 chimera-content 生成）：`_chimera/open-book?file=…&path=…&fragment=…`。`path` 与可选的
+ *      `fragment` 是链接中的**原文**（可能含目标书编码的 `%xx` 转义），再对其 UTF-8 字节做一次查询参数百分号编码。
+ *      接收端用 `URLSearchParams` 还原一次传输编码，打开目标书后，以**目标书**的路径编码分别调用
+ *      `resolve_other_book_path` 与 `decode_fragment`；不得提前二次解码，也不得经由 URL hash 中转锚点；
  *   2. `<内容 origin>/_chimera/klink?…`（HHCtrl ALink/KLink 控件的降级链接）→ 主界面只读取
  *      `keywords`（`;` 分隔，总长 ≤ 1024，最多 32 个）与 `type`（`alink`/`klink`）两个参数，
  *      其余参数一律忽略；动作**只能**是在当前书的索引（KLink）或关联主题（ALink）中查询这些关键词，
