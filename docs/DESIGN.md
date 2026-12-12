@@ -888,9 +888,9 @@ Nord 有 16 个官方颜色：Polar Night（nord0–3，深底）、Snow Storm�
 
 ---
 
-## 12. 契约变更建议（WP2.1b，待编排者决定）
+## 12. 契约变更建议（WP2.1b，已采纳）
 
-以下建议**没有**改动 `app/bridge/protocol.ts`，需编排者在 WP2.3 / WP4.2 开始前决定。
+以下建议已由编排者全部采纳，写入 `app/bridge/protocol.ts`（`scroll` 消息、授权规则、`theme` 注释），bridge 已实现 `scroll` 并有 Playwright 测试。
 
 | # | 位置 | 建议 | 理由 |
 |---|---|---|---|

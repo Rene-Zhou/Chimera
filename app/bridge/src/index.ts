@@ -7,6 +7,7 @@ import { headings, position, resolve, selected } from "./locator";
 import {
   cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
   nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
+  clientHeightOf, scrollHeightOf, scrollTopOf,
 } from "./native";
 import { matches } from "./search";
 import { markMatches, textIndex } from "./text";
@@ -17,6 +18,9 @@ const path = pagePath(location.pathname, new URL(script.src).pathname);
 const parentWindow = window.parent;
 let port: MessagePort | undefined;
 let ready = false;
+type ScrollState = Extract<ContentToHost, { type: "scroll" }>["payload"];
+let scrollState: ScrollState | undefined;
+let lastScrollTop = 0, scrollTravel = 0;
 
 function send(message: ContentToHost) {
   if (port && ready) sendPort.call(port, message);
@@ -26,6 +30,7 @@ function begin() {
   if (!port || ready || document.readyState === "loading") return;
   ready = true;
   send({ type: "ready", payload: { path, title: clipped(document.title, 512), headings: headings(path) } });
+  reportScroll();
   listenOn.call(port, "message", event => receive(messageData.call(event)));
   startPort.call(port);
 }
@@ -63,7 +68,30 @@ function onScroll() {
     onScroll();
   }, Math.ceil(remaining));
 }
+// 边沿触发：只有 atTop、atEnd、direction 任一变化时才发送。同向累计 ≥ 14px 才更新方向。
+function reportScroll() {
+  if (!ready) return;
+  const root = document.scrollingElement ?? document.documentElement;
+  const top = Math.max(0, scrollTopOf.call(root));
+  const delta = top - lastScrollTop;
+  lastScrollTop = top;
+  scrollTravel = delta && Math.sign(delta) === Math.sign(scrollTravel) ? scrollTravel + delta : delta;
+  let direction = scrollState?.direction ?? null;
+  if (Math.abs(scrollTravel) >= 14) direction = scrollTravel > 0 ? "down" : "up";
+  const next: ScrollState = {
+    atTop: top <= 8,
+    atEnd: scrollHeightOf.call(root) - clientHeightOf.call(root) - top <= 8,
+    direction,
+  };
+  if (scrollState && next.atTop === scrollState.atTop && next.atEnd === scrollState.atEnd
+    && next.direction === scrollState.direction) return;
+  scrollState = next;
+  send({ type: "scroll", payload: next });
+}
 listen("scroll", onScroll, { passive: true });
+listen("scroll", reportScroll, { passive: true });
+listen("resize", reportScroll, { passive: true });
+listen("load", reportScroll);
 listen("pagehide", reportPosition);
 let selectionTimer = 0;
 listenOn.call(document, "selectionchange", () => {
@@ -133,6 +161,7 @@ function handle(message: HostToContent) {
     case "theme":
       theme(message.payload.css, message.payload.remap);
       realign();
+      nextFrame(reportScroll);
       break;
     case "requestPosition":
       reportPosition();
