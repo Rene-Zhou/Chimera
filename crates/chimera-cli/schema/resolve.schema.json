@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chimera resolve",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["schema_version", "book", "kind", "path", "fragment"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 1},
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "kind": {"const": "internal"},
+        "path": {"type": "string", "pattern": "^/"},
+        "fragment": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["schema_version", "book", "kind", "target_file", "raw_path", "raw_fragment"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 1},
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "kind": {"const": "other-book"},
+        "target_file": {"type": "string"},
+        "raw_path": {"type": "string"},
+        "raw_fragment": {"anyOf": [{"type": "string"}, {"type": "null"}]}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["schema_version", "book", "kind", "url"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 1},
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "kind": {"const": "external"},
+        "url": {"type": "string"}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["schema_version", "book", "kind", "url"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 1},
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "kind": {"const": "mailto"},
+        "url": {"type": "string"}
+      }
+    },
+    {
+      "type": "object",
+      "required": ["schema_version", "book", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 1},
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "kind": {"const": "script"}
+      }
+    }
+  ]
+}

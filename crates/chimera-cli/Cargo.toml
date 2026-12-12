@@ -10,7 +10,25 @@ name = "chimera"
 path = "src/main.rs"
 
 [dependencies]
+anyhow.workspace = true
 clap.workspace = true
+chimera-chm.workspace = true
+chimera-content.workspace = true
+chimera-index.workspace = true
+chimera-locator.workspace = true
+chimera-store.workspace = true
+rmcp = { version = "=3.13.0", default-features = false, features = ["macros", "schemars", "server", "transport-io"] }
+schemars = "=1.2.1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "=1.54.1", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+base64.workspace = true
+jsonschema = { version = "=0.65.0", default-features = false }
+tempfile = "=3.27.0"
 
 [lints]
 workspace = true

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chimera library",
+  "type": "object",
+  "required": ["schema_version", "books"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "books": {"type": "array", "items": {"$ref": "#/$defs/book"}}
+  },
+  "$defs": {
+    "book": {
+      "type": "object",
+      "required": ["book", "file", "title", "size", "mtime", "added_at", "last_opened_at"],
+      "additionalProperties": false,
+      "properties": {
+        "book": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "file": {"type": "string"},
+        "title": {"type": "string"},
+        "size": {"type": "integer", "minimum": 0},
+        "mtime": {"type": "integer"},
+        "added_at": {"type": "integer"},
+        "last_opened_at": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+      }
+    }
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "chimera cite",
+  "type": "object",
+  "required": ["schema_version", "locator", "deep_link", "title", "section_path", "start", "end"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "locator": {"$ref": "https://github.com/Rene-Zhou/Chimera/schema/locator.v1.json"},
+    "deep_link": {"type": "string", "pattern": "^chimera://open\\?loc=[A-Za-z0-9_-]+$"},
+    "title": {"type": "string"},
+    "section_path": {"type": "array", "items": {"type": "string"}},
+    "start": {"type": "integer", "minimum": 0},
+    "end": {"type": "integer", "minimum": 0}
+  }
+}
