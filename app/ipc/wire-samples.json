@@ -124,6 +124,9 @@
     "url": "https://example.invalid/",
     "token": "sample-confirmation"
   },
+  "external_open": {
+    "opened": false
+  },
   "rejected": {
     "type": "rejected",
     "error": {

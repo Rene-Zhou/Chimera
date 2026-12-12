@@ -227,9 +227,17 @@ fn focus_main(app: &AppHandle) {
 
 /// 启动应用及其本地协议工作线程。
 pub fn run() -> anyhow::Result<()> {
+    let smoke = Smoke::from_env();
+    run_app(smoke.clone()).inspect_err(|_| {
+        if let Some(smoke) = smoke {
+            smoke.fail(format_args!("startup"));
+        }
+    })
+}
+
+fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let sessions = Arc::new(Sessions::default());
     let pending = Arc::new(OpenRequests::default());
-    let smoke = Smoke::from_env();
     let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some());
@@ -269,6 +277,8 @@ pub fn run() -> anyhow::Result<()> {
     };
 
     let ipc_audit = smoke.clone();
+    let smoke_events = smoke.clone();
+    let setup_smoke = smoke.clone();
     let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(
@@ -306,68 +316,82 @@ pub fn run() -> anyhow::Result<()> {
             invoke(request)
         })
         .setup(move |app| {
-            if !app.handle().remove_plugin("__TAURI_CHANNEL__") {
-                return Err("Tauri channel plugin registration changed".into());
-            }
-            let state = AppState::setup(app, sessions.clone(), pending.clone(), smoke.clone())?;
-            let cwd = std::env::current_dir()?;
-            state.pending.args(std::env::args_os().skip(1), &cwd);
-            app.manage(state);
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == MAIN)
-                .context("缺少主窗口配置")?;
-            let navigation_sessions = sessions.clone();
-            let navigation_audit = smoke.clone();
-            let window = WebviewWindowBuilder::from_config(app, config)?
-                .initialization_script(script)
-                .on_navigation(move |url| {
-                    // WebView2 只将顶层导航交给这个回调。WebKit 不传目标 frame。
-                    let allowed = is_shell_url(url)
-                        || (!cfg!(windows) && navigation_sessions.allows_navigation(url.as_str()));
-                    if let Some(smoke) = &navigation_audit {
-                        smoke.navigation(url, allowed);
-                    }
-                    allowed
-                })
-                .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_page_load(move |webview, payload| {
-                    if payload.event() == PageLoadEvent::Started {
-                        webview.state::<AppState>().reset_window();
-                    }
-                })
-                .build()?;
-            #[cfg(all(feature = "smoke", target_os = "linux"))]
-            if smoke.is_some() {
-                use webkit2gtk::{SecurityManagerExt, WebContextExt, WebViewExt};
-                window.with_webview(|webview| {
-                    // Wry 将 scheme 登记为安全上下文。WebKitGTK 的冒烟 fetch 还需允许 CORS。
-                    if let Some(manager) = webview
-                        .inner()
-                        .context()
-                        .and_then(|context| context.security_manager())
-                    {
-                        manager.register_uri_scheme_as_cors_enabled("chm");
-                    }
-                })?;
-            }
-            let _ = window;
-            if let Some(smoke) = &smoke {
-                let (handle, smoke) = (app.handle().clone(), smoke.clone());
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_secs(60));
-                    smoke.timeout();
-                    handle.exit(1);
-                });
-            }
-            Ok(())
+            let smoke = setup_smoke;
+            let setup = || -> Result<(), Box<dyn std::error::Error>> {
+                if !app.handle().remove_plugin("__TAURI_CHANNEL__") {
+                    return Err("Tauri channel plugin registration changed".into());
+                }
+                let state = AppState::setup(app, sessions.clone(), pending.clone(), smoke.clone())?;
+                let cwd = std::env::current_dir()?;
+                state.pending.args(std::env::args_os().skip(1), &cwd);
+                app.manage(state);
+                let config = app
+                    .config()
+                    .app
+                    .windows
+                    .iter()
+                    .find(|window| window.label == MAIN)
+                    .context("缺少主窗口配置")?;
+                let navigation_sessions = sessions.clone();
+                let navigation_audit = smoke.clone();
+                let window = WebviewWindowBuilder::from_config(app, config)?
+                    .initialization_script(&script)
+                    .on_navigation(move |url| {
+                        // WebView2 只将顶层导航交给这个回调。WebKit 不传目标 frame。
+                        let allowed = is_shell_url(url)
+                            || (!cfg!(windows)
+                                && navigation_sessions.allows_navigation(url.as_str()));
+                        if let Some(smoke) = &navigation_audit {
+                            smoke.navigation(url, allowed);
+                        }
+                        allowed
+                    })
+                    .on_new_window(|_, _| NewWindowResponse::Deny)
+                    .on_page_load(move |webview, payload| {
+                        if payload.event() == PageLoadEvent::Started {
+                            webview.state::<AppState>().reset_window();
+                        }
+                    })
+                    .build()?;
+                #[cfg(all(feature = "smoke", target_os = "linux"))]
+                if smoke.is_some() {
+                    use webkit2gtk::{SecurityManagerExt, WebContextExt, WebViewExt};
+                    window.with_webview(|webview| {
+                        // Wry 将 scheme 登记为安全上下文。WebKitGTK 的冒烟 fetch 还需允许 CORS。
+                        if let Some(manager) = webview
+                            .inner()
+                            .context()
+                            .and_then(|context| context.security_manager())
+                        {
+                            manager.register_uri_scheme_as_cors_enabled("chm");
+                        }
+                    })?;
+                }
+                #[cfg(all(feature = "smoke", windows))]
+                if let Some(smoke) = &smoke {
+                    smoke::observe_frame_messages(&window, smoke.clone())?;
+                }
+                let _ = window;
+                if let Some(smoke) = &smoke {
+                    let (handle, smoke) = (app.handle().clone(), smoke.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_secs(60));
+                        if smoke.fail(format_args!("timeout")) {
+                            handle.exit(1);
+                        }
+                    });
+                }
+                Ok(())
+            };
+            setup().inspect_err(|_| {
+                if let Some(smoke) = &smoke {
+                    smoke.fail(format_args!("setup"));
+                }
+            })
         })
         .build(tauri::generate_context!())?;
 
-    app.run(|app, event| match event {
+    let events = move |app: &AppHandle, event: RunEvent| match event {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
         RunEvent::Opened { urls } => {
             if let Some(state) = app.try_state::<AppState>() {
@@ -385,8 +409,29 @@ pub fn run() -> anyhow::Result<()> {
             ..
         } if label == MAIN => {
             app.state::<AppState>().reset_window();
+            if let Some(smoke) = &smoke_events
+                && smoke.fail(format_args!("window-destroyed"))
+            {
+                app.exit(1);
+            }
+        }
+        RunEvent::Exit => {
+            if let Some(smoke) = &smoke_events {
+                smoke.fail(format_args!("event-loop-exit"));
+            }
         }
         _ => {}
-    });
+    };
+    #[cfg(feature = "smoke")]
+    if let Some(smoke) = smoke {
+        let code = app.run_return(events);
+        smoke.fail(format_args!("event-loop-return"));
+        anyhow::ensure!(
+            code == 0 && smoke.passed(),
+            "冒烟未通过（事件循环退出码 {code}）"
+        );
+        return Ok(());
+    }
+    app.run(events);
     Ok(())
 }

@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<p>Chimera 合成 IPC 测试页</p>
+<script>
+(async () => {
+  const invoke = window.__TAURI_INTERNALS__?.invoke;
+  const outcome = (command, denied) => invoke(command).then(() => false, denied);
+  const apps = typeof invoke === "function" && (await Promise.all(
+    ["library_list", "book_toc"].map(command => outcome(command, error => error?.code === "forbidden"))
+  )).every(Boolean);
+  const plugins = typeof invoke === "function" && (await Promise.all(
+    ["app|version", "window|get_all_windows", "webview|get_all_webviews"].map(command =>
+      outcome("plugin:" + command, error => typeof error === "string" && /not allowed|denied by ACL/i.test(error))
+    )
+  )).every(Boolean);
+  window.parent.postMessage({ smoke: "ipc-result", apps, plugins }, "*");
+})();
+</script>

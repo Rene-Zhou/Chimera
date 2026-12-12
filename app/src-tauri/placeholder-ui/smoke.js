@@ -22,11 +22,14 @@ function probeFlag(check, actual, expected = true) {
   }
 }
 
-function onceFrom(frame, type) {
+function onceFrom(frame, type, origin = "null") {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       window.removeEventListener("message", receive);
-      reject(new Error("message deadline"));
+      reject(new ProbeFailure({
+        "probe-ready": "probe-ready", "probe-result": "probe-result", "same-child": "same-child",
+        "page-rendered": "page-rendered", "ipc-result": "ipc-result", "fallback-started": "fallback-started",
+      }[type], true, false));
     }, deadlineMs);
     function receive(event) {
       if (event.source !== frame.contentWindow) return;
@@ -39,7 +42,7 @@ function onceFrom(frame, type) {
       if (event.data?.smoke !== type) return;
       clearTimeout(timer);
       window.removeEventListener("message", receive);
-      if (event.origin !== "null") reject(new Error("unexpected origin"));
+      if (event.origin !== origin) reject(new Error("unexpected origin"));
       else resolve(event.data);
     }
     window.addEventListener("message", receive);
@@ -68,8 +71,8 @@ function mount() {
   return frame;
 }
 
-function load(frame, url, message) {
-  const ready = onceFrom(frame, message);
+function load(frame, url, message, origin) {
+  const ready = onceFrom(frame, message, origin);
   frame.src = url;
   return ready;
 }
@@ -116,6 +119,8 @@ async function checkProbe(a, b, frame) {
   probeFlag("no-shell-invoke", ready.noInvoke);
   probeFlag("name-local", ready.nameLocal);
   probeFlag("fresh-name", ready.freshName);
+  const windows = new URL(url).protocol === "http:";
+  probeFlag("tauri-entry", ready.tauriEntry, windows);
   const ipcBefore = (await invoke("smoke_snapshot")).ipc;
   const result = onceFrom(frame, "probe-result");
   const sameChild = onceFrom(frame, "same-child");
@@ -139,18 +144,58 @@ async function checkProbe(a, b, frame) {
   probeFlag("top-isolated", navigated.topIsolated);
   probeFlag("no-shell-invoke", navigated.noInvoke);
   probeFlag("name-local", navigated.nameLocal);
+  probeFlag("tauri-entry", navigated.tauriEntry, windows);
+  if (windows) await checkWindowsIpc(a, frame, ipcAfter);
+}
+
+async function checkWindowsIpc(book, sandboxedFrame, before) {
+  // 合成页保留独立的 chm.localhost origin，让 Tauri 协议收到可解析的 Origin。
+  const frame = mount();
+  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  const url = book.content_base + "_chimera/smoke-ipc";
+  const outcome = await load(frame, url, "ipc-result", new URL(url).origin);
+  frame.remove();
+  probeFlag("app-ipc-denied", outcome.apps);
+  probeFlag("plugin-ipc-denied", outcome.plugins);
+
+  const { ipc } = await invoke("smoke_snapshot");
+  for (const command of ["library_list", "book_toc"]) {
+    const denied = command + ":handler:denied";
+    const allowed = command + ":handler:allowed";
+    probeFlag("frame-ipc-counters", ipc[denied] === (before[denied] ?? 0) + 1);
+    probeFlag("frame-ipc-counters", ipc[allowed] === before[allowed]);
+  }
+  let responded = false;
+  function receive(event) {
+    if (event.source === sandboxedFrame.contentWindow && event.data?.smoke === "fallback-reply") responded = true;
+  }
+  window.addEventListener("message", receive);
+  try {
+    const fallback = onceFrom(sandboxedFrame, "fallback-started");
+    sandboxedFrame.contentWindow.postMessage({ smoke: "run-fallback" }, "*");
+    probeFlag("fallback-csp", (await fallback).blocked);
+    const counts = await countUntil(({ frame_messages }) =>
+      ["library_list", "book_toc", "app", "window", "webview"].every(key => frame_messages[key] === 1)
+    );
+    probeFlag("fallback-reply", responded, false);
+    for (const key of ["library_list:handler:allowed", "library_list:handler:denied", "book_toc:handler:denied"]) {
+      probeFlag("ipc-count-unchanged", counts.ipc[key] === ipc[key]);
+    }
+  } finally {
+    window.removeEventListener("message", receive);
+  }
 }
 
 async function checkBenchmark(book) {
   const directory = await invoke("book_toc", { session: book.session });
-  const chapter = directory.nodes.find(node =>
-    node.path && pageUrl(book, node.path, node.fragment).split("#")[0] !== book.url.split("#")[0]
-  );
+  const chapter = directory.nodes
+    .map(node => node.path && pageUrl(book, node.path, node.fragment))
+    .find(url => url && url.split("#", 1)[0] !== book.url.split("#", 1)[0]);
   require(chapter);
   const frame = mount();
   populateToc(book, directory.nodes, href => { frame.src = href; });
   require(document.querySelector("#toc a"));
-  for (const url of [book.url, pageUrl(book, chapter.path, chapter.fragment)]) {
+  for (const url of [book.url, chapter]) {
     const result = await load(frame, url, "page-rendered");
     require(result.noInvoke && result.freshName);
   }
@@ -202,6 +247,8 @@ export async function runSmoke() {
       )
     );
     stage = "navigation";
+    location.assign("/__chimera_smoke_denied__");
+    await countUntil(({ navigation }) => navigation["shell-probe:denied"]);
     aFrame.src = a.content_base + "chimera-smoke-absent.htm";
     await countUntil(({ protocol }) => protocol["book-resource:Allowed:404"]);
     aFrame.remove();

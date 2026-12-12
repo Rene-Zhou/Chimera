@@ -4,7 +4,7 @@
 
 内容地址前缀为 `chm://localhost/<BookId>/<会话凭证>/`，Windows 在 WebView 中使用 `http://chm.localhost/<BookId>/<会话凭证>/`。每次打开都生成独立的 256 位随机凭证。BookId 可以公开。地址凭证是持有者凭证，书页能从自己的 URL 读取它。主界面只将前缀用于对应标签，禁止通过消息、DOM、其他标签、外链、持久化或日志传播。协议层以 WebView 标签、BookId、凭证和当前登记校验请求归属，不使用 Referer、Origin 或自定义请求头作授权依据。
 
-主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及主界面确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。外链确认显示 Rust 返回的最终 URL，确认凭证一次性使用、两分钟过期、绑定到窗口加载代次。
+主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及由 Rust 原生对话框确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。Rust 原生对话框显示规范化后的 URL。凭证绑定窗口加载代次和来源会话，两分钟内仅能提交一次。仅在用户明确选择打开且窗口和会话仍有效时调用系统 opener。
 
 关闭会话或重载主界面的撤销生效点是持注册表写锁删除记录。协议响应在读取前确认会话，在交付给 WebView 的 responder 前持同一注册表的读锁复核会话并交付。先撤销时，以 403 替代未交付的内容。先交付时，关闭标签会移除已收到内容的 iframe。跨书打开在注册目标会话的同一次写锁内复核来源和窗口代次。两个工作线程处理读取与改写，队列满时返回 503。所有响应含 `no-store`、`no-referrer` 与 `nosniff`，授权拒绝的响应体为空。
 
@@ -17,7 +17,7 @@
 | Windows WebView2 | Wry 对初始化脚本调用 `AddScriptToExecuteOnDocumentCreated`，子框架也会执行。脚本在 `window === window.top` 和精确主界面地址两项检查后才安装 IPC 函数。WebView2 注册脚本，无 HTML 响应注入。 | Wry 回调绑定顶层 `NavigationStarting`，仅允许主界面文档。子框架的离线限制由主界面和书页 CSP、iframe sandbox 与内容改写共同执行。 |
 | Android / iOS | 移动端内容协议在第 4 阶段的隔离方案通过安全评审前返回 501，打开书页返回 `content_unavailable`。Android 缺少 `DOCUMENT_START_SCRIPT` 时，Wry 的 HTML 回退会在自定义协议响应中内嵌初始化脚本。Tauri 2.13.0 也会将注册的 `chm` 协议分类为 Local。 | 移动端只允许主界面文档导航。 |
 
-三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。opener 的 JavaScript 点击处理关闭，外链只由主界面的确认命令交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
+三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
 
 ## IPC 与 Tauri 内置命令
 

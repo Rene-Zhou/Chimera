@@ -148,9 +148,9 @@ export type OpenRequest =
   | { type: "rejected"; error: CommandError };
 
 export interface ExternalConfirmation {
-  /** 对话框须显示此规范化地址。 */
+  /** 原生对话框将显示此规范化地址。 */
   url: string;
-  /** 本窗口的一次性凭证，有效期两分钟。 */
+  /** 绑定窗口加载代次和来源会话的一次性凭证，有效期两分钟。 */
   token: string;
 }
 
@@ -179,10 +179,10 @@ export interface Commands {
   settings_merge: { args: { patch: JsonObject }; result: null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   import_v1: { args: { directory?: string }; result: ImportReport };
-  /** 取得最终规范化的外链，然后让用户确认此地址。 */
-  prepare_external_link: { args: { url: string }; result: ExternalConfirmation };
-  /** 用户确认上一步返回的规范化地址后，提交与该地址绑定的凭证。 */
-  open_external_link: { args: { token: string }; result: null };
+  /** 规范化来源标签请求的外链，并生成一次性凭证。 */
+  prepare_external_link: { args: { session: SessionId; url: string }; result: ExternalConfirmation };
+  /** 由原生对话框显示规范化地址。用户明确选择打开且凭证仍有效时才交给系统。 */
+  open_external_link: { args: { token: string }; result: { opened: boolean } };
   /** 跨书跳转唯一入口。传入来源标签与保持传输层编码的完整 _chimera/open-book URL。 */
   resolve_open_book: { args: { session: SessionId; href: string }; result: OpenedBook };
   /** 取出且清空本次积累的系统打开请求。 */

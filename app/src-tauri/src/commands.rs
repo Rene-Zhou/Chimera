@@ -2,14 +2,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use chimera_locator::{BookId, Locator};
 use serde::Serialize;
 use serde_json::Value;
 use tauri::{AppHandle, State};
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
@@ -17,7 +17,7 @@ use crate::book::{
     Book, BookInfo, Node, hash_book, local_file, page_url, validate_file_path, validate_locator,
 };
 use crate::open_requests::OpenRequest;
-use crate::protocol::{Session, random_token};
+use crate::protocol::{Session, Sessions, random_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
@@ -323,6 +323,7 @@ const MAX_CONFIRMATIONS: usize = 32;
 struct PendingLink {
     url: Url,
     generation: u64,
+    session: String,
     created: Instant,
 }
 
@@ -330,7 +331,12 @@ struct PendingLink {
 pub(crate) struct ExternalLinks(Mutex<HashMap<String, PendingLink>>);
 
 impl ExternalLinks {
-    fn prepare(&self, url: Url, generation: u64) -> ApiResult<ExternalConfirmation> {
+    fn prepare(
+        &self,
+        url: Url,
+        generation: u64,
+        session: String,
+    ) -> ApiResult<ExternalConfirmation> {
         let mut records = self.0.lock().map_err(|_| ApiError::Internal)?;
         records.retain(|_, link| link.created.elapsed() < LINK_CONFIRMATION_TTL);
         if records.len() >= MAX_CONFIRMATIONS {
@@ -346,22 +352,54 @@ impl ExternalLinks {
             PendingLink {
                 url,
                 generation,
+                session,
                 created: Instant::now(),
             },
         );
         Ok(confirmation)
     }
 
-    fn consume(&self, token: &str, generation: u64) -> ApiResult<Url> {
+    fn consume(&self, token: &str) -> ApiResult<PendingLink> {
         self.0
             .lock()
             .map_err(|_| ApiError::Internal)?
             .remove(token)
-            .filter(|link| {
-                link.generation == generation && link.created.elapsed() < LINK_CONFIRMATION_TTL
-            })
-            .map(|link| link.url)
             .ok_or(ApiError::Forbidden)
+    }
+
+    fn open(
+        &self,
+        sessions: &Sessions,
+        token: &str,
+        confirm: impl FnOnce(&Url, Duration) -> ApiResult<bool>,
+        opener: impl FnOnce(&Url) -> ApiResult<()>,
+    ) -> bool {
+        let Ok(link) = self.consume(token) else {
+            return false;
+        };
+        let Ok(source) = sessions.get(&link.session) else {
+            return false;
+        };
+        if sessions
+            .while_current(link.generation, Some(&source), || Ok(()))
+            .is_err()
+        {
+            return false;
+        }
+        let Some(remaining) = LINK_CONFIRMATION_TTL.checked_sub(link.created.elapsed()) else {
+            return false;
+        };
+        if !matches!(confirm(&link.url, remaining), Ok(true)) {
+            return false;
+        }
+        sessions
+            .while_current(link.generation, Some(&source), || {
+                if link.created.elapsed() >= LINK_CONFIRMATION_TTL {
+                    return Err(ApiError::Forbidden);
+                }
+                opener(&link.url)
+            })
+            .is_ok()
     }
 
     pub fn clear(&self, generation: u64) {
@@ -380,31 +418,68 @@ pub(crate) struct ExternalConfirmation {
 #[tauri::command]
 pub(crate) fn prepare_external_link(
     state: State<'_, AppState>,
+    session: String,
     url: String,
 ) -> ApiResult<ExternalConfirmation> {
     let url = external_url(&url)?;
     let generation = state.sessions.generation()?;
-    state
-        .sessions
-        .while_current(generation, None, || state.external.prepare(url, generation))
+    let source = state.sessions.get(&session)?;
+    state.sessions.while_current(generation, Some(&source), || {
+        state.external.prepare(url, generation, session)
+    })
+}
+
+#[derive(Serialize)]
+pub(crate) struct ExternalOpen {
+    opened: bool,
 }
 
 #[tauri::command]
 pub(crate) async fn open_external_link(
-    app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, AppState>,
     token: String,
-) -> ApiResult<()> {
-    let generation = state.sessions.generation()?;
-    let url = state.sessions.while_current(generation, None, || {
-        state.external.consume(&token, generation)
-    })?;
+) -> ApiResult<ExternalOpen> {
+    let (pending, sessions) = (state.external.clone(), state.sessions.clone());
     blocking(move || {
-        app.opener()
-            .open_url(url.as_str(), None::<String>)
-            .map_err(|_| ApiError::Io)
+        let opened = pending.open(
+            &sessions,
+            &token,
+            |url, remaining| confirm_external(&window, url, remaining),
+            |url| {
+                window
+                    .opener()
+                    .open_url(url.as_str(), None::<String>)
+                    .map_err(|_| ApiError::Io)
+            },
+        );
+        Ok(ExternalOpen { opened })
     })
     .await
+}
+
+fn confirm_external(
+    window: &tauri::WebviewWindow,
+    url: &Url,
+    remaining: Duration,
+) -> ApiResult<bool> {
+    const OPEN: &str = "打开";
+    let dialog = window
+        .dialog()
+        .message(format!("在系统中打开此地址？\n\n{url}"))
+        .title("打开外部链接")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            OPEN.into(),
+            "取消".into(),
+        ));
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let dialog = dialog.parent(window);
+    let (send, receive) = mpsc::sync_channel(1);
+    dialog.show_with_result(move |response| {
+        let _ = send.send(response);
+    });
+    let result = receive.recv_timeout(remaining).map_err(|_| ApiError::Io)?;
+    Ok(matches!(result, MessageDialogResult::Custom(label) if label == OPEN))
 }
 
 fn external_url(value: &str) -> ApiResult<Url> {
@@ -633,27 +708,58 @@ mod tests {
     }
 
     #[test]
-    fn external_confirmation_is_canonical_generation_bound_and_single_use() {
+    fn external_confirmation_requires_explicit_approval_and_consumes_every_token() {
+        use std::cell::Cell;
+
+        let sessions = Sessions::new(false);
+        let generation = sessions.generation().unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/chm-built/chmcmd/cross-book-a.chm");
+        let source = sessions
+            .open(Arc::new(Book::open(&file).unwrap()), generation, None)
+            .unwrap();
         let pending = ExternalLinks::default();
-        let confirmation = pending
-            .prepare(external_url("HTTPS://Example.Invalid:443").unwrap(), 2)
-            .unwrap();
-        assert_eq!(confirmation.url, "https://example.invalid/");
-        assert_eq!(
-            pending.consume(&confirmation.token, 2).unwrap().as_str(),
-            confirmation.url
-        );
-        assert_eq!(
-            pending.consume(&confirmation.token, 2),
-            Err(ApiError::Forbidden)
-        );
-        let stale = pending
-            .prepare(external_url("mailto:reader@example.invalid").unwrap(), 2)
-            .unwrap();
-        assert_eq!(pending.consume(&stale.token, 3), Err(ApiError::Forbidden));
-        let expired = pending
-            .prepare(external_url("mailto:reader@example.invalid").unwrap(), 3)
-            .unwrap();
+        let canonical = "https://example.invalid/";
+        let prepare = || {
+            pending
+                .prepare(
+                    external_url("HTTPS://Example.Invalid:443").unwrap(),
+                    generation,
+                    source.token.clone(),
+                )
+                .unwrap()
+        };
+        let opens = Cell::new(0);
+        let opener = |url: &Url| {
+            assert_eq!(url.as_str(), canonical);
+            opens.set(opens.get() + 1);
+            Ok(())
+        };
+        for (answer, expected_opens) in [(Ok(false), 0), (Err(ApiError::Io), 0), (Ok(true), 1)] {
+            let confirmation = prepare();
+            assert_eq!(confirmation.url, canonical);
+            assert_eq!(
+                pending.open(
+                    &sessions,
+                    &confirmation.token,
+                    |url, _| {
+                        assert_eq!(url.as_str(), canonical);
+                        answer
+                    },
+                    opener
+                ),
+                expected_opens == 1
+            );
+            assert!(!pending.open(
+                &sessions,
+                &confirmation.token,
+                |_, _| panic!("used"),
+                opener
+            ));
+            assert_eq!(opens.get(), expected_opens);
+        }
+
+        let expired = prepare();
         pending
             .0
             .lock()
@@ -661,7 +767,40 @@ mod tests {
             .get_mut(&expired.token)
             .unwrap()
             .created -= LINK_CONFIRMATION_TTL;
-        assert_eq!(pending.consume(&expired.token, 3), Err(ApiError::Forbidden));
+        assert!(!pending.open(&sessions, &expired.token, |_, _| panic!("expired"), opener));
+
+        let closed = prepare();
+        assert!(!pending.open(
+            &sessions,
+            &closed.token,
+            |_, _| {
+                sessions.close(&source.token)?;
+                Ok(true)
+            },
+            opener
+        ));
+        assert!(!pending.open(&sessions, &prepare().token, |_, _| panic!("closed"), opener));
+
+        let source = sessions
+            .open(Arc::new(Book::open(&file).unwrap()), generation, None)
+            .unwrap();
+        let reload = pending
+            .prepare(
+                external_url(canonical).unwrap(),
+                generation,
+                source.token.clone(),
+            )
+            .unwrap();
+        assert!(!pending.open(
+            &sessions,
+            &reload.token,
+            |_, _| {
+                sessions.clear();
+                Ok(true)
+            },
+            opener
+        ));
+        assert_eq!(opens.get(), 1);
     }
 
     #[test]
@@ -710,6 +849,7 @@ mod tests {
             "search": crate::search::wire_sample(&book),
             "errors": errors,
             "external": external,
+            "external_open": ExternalOpen { opened: false },
             "rejected": OpenRequest::Rejected { error: ApiError::InvalidInput },
         });
         let expected: Value =

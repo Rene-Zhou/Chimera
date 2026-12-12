@@ -1,6 +1,7 @@
 //! 冒烟记录使用固定阶段与判定，正文、地址、请求参数和凭证均不进入日志。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -18,8 +19,18 @@ pub(crate) struct Smoke {
     #[cfg(feature = "smoke")]
     pub benchmark: Option<std::path::PathBuf>,
     counts: Mutex<Snapshot>,
+    outcome: Mutex<Outcome>,
     #[cfg(feature = "smoke")]
     previous: Mutex<Option<(u64, [String; 2])>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Outcome {
+    #[default]
+    Running,
+    Failed,
+    #[cfg(feature = "smoke")]
+    Passed,
 }
 
 impl Smoke {
@@ -72,11 +83,22 @@ impl Smoke {
         }
     }
 
-    pub fn timeout(&self) {
+    pub fn fail(&self, reason: fmt::Arguments<'_>) -> bool {
+        let mut outcome = self.outcome.lock().expect("smoke outcome");
+        if *outcome != Outcome::Running {
+            return false;
+        }
         if let Ok(counts) = self.counts.lock() {
             counts.print();
         }
-        println!("CHIMERA_SMOKE FAIL timeout");
+        println!("CHIMERA_SMOKE FAIL {reason}");
+        *outcome = Outcome::Failed;
+        true
+    }
+
+    #[cfg(feature = "smoke")]
+    pub fn passed(&self) -> bool {
+        *self.outcome.lock().expect("smoke outcome") == Outcome::Passed
     }
 
     pub fn navigation(&self, url: &Url, allowed: bool) {
@@ -84,6 +106,9 @@ impl Smoke {
             let stage = match url.host_str() {
                 Some("chimera-smoke.invalid") => "offsite",
                 _ if crate::is_shell_url(url) => "shell",
+                _ if url.as_str() == format!("{}/__chimera_smoke_denied__", crate::APP_ORIGIN) => {
+                    "shell-probe"
+                }
                 _ => "other",
             };
             let verdict = if allowed { "allowed" } else { "denied" };
@@ -100,6 +125,7 @@ pub(crate) struct Snapshot {
     ipc: BTreeMap<String, usize>,
     protocol: BTreeMap<String, usize>,
     navigation: BTreeMap<String, usize>,
+    frame_messages: BTreeMap<String, usize>,
 }
 
 impl Snapshot {
@@ -127,6 +153,10 @@ pub(crate) fn policy(policy: String, probe: Option<&str>, base: &str) -> (String
                 false,
             );
         }
+        if cfg!(windows) && probe == Some("_chimera/smoke-ipc") {
+            let policy = policy.replace("connect-src 'none'", "connect-src http://ipc.localhost");
+            return (format!("{policy}; script-src 'unsafe-inline'"), false);
+        }
         if probe == Some("_chimera/smoke-fetch") {
             return (policy, true);
         }
@@ -152,7 +182,7 @@ mod feature {
     use chimera_content::serve::ContentResponse;
     use serde::Deserialize;
 
-    use super::{Smoke, Snapshot};
+    use super::{Outcome, Smoke, Snapshot};
     use crate::{ApiError, ApiResult, protocol::Sessions};
 
     #[derive(Debug, Deserialize)]
@@ -173,6 +203,18 @@ mod feature {
     #[derive(Debug, Deserialize)]
     #[serde(rename_all = "kebab-case")]
     enum ProbeCheck {
+        ProbeReady,
+        ProbeResult,
+        SameChild,
+        PageRendered,
+        IpcResult,
+        FallbackStarted,
+        TauriEntry,
+        AppIpcDenied,
+        PluginIpcDenied,
+        FallbackCsp,
+        FallbackReply,
+        FrameIpcCounters,
         TopIsolated,
         NoShellInvoke,
         NameLocal,
@@ -229,29 +271,39 @@ mod feature {
             probe: Option<ProbeEvidence>,
             benchmark: bool,
         ) -> bool {
-            let Ok(counts) = self.snapshot() else {
-                println!("CHIMERA_SMOKE FAIL audit");
-                return false;
-            };
-            counts.print();
             if let Some(stage) = stage {
                 if let Some(probe) = probe {
-                    println!(
-                        "CHIMERA_SMOKE FAIL {stage:?} {:?} expected={} actual={:?}",
+                    self.fail(format_args!(
+                        "{stage:?} {:?} expected={} actual={:?}",
                         probe.check, probe.expected, probe.actual
-                    );
+                    ));
                 } else {
-                    println!("CHIMERA_SMOKE FAIL {stage:?}");
+                    self.fail(format_args!("{stage:?}"));
                 }
                 return false;
             }
+            let Ok(counts) = self.snapshot() else {
+                self.fail(format_args!("audit"));
+                return false;
+            };
             let correct_ipc = counts
                 .ipc
                 .get("library_list:handler:allowed")
                 .copied()
                 .unwrap_or(0)
                 >= 2
-                && counts.ipc.get("library_list:handler:denied").copied() == Some(2);
+                && counts.ipc.get("library_list:handler:denied").copied()
+                    == Some(if cfg!(windows) { 3 } else { 2 })
+                && counts
+                    .ipc
+                    .get("book_toc:handler:denied")
+                    .copied()
+                    .unwrap_or(0)
+                    == usize::from(cfg!(windows))
+                && (!cfg!(windows)
+                    || ["library_list", "book_toc", "app", "window", "webview"]
+                        .iter()
+                        .all(|key| counts.frame_messages.get(*key).copied() == Some(1)));
             let correct_protocol = [("script", 200), ("iframe", 200), ("fetch", 200)]
                 .iter()
                 .all(|(kind, status)| {
@@ -264,18 +316,32 @@ mod feature {
                 })
                 && counts.protocol.contains_key("probe:Allowed:200")
                 && counts.protocol.contains_key("book-resource:Allowed:404");
-            if !correct_ipc || !correct_protocol || self.benchmark.is_some() != benchmark {
-                println!("CHIMERA_SMOKE FAIL missing-evidence");
+            let correct_navigation = counts.navigation.get("shell:allowed").copied().unwrap_or(0)
+                >= 2
+                && counts.navigation.contains_key("shell-probe:denied")
+                && !counts.navigation.contains_key("shell-probe:allowed")
+                && !counts.navigation.contains_key("offsite:allowed");
+            let correct_benchmark = self.benchmark.is_some() == benchmark;
+            if !correct_ipc || !correct_protocol || !correct_navigation || !correct_benchmark {
+                self.fail(format_args!(
+                    "missing-evidence ipc={correct_ipc} protocol={correct_protocol} navigation={correct_navigation} benchmark={correct_benchmark}"
+                ));
                 return false;
             }
-            println!(
-                "CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked"
-            );
+            let mut outcome = self.outcome.lock().expect("smoke outcome");
+            if *outcome != Outcome::Running {
+                return *outcome == Outcome::Passed;
+            }
+            counts.print();
             if self.benchmark.is_some() {
                 println!("CHIMERA_SMOKE PASS benchmark=toc-and-two-pages");
             } else {
                 println!("CHIMERA_SMOKE SKIP benchmark");
             }
+            println!(
+                "CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked"
+            );
+            *outcome = Outcome::Passed;
             true
         }
     }
@@ -309,6 +375,10 @@ mod feature {
                 "text/html; charset=utf-8",
                 include_bytes!("../placeholder-ui/smoke-content.html"),
             ),
+            "_chimera/smoke-ipc" if cfg!(windows) => (
+                "text/html; charset=utf-8",
+                include_bytes!("../placeholder-ui/smoke-ipc.html"),
+            ),
             "_chimera/smoke-child.html" => (
                 "text/html; charset=utf-8",
                 include_bytes!("../placeholder-ui/smoke-child.html"),
@@ -326,3 +396,63 @@ mod feature {
 
 #[cfg(feature = "smoke")]
 pub(crate) use feature::{ProbeEvidence, SmokeStage, bridge};
+
+#[cfg(all(feature = "smoke", windows))]
+pub(crate) fn observe_frame_messages(
+    window: &tauri::WebviewWindow,
+    smoke: Arc<Smoke>,
+) -> tauri::Result<()> {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_4, ICoreWebView2Frame2};
+    use webview2_com::{FrameCreatedEventHandler, FrameWebMessageReceivedEventHandler, take_pwstr};
+    use windows_core::{Interface, PWSTR};
+
+    window.with_webview(move |webview| {
+        // COM 对象及其事件回调只在 WebView2 的 UI 线程上使用。
+        let register = || unsafe {
+            let controller = webview.controller();
+            let core = controller.CoreWebView2()?.cast::<ICoreWebView2_4>()?;
+            core.add_FrameCreated(
+                &FrameCreatedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let frame = args.Frame()?.cast::<ICoreWebView2Frame2>()?;
+                    let smoke = smoke.clone();
+                    frame.add_WebMessageReceived(
+                        &FrameWebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                            let Some(args) = args else {
+                                return Ok(());
+                            };
+                            let mut message = PWSTR::null();
+                            args.TryGetWebMessageAsString(&mut message)?;
+                            let message = take_pwstr(message);
+                            let Ok(message) = serde_json::from_str::<serde_json::Value>(&message)
+                            else {
+                                return Ok(());
+                            };
+                            let stage = match message.get("cmd").and_then(serde_json::Value::as_str)
+                            {
+                                Some("library_list") => "library_list",
+                                Some("book_toc") => "book_toc",
+                                Some("plugin:app|version") => "app",
+                                Some("plugin:window|get_all_windows") => "window",
+                                Some("plugin:webview|get_all_webviews") => "webview",
+                                _ => return Ok(()),
+                            };
+                            // Wry 只订阅顶层 WebMessageReceived。子框架消息在这里计数后丢弃。
+                            if let Ok(mut counts) = smoke.counts.lock() {
+                                *counts.frame_messages.entry(stage.into()).or_default() += 1;
+                            }
+                            Ok(())
+                        })),
+                        &mut 0,
+                    )
+                })),
+                &mut 0,
+            )
+        };
+        if register().is_err() {
+            eprintln!("WebView2 frame message registration failed");
+        }
+    })
+}

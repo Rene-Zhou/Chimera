@@ -56,6 +56,7 @@ export const wire = {
     url: "https://example.invalid/",
     token: "sample-confirmation",
   } satisfies Commands["prepare_external_link"]["result"],
+  external_open: { opened: false } satisfies Commands["open_external_link"]["result"],
   rejected: {
     type: "rejected",
     error: { code: "invalid_input" },

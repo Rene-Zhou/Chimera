@@ -13,6 +13,7 @@ send({
   smoke: "probe-ready",
   topIsolated,
   noInvoke: typeof window.chimeraInvoke === "undefined",
+  tauriEntry: typeof window.__TAURI_INTERNALS__?.invoke === "function",
   nameLocal: window.name === "" || window.name === session,
   freshName: window.name === "",
 });
@@ -20,10 +21,14 @@ window.name = session;
 
 function cspBlocked(directive, target) {
   return new Promise(resolve => {
-    function receive(event) {
-      if (event.effectiveDirective !== directive || !target.test(event.blockedURI)) return;
+    const timer = setTimeout(() => finish(false), 2500);
+    function finish(observed) {
+      clearTimeout(timer);
       document.removeEventListener("securitypolicyviolation", receive);
-      resolve(true);
+      resolve(observed);
+    }
+    function receive(event) {
+      if (event.effectiveDirective === directive && target.test(event.blockedURI)) finish(true);
     }
     document.addEventListener("securitypolicyviolation", receive);
   });
@@ -99,4 +104,19 @@ window.addEventListener("message", async event => {
     ipcFailed, navigationCsp, ipcCsp, topNavigationBlocked,
   });
 }, { once: true });
+
+window.addEventListener("message", async function fallback(event) {
+  if (event.source !== window.parent || event.data?.smoke !== "run-fallback") return;
+  window.removeEventListener("message", fallback);
+  const blocked = cspBlocked("connect-src", /^http:\/\/ipc\.localhost(?:\/|$)/);
+  const invoke = window.__TAURI_INTERNALS__.invoke;
+  const reply = () => send({ smoke: "fallback-reply" });
+  for (const command of [
+    "library_list", "book_toc", "plugin:app|version",
+    "plugin:window|get_all_windows", "plugin:webview|get_all_webviews",
+  ]) {
+    invoke(command).then(reply, reply);
+  }
+  send({ smoke: "fallback-started", blocked: await blocked });
+});
 </script>
