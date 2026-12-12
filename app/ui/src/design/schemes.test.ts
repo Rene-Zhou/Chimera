@@ -187,6 +187,13 @@ describe("deriveVariant：从基色推导", () => {
     }
   });
 
+  it("强调色与命中黄色相接近时提示", () => {
+    const near = deriveVariant({ background: "#eceff4", text: "#2e3440", accent: "#d0a030" });
+    expect(near.report.warnings).toContainEqual(expect.objectContaining({ kind: "accent-near-hit" }));
+    const far = deriveVariant({ background: "#eceff4", text: "#2e3440", accent: "#5e81ac" });
+    expect(far.report.warnings.some((w) => w.kind === "accent-near-hit")).toBe(false);
+  });
+
   it("基色格式不对时抛出 RangeError", () => {
     expect(() => deriveVariant({ background: "white", text: "#000000", accent: "#123456" })).toThrow(RangeError);
     expect(() => deriveVariant({ background: "#ffffff", text: "#000", accent: "#123456" })).toThrow(RangeError);

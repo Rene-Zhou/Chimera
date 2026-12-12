@@ -23,6 +23,7 @@ import {
   relativeLuminance,
   shiftLightness,
   toHex,
+  toOklch,
   withAlpha,
 } from "./color";
 
@@ -868,7 +869,9 @@ export type SchemeWarning =
   /** 变体槽位与背景明暗不一致（例如在“浅色”变体里用了深色背景）。 */
   | { readonly kind: "mode-mismatch"; readonly slot: SchemeMode; readonly actual: SchemeMode }
   /** 沿明度轴调整到头仍达不到阈值（背景处于中间灰附近时可能发生）。 */
-  | { readonly kind: "unreachable"; readonly seed: SeedAdjustment["seed"]; readonly ratio: number; readonly target: number };
+  | { readonly kind: "unreachable"; readonly seed: SeedAdjustment["seed"]; readonly ratio: number; readonly target: number }
+  /** 强调色与搜索命中色色相相差 < 30°：“位置”和“命中”会被混淆（DESIGN §3.3）。 */
+  | { readonly kind: "accent-near-hit"; readonly hueDelta: number };
 
 export interface DeriveReport {
   readonly mode: SchemeMode;
@@ -889,6 +892,15 @@ const BLACK = "#000000";
 function normHex(value: string, field: string): string {
   if (!isHex6(value)) throw new RangeError(`${field} 必须是 #rrggbb：${value}`);
   return value.toLowerCase();
+}
+
+/** 两色的 OKLCH 色相差（0–180°）；任一方几乎无彩（C < 0.03）时返回 null。 */
+export function hueDistance(a: string, b: string): number | null {
+  const x = toOklch(a);
+  const y = toOklch(b);
+  if (x.c < 0.03 || y.c < 0.03) return null;
+  const d = Math.abs(x.h - y.h) % 360;
+  return d > 180 ? 360 - d : d;
 }
 
 /**
@@ -1050,6 +1062,8 @@ export function deriveVariant(seeds: SchemeSeeds, base?: SchemeVariant): DeriveR
   const mark = ensureContrast(ref.ui.mark, [markFg], contrastTargets.text);
   const markCurrent = ensureContrast(ref.ui["mark-current"], [markFg], contrastTargets.text);
   const citeFlash = fitAlpha(A0, light ? 0.22 : 0.24, B, T);
+  const hueDelta = hueDistance(A0, ref.ui["mark-current"]);
+  if (hueDelta !== null && hueDelta < 30) warnings.push({ kind: "accent-near-hit", hueDelta });
 
   const ui: UiColors = {
     "bg-chrome": chrome,
