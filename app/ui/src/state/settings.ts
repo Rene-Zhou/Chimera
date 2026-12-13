@@ -86,6 +86,8 @@ export const defaultSettings: Settings = {
 /** 记住展开状态的书数与每本书的节点数上限（设置库不宜过大）。 */
 export const TOC_EXPANDED_LIMITS = { books: 24, nodes: 4000 } as const;
 export const NOTE_MAX = 500;
+/** 自定义配色方案的数量上限（读取与保存一致）。 */
+export const MAX_CUSTOM_SCHEMES = 32;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -159,7 +161,7 @@ export function parseSettings(raw: JsonObject): Settings {
       if (!c || seen.has(c.id)) return false;
       seen.add(c.id);
       return true;
-    }).slice(0, 32);
+    }).slice(0, MAX_CUSTOM_SCHEMES);
   }
   const scheme = raw[k.scheme];
   if (typeof scheme === "string" && (scheme in presetSchemes || s.customSchemes.some((c) => c.id === scheme))) s.scheme = scheme;

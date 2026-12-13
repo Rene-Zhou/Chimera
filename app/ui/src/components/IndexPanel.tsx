@@ -108,6 +108,7 @@ export function IndexPanel({ book }: { book: string }) {
             rows={rows}
             query={q}
             curKey={curKey}
+            expandedEntries={open}
             onToggle={(i) => {
               const next = new Set(open);
               if (next.has(i)) next.delete(i);
@@ -130,6 +131,7 @@ function IndexList({
   query,
   curKey,
   onToggle,
+  expandedEntries,
 }: {
   book: string;
   model: TreeModel;
@@ -139,6 +141,7 @@ function IndexList({
   query: string;
   curKey: string | null;
   onToggle: (entry: number) => void;
+  expandedEntries: ReadonlySet<number>;
 }) {
   const { t } = useTranslation();
   const rowH = useRowHeight();
@@ -193,7 +196,7 @@ function IndexList({
               role="listitem"
               style={style}
               aria-current={current}
-              aria-expanded={multi ? undefined : undefined}
+              aria-expanded={multi ? expandedEntries.has(row.entry) : undefined}
               disabled={entry.targets.length === 0}
               onClick={(e) => (multi ? onToggle(row.entry) : entry.targets[0] !== undefined && openNode(entry.targets[0], e.metaKey || e.ctrlKey))}
               onKeyDown={keyDown}

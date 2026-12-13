@@ -6,7 +6,7 @@ import type { ContentShortcut } from "../bridge/keys";
 import { matchShortcut, type Shortcut } from "../lib/platform";
 import { closeTab, newHomeTab, switchToIndex } from "./actions";
 import { toggleBookmark } from "./bookmarkActions";
-import { setFocus, showLeft, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
+import { closeOverlayPanel, setFocus, showLeft, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
 import { handledByHooks } from "./readerHooks";
 import { activeTab, useTabs } from "./tabs";
 import { requestFocus, useUi } from "./ui";
@@ -112,9 +112,21 @@ export function handleKeydown(e: KeyboardEvent): boolean {
     switchToIndex(Number(e.code.slice(5)) - 1);
     return true;
   }
-  if (e.key === "Escape" && useLayout.getState().focus && !useUi.getState().palette && !useUi.getState().settings) {
-    setFocus(false);
-    return true;
+  if (e.key === "Escape") {
+    const ui = useUi.getState();
+    // 对话框、命令面板自己处理 Esc；输入框里有内容时 Esc 先清空输入。
+    if (ui.palette || ui.settings || ui.klink) return false;
+    if (e.target instanceof HTMLInputElement && e.target.value) return false;
+    const layout = useLayout.getState();
+    if (layout.overlay) {
+      closeOverlayPanel();
+      return true;
+    }
+    if (layout.focus) {
+      setFocus(false);
+      return true;
+    }
+    return false;
   }
   for (const s of SHORTCUTS) {
     if (s.keys.some((k) => matchShortcut(e, k, mac))) {

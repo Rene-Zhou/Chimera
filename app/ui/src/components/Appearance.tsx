@@ -2,7 +2,7 @@
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus, SquarePen } from "lucide-react";
 import { presetSchemeIds, presetSchemes, readingSchemeIds, readingSchemes, resolveVariant, type ColorScheme, type PageColors, type PageSchemeChoice, type SchemeMode } from "../design";
-import { effectiveScheme, schemeById, useSettings } from "../state/settings";
+import { effectiveScheme, MAX_CUSTOM_SCHEMES, schemeById, useSettings } from "../state/settings";
 import { Icon } from "./Icon";
 
 export function useSchemeLabel() {
@@ -56,7 +56,7 @@ export function SchemeCards({ mode, onEdit }: { mode: SchemeMode; onEdit: (id: s
         );
       })}
       <div className="scard-w">
-        <button className="scard add" onClick={() => onEdit(settings.scheme in presetSchemes ? settings.scheme : "nord", true)}>
+        <button className="scard add" disabled={settings.customSchemes.length >= MAX_CUSTOM_SCHEMES} title={settings.customSchemes.length >= MAX_CUSTOM_SCHEMES ? t("editor.tooMany", { count: MAX_CUSTOM_SCHEMES }) : undefined} onClick={() => onEdit(settings.scheme in presetSchemes ? settings.scheme : "nord", true)}>
           <span className="thumb add">
             <Icon icon={Plus} />
           </span>

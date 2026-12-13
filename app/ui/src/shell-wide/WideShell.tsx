@@ -4,7 +4,7 @@
  * 手机外壳（shell-phone）在第 4 阶段实现；窄于 600 的窗口暂时也用本外壳的浮层模式。
  */
 import { useEffect, useRef } from "react";
-import { docking, leftVisible, rightVisible, useLayout } from "../state/layout";
+import { closeOverlayPanel, docking, leftVisible, rightVisible, useLayout } from "../state/layout";
 import { ActivityBar } from "./ActivityBar";
 import { AgentPanel } from "./AgentPanel";
 import { DocumentArea } from "./DocumentArea";
@@ -37,7 +37,7 @@ export function WideShell() {
         {showLeft && <LeftPanel overlay={!d.leftDock} />}
         <DocumentArea />
         {showRight && <AgentPanel overlay={!d.rightDock} />}
-        {overlayOpen && <div className="scrim" onClick={() => useLayout.getState().patch({ overlay: null })} />}
+        {overlayOpen && <div className="scrim" onClick={closeOverlayPanel} />}
       </div>
       {!layout.focus && <StatusBar />}
     </div>

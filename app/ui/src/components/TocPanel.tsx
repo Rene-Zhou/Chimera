@@ -110,6 +110,13 @@ export function TocPanel({ book }: { book: string }) {
   );
 }
 
+/** 目录行的 DOM id（aria-activedescendant 引用）。同一时间只显示一棵目录树。 */
+export const tocRowId = (id: number) => `toc-row-${id}`;
+
+/**
+ * 键盘模式：焦点留在树容器上（`role="tree"`，唯一的 Tab 停靠点），当前行用 `aria-activedescendant` 指出。
+ * 虚拟列表只渲染可见行，当前行滚出视口时也额外渲染它，保证被引用的元素始终挂载。
+ */
 function TocTree({ book, model, filter }: { book: string; model: TreeModel; filter: string }) {
   const { t } = useTranslation();
   const expanded = useTocUi((s) => s.expanded[book]) ?? expandedFor(book);
@@ -123,6 +130,7 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
   }, [model, expanded, q]);
   const rowH = useRowHeight();
   const { ref: scrollRef, initial } = useScrollMemory(`toc:${book}`);
+  const treeRef = useRef<HTMLDivElement>(null);
   const virtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollRef.current,
@@ -136,7 +144,7 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
     rows.forEach((id, i) => m.set(id, i));
     return m;
   }, [rows]);
-  const tabStop = focusId !== null && indexOf.has(focusId) ? focusId : current !== null && indexOf.has(current) ? current : (rows[0] ?? null);
+  const active = focusId !== null && indexOf.has(focusId) ? focusId : current !== null && indexOf.has(current) ? current : (rows[0] ?? null);
 
   useEffect(() => {
     if (!scrollRequest || scrollRequest.book !== book) return;
@@ -152,15 +160,10 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
     useTocUi.getState().setExpanded(book, next);
   };
 
-  const focusRow = (id: number) => {
+  const moveTo = (id: number) => {
     setFocusId(id);
     const i = indexOf.get(id);
-    if (i === undefined) return;
-    virtualizer.scrollToIndex(i, { align: "auto" });
-    // 相邻行通常已渲染：立即聚焦，保证紧接着的 Enter 作用在新行上；否则等虚拟列表渲染后再聚焦。
-    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-node="${id}"]`);
-    if (el) el.focus();
-    else requestAnimationFrame(() => scrollRef.current?.querySelector<HTMLElement>(`[data-node="${id}"]`)?.focus());
+    if (i !== undefined) virtualizer.scrollToIndex(i, { align: "auto" });
   };
 
   const open = (id: number, newTab: boolean) => {
@@ -173,32 +176,40 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
     closeOverlay();
   };
 
-  const onKeyDown = (e: React.KeyboardEvent, id: number) => {
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (active === null) return;
+    const id = active;
     const i = indexOf.get(id) ?? 0;
     const hasKids = model.childCount[id]! > 0;
     const isOpen = q ? true : expanded.has(id);
     switch (e.key) {
       case "ArrowDown":
-        if (rows[i + 1] !== undefined) focusRow(rows[i + 1]!);
+        if (rows[i + 1] !== undefined) moveTo(rows[i + 1]!);
         break;
       case "ArrowUp":
-        if (rows[i - 1] !== undefined) focusRow(rows[i - 1]!);
+        if (rows[i - 1] !== undefined) moveTo(rows[i - 1]!);
         break;
       case "Home":
-        if (rows[0] !== undefined) focusRow(rows[0]);
+        if (rows[0] !== undefined) moveTo(rows[0]);
         break;
       case "End":
-        if (rows.length) focusRow(rows[rows.length - 1]!);
+        if (rows.length) moveTo(rows[rows.length - 1]!);
+        break;
+      case "PageDown":
+        moveTo(rows[Math.min(rows.length - 1, i + 10)]!);
+        break;
+      case "PageUp":
+        moveTo(rows[Math.max(0, i - 10)]!);
         break;
       case "ArrowRight":
         if (hasKids && !isOpen && !q) setExpanded(id, true);
-        else if (hasKids && rows[i + 1] !== undefined) focusRow(rows[i + 1]!);
+        else if (hasKids && rows[i + 1] !== undefined) moveTo(rows[i + 1]!);
         break;
       case "ArrowLeft": {
         if (hasKids && isOpen && !q) setExpanded(id, false);
         else {
           const parent = ancestors(model, id).pop();
-          if (parent !== undefined) focusRow(parent);
+          if (parent !== undefined) moveTo(parent);
         }
         break;
       }
@@ -230,10 +241,24 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
     );
   }
 
+  const items = virtualizer.getVirtualItems();
+  const activeIndex = active !== null ? indexOf.get(active) : undefined;
+  const rendered: { index: number; start: number }[] = items.map((v) => ({ index: v.index, start: v.start }));
+  if (activeIndex !== undefined && !items.some((v) => v.index === activeIndex)) rendered.push({ index: activeIndex, start: activeIndex * rowH });
+
   return (
     <div className="pbody" ref={scrollRef}>
-      <div className="tree" role="tree" aria-label={t("views.toc")} style={{ height: virtualizer.getTotalSize() + 16 }}>
-        {virtualizer.getVirtualItems().map((v) => {
+      <div
+        ref={treeRef}
+        className="tree"
+        role="tree"
+        tabIndex={0}
+        aria-label={t("views.toc")}
+        aria-activedescendant={active !== null ? tocRowId(active) : undefined}
+        style={{ height: virtualizer.getTotalSize() + 16 }}
+        onKeyDown={onKeyDown}
+      >
+        {rendered.map((v) => {
           const id = rows[v.index]!;
           const node = model.nodes[id]!;
           const hasKids = model.childCount[id]! > 0;
@@ -241,14 +266,20 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
           return (
             <div
               key={id}
+              id={tocRowId(id)}
               className="row"
               role="treeitem"
               data-node={id}
+              data-active={id === active}
               aria-level={model.depth[id]! + 1}
               aria-expanded={hasKids ? isOpen : undefined}
               aria-selected={id === current}
-              tabIndex={id === tabStop ? 0 : -1}
               style={{ transform: `translateY(${v.start + 2}px)`, ["--d" as string]: model.depth[id] }}
+              onMouseDown={(e) => {
+                // 点击行时焦点交给树容器（行本身不可聚焦）。
+                e.preventDefault();
+                treeRef.current?.focus({ preventScroll: true });
+              }}
               onClick={(e) => {
                 setFocusId(id);
                 open(id, e.metaKey || e.ctrlKey);
@@ -256,14 +287,13 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
               onAuxClick={(e) => {
                 if (e.button === 1 && node.path && tabId) void openPage(tabId, { path: node.path, fragment: node.fragment, newTab: true });
               }}
-              onKeyDown={(e) => onKeyDown(e, id)}
-              onFocus={() => setFocusId(id)}
             >
               <span
                 className="tw"
                 onClick={(e) => {
                   if (!hasKids || q) return;
                   e.stopPropagation();
+                  setFocusId(id);
                   setExpanded(id, !isOpen);
                 }}
               >

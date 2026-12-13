@@ -11,7 +11,8 @@ import type { ContentFont, ContentWidth, UiTheme } from "../design";
 import { formatShortcut } from "../lib/platform";
 import { resolvedMode, systemDark } from "../app/appearance";
 import { cancelDraft, deleteDraft, saveDraft, startEdit } from "../state/schemeDraft";
-import { effectiveScheme, useSettings, type Language } from "../state/settings";
+import { effectiveScheme, MAX_CUSTOM_SCHEMES, useSettings, type Language } from "../state/settings";
+import { notify } from "../state/ui";
 import { SHORTCUTS } from "../state/shortcuts";
 import { useUi, type SettingsSection } from "../state/ui";
 import { PageSwatches, SchemeCards, Thumb } from "./Appearance";
@@ -232,7 +233,7 @@ function EditorPage() {
         <button className="btn" onClick={cancelDraft}>
           {t("common.cancel")}
         </button>
-        <button className="btn primary" onClick={() => saveDraft(t("editor.fallbackName"))}>
+        <button className="btn primary" onClick={() => saveDraft(t("editor.fallbackName")) || notify(t("editor.tooMany", { count: MAX_CUSTOM_SCHEMES }))}>
           {t("common.save")}
         </button>
       </div>

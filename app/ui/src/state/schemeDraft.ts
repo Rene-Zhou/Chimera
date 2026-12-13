@@ -4,7 +4,7 @@
  */
 import { presetSchemes, resolveVariant, type PresetSchemeId, type SchemeMode, type SchemeSeeds } from "../design";
 import { resolvedMode } from "../app/appearance";
-import { buildSpec, useSettings } from "./settings";
+import { buildSpec, MAX_CUSTOM_SCHEMES, useSettings } from "./settings";
 
 type SeedKey = keyof SchemeSeeds;
 
@@ -16,6 +16,7 @@ function newId(): string {
 /** 新建（基于预置或自定义方案）或编辑已保存的自定义方案。 */
 export function startEdit(id: string, isNew: boolean, defaultLabel: (base: string) => string) {
   const s = useSettings.getState();
+  if (isNew && s.customSchemes.length >= MAX_CUSTOM_SCHEMES) return;
   let spec;
   if (isNew) {
     const base: PresetSchemeId = id in presetSchemes ? (id as PresetSchemeId) : (s.customSchemes.find((c) => c.id === id)?.base ?? "nord");
@@ -96,16 +97,20 @@ export function linkFromDraft(): string | null {
   return built ? resolveVariant(built.scheme, d.slot).page.link : null;
 }
 
-export function saveDraft(fallbackLabel: string) {
+/** 保存草稿。新建方案且已达上限时不保存，返回 false。 */
+export function saveDraft(fallbackLabel: string): boolean {
   const s = useSettings.getState();
   const d = s.draft;
-  if (!d) return;
+  if (!d) return false;
+  const isNew = !s.customSchemes.some((c) => c.id === d.spec.id);
+  if (isNew && s.customSchemes.length >= MAX_CUSTOM_SCHEMES) return false;
   const spec = { ...d.spec, label: d.spec.label.trim() || fallbackLabel };
   const customs = s.customSchemes.some((c) => c.id === spec.id) ? s.customSchemes.map((c) => (c.id === spec.id ? spec : c)) : [...s.customSchemes, spec];
   s.setDraft(null);
   s.set("customSchemes", customs);
   s.set("mode", d.prevMode);
   s.set("scheme", spec.id);
+  return true;
 }
 
 export function cancelDraft() {

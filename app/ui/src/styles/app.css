@@ -414,3 +414,8 @@
   .palette-overlay { z-index: 54; }
   .menu button.mi:hover, .menu button.mi:focus-visible { background: var(--ch-bg-hover); }
 }
+
+@layer components {
+  .tree:focus-visible { outline: none; }
+  .tree:focus-visible .row[data-active="true"] { outline: 2px solid var(--ch-focus-ring); outline-offset: -2px; }
+}
