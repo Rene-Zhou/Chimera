@@ -128,8 +128,12 @@ export interface Hello {
 // ───────────────────────── 内容 → 主界面（经 MessagePort）─────────────────────────
 
 export type ContentToHost =
-  /** 握手完成、页面 DOM 就绪（DOMContentLoaded 之后）。 */
-  | { type: "ready"; payload: { path: string; title: string; headings: Heading[] } }
+  /**
+   * 握手完成、页面 DOM 就绪。query 是实际加载的原始查询串（不含问号及锚点），
+   * null 表示无查询，空串表示末尾的问号。旧版未报告时不能确认文档身份。
+   * 只用于区分当前会话内的文档，不授予导航权限。
+   */
+  | { type: "ready"; payload: { path: string; query?: string | null; title: string; headings: Heading[] } }
   /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
   | { type: "navigate"; payload: { href: string; newTab: boolean } }
   /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
