@@ -108,15 +108,32 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: |
           pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts
-          node --test app/ipc/commands.test.mjs
+          node --test app/ipc/commands.test.mjs app/src-tauri/tests/placeholder-shell.test.mjs
       - name: 构建冒烟程序
         run: cargo build -p chimera-app --features smoke
-      - name: macOS WebView 冒烟
-        if: matrix.os == 'macos-latest'
-        run: ./target/debug/chimera-app
+      - name: macOS 和 Linux WebView 冒烟
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/chimera-smoke.log"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run --auto-servernum ./target/debug/chimera-app 2>&1 | tee "$log"
+          else
+            ./target/debug/chimera-app 2>&1 | tee "$log"
+          fi
+          grep -Fx 'CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked' "$log"
+          if grep -Eq '^CHIMERA_SMOKE FAIL([[:space:]]|$)' "$log"; then
+            exit 1
+          fi
       - name: Windows WebView2 冒烟
         if: matrix.os == 'windows-latest'
-        run: .\target\debug\chimera-app.exe
-      - name: Linux WebKitGTK 冒烟
-        if: matrix.os == 'ubuntu-latest'
-        run: xvfb-run --auto-servernum ./target/debug/chimera-app
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:RUNNER_TEMP 'chimera-smoke.log'
+          & .\target\debug\chimera-app.exe 2>&1 | Tee-Object -FilePath $log
+          $exit = $LASTEXITCODE
+          $lines = Get-Content -LiteralPath $log
+          $pass = 'CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked'
+          if ($exit -ne 0 -or $pass -cnotin $lines -or ($lines -cmatch '^CHIMERA_SMOKE FAIL(\s|$)')) {
+            exit 1
+          }

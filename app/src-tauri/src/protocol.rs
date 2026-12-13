@@ -351,8 +351,19 @@ fn respond(
     head: bool,
     probe: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let policy =
-        csp(&frame_ancestors(base)).replacen("'self'", base, 1) + "; sandbox allow-scripts";
+    let policy = csp(&frame_ancestors(base)).replacen("'self'", base, 1);
+    let policy = if base.starts_with("http://") {
+        // Chromium 不允许通过 frame-ancestors 匹配不透明的书页祖先。
+        // 同书嵌入由父页 frame-src 和协议会话约束，所有响应仍使用 sandbox。
+        policy
+            .split("; ")
+            .filter(|directive| !directive.starts_with("frame-ancestors "))
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        policy
+    };
+    let policy = policy + "; sandbox allow-scripts";
     let (policy, cors) = crate::smoke::policy(policy, probe, base);
     let mut response = Response::builder()
         .status(content.status)

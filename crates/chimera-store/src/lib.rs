@@ -23,6 +23,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
     (2, include_str!("migrations/002_v1_import.sql")),
     (3, include_str!("migrations/003_library_visibility.sql")),
+    (4, include_str!("migrations/004_visible_recents.sql")),
 ];
 
 /// 书库中的一本书。
