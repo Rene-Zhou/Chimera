@@ -724,6 +724,13 @@ for (const navigation of ["按钮", "快捷键", "触控板"] as const) {
       await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
     };
     const scrollOnce = async () => {
+      // 样式已经改变时 Chromium 的合成帧仍可能指向上一页。等待新页实际绘制，
+      // 不移动鼠标、不重发滚轮，确认测试点命中当前可交互的 iframe。
+      await current.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      expect(await current.evaluate((frame) => {
+        const rect = frame.getBoundingClientRect();
+        return !frame.hasAttribute("inert") && document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2) === frame;
+      })).toBe(true);
       const before = await scrollY(h);
       await page.mouse.wheel(0, 320);
       await expect.poll(() => scrollY(h)).toBeGreaterThan(before + 100);
