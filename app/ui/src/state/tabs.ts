@@ -1,5 +1,6 @@
 /**
- * 标签页（F7）。每个标签持有一个内容会话（可与同一本书的其他标签共享）与自己的 iframe。
+ * 标签页（F7）。每个标签独占一个内容会话（自己的凭证与内容前缀）和自己的 iframe：
+ * 同一本书的新标签经 `fork_session` 取得新会话，标签关闭时各自 `close_session`。
  *
  * - `home`：书籍首页（应用自己渲染，不加载书页；DESIGN §10 决定 11：新建标签显示书籍首页）。
  * - `page`：书页 iframe。`url` 是最近一次由主界面发起的跨文档导航地址，`nav` 每次递增以触发 iframe 导航。
@@ -27,6 +28,11 @@ export interface Tab {
   session: SessionId;
   bookId: BookId;
   url: string | null;
+  /**
+   * 当前文档去掉锚点后的规范地址（`URL.href`）。只有确认书页确实停在这个地址时才有值；
+   * 书页自己导航（ready 的路径对不上）时为 null，此时不走同文档快捷路径。
+   */
+  docUrl: string | null;
   nav: number;
   /** 规范化后的当前页路径（ready 之后才可靠）。 */
   path: string | null;
@@ -60,6 +66,7 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
   return {
     id: newTabId(),
     url: null,
+    docUrl: null,
     nav: 0,
     path: null,
     fragment: null,

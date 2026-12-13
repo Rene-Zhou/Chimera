@@ -1,11 +1,13 @@
 /** 对话框、命令面板、提示条与非阻断提示。 */
 import { create } from "zustand";
+import type { FrameBinding } from "../bridge/connection";
 import type { LeftView } from "./layout";
 
 export type SettingsSection = "general" | "appearance" | "search" | "ai" | "keys";
 
 export interface KlinkChoice {
-  tabId: string;
+  /** 来源绑定（标签、会话、BookId、加载代次、连接实例）；点击候选项时重新核对。 */
+  binding: FrameBinding;
   type: "alink" | "klink";
   keywords: string[];
   /** 匹配到的目标：标题与书内路径。 */

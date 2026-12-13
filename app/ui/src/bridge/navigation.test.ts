@@ -44,6 +44,13 @@ describe("classifyNavigate（授权规则 1–6）", () => {
     expect(classifyNavigate(B + "../" + "b".repeat(64) + "/TOKEN_B/x.htm", B).kind).toBe("reject");
   });
 
+  it("规则 4：无法与 Rust 规范化保持一致的路径一律拒绝", () => {
+    for (const rest of ["a%2fb.htm", "a%5Cb.htm", "a\\b.htm", "a//b.htm", "a%2523b.htm", "dir/"]) {
+      expect(classifyNavigate(B + rest, B).kind, rest).toBe("reject");
+    }
+    expect(classifyNavigate(W + "a\\..\\_chimera\\bridge.js", W).kind).toBe("reject");
+  });
+
   it("规则 4：共享 origin 上其他书或其他会话拒绝，不会被当作外链", () => {
     expect(classifyNavigate(OTHER + "x.htm", B)).toEqual({ kind: "reject", reason: "other-session" });
     expect(classifyNavigate("http://chm.localhost/" + "b".repeat(64) + "/T/x.htm", W)).toEqual({ kind: "reject", reason: "other-session" });

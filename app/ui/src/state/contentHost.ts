@@ -12,48 +12,18 @@ import type { ContentToHost } from "../../../bridge/protocol";
 import type { FrameBinding } from "../bridge/connection";
 import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
-import { createRateLimiter, RATE, type RateLimiter } from "../bridge/rateLimit";
 import { errorCode, invokeCommand } from "../ipc/client";
 import { isMac } from "../lib/platform";
-import { fileName, pathKey } from "../lib/paths";
-import { canonicalPath, nodeForPath } from "../lib/sitemap";
+import { fileName, pathKey, samePath } from "../lib/paths";
+import { nodeForPath } from "../lib/sitemap";
 import i18n from "../i18n";
-import { adoptOpened, connectionFor, loadIndex, openExternal, openPage, revealInTab, sessionOf } from "./actions";
+import { adoptOpened, bindingCurrent, closeSession, confirmDocument, loadIndex, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
 import { bookData, tocModel } from "./books";
+import { limitsFor, takeNavigate, takeSensitive } from "./limits";
 import { callHooks } from "./readerHooks";
 import { runShortcut } from "./shortcuts";
 import { tabById, useTabs, type Tab } from "./tabs";
 import { notify, useUi } from "./ui";
-
-interface Limits {
-  navigate: RateLimiter;
-  sensitive: RateLimiter;
-  state: RateLimiter;
-}
-
-const limits = new Map<string, Limits>();
-
-function limitsFor(tabId: string): Limits {
-  let l = limits.get(tabId);
-  if (!l) {
-    l = {
-      navigate: createRateLimiter(RATE.navigate.capacity, RATE.navigate.perSecond),
-      sensitive: createRateLimiter(RATE.sensitive.capacity, RATE.sensitive.perSecond),
-      state: createRateLimiter(RATE.state.capacity, RATE.state.perSecond),
-    };
-    limits.set(tabId, l);
-  }
-  return l;
-}
-
-/** 绑定仍然有效：标签存在、会话一致、是该 iframe 当前的加载代次。 */
-function boundTab(binding: FrameBinding): Tab | null {
-  const tab = tabById(binding.tabId);
-  if (!tab || tab.kind !== "page" || tab.session !== binding.session || tab.bookId !== binding.bookId) return null;
-  const conn = connectionFor(tab.id);
-  if (!conn || conn.currentGeneration !== binding.generation) return null;
-  return tab;
-}
 
 /** 规范化页面标题：去掉控制字符，合并空白。 */
 export function cleanTitle(title: string): string {
@@ -63,59 +33,65 @@ export function cleanTitle(title: string): string {
 
 let crossBookBusy = false;
 
+/** 后台标签（非当前激活标签）不得发起新标签和弹窗类动作（外链确认、klink 列表）。 */
+function isActive(tab: Tab): boolean {
+  return useTabs.getState().activeId === tab.id;
+}
+
 export function handleContentMessage(message: ContentToHost, binding: FrameBinding, now = performance.now()) {
-  const tab = boundTab(binding);
+  const tab = bindingCurrent(binding);
   if (!tab) return;
   const lim = limitsFor(tab.id);
   switch (message.type) {
     case "ready": {
       const model = tocModel(tab.bookId);
-      const path = canonicalPath(model, message.payload.path);
+      const path = message.payload.path;
       const node = model ? nodeForPath(model, path) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
       const pending = tab.pendingReveal;
-      useTabs.getState().update(tab.id, { ready: true, path, title, headings: message.payload.headings, error: null, pendingReveal: null });
-      if (pending && pathKey(pending.path) === pathKey(path)) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
+      const docUrl = confirmDocument(tab, path);
+      const samePage = tab.path !== null && tab.path === path;
+      useTabs.getState().update(tab.id, {
+        ready: true,
+        path,
+        title,
+        docUrl,
+        headings: message.payload.headings,
+        error: null,
+        pendingReveal: null,
+        // 书页自己换了文档：清空上一页专属的状态。
+        ...(samePage ? {} : { position: null, selection: null, scroll: null }),
+      });
+      if (pending && samePath(pending.path, path)) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
       const updated = tabById(tab.id);
       if (updated) callHooks("onReady", updated, message.payload);
       return;
     }
     case "navigate": {
-      if (!lim.navigate.take(now)) return;
+      if (!takeNavigate(tab.id, now)) return;
       const s = sessionOf(tab);
       if (!s) return;
       const decision = classifyNavigate(message.payload.href, s.contentBase);
       const newTab = message.payload.newTab;
       switch (decision.kind) {
         case "page":
-          if (newTab && !lim.sensitive.take(now)) return;
-          void openPage(tab.id, { path: decision.path, fragment: decision.fragment, url: decision.url, newTab });
+          if (newTab && (!isActive(tab) || !takeSensitive(tab.id, now))) return;
+          void openPage(tab.id, { path: decision.path, fragment: decision.fragment, url: decision.url, newTab, binding });
           return;
         case "open-book":
-          if (!lim.sensitive.take(now) || crossBookBusy) return;
+          if ((newTab && !isActive(tab)) || !takeSensitive(tab.id, now) || crossBookBusy) return;
           crossBookBusy = true;
-          invokeCommand("resolve_open_book", { session: tab.session, href: decision.href })
-            .then((opened) => {
-              const current = tabById(tab.id);
-              if (!current || current.session !== tab.session) {
-                // 来源标签已关闭或换书：在新标签打开（用户点击的结果不丢弃）。
-                adoptOpened(opened, { newTab: true });
-                return;
-              }
-              adoptOpened(opened, { newTab, replace: current });
-            })
-            .catch((e) => notify(i18n.t(`errors.crossBook.${errorCode(e)}`, { defaultValue: i18n.t("errors.crossBook.default") })))
-            .finally(() => {
-              crossBookBusy = false;
-            });
+          void crossBook(tab, decision.href, newTab, binding).finally(() => {
+            crossBookBusy = false;
+          });
           return;
         case "klink":
-          if (!lim.sensitive.take(now)) return;
-          void showKlink(tab, decision.type, decision.keywords);
+          if (!isActive(tab) || !takeSensitive(tab.id, now)) return;
+          void showKlink(tab, decision.type, decision.keywords, binding);
           return;
         case "external":
-          if (!lim.sensitive.take(now)) return;
-          void openExternal(tab.session, decision.url);
+          if (!isActive(tab) || !takeSensitive(tab.id, now)) return;
+          void openExternal(tab.session, decision.url, binding);
           return;
         case "reject":
           return;
@@ -124,8 +100,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     }
     case "position":
       if (!lim.state.take(now)) return;
-      useTabs.getState().update(tab.id, { position: { ...message.payload.locator, book: tab.bookId } });
-      callHooks("onPosition", tabById(tab.id)!);
+      recordPosition(tab.id, message.payload.locator);
       return;
     case "selection":
       if (!lim.state.take(now)) return;
@@ -140,7 +115,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "key": {
       if (!lim.state.take(now)) return;
       const action = contentShortcut(message.payload, isMac());
-      if (action && useTabs.getState().activeId === tab.id) runShortcut(action);
+      if (action && isActive(tab)) runShortcut(action);
       return;
     }
     case "swipe":
@@ -157,11 +132,34 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
 }
 
 /**
- * HHCtrl ALink/KLink 降级链接：只在当前书的关键词索引中查询这些关键词，列出页面让用户选择。
- * 契约没有提供 ALink（关联主题）数据，ALink 也按关键词索引查询。
+ * 跨书：只经 `resolve_open_book`。结果返回时重新核对完整绑定（标签、会话、BookId、加载代次、连接实例）：
+ * 来源标签已关闭、已导航到别的页面或换了书时，结果一律丢弃，并关闭为它创建的目标会话。
  */
-async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[]) {
+async function crossBook(tab: Tab, href: string, newTab: boolean, binding: FrameBinding) {
+  let opened;
+  try {
+    opened = await invokeCommand("resolve_open_book", { session: tab.session, href });
+  } catch (e) {
+    if (bindingCurrent(binding)) notify(i18n.t(`errors.crossBook.${errorCode(e)}`, { defaultValue: i18n.t("errors.crossBook.default") }));
+    return;
+  }
+  const current = bindingCurrent(binding);
+  if (!current) {
+    // 不能先登记再关闭：目标会话从未交给任何标签。
+    void invokeCommand("close_session", { session: opened.session }).catch(() => {});
+    return;
+  }
+  adoptOpened(opened, newTab ? { newTab: true, after: current.id } : { newTab: false, replace: current });
+}
+
+/**
+ * HHCtrl ALink/KLink 降级链接：只在当前书的关键词索引中查询这些关键词，列出页面让用户选择。
+ * 契约暂未提供 ALink（关联主题）数据（WP2.2b 的 alink_lookup 合入前），ALink 也按关键词索引查询。
+ * 列表保存来源绑定；查询完成与用户点击候选项时都重新核对，过期则丢弃。
+ */
+async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[], binding: FrameBinding) {
   await loadIndex(tab);
+  if (!bindingCurrent(binding)) return;
   const index = bookData(tab.bookId).index;
   const targets: { title: string; path: string; fragment: string | null }[] = [];
   if (index.status === "ready") {
@@ -176,5 +174,15 @@ async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[]) 
       if (targets.length >= 200) break;
     }
   }
-  useUi.getState().set({ klink: { tabId: tab.id, type, keywords, targets } });
+  useUi.getState().set({ klink: { binding, type, keywords, targets } });
 }
+
+/** 用户在 klink 列表中选择候选项：绑定仍有效才在来源标签打开。 */
+export function openKlinkTarget(target: { path: string; fragment: string | null }) {
+  const klink = useUi.getState().klink;
+  useUi.getState().set({ klink: null });
+  if (!klink || !bindingCurrent(klink.binding)) return;
+  void openPage(klink.binding.tabId, { path: target.path, fragment: target.fragment, binding: klink.binding });
+}
+
+export { closeSession };

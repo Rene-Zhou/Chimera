@@ -159,6 +159,11 @@ export interface Commands {
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   open_book: { args: { path: string; locator?: Locator }; result: OpenedBook };
   close_session: { args: { session: SessionId }; result: null };
+  /**
+   * 为同一本书创建独立的新会话（新凭证、新 content_base），用于在新标签打开同书页面。
+   * 来源会话已关闭时返回 session_closed。（WP2.2b 实现；合并时以 WP2.2b 为准。）
+   */
+  fork_session: { args: { session: SessionId }; result: OpenedBook };
   library_list: { args: undefined; result: Library };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   library_add: { args: { path: string }; result: LibraryBook };

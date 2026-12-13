@@ -2,7 +2,7 @@
  * 打开的书：内容会话（每个会话一个内容前缀与凭证）与按 BookId 缓存的目录、索引。
  *
  * 会话凭证与内容前缀只保存在主界面内存中：只写入使用该会话的标签的 iframe `src`，
- * 不写入 DOM 属性、设置、日志，也不传给其他标签。会话在没有标签引用时由 {@link releaseUnusedSessions} 关闭。
+ * 不写入 DOM 属性、设置、日志，也不传给其他标签。每个会话只属于一个标签，标签关闭或换书时关闭它（actions.closeSession）。
  */
 import { create } from "zustand";
 import type { BookId, BookInfo, OpenedBook, SessionId, Sitemap } from "../ipc/client";

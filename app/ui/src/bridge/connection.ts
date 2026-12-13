@@ -18,8 +18,10 @@ export interface FrameBinding {
   readonly tabId: string;
   readonly bookId: string;
   readonly session: string;
-  /** 加载代次：每次 load 递增。 */
+  /** 加载代次：每次 load 与主界面发起的导航都递增。 */
   readonly generation: number;
+  /** 发出消息的连接实例（iframe 元素换掉后是另一个实例）。 */
+  readonly connection: FrameConnection;
 }
 
 export type MessageHandler = (message: ContentToHost, binding: FrameBinding) => void;
@@ -46,7 +48,7 @@ export class FrameConnection {
 
   constructor(
     private readonly iframe: HTMLIFrameElement,
-    private readonly binding: Omit<FrameBinding, "generation">,
+    private readonly binding: Omit<FrameBinding, "generation" | "connection">,
     private readonly handler: MessageHandler,
   ) {
     iframe.addEventListener("load", this.onLoad);
@@ -59,6 +61,11 @@ export class FrameConnection {
 
   get currentGeneration(): number {
     return this.generation;
+  }
+
+  /** 已关闭（iframe 被移除、标签关闭或换书）。 */
+  get isClosed(): boolean {
+    return this.closed;
   }
 
   private handshake() {
@@ -76,7 +83,7 @@ export class FrameConnection {
       if (!message) return;
       if (message.type === "ready") this.readyGeneration = generation;
       if (message.type === "position") this.resolvePosition(message.payload.locator);
-      this.handler(message, { ...this.binding, generation });
+      this.handler(message, { ...this.binding, generation, connection: this });
     };
     this.port = port;
     peer.postMessage({ chimera: "hello", v: BRIDGE_PROTOCOL_VERSION, session: handshakeId() }, "*", [channel.port2]);

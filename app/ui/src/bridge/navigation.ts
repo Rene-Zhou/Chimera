@@ -11,7 +11,7 @@
  * 顺序重要：在共享 origin 的平台上，跨书与保留地址必须先于普通同源规则匹配。
  */
 import { LIMITS } from "./validate";
-import { decodeRelativePath, MAX_LINK_BYTES } from "../lib/paths";
+import { decodeRelativePath, isReservedPath, MAX_LINK_BYTES } from "../lib/paths";
 
 export const KLINK_LIMITS = { totalLength: 1024, maxKeywords: 32 } as const;
 
@@ -39,6 +39,14 @@ const reject = (reason: RejectReason): NavDecision => ({ kind: "reject", reason 
 function isLocalHost(host: string): boolean {
   const h = host.toLowerCase().replace(/\.$/, "");
   return h === "localhost" || h.endsWith(".localhost") || h === "127.0.0.1" || h === "[::1]" || h === "0.0.0.0";
+}
+
+function safeDecode(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
 /** 解析 klink 参数。不合法（超长、超过 32 个、类型未知）时返回 null。 */
@@ -80,10 +88,13 @@ export function classifyNavigate(href: string, contentBase: string): NavDecision
       const parsed = parseKlink(url.search);
       return parsed ? { kind: "klink", ...parsed } : reject("klink-params");
     }
+    // 规则 3：任何落在 _chimera/ 的地址（含 %5F 之类编码写法、大小写变体）。
+    if (isReservedPath("/" + safeDecode(rawPath.split("/")[0] ?? ""))) return reject("reserved");
+    // 无法与 Rust 路径规范化保持一致的写法一律拒绝：原文中的反斜杠与编码分隔符、解码后的点段或空段。
+    if (/\\|%(2f|5c)/i.test(href.split(/[?#]/, 1)[0] ?? "")) return reject("malformed");
     const path = decodeRelativePath(rawPath);
     if (path === null) return reject("malformed");
-    // 规则 3：任何解码后落在 _chimera/ 的地址（含 %5F 之类编码写法）。
-    if (path.slice(1).split("/")[0]?.toLowerCase() === "_chimera") return reject("reserved");
+    if (isReservedPath(path)) return reject("reserved");
     if (new TextEncoder().encode(rest).length > MAX_LINK_BYTES) return reject("malformed");
     let fragment: string | null = null;
     if (url.hash.length > 1) {
@@ -94,8 +105,6 @@ export function classifyNavigate(href: string, contentBase: string): NavDecision
       }
       if (fragment.length > LIMITS.fragment) return reject("malformed");
     }
-    // 规则 4：路径为空（前缀本身）时不导航。
-    if (path === "/") return reject("malformed");
     return { kind: "page", url: normalized, path, fragment };
   }
   // 与内容地址同一 scheme 与 host、但前缀不同：另一本书或另一个会话（共享 origin 平台）。

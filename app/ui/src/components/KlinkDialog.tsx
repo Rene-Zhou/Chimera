@@ -5,7 +5,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useTranslation } from "react-i18next";
 import { FileText } from "lucide-react";
-import { openPage } from "../state/actions";
+import { openKlinkTarget } from "../state/contentHost";
 import { useUi } from "../state/ui";
 import { Icon } from "./Icon";
 
@@ -33,10 +33,7 @@ export function KlinkDialog() {
                       key={x.path + "#" + (x.fragment ?? "")}
                       className="mi"
                       style={{ height: 32 }}
-                      onClick={() => {
-                        void openPage(klink.tabId, { path: x.path, fragment: x.fragment });
-                        close();
-                      }}
+                      onClick={() => openKlinkTarget(x)}
                     >
                       <Icon icon={FileText} size="sm" />
                       <span className="t">{x.title}</span>
