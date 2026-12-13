@@ -344,6 +344,8 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   if (!tab || tab.closing) return null;
   const s = sessionOf(tab);
   if (!s) return null;
+  // 前进、后退的目标来自本标签历史。并行取回当前位置与解析目标，慢页沿用最近上报的位置。
+  const leaving = target.historyDirection ? capturePosition(tab, 24) : null;
   const resolved = await resolveTarget(s, target);
   if (!resolved || !resolved.url.startsWith(s.contentBase)) return null;
   const { path, fragment, url } = resolved;
@@ -359,7 +361,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   const locator: PageLocator = target.reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
   const highlight = target.reveal?.highlight ?? false;
   // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
-  await capturePosition(tab);
+  await (leaving ?? capturePosition(tab));
   if (!navigationCurrent()) return null;
   callHooks("beforeNavigate", tab, { path, fragment, query: resolved.query, ...(target.historyDirection && { historyDirection: target.historyDirection }) });
   const conn = connections.get(tab.id);

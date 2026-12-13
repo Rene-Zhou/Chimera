@@ -1,6 +1,6 @@
 //! 在调用内容管线之前校验地址，并限制并行读取和改写数。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -72,11 +72,16 @@ fn address(uri: &Uri, mapped: bool) -> Option<Address<'_>> {
     Some(Address { book, token, path })
 }
 
+// 只保留当前会话已经改写的 HTML。会话最多 64 个，合计正文上限 64 MiB。
+const PAGE_CACHE_BYTES: usize = 1024 * 1024;
+type RecentPages = VecDeque<(String, Option<String>, ContentResponse)>;
+
 pub(crate) struct Session {
     pub token: String,
     pub base: String,
     pub book: Arc<Book>,
     service: ContentService,
+    pages: Mutex<RecentPages>,
 }
 
 #[derive(Debug, Serialize)]
@@ -89,6 +94,43 @@ pub(crate) struct PageTarget {
 }
 
 impl Session {
+    fn content(
+        &self,
+        path: &str,
+        query: Option<&str>,
+        range: Option<ByteRange>,
+    ) -> ContentResponse {
+        if range.is_some() || path.len().saturating_add(query.map_or(0, str::len)) > MAX_LINK {
+            return self.service.serve(path, query, range);
+        }
+        let matches =
+            |p: &(String, Option<String>, ContentResponse)| p.0 == path && p.1.as_deref() == query;
+        if let Ok(mut pages) = self.pages.lock()
+            && let Some(i) = pages.iter().position(matches)
+            && let Some(hit) = pages.remove(i)
+        {
+            let response = hit.2.clone();
+            pages.push_front(hit);
+            return response;
+        }
+        let response = self.service.serve(path, query, None);
+        if response.status == 200
+            && response.mime.starts_with("text/html")
+            && response.body.len() <= PAGE_CACHE_BYTES
+            && let Ok(mut pages) = self.pages.lock()
+        {
+            pages.retain(|p| !matches(p));
+            let mut bytes =
+                response.body.len() + pages.iter().map(|p| p.2.body.len()).sum::<usize>();
+            while pages.len() >= 4 || bytes > PAGE_CACHE_BYTES {
+                let Some(old) = pages.pop_back() else { break };
+                bytes -= old.2.body.len();
+            }
+            pages.push_front((path.to_owned(), query.map(str::to_owned), response.clone()));
+        }
+        response
+    }
+
     pub fn resolve_page_target(&self, href: &str) -> ApiResult<PageTarget> {
         let relative = href
             .strip_prefix(&self.base)
@@ -192,6 +234,7 @@ impl Sessions {
             base,
             book,
             service,
+            pages: Mutex::default(),
         });
         let mut registry = self.registry.write().map_err(|_| ApiError::Internal)?;
         registry.check(generation, source)?;
@@ -304,7 +347,7 @@ impl Sessions {
                 bridge(smoke)
             } else {
                 crate::smoke::resource(path, smoke)
-                    .unwrap_or_else(|| session.service.serve(path, request.uri().query(), range))
+                    .unwrap_or_else(|| session.content(path, request.uri().query(), range))
             };
             respond(
                 content,
@@ -610,6 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn recent_html_is_bounded_and_private_to_the_session() {
+        let sessions = Sessions::new(false);
+        let book = sessions.open(sample("basic-utf8.chm"), 0, None).unwrap();
+        let other = sessions.open(book.book.clone(), 0, Some(&book)).unwrap();
+        let get = |path: &str| sessions.serve(MAIN, &request(&book, path), false);
+        let first = get("index.htm");
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(get("index.htm").body(), first.body());
+        assert_eq!(book.pages.lock().unwrap().len(), 1);
+        assert!(other.pages.lock().unwrap().is_empty());
+        get("missing.htm");
+        assert_eq!(book.pages.lock().unwrap().len(), 1);
+        for i in 0..12 {
+            get(&format!("index.htm?variant={i}"));
+        }
+        let pages = book.pages.lock().unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages.front().unwrap().1.as_deref(), Some("variant=11"));
+        assert!(pages.iter().map(|p| p.2.body.len()).sum::<usize>() <= PAGE_CACHE_BYTES);
+    }
+
+    #[test]
     fn revoke_wins_before_delivery_and_cannot_interrupt_the_responder() {
         let sessions = Arc::new(Sessions::new(false));
         let book = sessions.open(sample("basic-utf8.chm"), 0, None).unwrap();
@@ -752,6 +817,7 @@ mod tests {
             base: original.base.clone(),
             book: original.book.clone(),
             service,
+            pages: Mutex::default(),
         });
         sessions
             .registry
