@@ -53,6 +53,7 @@ export const zhCN = {
     indexing: "正在建立索引 {{percent}}%，可以先阅读，完成后结果自动刷新",
     summary: "{{count}} 处，分布在 {{pages}} 页",
     matches: "{{count}} 处",
+    truncated: "只显示相关性最高的 {{shown}} 页（共 {{pages}} 页）。换一个更具体的词或缩小范围可以看到其余结果。",
     rootGroup: "书的根目录",
     noResult: "没有找到“{{query}}”",
     noResultHint: "检查错别字，或换一个更短的词。繁简体会自动互搜。",
@@ -220,6 +221,7 @@ export const zhCN = {
   },
   thumb: { text: "正文", hit: "命中", button: "按钮" },
   editor: {
+    tooMany: "最多保存 {{count}} 个自定义方案，请先删除不用的方案。",
     newTitle: "新建配色方案",
     editTitle: "编辑配色方案",
     name: "名称",
@@ -266,6 +268,8 @@ export const zhCN = {
     error: { default: "无法打开这个外部链接。", invalid_input: "这个外部链接的地址无效，没有打开。" },
   },
   errors: {
+    closeSession: "关闭书页会话失败，可能需要重新打开应用。",
+    fork: { default: "无法在新标签中打开这本书。", session_closed: "来源标签已关闭，无法在新标签中打开。" },
     noBackend: "没有连接到 Chimera 后端：界面以只读演示方式运行。",
     linkTooLong: "链接地址过长，无法打开。",
     deepLinkMissing: "请先把引用对应的 CHM 加入书库，再打开这个链接。",

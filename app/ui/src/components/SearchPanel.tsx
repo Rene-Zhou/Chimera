@@ -10,7 +10,7 @@ import { chapterOf } from "../lib/sitemap";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
 import { openLocator } from "../state/openHit";
-import { cancelSearch, groupHits, runSearch, searchInput, useSearch, type SearchScope } from "../state/search";
+import { cancelSearch, clearResults, groupHits, runSearch, searchInput, summarize, useSearch, type SearchScope } from "../state/search";
 import { useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { SpineDot } from "./Cover";
@@ -54,6 +54,19 @@ export function SearchPanel({ book }: { book: string | null }) {
     lastRun.current = key;
     void runSearch(input, book);
   };
+
+  // 切换书或标签：旧的书内结果不再对应当前会话，先清除（书库范围的结果与标签无关，保留）。
+  const prevBook = useRef(book);
+  const prevSession = useRef(tab?.session);
+  useEffect(() => {
+    if (prevBook.current === book && prevSession.current === tab?.session) return;
+    prevBook.current = book;
+    prevSession.current = tab?.session;
+    if (useSearch.getState().ran?.scope !== "library") {
+      lastRun.current = "";
+      clearResults();
+    }
+  }, [book, tab?.session]);
 
   useEffect(() => {
     const timer = setTimeout(() => run(false), DEBOUNCE_MS);
@@ -145,8 +158,9 @@ function SearchBody() {
   const titleFor = (book: string) =>
     library.find((b) => b.book === book)?.title ?? Object.values(sessions).find((x) => x.bookId === book)?.info.title ?? book.slice(0, 8);
   const report = s.report;
-  const total = useMemo(() => (report ? report.groups.reduce((n, g) => n + g.hits.reduce((m, h) => m + Math.max(1, h.match_count), 0), 0) : 0), [report]);
-  const pages = useMemo(() => (report ? report.groups.reduce((n, g) => n + g.hits.length, 0) : 0), [report]);
+  const summary = useMemo(() => (report ? summarize(report) : null), [report]);
+  const total = summary?.matches ?? 0;
+  const pages = summary?.shown ?? 0;
   const progress = s.progress;
   const indexing = s.status === "running" && progress && progress.pages_total > 0;
   const pct = indexing ? Math.round((progress.pages_done / Math.max(1, progress.pages_total)) * 100) : 0;
@@ -206,10 +220,11 @@ function SearchBody() {
             )
           ) : (
             <div className="ssum" role="status" aria-live="polite">
-              <span>{t("search.summary", { count: total, pages })}</span>
+              <span>{t("search.summary", { count: total, pages: summary?.pages ?? pages })}</span>
               <span style={{ marginLeft: "auto" }}>{t(`search.scope.${s.ran?.scope ?? s.scope}`)}</span>
             </div>
           )}
+          {summary?.truncated && <p className="note" role="status">{t("search.truncated", { shown: summary.shown, pages: summary.pages })}</p>}
           {report.groups.map((g) => (
             <div key={g.book}>
               {(s.ran?.scope === "library" || report.groups.length > 1) && g.hits.length > 0 && (

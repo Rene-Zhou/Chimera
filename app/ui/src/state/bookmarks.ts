@@ -17,19 +17,31 @@ interface BookmarksState {
   setNote(id: number, note: string): void;
 }
 
+/** 在途的列表加载：判断“当前页是否已有书签”前必须等它完成。 */
+const inflight = new Map<string, Promise<void>>();
+
 export const useBookmarks = create<BookmarksState>((set, get) => ({
   byBook: {},
   status: {},
-  async load(book, force = false) {
-    if (!force && get().status[book]) return;
+  load(book, force = false) {
+    const pending = inflight.get(book);
+    if (pending && !force) return pending;
+    if (!force && get().status[book] === "ready") return Promise.resolve();
     set((s) => ({ status: { ...s.status, [book]: "loading" } }));
-    try {
-      const list = await invokeCommand("bookmarks_list", { book });
-      set((s) => ({ byBook: { ...s.byBook, [book]: list }, status: { ...s.status, [book]: "ready" } }));
-    } catch (e) {
-      void errorCode(e);
-      set((s) => ({ status: { ...s.status, [book]: "error" } }));
-    }
+    const run: Promise<void> = (async () => {
+      await Promise.resolve();
+      try {
+        const list = await invokeCommand("bookmarks_list", { book });
+        set((s) => ({ byBook: { ...s.byBook, [book]: list }, status: { ...s.status, [book]: "ready" } }));
+      } catch (e) {
+        void errorCode(e);
+        set((s) => ({ status: { ...s.status, [book]: "error" } }));
+      } finally {
+        if (inflight.get(book) === run!) inflight.delete(book);
+      }
+    })();
+    inflight.set(book, run);
+    return run;
   },
   async add(locator, title) {
     try {
@@ -63,9 +75,9 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
   },
 }));
 
-/** 当前页是否已有书签（按路径，大小写不敏感）。 */
+/** 当前页的书签：先精确匹配路径，再大小写不敏感匹配（与 Rust `PathIndex::lookup` 一致）。 */
 export function bookmarkForPath(list: readonly Bookmark[] | undefined, path: string | null): Bookmark | null {
   if (!list || !path) return null;
   const key = path.toLowerCase();
-  return list.find((b) => b.locator.path.toLowerCase() === key) ?? null;
+  return list.find((b) => b.locator.path === path) ?? list.find((b) => b.locator.path.toLowerCase() === key) ?? null;
 }

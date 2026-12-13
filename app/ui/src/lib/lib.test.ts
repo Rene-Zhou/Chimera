@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SitemapNode } from "../../../ipc/commands";
-import { decodeRelativePath, encodeBookPath, MAX_LINK_BYTES, pageUrl } from "./paths";
+import { decodeRelativePath, documentKey, encodeBookPath, isSafeBookPath, MAX_LINK_BYTES, pageUrl } from "./paths";
 import { formatShortcut, matchShortcut } from "./platform";
 import { ancestors, buildIndex, buildTree, canonicalPath, chapterOf, filterRows, nodeForPath, sectionPath, visibleRows } from "./sitemap";
 
@@ -23,6 +23,21 @@ describe("paths", () => {
     expect(pageUrl(base, "/a.htm", "f".repeat(1025))).toBeNull();
     expect(pageUrl(base, "/a.htm", "f".repeat(1024))).not.toBeNull();
   });
+  it("无法安全规范化的路径一律拒绝（与 Rust 规范化不一致的写法）", () => {
+    for (const rel of ["a%2fb.htm", "a%2Fb.htm", "a%5cb.htm", "a\\b.htm", "a/%2e%2e/b.htm", "a/%2E/b.htm", "a//b.htm", "a/", "", "a%00b.htm", "a%2523b.htm"]) {
+      expect(decodeRelativePath(rel), rel).toBeNull();
+    }
+    for (const p of ["/a\\b.htm", "/a/../b.htm", "/./a.htm", "/a//b.htm", "/a%25b.htm", "/"]) expect(isSafeBookPath(p), p).toBe(false);
+    expect(pageUrl(base, "/a/../b.htm")).toBeNull();
+    expect(pageUrl(base, "/a%2fb.htm")).toBeNull();
+  });
+  it("documentKey：路径解码后区分大小写，保留查询参数，去掉锚点", () => {
+    expect(documentKey(base + "a%20(1).htm#x", base)).toBe("/a (1).htm");
+    expect(documentKey(base + "a%20%281%29.htm", base)).toBe("/a (1).htm");
+    expect(documentKey(base + "A.htm", base)).not.toBe(documentKey(base + "a.htm", base));
+    expect(documentKey(base + "a.htm?x=1#y", base)).toBe("/a.htm?x=1");
+    expect(documentKey("chm://localhost/other/t/a.htm", base)).toBeNull();
+  });
   it("decodeRelativePath 与 encodeBookPath 往返", () => {
     for (const p of ["/a/b.htm", "/目录/法术.htm", "/x%23y.htm", "/a b.htm"]) expect(decodeRelativePath(encodeBookPath(p))).toBe(p);
     expect(decodeRelativePath("%E0%A4")).toBeNull();
@@ -43,6 +58,13 @@ describe("sitemap", () => {
     expect(visibleRows(m, new Set([1]))).toEqual([0, 1, 2, 4, 5]);
     expect(visibleRows(m, new Set([1, 2]))).toEqual([0, 1, 2, 3, 4, 5]);
     expect(visibleRows(m, new Set([2]))).toEqual([0, 1, 5]);
+  });
+  it("路径查找精确匹配优先，再大小写不敏感", () => {
+    const twin = buildTree([node(0, null, "A", "/Page.htm"), node(1, null, "a", "/page.htm")]);
+    expect(nodeForPath(twin, "/page.htm")).toBe(1);
+    expect(nodeForPath(twin, "/Page.htm")).toBe(0);
+    expect(nodeForPath(twin, "/PAGE.htm")).toBe(0);
+    expect(canonicalPath(twin, "/page.htm")).toBe("/page.htm");
   });
   it("路径查找大小写不敏感，锚点优先", () => {
     expect(nodeForPath(m, "/CH1/ROLE.HTM")).toBe(2);

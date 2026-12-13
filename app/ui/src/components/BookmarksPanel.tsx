@@ -5,8 +5,8 @@ import { Pencil, Plus, Trash2 } from "lucide-react";
 import { formatShortcut } from "../lib/platform";
 import { nodeForPath, ancestors } from "../lib/sitemap";
 import { relativeTime } from "../lib/time";
-import { toggleBookmark } from "../state/bookmarkActions";
-import { useBookmarks } from "../state/bookmarks";
+import { addBookmark } from "../state/bookmarkActions";
+import { bookmarkForPath, useBookmarks } from "../state/bookmarks";
 import { useBooks } from "../state/books";
 import { openLocator } from "../state/openHit";
 import { useSettings } from "../state/settings";
@@ -32,13 +32,14 @@ export function BookmarksPanel({ book }: { book: string }) {
   }, [book]);
 
   const sorted = [...(list ?? [])].sort((a, b) => b.created_at - a.created_at);
-  const canAdd = tab?.kind === "page" && Boolean(tab.path) && tab.bookId === book;
+  // 加号只添加：当前页已有书签或列表尚未加载完成时禁用。
+  const canAdd = tab?.kind === "page" && Boolean(tab.path) && tab.bookId === book && status === "ready" && !bookmarkForPath(list, tab.path);
 
   return (
     <>
       <div className="ph">
         <h2>{t("views.bookmarks")}</h2>
-        <button className="ibtn" aria-label={t("bookmarks.addCurrent")} data-tip={`${t("bookmarks.addCurrent")} ${key ? formatShortcut(key) : ""}`} data-tip-pos="end" disabled={!canAdd} onClick={() => void toggleBookmark()}>
+        <button className="ibtn" aria-label={t("bookmarks.addCurrent")} data-tip={`${t("bookmarks.addCurrent")} ${key ? formatShortcut(key) : ""}`} data-tip-pos="end" disabled={!canAdd} onClick={() => void addBookmark()}>
           <Icon icon={Plus} />
         </button>
       </div>

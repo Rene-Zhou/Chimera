@@ -55,6 +55,7 @@ export const en = {
     summary_one: "{{count}} match on {{pages}} pages",
     matches: "{{count}} matches",
     matches_one: "{{count}} match",
+    truncated: "Showing the {{shown}} most relevant of {{pages}} pages. Use a more specific word or a narrower scope to see the rest.",
     rootGroup: "Book root",
     noResult: "No results for “{{query}}”",
     noResultHint: "Check the spelling or try a shorter word. Simplified and Traditional Chinese match each other.",
@@ -228,6 +229,7 @@ export const en = {
   },
   thumb: { text: "Text", hit: "Hit", button: "Button" },
   editor: {
+    tooMany: "You can save up to {{count}} custom schemes. Delete one you no longer use first.",
     newTitle: "New color scheme",
     editTitle: "Edit color scheme",
     name: "Name",
@@ -274,6 +276,8 @@ export const en = {
     error: { default: "Couldn’t open this external link.", invalid_input: "This external link isn’t a valid address; it wasn’t opened." },
   },
   errors: {
+    closeSession: "Closing the page session failed; you may need to restart the app.",
+    fork: { default: "Couldn’t open this book in a new tab.", session_closed: "The source tab was closed, so the new tab couldn’t be opened." },
     noBackend: "Not connected to the Chimera backend: running as a read-only demo.",
     linkTooLong: "The link is too long to open.",
     deepLinkMissing: "Add the cited CHM to your library first, then open the link again.",

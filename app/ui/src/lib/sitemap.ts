@@ -11,7 +11,9 @@ export interface TreeModel {
   /** 子树结束位置（不含）：先序中 `id + 1 .. end[id]` 为它的全部后代。 */
   readonly end: Int32Array;
   readonly childCount: Int32Array;
-  /** 规范化路径（小写）→ 第一个指向它的节点。 */
+  /** 路径原文 → 第一个指向它的节点（精确匹配优先，与 Rust `PathIndex::lookup` 一致）。 */
+  readonly byExactPath: ReadonlyMap<string, number>;
+  /** 大小写折叠后的路径 → 第一个指向它的节点。 */
   readonly byPath: ReadonlyMap<string, number>;
   /** 顶层节点。 */
   readonly roots: readonly number[];
@@ -26,6 +28,7 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
   const end = new Int32Array(n);
   const childCount = new Int32Array(n);
   const byPath = new Map<string, number>();
+  const byExactPath = new Map<string, number>();
   const roots: number[] = [];
   const valid = nodes.every((node, i) => node.id === i && (node.parent_id === null || (node.parent_id >= 0 && node.parent_id < i)));
   for (let i = 0; i < n; i += 1) {
@@ -37,6 +40,7 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
       childCount[parent] = childCount[parent]! + 1;
     }
     if (node.path) {
+      if (!byExactPath.has(node.path)) byExactPath.set(node.path, i);
       const key = pathKey(node.path);
       if (!byPath.has(key)) byPath.set(key, i);
     }
@@ -47,7 +51,7 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
     const parent = valid ? nodes[i]!.parent_id : null;
     if (parent !== null && end[i]! > end[parent]!) end[parent] = end[i]!;
   }
-  return { nodes, depth, end, childCount, byPath, roots };
+  return { nodes, depth, end, childCount, byExactPath, byPath, roots };
 }
 
 /** 节点的祖先（自根向下，不含自身）。 */
@@ -61,23 +65,24 @@ export function ancestors(model: TreeModel, id: number): number[] {
   return out;
 }
 
-/** 按书内路径（大小写不敏感）找目录节点；有锚点时优先取锚点相同的节点。 */
+/** 按书内路径找目录节点：先精确匹配，再大小写不敏感匹配；有锚点时优先取锚点相同的节点。 */
 export function nodeForPath(model: TreeModel, path: string, fragment?: string | null): number | null {
-  const key = pathKey(path);
-  const first = model.byPath.get(key);
+  const exact = model.byExactPath.get(path);
+  const first = exact ?? model.byPath.get(pathKey(path));
   if (first === undefined) return null;
   if (fragment) {
+    const match = (p: string) => (exact !== undefined ? p === path : pathKey(p) === pathKey(path));
     for (let i = first; i < model.nodes.length; i += 1) {
       const node = model.nodes[i]!;
-      if (node.path && pathKey(node.path) === key && node.fragment === fragment) return i;
+      if (node.path && match(node.path) && node.fragment === fragment) return i;
     }
   }
   return first;
 }
 
-/** 把 bridge 上报的路径规范化为目录中的写法（bridge 保留请求 URL 的大小写）。 */
+/** 把 bridge 上报的路径规范化为目录中的写法：精确命中时原样返回，否则取大小写不敏感命中的写法。 */
 export function canonicalPath(model: TreeModel | null, path: string): string {
-  if (!model) return path;
+  if (!model || model.byExactPath.has(path)) return path;
   const id = model.byPath.get(pathKey(path));
   return id === undefined ? path : (model.nodes[id]!.path ?? path);
 }

@@ -45,6 +45,25 @@ const POLL_MS = 80;
 
 let current: { job: string | null; token: number } = { job: null, token: 0 };
 
+/** 清除结果（切换书或标签后，旧结果不再对应当前会话）。 */
+export function clearResults() {
+  cancelSearch();
+  useSearch.setState({ status: "idle", report: null, progress: null, error: null, selected: null, ran: null });
+}
+
+/** 结果概况：命中处数、展示的页数、实际页数（`total_pages`）与是否被截断。 */
+export function summarize(report: SearchReport) {
+  let matches = 0;
+  let shown = 0;
+  let pages = 0;
+  for (const g of report.groups) {
+    shown += g.hits.length;
+    pages += Math.max(g.total_pages, g.hits.length);
+    for (const h of g.hits) matches += Math.max(1, h.match_count);
+  }
+  return { matches, shown, pages, truncated: pages > shown };
+}
+
 export function cancelSearch() {
   const job = current.job;
   current = { job: null, token: current.token + 1 };
@@ -72,7 +91,8 @@ export async function runSearch(input: SearchInput, book: string | null) {
   cancelSearch();
   const token = current.token;
   const { scope } = useSearch.getState();
-  useSearch.setState({ status: "running", progress: null, error: null, selected: null, ran: { query: input.query, scope, book } });
+  // 新查询运行期间不显示旧结果（旧结果可能来自另一本书或另一个标签的会话）。
+  useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: { query: input.query, scope, book } });
   try {
     const job = await invokeCommand("search_start", { request: input });
     if (current.token !== token) {

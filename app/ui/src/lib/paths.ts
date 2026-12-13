@@ -35,38 +35,104 @@ export function encodeBookPath(path: string): string {
     .join("/");
 }
 
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\u0000-\u001f\u007f]/;
+
 /**
- * 由内容前缀、书内路径与可选锚点得到 iframe 地址。超过 Rust 的长度上限或路径落在应用保留目录 `_chimera/`
- * 时返回 null（协议层同样会拒绝）。
+ * 书内路径（Locator.path 形式）是否可以无歧义地映射到内容地址：以 / 开头，各段非空、不是 `.` / `..`，
+ * 不含反斜杠、控制字符与字面 `%`（`%23` 是 Locator 对文件名中 `#` 的写法，除外）。
+ * Rust 的内容管线会把反斜杠当分隔符、解析点段，前端不做这类规范化，遇到一律拒绝。
  */
-export function pageUrl(contentBase: string, path: string, fragment?: string | null): string | null {
-  if (!path.startsWith("/")) return null;
-  if (path.slice(1).split("/")[0]?.toLowerCase() === "_chimera") return null;
-  if (fragment && [...fragment].length > MAX_FRAGMENT_CHARS) return null;
-  const relative = encodeBookPath(path) + (fragment ? "#" + encodeComponent(fragment) : "");
-  if (encoder.encode(relative).length > MAX_LINK_BYTES) return null;
-  return contentBase + relative;
+export function isSafeBookPath(path: string): boolean {
+  if (!path.startsWith("/") || path.includes("\\") || path.includes("#") || CONTROL.test(path)) return false;
+  return path
+    .slice(1)
+    .split("/")
+    .every((segment) => segment !== "" && segment !== "." && segment !== ".." && !segment.replaceAll("%23", "").includes("%"));
 }
 
-/** 把内容前缀之后的相对地址（不含 ? 与 #）解码为 Locator.path 形式。解码失败时返回 null。 */
+/** 路径是否落在应用保留目录 `_chimera/`（大小写不敏感）。 */
+export function isReservedPath(path: string): boolean {
+  return path.slice(1).split("/")[0]?.toLowerCase() === "_chimera";
+}
+
+/**
+ * 由内容前缀、书内路径与可选锚点得到 iframe 地址。路径不安全、落在保留目录、超过 Rust 的长度上限时返回 null
+ * （协议层同样会拒绝）。生成后再核对一次：地址以完整会话前缀开头，且解码回来正好是原路径。
+ */
+export function pageUrl(contentBase: string, path: string, fragment?: string | null): string | null {
+  if (!isSafeBookPath(path) || isReservedPath(path)) return null;
+  if (fragment && [...fragment].length > MAX_FRAGMENT_CHARS) return null;
+  const encodedPath = encodeBookPath(path);
+  const relative = encodedPath + (fragment ? "#" + encodeComponent(fragment) : "");
+  if (encoder.encode(relative).length > MAX_LINK_BYTES) return null;
+  const url = contentBase + relative;
+  if (!url.startsWith(contentBase) || decodeRelativePath(encodedPath) !== path) return null;
+  return url;
+}
+
+/**
+ * 把内容前缀之后的相对地址（不含 ? 与 #）解码为 Locator.path 形式。无法安全规范化时返回 null：
+ * 反斜杠、编码的分隔符（`%2f` / `%5c`）、解码后的点段或空段、控制字符、解码失败。
+ */
 export function decodeRelativePath(relative: string): string | null {
+  if (relative.includes("\\") || /%(2f|5c)/i.test(relative)) return null;
+  let decoded: string;
   try {
-    const decoded = relative
+    decoded = relative
       .split("/")
-      .map((segment) => decodeURIComponent(segment).replaceAll("#", "%23"))
+      .map((segment) => {
+        const d = decodeURIComponent(segment);
+        if (d.includes("%")) throw new Error("literal %");
+        return d.replaceAll("#", "%23");
+      })
       .join("/");
-    return "/" + decoded.replace(/^\/+/, "");
+  } catch {
+    return null;
+  }
+  const path = "/" + decoded;
+  return isSafeBookPath(path) ? path : null;
+}
+
+/** 去掉锚点后的规范地址（`URL.href`）；无法解析时返回 null。 */
+export function documentUrl(url: string): string | null {
+  try {
+    const u = new URL(url);
+    u.hash = "";
+    return u.href;
   } catch {
     return null;
   }
 }
 
-/** CHM 路径大小写不敏感：比较用的键。 */
+/**
+ * 大小写不敏感比较用的键（近似 Rust `PathIndex` 的 Unicode 简单大小写折叠）。
+ * 查找时应先精确匹配，再用它做大小写不敏感匹配。
+ */
 export function pathKey(path: string): string {
   return path.toLowerCase();
+}
+
+/** 两个书内路径是否指向同一条目：精确相同，或大小写折叠后相同。 */
+export function samePath(a: string, b: string): boolean {
+  return a === b || pathKey(a) === pathKey(b);
 }
 
 /** 路径的文件名部分，用作标题兜底。 */
 export function fileName(path: string): string {
   return path.split("/").pop() || path;
+}
+
+/**
+ * 同文档比较用的键：会话前缀之后的路径按 {@link decodeRelativePath} 解码（区分大小写），保留查询参数原文，
+ * 去掉锚点。不在该前缀下或无法安全解码时返回 null（不走同文档快捷路径）。
+ * 这样 `(`、中文等字符的不同百分号写法不会被当成不同文档，大小写或查询参数不同则视为不同文档。
+ */
+export function documentKey(url: string, contentBase: string): string | null {
+  const doc = documentUrl(url);
+  if (!doc || !doc.startsWith(contentBase)) return null;
+  const rest = doc.slice(contentBase.length);
+  const q = rest.indexOf("?");
+  const path = decodeRelativePath(q < 0 ? rest : rest.slice(0, q));
+  return path === null ? null : path + (q < 0 ? "" : rest.slice(q));
 }

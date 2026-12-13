@@ -79,10 +79,17 @@ describe("书库与书签辅助", () => {
     const b = (book: string, last: number | null, added: number): LibraryBook => ({ book, file: book, title: book, size: 0, mtime: 0, added_at: added, last_opened_at: last });
     expect(sortLibrary([b("a", null, 5), b("b", 10, 1), b("c", 20, 1), b("d", null, 9)]).map((x) => x.book)).toEqual(["c", "b", "d", "a"]);
   });
-  it("按路径（大小写不敏感）找书签", () => {
-    const list = [{ id: 1, title: "x", created_at: 0, locator: { book: "b", path: "/A.htm" } }];
+  it("按路径找书签：精确匹配优先，再大小写不敏感", () => {
+    const list = [{ id: 1, title: "x", created_at: 0, locator: { book: "b", path: "/A.htm" } }, { id: 2, title: "y", created_at: 0, locator: { book: "b", path: "/a.htm" } }];
+    expect(bookmarkForPath(list, "/a.htm")?.id).toBe(2);
+    expect(bookmarkForPath(list, "/A.htm")?.id).toBe(1);
     expect(bookmarkForPath(list, "/a.HTM")?.id).toBe(1);
     expect(bookmarkForPath(list, "/b.htm")).toBeNull();
+  });
+  it("搜索概况：用 total_pages 展示页数并判断是否截断", async () => {
+    const { summarize } = await import("./search");
+    const hit = { match_count: 3 } as never;
+    expect(summarize({ schema_version: 1, unavailable_books: [], groups: [{ book: "b", total_pages: 250, hits: [hit, hit] }] })).toEqual({ matches: 6, shown: 2, pages: 250, truncated: true });
   });
 });
 
