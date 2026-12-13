@@ -2,6 +2,7 @@
 macro_rules! production_commands {
     ($callback:ident $(, $extra:ident)*) => {
         $callback!(
+            desktop_window,
             pick_book,
             open_book,
             close_session,

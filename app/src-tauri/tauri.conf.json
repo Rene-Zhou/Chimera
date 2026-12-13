@@ -21,7 +21,14 @@
       }
     ],
     "security": {
-      "capabilities": ["main"],
+      "capabilities": ["main", {
+        "identifier": "preferences",
+        "description": "macOS 本地设置窗口",
+        "platforms": ["macOS"],
+        "local": true,
+        "webviews": ["preferences"],
+        "permissions": ["allow-desktop-window", "allow-settings-get", "allow-settings-merge"]
+      }],
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; frame-src chm: http://chm.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }
   },

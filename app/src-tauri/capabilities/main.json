@@ -6,6 +6,7 @@
     "main"
   ],
   "permissions": [
+    "allow-desktop-window",
     "allow-pick-book",
     "allow-open-book",
     "allow-close-session",

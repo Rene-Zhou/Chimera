@@ -548,18 +548,79 @@ pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -
 }
 
 #[tauri::command]
-pub(crate) async fn settings_get(state: State<'_, AppState>) -> ApiResult<Value> {
-    let store = state.store.clone();
-    blocking(move || Ok(store.settings()?)).await
+pub(crate) async fn desktop_window(window: tauri::WebviewWindow, action: String) -> ApiResult<()> {
+    #[cfg(target_os = "macos")]
+    return crate::desktop::action(&window, &action);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (window, action);
+        Err(ApiError::Forbidden)
+    }
 }
 
 #[tauri::command]
-pub(crate) async fn settings_merge(state: State<'_, AppState>, patch: Value) -> ApiResult<()> {
+pub(crate) async fn settings_get(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+) -> ApiResult<Value> {
+    let store = state.store.clone();
+    let settings = blocking(move || Ok(store.settings()?)).await?;
+    #[cfg(target_os = "macos")]
+    if window.label() == "preferences" {
+        let mut visible = settings;
+        if let Some(obj) = visible.as_object_mut() {
+            obj.retain(|k, _| {
+                crate::desktop::preference_key(k)
+                    || matches!(
+                        k.as_str(),
+                        "appearance"
+                            | "language"
+                            | "fontFamily"
+                            | "lineHeight"
+                            | "fontSize"
+                            | "contentMaxWidth"
+                    )
+            });
+        }
+        return Ok(visible);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+    Ok(settings)
+}
+
+#[tauri::command]
+pub(crate) async fn settings_merge(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    patch: Value,
+) -> ApiResult<()> {
     if !patch.is_object() {
         return Err(ApiError::InvalidInput);
     }
+    #[cfg(target_os = "macos")]
+    let notify = {
+        let keys = patch.as_object().ok_or(ApiError::InvalidInput)?.keys();
+        if window.label() == "preferences"
+            && keys.clone().any(|key| !crate::desktop::preference_key(key))
+        {
+            return Err(ApiError::Forbidden);
+        }
+        keys.into_iter()
+            .any(|key| crate::desktop::preference_key(key))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
     let store = state.store.clone();
-    blocking(move || Ok(store.merge_settings(&patch)?)).await
+    #[cfg(target_os = "macos")]
+    blocking(move || crate::desktop::merge_preferences(&store, patch)).await?;
+    #[cfg(not(target_os = "macos"))]
+    blocking(move || Ok(store.merge_settings(&patch)?)).await?;
+    #[cfg(target_os = "macos")]
+    if notify {
+        crate::desktop::notify_change(&window);
+    }
+    Ok(())
 }
 
 #[tauri::command]

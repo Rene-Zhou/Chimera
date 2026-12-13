@@ -2,6 +2,8 @@
 
 mod book;
 mod commands;
+#[cfg(target_os = "macos")]
+mod desktop;
 mod open_requests;
 mod protocol;
 mod search;
@@ -224,11 +226,14 @@ fn is_shell_url(url: &Url, dev_origin: Option<&str>) -> bool {
 }
 
 fn ipc_authorized(label: &str, headers: &HeaderMap, secret: &str) -> bool {
+    label == MAIN && valid_key(headers, secret)
+}
+
+fn valid_key(headers: &HeaderMap, secret: &str) -> bool {
     let mut values = headers.get_all(IPC_HEADER).iter();
-    label == MAIN
-        && values
-            .next()
-            .is_some_and(|value| value.as_bytes() == secret.as_bytes())
+    values
+        .next()
+        .is_some_and(|value| value.as_bytes() == secret.as_bytes())
         && values.next().is_none()
 }
 
@@ -276,11 +281,18 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
 
+    #[cfg(target_os = "macos")]
+    let preferences = desktop::Preferences::new(dev_origin.clone())?;
+    #[cfg(target_os = "macos")]
+    let script = desktop::identify(script, MAIN);
+
     macro_rules! handler {
         ($($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
     }
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = app_commands!(handler);
     let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.manage(preferences.clone());
     #[cfg(target_os = "android")]
     let builder = builder.invoke_system(
         r#"
@@ -307,7 +319,11 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 focus_main(app);
             }))
             .plugin(tauri_plugin_deep_link::init())
-            .plugin(tauri_plugin_window_state::Builder::default().build())
+            .plugin(
+                tauri_plugin_window_state::Builder::default()
+                    .with_denylist(&["preferences"])
+                    .build(),
+            )
     };
 
     let ipc_audit = smoke.clone();
@@ -340,6 +356,13 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 request.message.headers(),
                 &secret,
             );
+            #[cfg(target_os = "macos")]
+            let authorized = authorized
+                || preferences.authorized(
+                    request.message.webview_ref().label(),
+                    request.message.command(),
+                    request.message.headers(),
+                );
             if let Some(smoke) = &ipc_audit {
                 smoke.ipc(request.message.command(), authorized);
             }
@@ -368,7 +391,10 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .context("缺少主窗口配置")?;
                 let navigation_sessions = sessions.clone();
                 let navigation_audit = smoke.clone();
-                let window = WebviewWindowBuilder::from_config(app, config)?
+                let builder = WebviewWindowBuilder::from_config(app, config)?;
+                #[cfg(target_os = "macos")]
+                let builder = desktop::overlay(builder);
+                let window = builder
                     .initialization_script(&script)
                     .on_navigation(move |url| {
                         // WebView2 只将顶层导航交给这个回调。WebKit 不传目标 frame。
@@ -433,11 +459,28 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
         }
         #[cfg(target_os = "macos")]
         RunEvent::Reopen { .. } => focus_main(app),
+        #[cfg(target_os = "macos")]
+        RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::CloseRequested { api, .. },
+            ..
+        } if label == "preferences" => {
+            // 原生红灯也要等最后的偏好落盘。前端尚未挂载时直接关闭。
+            if let Some(window) = app.get_webview_window(&label)
+                && window.eval("if (window.dispatchEvent(new Event('chimera-close', {cancelable:true}))) window.chimeraInvoke('desktop_window', {action:'close'})").is_ok()
+            {
+                api.prevent_close();
+            }
+        }
         RunEvent::WindowEvent {
             label,
             event: tauri::WindowEvent::Destroyed,
             ..
         } if label == MAIN => {
+            #[cfg(target_os = "macos")]
+            if let Some(preferences) = app.get_webview_window("preferences") {
+                let _ = preferences.close();
+            }
             app.state::<AppState>().reset_window();
             if let Some(smoke) = &smoke_events
                 && smoke.fail(format_args!("window-destroyed"))

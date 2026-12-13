@@ -22,7 +22,21 @@ fn application_capability_is_local_and_matches_all_commands() {
     let app: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let capability: Value =
         serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
-    assert_eq!(app["app"]["security"]["capabilities"], json!(["main"]));
+    let caps = app["app"]["security"]["capabilities"].as_array().unwrap();
+    assert_eq!(caps.len(), 2);
+    assert_eq!(caps[0], "main");
+    assert_eq!(caps[1]["webviews"], json!(["preferences"]));
+    assert_eq!(caps[1]["platforms"], json!(["macOS"]));
+    assert_eq!(caps[1]["local"], true);
+    assert!(caps[1].get("remote").is_none());
+    assert_eq!(
+        caps[1]["permissions"],
+        json!([
+            "allow-desktop-window",
+            "allow-settings-get",
+            "allow-settings-merge"
+        ])
+    );
     assert_eq!(capability["identifier"], "main");
     assert_eq!(capability["local"], true);
     assert_eq!(capability["webviews"], json!(["main"]));
