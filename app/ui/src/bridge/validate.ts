@@ -6,6 +6,7 @@
  * 与 bridge README 的上限一致，并为书页伪造的超长值留出明确的拒绝边界。
  */
 import type { ContentToHost, Heading, PageLocator, TextQuote } from "../../../bridge/protocol";
+import { isDocumentQuery } from "../lib/paths";
 
 export const LIMITS = {
   path: 4096,
@@ -100,6 +101,8 @@ export function parseContentMessage(data: unknown): ContentToHost | null {
   switch (data.type) {
     case "ready": {
       if (!isBookPath(p.path) || !str(p.title, LIMITS.title) || !Array.isArray(p.headings)) return null;
+      const query = p.query;
+      if (query !== undefined && query !== null && !isDocumentQuery(query)) return null;
       if (p.headings.length > LIMITS.headings) return null;
       const headings: Heading[] = [];
       for (const h of p.headings) {
@@ -107,7 +110,7 @@ export function parseContentMessage(data: unknown): ContentToHost | null {
         if (!parsed) return null;
         headings.push(parsed);
       }
-      return { type: "ready", payload: { path: p.path, title: p.title, headings } };
+      return { type: "ready", payload: { path: p.path, ...(query !== undefined && { query }), title: p.title, headings } };
     }
     case "navigate":
       if (!str(p.href, LIMITS.href, 1) || !bool(p.newTab)) return null;

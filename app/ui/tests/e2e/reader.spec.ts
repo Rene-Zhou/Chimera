@@ -76,6 +76,32 @@ test("历史：同路径不同查询的页面分别入栈，前进时保留查�
   await expect(second).toBeInViewport();
 });
 
+test("书页脚本自行切换同路径查询后，历史、快照和返回旧查询都使用实际文档", async ({ page }) => {
+  // 模拟没有可拦截 navigate 事件的 WebView，脚本导航直接加载新文档。
+  await page.addInitScript(() => {
+    if (window !== window.top) window.navigation?.addEventListener("navigate", (event) => event.stopImmediatePropagation(), true);
+  });
+  const h = await setup(page);
+  await openToc(page, "Tests", "Links");
+  const queryLink = h.frame().locator("#query");
+  await queryLink.click();
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  const query = () => page.frames().find((f) => f.url().includes("/links.htm"))?.url().split("?")[1]?.split("#")[0];
+  const resolves = async () => (await h.ipc()).filter((c) => c.command === "resolve_page_target").length;
+  const before = await resolves();
+  await h.frame().locator("body").evaluate(() => { location.search = "?view=3&source=x%23y"; });
+  await expect.poll(query).toBe("view=3&source=x%23y");
+  await expect(h.frame().locator("body")).toHaveCSS("font-size", "17px");
+  expect(await resolves()).toBe(before);
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs[0]?.query))
+    .toBe("view=3&source=x%23y");
+  await queryLink.click();
+  await expect.poll(query).toBe("view=2&source=a%23b");
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  await backButton(page).click();
+  await expect.poll(query).toBe("view=3&source=x%23y");
+});
+
 test("重启后用新会话恢复原始查询串与页内位置", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Tests", "Links");

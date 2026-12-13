@@ -29,7 +29,11 @@ function send(message: ContentToHost) {
 function begin() {
   if (!port || ready || document.readyState === "loading") return;
   ready = true;
-  send({ type: "ready", payload: { path, title: clipped(document.title, 512), headings: headings(path) } });
+  // location.search 无法区分无查询与空查询。只报告查询部分，不发送含会话凭证的完整地址。
+  const doc = location.href.split("#", 1)[0]!;
+  const q = doc.indexOf("?");
+  const query = q < 0 ? null : doc.slice(q + 1);
+  send({ type: "ready", payload: { path, query, title: clipped(document.title, 512), headings: headings(path) } });
   reportScroll();
   listenOn.call(port, "message", event => receive(messageData.call(event)));
   startPort.call(port);

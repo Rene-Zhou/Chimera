@@ -111,7 +111,7 @@ beforeEach(() => {
   registerConnection(tab.id, fake.conn);
 });
 
-const ready = (path = "/Dir/Page.htm", title = "  页面\n标题 ", b = bind()) => handleContentMessage({ type: "ready", payload: { path, title, headings: [] } }, b, now());
+const ready = (path = "/Dir/Page.htm", title = "  页面\n标题 ", b = bind()) => handleContentMessage({ type: "ready", payload: { path, query: null, title, headings: [] } }, b, now());
 const navigate = (href: string, newTab = false, at = now(), b = bind()) => handleContentMessage({ type: "navigate", payload: { href, newTab } }, b, at);
 const commands = () => ipc.calls.map((c) => c.command);
 const sessionsClosed = () => ipc.calls.filter((c) => c.command === "close_session").map((c) => (c.args as { session: string }).session).sort();
@@ -130,7 +130,7 @@ describe("绑定核对", () => {
 
 describe("ready", () => {
   it("清理标题、执行待定的 reveal；目录标题按精确路径优先", () => {
-    useTabs.getState().update(tab.id, { pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
+    useTabs.getState().update(tab.id, { docUrl: B + "dir/page.htm", pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
     ready("/dir/page.htm", "   ");
     const t = tabById(tab.id)!;
     expect(t.path).toBe("/dir/page.htm");
@@ -144,6 +144,22 @@ describe("ready", () => {
     const t = tabById(tab.id)!;
     expect(t.docUrl).toBeNull();
     expect(t.selection).toBeNull();
+  });
+  it("同路径的查询变化会丢弃旧锚点与待定位请求，空查询也不同于无查询", async () => {
+    const path = "/Dir/Page.htm";
+    useTabs.getState().update(tab.id, {
+      path, fragment: "old", docUrl: B + "Dir/Page.htm?view=1",
+      pendingReveal: { path, locator: { path, fragment: "old" }, highlight: true },
+    });
+    handleContentMessage({ type: "ready", payload: { path, query: "", title: "", headings: [] } }, bind(), now());
+    expect(tabById(tab.id)).toMatchObject({ docUrl: B + "Dir/Page.htm?", fragment: null, pendingReveal: null });
+    expect(fake.sent).toEqual([]);
+    await openPage(tab.id, { path });
+    expect(tabById(tab.id)).toMatchObject({ nav: 2, url: B + "Dir/Page.htm" });
+  });
+  it.each([{}, { query: "q=%531" }])("缺少查询或参数包含当前凭证时不保留文档地址 %j", (fields) => {
+    handleContentMessage({ type: "ready", payload: { path: "/Dir/Page.htm", title: "", headings: [], ...fields } }, bind(), now());
+    expect(tabById(tab.id)?.docUrl).toBeNull();
   });
 });
 

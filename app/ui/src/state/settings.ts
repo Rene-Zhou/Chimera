@@ -36,7 +36,7 @@ import type { Locator } from "../../../bridge/protocol";
 import { invokeCommand, type Json, type JsonObject } from "../ipc/client";
 import { clampZoom, ZOOM_DEFAULT } from "../reader/zoom";
 import { v1Display } from "./v1Settings";
-import { MAX_LINK_BYTES } from "../lib/paths";
+import { isDocumentQuery } from "../lib/paths";
 import { layoutLimits, type LeftView } from "./layout";
 
 export type Language = "system" | "zh-CN" | "en";
@@ -240,11 +240,7 @@ function parseSavedTabs(v: unknown): SavedTabs | null {
     const kind = t.kind === "home" ? "home" : "page";
     const locator = kind === "page" ? parseLocator(t.locator, t.book) : null;
     const tab: SavedTab = { file: t.file, book: t.book, kind, locator };
-    const query = t.query;
-    // 只接受已编码的查询串，拒绝控制字符及会改变锚点边界的裸井号。
-    if (locator && typeof query === "string" && query.length < MAX_LINK_BYTES && /^[!-~]*$/.test(query) && !query.includes("#")) {
-      tab.query = query;
-    }
+    if (locator && isDocumentQuery(t.query)) tab.query = t.query;
     tabs.push(tab);
   }
   const active = typeof v.active === "number" && Number.isInteger(v.active) ? clamp(v.active, 0, Math.max(0, tabs.length - 1)) : 0;

@@ -97,13 +97,19 @@ test("只接受父页的首次有效握手；书页在握手前替换原生 API"
       CharacterData.prototype.replaceWith = Element.prototype.replaceWith = () => { throw Error("replaced") };
     window.MessagePort = window.MessageChannel = null;
   </script>`);
-  expect(ready).toMatchObject({ path: "/book.htm", title: "T", headings: [{ text: "x", level: 1 }] });
+  expect(ready).toMatchObject({ path: "/book.htm", query: null, title: "T", headings: [{ text: "x", level: 1 }] });
   expect(await frame.evaluate(() => location.hash)).toBe("#original");
   await send(page, { type: "requestPosition", payload: {} });
   expect((await receive(page, "position")).locator).not.toHaveProperty("book");
   await receive(page, "scroll");
   expect(await page.evaluate(() => [window.duplicate.length, window.received.length])).toEqual([0, 0]);
   expect((await reveal(page, { path: "/book.htm", quote: { exact: "x" } })).resolvedBy).toBe("quote");
+});
+
+test("ready 仅报告原始查询串，保留转义、重复参数和内嵌问号", async ({ page }) => {
+  const query = "view=2&x=a%23b&x=+?next";
+  const { ready } = await book(page, "<html><head></head><body>Query</body></html>", "page.htm?" + query);
+  expect(ready).toMatchObject({ path: "/page.htm", query });
 });
 
 for (const file of ["index.htm", "chapter.htm"]) {

@@ -13,7 +13,7 @@
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
-import { documentUrl, entryPath, fileName, pageUrl } from "../lib/paths";
+import { documentUrl, entryPath, fileName, pageUrl, queryContainsSession } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
@@ -459,14 +459,14 @@ export function openDefaultPage(tabId: string) {
   }));
 }
 
-/** ready 时核对 docUrl：书页自己导航（路径对不上）时置空，不再走同文档快捷路径。 */
-export function confirmDocument(tab: Tab, readyPath: string): string | null {
+/** 仅对已知路径采用实际加载的查询串。无法确认时禁用同文档快捷路径。 */
+export function confirmDocument(tab: Tab, readyPath: string, query: string | null | undefined): string | null {
   const s = sessionOf(tab);
-  if (!s || !tab.docUrl || !tab.docUrl.startsWith(s.contentBase)) return null;
-  const samePath = tab.path === null
-    ? pageUrl(s.contentBase, entryPath(readyPath)) === tab.docUrl.split("?", 1)[0]
-    : tab.path === readyPath;
-  return samePath ? tab.docUrl : null;
+  if (!s || !tab.docUrl || query === undefined) return null;
+  if (query !== null && queryContainsSession(query, tab.session)) return null;
+  const path = entryPath(readyPath);
+  if (pageUrl(s.contentBase, path) !== tab.docUrl.split("?", 1)[0]) return null;
+  return pageUrl(s.contentBase, path, null, query);
 }
 
 /** 书页自己导航（不经主界面）或同路径重载：该标签的位置去重记录失效。 */

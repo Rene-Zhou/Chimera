@@ -80,3 +80,13 @@ export function documentQuery(docUrl: string | null): string | null {
   const q = docUrl.indexOf("?");
   return q < 0 ? null : docUrl.slice(q + 1);
 }
+
+/** 已编码的原始查询串可以为空，不能混入片段分隔符、空白或控制字符。 */
+export function isDocumentQuery(value: unknown): value is string {
+  return typeof value === "string" && value.length < MAX_LINK_BYTES && /^[!-~]*$/.test(value) && !value.includes("#");
+}
+
+/** 仅为检查还原百分号转义，避免将嵌入查询参数的会话凭证带入快照或其他标签。 */
+export function queryContainsSession(query: string, session: string): boolean {
+  return query.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16))).includes(session);
+}

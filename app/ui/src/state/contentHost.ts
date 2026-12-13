@@ -51,9 +51,10 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       const path = message.payload.path;
       const node = model ? tocNodeFor(model, path, null) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
-      const docUrl = confirmDocument(tab, path);
-      // 待定的 reveal 只用于导航目标那一页（路径按条目身份精确比较）。
-      const pending = tab.pendingReveal;
+      const docUrl = confirmDocument(tab, path, message.payload.query);
+      // 脚本可能在握手前改了查询串。旧文档的锚点和待定定位都不属于新版本。
+      const sameDocument = docUrl !== null && docUrl === tab.docUrl;
+      const pending = sameDocument ? tab.pendingReveal : null;
       // 每次 ready 都是一次新的文档加载（含同路径重载、只改查询参数、书页自己导航）：
       // 上一个文档的位置、选区与滚动状态一律清空，位置去重记录失效。
       forgetRecordedPosition(tab.id);
@@ -63,7 +64,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
         title,
         docUrl,
         // 书页自己导航后不再沿用导航目标的锚点。
-        ...(docUrl ? {} : { fragment: null }),
+        ...(sameDocument ? {} : { fragment: null }),
         headings: message.payload.headings,
         error: null,
         pendingReveal: null,

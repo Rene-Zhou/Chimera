@@ -10,7 +10,7 @@
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
 import { errorCode, invokeCommand } from "../ipc/client";
-import { documentQuery, entryPath, pageUrl } from "../lib/paths";
+import { documentQuery, entryPath, pageUrl, queryContainsSession } from "../lib/paths";
 import { adoptOpened } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
@@ -44,11 +44,7 @@ export function snapshotTabs(): SavedTabs {
     }
     const saved: SavedTab = { file, book: tab.bookId, kind: tab.kind, locator };
     const query = documentQuery(tab.docUrl);
-    if (locator && query !== null) {
-      // 书页可能把自己的凭证放入参数。仅在检查时还原转义，保留原始查询串的编码与顺序。
-      const decoded = query.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
-      if (!decoded.includes(tab.session)) saved.query = query;
-    }
+    if (locator && query !== null && !queryContainsSession(query, tab.session)) saved.query = query;
     out.push(saved);
   }
   return { tabs: out, active };

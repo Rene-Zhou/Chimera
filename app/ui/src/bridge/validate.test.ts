@@ -4,6 +4,11 @@ import { LIMITS, parseContentMessage, parsePageLocator } from "./validate";
 const locator = { path: "/a/b.htm", css: "body>p:nth-of-type(2)", quote: { prefix: "x", exact: "y", suffix: "z" }, progress: 0.5, fragment: "f" };
 
 describe("parseContentMessage", () => {
+  it("ready 保留原始查询并拒绝片段、控制字符和超长值", () => {
+    const ready = (query: unknown) => parseContentMessage({ type: "ready", payload: { path: "/i.htm", query, title: "", headings: [] } });
+    for (const query of [null, "", "a=1&a=%23?b"]) expect(ready(query)).toMatchObject({ payload: { query } });
+    for (const query of [[], 1, "q=#raw", "q=\n", "q=hello world", "q".repeat(16384)]) expect(ready(query)).toBeNull();
+  });
   it("接受各类合法消息并只复制已知字段", () => {
     const ready = parseContentMessage({ type: "ready", payload: { path: "/i.htm", title: "T", headings: [{ level: 2, text: "h", locator: { path: "/i.htm", css: "body>h2" } }], extra: 1 }, evil: true });
     expect(ready).toEqual({ type: "ready", payload: { path: "/i.htm", title: "T", headings: [{ level: 2, text: "h", locator: { path: "/i.htm", css: "body>h2" } }] } });
