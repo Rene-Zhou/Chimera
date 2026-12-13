@@ -32,13 +32,14 @@ pnpm --filter @chimera/ui typecheck
 
 - 每个标签独占一个内容会话：新标签（目录 ⌘/Ctrl+点击、书页请求的新标签、新建书籍首页、命令面板 ⌘↵）经
   `fork_session` 取得同一本书的新会话，凭证不在标签之间复用；标签关闭或换书时关闭它自己的会话（`closeSession`，
-  失败时提示）。`fork_session` 由 WP2.2b 实现，合入前在真实应用中新开同书标签会失败并提示。
+  失败时提示）。
 - 异步动作（跨书、新标签 fork、外链凭证、klink 查询与选择）完成时用 `bindingCurrent()` 重新核对来源绑定
   （标签、会话、BookId、加载代次、连接实例），过期结果丢弃并关闭为它创建的会话。
 - 限流：每个标签各自的预算加窗口级共享预算（`state/limits.ts`）；后台标签不能新开标签、弹出外链或 klink 列表。
-- 同文档判断：`documentKey()` 比较去掉锚点后的地址（路径解码后区分大小写，含查询参数）；目录与书签按
-  精确路径优先、再大小写不敏感匹配，与 Rust `PathIndex::lookup` 一致。无法安全规范化的路径
-  （反斜杠、`%2f`/`%5c`、点段、空段、字面 `%`）一律拒绝。
+- 书内链接、目录与书签交给 Rust 的 `resolve_page_target` 解析，前端只检查结构和会话归属。
+  `documentUrl()` 只去掉锚点，保留规范路径、大小写和原始查询串。字面百分号和书内编码的转义由 Rust 处理。
+  `entryPath()` 只用于把 Locator 的井号、百分号写法还原成条目名。目录与索引按条目原文匹配，书签还要核对 BookId。
+- 前进、后退和在新标签打开当前页都保留查询串。新标签只复用 Rust 已解析的地址后缀，换成新会话的前缀。
 
 ## 阅读功能（WP2.5，`src/reader/`）
 
@@ -46,17 +47,17 @@ pnpm --filter @chimera/ui typecheck
 
 | 文件 | 内容 |
 |---|---|
-| `history.ts` | 每标签历史（F8）：主界面导航经 `beforeNavigate` 入栈（含同文档锚点），历史自身的导航带 `replace`；每项记录离开时的 Locator，后退回到同一段落；书页自己导航时在 `ready` 补一项；换书（会话变化）清空 |
+| `history.ts` | 每标签历史（F8）：主界面导航经 `beforeNavigate` 入栈（含同文档锚点），历史导航在采集旧位置并确认来源后才移动指针；每项记录离开时的 Locator，后退回到同一段落；书页自己导航时在 `ready` 补一项；换书（会话变化）清空 |
 | `swipe.ts`、`SwipeIndicator.tsx` | bridge `swipe`：负值后退、正值前进，累计 140px 越过阈值，松手翻页；该方向无历史时不反馈 |
-| `zoom.ts` | ⌘+/⌘-/⌘0，档位 50–200%，设置 `reading.zoom`；写入 `theme.css` 的 `:root{zoom}`（不是 WebView 整页缩放），状态栏显示 |
+| `zoom.ts` | ⌘+/⌘-/⌘0，档位 50–200%，设置 `reading.zoom`；通过主题 CSS 调整正文基准字号，关闭优化排版时使用相对字号，状态栏显示 |
 | `theme.ts` | `buildThemePayload()` + 缩放 → bridge `theme`：每次 `ready` 与设置、方案、明暗、系统明暗变化时下发；`.doc` 上的 `--ch-page-*`、`--ch-frame-paper`（iframe 底色跟随书页，“书的原样”为白纸） |
-| `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮；`autoReveal` 时展开祖先（不写回存储） |
+| `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮，同页结合锚点与标题的结构位置；`autoReveal` 时展开祖先（不写回存储） |
 | `positions.ts` | F11：`position_set` 每本书节流 1 秒，pagehide 与关标签时立即写；打开书时 `position_get` 交给 `open_book` |
 | `restore.ts` | 设置 `session.tabs`：文件、BookId、首页或书页与 Locator（不含凭证）；重启后逐个 `open_book` 恢复并激活原标签 |
-| `find.ts`、`FindBar.tsx` | F6：⌘F 查找条，输入即查，Enter/Shift+Enter、⌘G/⌘⇧G，Esc 关闭并清除；切换标签关闭；换页后重新查找 |
+| `find.ts`、`FindBar.tsx` | F6：⌘F 查找条，输入即查，Enter/Shift+Enter、⌘G/⌘⇧G，Esc 关闭并清除；按标签、会话、BookId 绑定，切标签或跨书立即取消防抖并清空；同会话换页后重新查找 |
 | `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
 | `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |
-| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）引导 `import_v1`；设置“通用”可再次打开 |
+| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）先询问，确认后才调用 `import_v1`；设置“通用”可再次打开 |
 
 契约接入：目录展开 `toc_expansion_get/set`（`state/toc.ts`，C8 自动展开不写回）；书签备注 `bookmark_update`（`state/bookmarks.ts`，
 列表区分加载失败与为空）；ALink `alink_lookup`，`available: false` 或失败时退回关键词索引（`contentHost.showKlink`）；
@@ -69,7 +70,7 @@ pnpm --filter @chimera/ui typecheck
   外链不弹确认框；过期的 fork、跨书结果经 `closeSession` 释放，失败统一提示。
 - 主界面决定跨文档导航时同步 `FrameConnection.invalidate()`（递增加载代次），不等设置 src。
 - 每次 `ready` 清空选区、滚动、位置与位置去重记录；跨书在原标签替换前先采集位置。
-- 搜索结果保存完整上下文（书、会话、查询、范围、章节），激活标签不一致时在状态层清除（`watchSearchContext`）。
+- 搜索结果保存完整上下文（书、会话、查询、范围、章节），查询、精确模式、范围、当前章或来源会话失效时在状态层取消任务并清除（`watchSearchContext`）。
 - 书签按 `(BookId, 路径)` 精确匹配，操作固定来源（标签、会话、书、路径、导航代次），每个异步边界后复核。
 
 ## 外壳留给阅读功能的接口（WP2.4）
@@ -77,7 +78,7 @@ pnpm --filter @chimera/ui typecheck
 - `registerReaderHooks()`（`state/readerHooks.ts`）：`onReady`（下发 theme、C8、F11）、`onPosition`、`beforeNavigate`（历史）、
   `onSwipe`、`onFindResult`、`onRevealResult`、`onShortcut`（历史、查找、缩放）、`canGo`；状态变化后调 `notifyReaderChanged()` 刷新工具栏按钮。
 - `sendToTab(tabId, message)`、`revealInTab()`、`connectionFor(tabId).requestPosition()`（`state/actions.ts`）。
-- `openPage(tabId, { path, fragment, reveal, newTab })`：同一文档只发 `reveal`，跨文档先取位置再导航。
+- `openPage(tabId, { path, fragment, reveal, newTab })`：先采集位置，再按文档身份决定用 `reveal` 定位或加载新文档。
 - 目录同步：`setTocCurrent(book, node)`、`revealTocNode(book, node)`（`state/toc.ts`），开关为设置 `autoReveal`。
 - 阅读设置：`readingSettings(useSettings.getState())` 与 `effectiveScheme()`、`resolvedMode()`，交给 `buildThemePayload()`。
 - **位置持久化（F11）**：位置只经 `recordPosition(tabId, pageLocator)` 进入标签状态（补全 book、去重），每个新位置调用
