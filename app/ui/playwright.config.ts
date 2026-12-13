@@ -12,7 +12,8 @@ export default defineConfig({
   webServer: {
     command: "pnpm exec vite preview --host 127.0.0.1",
     url: "http://127.0.0.1:4173",
-    reuseExistingServer: !process.env.CI,
+    // 并行 worktree 可能在同一端口预览另一份构建，不能复用它来验收当前代码。
+    reuseExistingServer: false,
     timeout: 30_000,
   },
   workers: 2,

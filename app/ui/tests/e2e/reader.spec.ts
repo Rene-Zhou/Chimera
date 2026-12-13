@@ -54,21 +54,26 @@ test("历史：同文档锚点与跨文档都入栈，后退回到离开时的�
 test("历史：同路径不同查询的页面分别入栈，前进时保留查询串和锚点", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Tests", "Links");
-  const source = () => h.frame().locator("body").evaluate(() => location.search);
+  // 读 Playwright 已提交的导航地址，避免在旧文档销毁时执行脚本。最后还要验证新会话中的实际滚动。
+  const queries = () => page.frames().filter((frame) => frame.url().includes("/links.htm")).map((frame) => new URL(frame.url()).search);
+  const query = "?view=2&source=a%23b";
+  const second = h.frame().locator("#second");
+  await expect(h.frame().locator("body")).toHaveCSS("font-size", "17px");
   await h.frame().locator("#query").click();
-  await expect.poll(source).toBe("?view=2&source=a%23b");
-  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+  await expect.poll(queries).toEqual([query]);
+  await expect(second).toBeInViewport();
   await backButton(page).click();
-  await expect.poll(source).toBe("");
-  await expect(h.frame().locator("h1")).toHaveText("Links");
+  await expect.poll(queries).toEqual([""]);
+  await expect(h.frame().locator("#query")).toBeInViewport();
+  await expect(h.frame().locator("body")).toHaveCSS("font-size", "17px");
   await forwardButton(page).click();
-  await expect.poll(source).toBe("?view=2&source=a%23b");
-  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+  await expect.poll(queries).toEqual([query]);
+  await expect(second).toBeInViewport();
   await page.getByRole("button", { name: "更多", exact: true }).click();
   await page.getByRole("menuitem", { name: "在新标签中打开" }).click();
   await expect(page.getByRole("tab")).toHaveCount(2);
-  await expect.poll(source).toBe("?view=2&source=a%23b");
-  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+  await expect.poll(queries).toEqual([query, query]);
+  await expect(second).toBeInViewport();
 });
 
 test("历史：每个标签独立；书页获得焦点时 ⌘[ 经 bridge 转发", async ({ page }) => {
