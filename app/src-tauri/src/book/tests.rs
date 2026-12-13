@@ -185,6 +185,7 @@ fn empty_sitemap_targets_do_not_navigate_to_the_contents_file() {
     };
     sitemap.items.push(SitemapItem {
         local: Some(String::new()),
+        image_number: Some(9),
         children: vec![page],
         ..Default::default()
     });
@@ -195,6 +196,10 @@ fn empty_sitemap_targets_do_not_navigate_to_the_contents_file() {
     });
     let toc = book.sitemap(&sitemap);
     assert!(toc.nodes[0].path.is_none() && toc.nodes[0].href.is_none());
+    assert_eq!(
+        serde_json::to_value(&toc.nodes[0]).unwrap()["image_number"],
+        9
+    );
     assert_eq!(toc.nodes[1].parent_id, Some(0));
     assert_eq!(toc.nodes[1].path.as_deref(), Some("/index.htm"));
     assert_eq!(toc.nodes[2].fragment.as_deref(), Some("intro"));

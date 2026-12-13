@@ -60,6 +60,7 @@ pub(crate) struct BookInfo {
 #[derive(Clone, Serialize)]
 pub(crate) struct Node {
     pub id: TocNodeId,
+    pub image_number: Option<u32>,
     pub parent_id: Option<TocNodeId>,
     pub title: String,
     pub path: Option<String>,
@@ -301,6 +302,7 @@ impl Toc {
             };
             self.nodes.push(Node {
                 id,
+                image_number: item.image_number,
                 parent_id,
                 title: item.name.clone(),
                 path,

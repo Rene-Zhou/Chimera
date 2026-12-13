@@ -99,6 +99,7 @@ struct AppState {
     store: Arc<Store>,
     library_writes: Arc<Mutex<()>>,
     index_root: PathBuf,
+    warmup: Option<search::Warmup>,
     v1_dir: Option<PathBuf>,
     sessions: Arc<Sessions>,
     jobs: Arc<search::Jobs>,
@@ -141,6 +142,10 @@ impl AppState {
         };
         Ok(Self {
             store: Arc::new(store),
+            warmup: smoke
+                .is_none()
+                .then(|| search::Warmup::new(index_root.clone()).ok())
+                .flatten(),
             library_writes: Arc::new(Mutex::new(())),
             index_root,
             v1_dir,

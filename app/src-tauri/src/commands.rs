@@ -184,6 +184,8 @@ fn activate(
     })();
     if opened.is_err() {
         let _ = state.sessions.close(&session.token);
+    } else if let Some(warmup) = &state.warmup {
+        warmup.enqueue(&session.book);
     }
     opened
 }

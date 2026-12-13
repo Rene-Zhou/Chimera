@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use chimera_chm::encoding::{decode, detect_page_encoding};
@@ -459,6 +459,72 @@ fn run_search(
     Ok(report)
 }
 
+// 单独的队列不占用用户搜索任务。队列只保留弱引用，关闭后不再为排队的书读盘。
+#[derive(Clone)]
+pub(crate) struct Warmup(mpsc::SyncSender<WarmRequest>);
+
+enum WarmRequest {
+    Book(Weak<Book>),
+    #[cfg(test)]
+    Barrier(mpsc::Sender<()>),
+}
+
+impl Warmup {
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(64);
+        std::thread::Builder::new()
+            .name("chimera-index".into())
+            .spawn(move || {
+                for request in rx {
+                    match request {
+                        WarmRequest::Book(weak) => {
+                            if let Some(book) = weak.upgrade() {
+                                // 预建失败不妨碍阅读，实际搜索时重试并显示错误。
+                                let _ =
+                                    index_for(&book, &root, &AtomicBool::new(false), &|_, _| {});
+                            }
+                        }
+                        #[cfg(test)]
+                        WarmRequest::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
+                }
+            })?;
+        Ok(Self(tx))
+    }
+
+    pub fn enqueue(&self, book: &Arc<Book>) {
+        let _ = self.0.try_send(WarmRequest::Book(Arc::downgrade(book)));
+    }
+}
+
+fn index_for(
+    book: &Book,
+    index_root: &Path,
+    cancelled: &AtomicBool,
+    progress: chimera_index::Progress<'_>,
+) -> ApiResult<BookIndex> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    check_cancelled(cancelled)?;
+    let dir = index_directory(index_root, &book.id)?;
+    let cached = || {
+        BookIndex::open(&dir)
+            .map(|index| index.filter(|i| i.book() == &book.id))
+            .map_err(|_| ApiError::Search)
+    };
+    if let Some(index) = cached()? {
+        return Ok(index);
+    }
+    // 预建和即时搜索共用同一把锁。等待期间可能已有可用索引，获锁后重新确认。
+    let _guard = BUILD.lock().map_err(|_| ApiError::Internal)?;
+    check_cancelled(cancelled)?;
+    match cached()? {
+        Some(index) => Ok(index),
+        None => build(book, &dir, cancelled, progress),
+    }
+}
+
 fn find(
     book: &Book,
     index_root: &Path,
@@ -466,12 +532,7 @@ fn find(
     cancelled: &AtomicBool,
     progress: chimera_index::Progress<'_>,
 ) -> ApiResult<chimera_index::SearchResults> {
-    check_cancelled(cancelled)?;
-    let dir = index_directory(index_root, &book.id)?;
-    let index = match BookIndex::open(&dir).map_err(|_| ApiError::Search)? {
-        Some(index) if index.book() == &book.id => index,
-        _ => build(book, &dir, cancelled, progress)?,
-    };
+    let index = index_for(book, index_root, cancelled, progress)?;
     check_cancelled(cancelled)?;
     index.search(query).map_err(|error| match error {
         IndexError::InvalidQuery(_) => ApiError::InvalidInput,
@@ -662,6 +723,24 @@ mod tests {
         assert!(serde_json::to_vec(&report).unwrap().len() <= limit);
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn opening_a_book_builds_the_index_before_the_first_query() {
+        let cache = tempfile::tempdir().unwrap();
+        let book = crate::tests::sample("basic-utf8.chm");
+        let warmup = Warmup::new(cache.path().to_owned()).unwrap();
+        warmup.enqueue(&book);
+        warmup.enqueue(&book);
+        let (tx, rx) = std::sync::mpsc::channel();
+        warmup.0.send(WarmRequest::Barrier(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(20)).unwrap();
+        let dir = index_directory(cache.path(), &book.id).unwrap();
+        assert_eq!(BookIndex::open(&dir).unwrap().unwrap().book(), &book.id);
+        index_for(&book, cache.path(), &AtomicBool::new(false), &|_, _| {
+            panic!("重复建索引")
+        })
+        .unwrap();
+    }
 
     #[test]
     fn builds_and_reuses_index_with_toc_scope() {
