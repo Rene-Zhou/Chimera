@@ -2,6 +2,7 @@
  * 快捷键（DESIGN §5.2 快捷键表）。主窗口的 keydown 与书页转发的 `key` 消息（已按白名单映射）
  * 都经 {@link runShortcut} 执行。历史、查找、缩放由 WP2.5 经 readerHooks 处理。
  */
+import { openSettings } from "../app/desktop";
 import type { ContentShortcut } from "../bridge/keys";
 import { matchShortcut, type Shortcut } from "../lib/platform";
 import { closeTab, newHomeTab, switchToIndex } from "./actions";
@@ -94,7 +95,7 @@ export function runShortcut(action: ShellAction): boolean {
       return true;
     }
     case "settings.open":
-      ui.set({ settings: "general", palette: false });
+      void openSettings("general");
       return true;
     default:
       // 视图类动作已在上面处理；其余都是历史、查找、缩放（WP2.5）。

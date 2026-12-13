@@ -16,16 +16,7 @@ export function V1ImportDialog() {
             <h2>{t("v1import.title")}</h2>
           </Dialog.Title>
           {(s.phase === "ask" || s.phase === "running") && (
-            <>
-              <p id="v1-import-desc">{t("v1import.intro")}</p>
-              <ul className="v1-list">
-                <li>{t("v1import.items.library")}</li>
-                <li>{t("v1import.items.bookmarks")}</li>
-                <li>{t("v1import.items.positions")}</li>
-                <li>{t("v1import.items.settings")}</li>
-              </ul>
-              <p>{t("v1import.safe")}</p>
-            </>
+            <p id="v1-import-desc">{t("v1import.intro")}</p>
           )}
           {s.phase === "done" && s.report && (
             <div id="v1-import-desc" role="status">

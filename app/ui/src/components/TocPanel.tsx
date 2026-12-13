@@ -11,6 +11,7 @@ import { filterRows, visibleRows, ancestors, type TreeModel } from "../lib/sitem
 import { tocNodeFor } from "../reader/tocSync";
 import { openPage } from "../state/actions";
 import { useBooks } from "../state/books";
+import { TocIcon } from "./TocIcon";
 import { closeOverlay } from "./panelUtil";
 import { useTabs } from "../state/tabs";
 import { expandedFor, revealTocNode, useTocUi } from "../state/toc";
@@ -300,6 +301,7 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
               >
                 {hasKids && <Icon icon={ChevronRight} />}
               </span>
+              <TocIcon image={node.image_number} open={isOpen} branch={hasKids} />
               <span className="lbl" title={node.title}>
                 {matches.has(id) ? <HighlightText text={node.title} query={q} /> : node.title}
               </span>

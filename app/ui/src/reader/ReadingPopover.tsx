@@ -4,6 +4,7 @@
  *
  * 用不依赖额外组件库的轻量弹层：Esc 或点击外部关闭，关闭后焦点回到 Aa 按钮（DESIGN §6）。
  */
+import { openSettings } from "../app/desktop";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ALargeSmall } from "lucide-react";
@@ -13,7 +14,7 @@ import { PageSwatches, useSchemeLabel } from "../components/Appearance";
 import { Icon } from "../components/Icon";
 import { Seg, Switch } from "../components/SettingsDialog";
 import { effectiveScheme, useSettings } from "../state/settings";
-import { useUi } from "../state/ui";
+
 import { useSystemDarkValue } from "./theme";
 
 export function ReadingButton() {
@@ -103,7 +104,6 @@ function ReadingPopover({ anchor, onClose }: { anchor: React.RefObject<HTMLButto
       <div>
         <div className="lab">
           <span>{t("appearance.pageScheme")}</span>
-          <span>{t("aa.pageOnly")}</span>
         </div>
         <PageSwatches mode={mode} />
       </div>
@@ -139,7 +139,6 @@ function ReadingPopover({ anchor, onClose }: { anchor: React.RefObject<HTMLButto
       <div className="check">
         <span style={{ flex: 1 }}>
           {t("reading.refine")}
-          <small>{t("aa.refineHint")}</small>
         </span>
         <Switch checked={r.refineTypography} label={t("reading.refine")} onChange={(v) => setReading({ refineTypography: v })} />
       </div>
@@ -147,7 +146,7 @@ function ReadingPopover({ anchor, onClose }: { anchor: React.RefObject<HTMLButto
         className="more-link"
         onClick={() => {
           onClose(false);
-          useUi.getState().set({ settings: "appearance", palette: false });
+          void openSettings("appearance");
         }}
       >
         {t("aa.uiScheme", { name: label(effectiveScheme(settings)) })}

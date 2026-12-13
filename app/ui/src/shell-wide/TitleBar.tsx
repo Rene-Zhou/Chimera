@@ -1,6 +1,7 @@
 /**
  * 标题栏（DESIGN §4.1）：书切换器、命令面板的可见入口（PRD U5）、界面明暗、侧栏、问答栏、专注模式。
  */
+import { dragTitle } from "../app/desktop";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ChevronDown, LibraryBig, Monitor, Moon, PanelLeft, PanelRight, Scan, Search, Sun } from "lucide-react";
@@ -42,7 +43,7 @@ export function TitleBar() {
   const palette = shortcutFor("palette.open");
 
   return (
-    <header className="titlebar">
+    <header className="titlebar" data-mac={window.chimeraMacWindow === "main" || undefined} onMouseDown={dragTitle}>
       <div className="tb-left">
         <Menu.Root>
           <Menu.Trigger className="book-switch" aria-label={t("titlebar.switchBook")}>

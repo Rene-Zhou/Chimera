@@ -9,6 +9,8 @@ test("打开书 → 目录 → 点击条目显示页面", async ({ page }) => {
   await openToc(page, "Signal Station", "Beacon");
   await expect(h.frame().locator("h1")).toHaveText("Beacon");
   await expect(page.getByRole("tab", { selected: true })).toContainText("Beacon");
+  await expect(page.getByRole("treeitem", { name: "Beacon", exact: true }).locator("[data-toc-icon]")).toHaveAttribute("data-toc-icon", "9");
+  await expect(page.getByRole("treeitem", { name: "Logbook", exact: true }).locator("[data-toc-icon]")).toHaveAttribute("data-toc-icon", "11");
   // 当前页在目录中高亮，章节路径显示祖先
   await expect(page.getByRole("treeitem", { name: "Beacon", exact: true })).toHaveAttribute("aria-selected", "true");
   await expect(page.getByRole("navigation", { name: "章节路径" })).toContainText("Signal Station");
@@ -47,7 +49,7 @@ test("目录筛选与记住展开状态", async ({ page }) => {
 test("搜索 → 点击命中跳到这一处（C10）", async ({ page }) => {
   const h = await setup(page);
   await page.getByRole("button", { name: "搜索", exact: true }).click();
-  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("brass shutter");
+  await page.getByPlaceholder("搜索全文").fill("brass shutter");
   await expect(page.getByText("4 处，分布在 2 页")).toBeVisible();
   await expect(page.locator(".sgh").first()).toContainText("Tests");
   // 每一处命中是独立按钮：点第二处
@@ -226,7 +228,7 @@ test("命令面板：标题栏入口与 ⌘K，跳到页面并执行命令", asy
   await page.keyboard.press(`${MOD}+k`);
   await input.fill("shutter");
   await page.getByRole("option", { name: /在全书中搜索/ }).click();
-  await expect(page.getByPlaceholder("搜索全书，可用简体搜繁体")).toHaveValue("shutter");
+  await expect(page.getByPlaceholder("搜索全文")).toHaveValue("shutter");
 });
 
 test("中屏：左右栏改为浮层，同一时间最多一个", async ({ page }) => {
@@ -247,14 +249,30 @@ test("中屏：左右栏改为浮层，同一时间最多一个", async ({ page 
   await expect(left).not.toHaveClass(/overlay/);
 });
 
-test("宽屏：问答栏在文档区 ≥ 560 时停靠，显示 v2.0 占位", async ({ page }) => {
+test("宽屏：问答栏在文档区 ≥ 560 时停靠，显示命令行入口", async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 800 });
   await setup(page);
   await page.getByRole("button", { name: "问答栏" }).click();
   const agent = page.getByTestId("agent-panel");
   await expect(agent).not.toHaveClass(/overlay/);
-  await expect(agent).toContainText("应用内问答会在后续版本提供");
+  await expect(agent).toContainText("命令行查书");
   await expect(agent).toContainText("chimera search");
   await page.setViewportSize({ width: 1100, height: 800 });
   await expect(agent).toHaveCount(0);
+});
+
+test("macOS 原生设置窗口只加载偏好，不启动阅读器，书页配色保持横排", async ({ page }) => {
+  await page.setViewportSize({ width: 740, height: 540 });
+  await page.addInitScript(() => Object.assign(window, { chimeraMacWindow: "preferences", chimeraSection: "appearance" }));
+  const h = await setup(page, { open: false });
+  const dialog = page.getByTestId("settings");
+  await expect(dialog).toHaveClass(/native/);
+  await expect(dialog.locator(".dclose")).toHaveCount(0);
+  await expect(dialog.locator(".dnav button")).toHaveCount(3);
+  const swatches = dialog.locator(".swatches .sw");
+  await expect(swatches).toHaveCount(6);
+  expect(await swatches.evaluateAll((nodes) => new Set(nodes.map((node) => node.getBoundingClientRect().top)).size)).toBe(1);
+  await dialog.locator('[data-scheme-card="github"]').click();
+  await expect.poll(async () => (await h.ipc()).some((call) => call.command === "settings_merge")).toBe(true);
+  expect((await h.ipc()).every((call) => ["settings_get", "settings_merge"].includes(call.command))).toBe(true);
 });

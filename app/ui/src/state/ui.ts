@@ -3,7 +3,7 @@ import { create } from "zustand";
 import type { FrameBinding } from "../bridge/connection";
 import type { LeftView } from "./layout";
 
-export type SettingsSection = "general" | "appearance" | "search" | "ai" | "keys";
+export type SettingsSection = "general" | "appearance" | "keys";
 
 export interface KlinkChoice {
   /** 来源绑定（标签、会话、BookId、加载代次、连接实例）；点击候选项时重新核对。 */

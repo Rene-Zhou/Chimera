@@ -1,10 +1,11 @@
 /** 活动栏（DESIGN §4.2）：目录、搜索、索引、书签；底部书库、设置。左栏折叠时仍可见。 */
+import { openSettings } from "../app/desktop";
 import { useTranslation } from "react-i18next";
 import type { LucideIcon } from "lucide-react";
 import { BookA, Bookmark, LibraryBig, ListTree, Search, Settings } from "lucide-react";
 import { formatShortcut } from "../lib/platform";
 import { leftVisible, toggleLeft, useLayout, type LeftView } from "../state/layout";
-import { requestFocus, useUi } from "../state/ui";
+import { requestFocus } from "../state/ui";
 import { shortcutFor, type ShellAction } from "../state/shortcuts";
 import { Icon } from "../components/Icon";
 
@@ -50,7 +51,7 @@ export function ActivityBar() {
         aria-label={t("settings.title")}
         data-tip={`${t("settings.title")} ${settingsKey ? formatShortcut(settingsKey) : ""}`}
         data-tip-pos="right"
-        onClick={() => useUi.getState().set({ settings: "general" })}
+        onClick={() => void openSettings("general")}
       >
         <Icon icon={Settings} size="lg" />
       </button>

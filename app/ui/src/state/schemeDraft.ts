@@ -106,9 +106,8 @@ export function saveDraft(fallbackLabel: string): boolean {
   if (isNew && s.customSchemes.length >= MAX_CUSTOM_SCHEMES) return false;
   const spec = { ...d.spec, label: d.spec.label.trim() || fallbackLabel };
   const customs = s.customSchemes.some((c) => c.id === spec.id) ? s.customSchemes.map((c) => (c.id === spec.id ? spec : c)) : [...s.customSchemes, spec];
-  s.setDraft(null);
+  useSettings.setState({ draft: null, mode: d.prevMode });
   s.set("customSchemes", customs);
-  s.set("mode", d.prevMode);
   s.set("scheme", spec.id);
   return true;
 }
@@ -117,9 +116,7 @@ export function cancelDraft() {
   const s = useSettings.getState();
   const d = s.draft;
   if (!d) return;
-  s.setDraft(null);
-  s.set("mode", d.prevMode);
-  s.set("scheme", d.prevScheme);
+  useSettings.setState({ draft: null, mode: d.prevMode, scheme: d.prevScheme });
 }
 
 export function deleteDraft() {
@@ -128,8 +125,7 @@ export function deleteDraft() {
   if (!d) return;
   const customs = s.customSchemes.filter((c) => c.id !== d.spec.id);
   const keep = d.prevScheme !== d.spec.id && (d.prevScheme in presetSchemes || customs.some((c) => c.id === d.prevScheme));
-  s.setDraft(null);
+  useSettings.setState({ draft: null, mode: d.prevMode });
   s.set("customSchemes", customs);
-  s.set("mode", d.prevMode);
   s.set("scheme", keep ? d.prevScheme : "nord");
 }

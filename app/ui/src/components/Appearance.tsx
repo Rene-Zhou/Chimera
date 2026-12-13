@@ -10,25 +10,6 @@ export function useSchemeLabel() {
   return (scheme: ColorScheme) => (scheme.id in presetSchemes ? t(`schemes.${scheme.id}.name`) : scheme.label);
 }
 
-/** 方案缩略预览：侧栏 + 文档区 + 一行强调色“当前行” + 一处命中 + 主按钮。 */
-export function Thumb({ scheme, mode }: { scheme: ColorScheme; mode: SchemeMode }) {
-  const { t } = useTranslation();
-  const u = resolveVariant(scheme, mode).ui;
-  return (
-    <span className="thumb" aria-hidden="true" style={{ background: u["bg-surface"], borderColor: u["border-strong"] }}>
-      <i style={{ background: u["bg-chrome"], borderRight: `1px solid ${u.border}` }}>
-        <b style={{ background: u["bg-selected"], color: u.accent }}>—</b>
-        <b style={{ background: "transparent", color: u["fg-muted"] }}>—</b>
-      </i>
-      <i>
-        <b style={{ color: u.fg }}>{t("thumb.text")}</b>
-        <b style={{ background: u.mark, color: u["mark-fg"] }}>{t("thumb.hit")}</b>
-        <b style={{ background: u.accent, color: u["fg-on-accent"], borderRadius: 3 }}>{t("thumb.button")}</b>
-      </i>
-    </span>
-  );
-}
-
 export function SchemeCards({ mode, onEdit }: { mode: SchemeMode; onEdit: (id: string, isNew: boolean) => void }) {
   const { t } = useTranslation();
   const settings = useSettings();
@@ -39,15 +20,14 @@ export function SchemeCards({ mode, onEdit }: { mode: SchemeMode; onEdit: (id: s
     <div className="scards">
       {list.map(({ id, custom }) => {
         const scheme = schemeById(settings, id);
+        const colors = resolveVariant(scheme, mode).ui;
         return (
           <div className="scard-w" key={id}>
             <button className="scard" aria-pressed={selected === id} onClick={() => settings.set("scheme", id)} data-scheme-card={id}>
-              <Thumb scheme={scheme} mode={mode} />
-              <span className="n">
-                {label(scheme)}
-                {id === "nord" && <small>{t("appearance.default")}</small>}
+              <span className="palette-sample" aria-hidden="true">
+                {[colors["bg-chrome"], colors.fg, colors.accent].map((color, i) => <i key={i} style={{ background: color }} />)}
               </span>
-              <span className="d">{custom ? t("appearance.basedOn", { name: t(`schemes.${settings.customSchemes.find((c) => c.id === id)?.base ?? "nord"}.name`) }) : t(`schemes.${id}.desc`)}</span>
+              <span className="t">{label(scheme)}</span>
             </button>
             <button className="scard-x" aria-label={custom ? t("appearance.editScheme", { name: label(scheme) }) : t("appearance.customizeFrom", { name: label(scheme) })} title={custom ? undefined : t("appearance.customizeHint")} onClick={() => onEdit(id, !custom)}>
               <Icon icon={custom ? Pencil : SquarePen} size="sm" />
@@ -57,11 +37,7 @@ export function SchemeCards({ mode, onEdit }: { mode: SchemeMode; onEdit: (id: s
       })}
       <div className="scard-w">
         <button className="scard add" disabled={settings.customSchemes.length >= MAX_CUSTOM_SCHEMES} title={settings.customSchemes.length >= MAX_CUSTOM_SCHEMES ? t("editor.tooMany", { count: MAX_CUSTOM_SCHEMES }) : undefined} onClick={() => onEdit(settings.scheme in presetSchemes ? settings.scheme : "nord", true)}>
-          <span className="thumb add">
-            <Icon icon={Plus} />
-          </span>
-          <span className="n">{t("appearance.custom")}</span>
-          <span className="d">{t("appearance.customDesc")}</span>
+          <Icon icon={Plus} size="sm" />{t("appearance.custom")}
         </button>
       </div>
     </div>
@@ -87,7 +63,6 @@ export function PageSwatches({ mode }: { mode: SchemeMode }) {
             {t("pageScheme.glyph")}
           </span>
           <span className="n">{name}</span>
-          {k === "follow" && <span className="sub">{label(current)}</span>}
         </button>
       ))}
     </div>

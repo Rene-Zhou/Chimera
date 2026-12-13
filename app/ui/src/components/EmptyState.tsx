@@ -13,7 +13,6 @@ export function EmptyState() {
   return (
     <div className="sys">
       <h1>{t("empty.title")}</h1>
-      <p>{t("empty.body")}</p>
       <div className="acts">
         <button className="btn primary" onClick={() => void pickAndOpen()}>
           <Icon icon={FolderOpen} size="sm" />

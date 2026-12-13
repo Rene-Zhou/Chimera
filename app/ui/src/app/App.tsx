@@ -15,10 +15,13 @@ import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { effectiveScheme, flushSettings, useSettings } from "../state/settings";
+import { effectiveScheme, flushSettings, refreshPreferences, useSettings } from "../state/settings";
 import { handleKeydown } from "../state/shortcuts";
 import { flushTocExpansion } from "../state/toc";
-import { notify } from "../state/ui";
+import { openV1Import } from "../reader/v1Import";
+import { cancelDraft } from "../state/schemeDraft";
+import { finishPreferences } from "./desktop";
+import { notify, useUi } from "../state/ui";
 import { WideShell } from "../shell-wide/WideShell";
 import { applyAppearance } from "./appearance";
 
@@ -115,11 +118,10 @@ function useReader() {
   useEffect(() => installReader(), []);
 }
 
-export function App() {
+function ReaderApp() {
   useReader();
   useBootstrap();
   usePanelPersistence();
-  useAppearance();
   useKeyboard();
   return (
     <>
@@ -131,4 +133,53 @@ export function App() {
       <Toast />
     </>
   );
+}
+
+function PreferencesApp() {
+  const loaded = useSettings((s) => s.loaded);
+  useEffect(() => {
+    const choose = (section: unknown) => {
+      if (section === "general" || section === "appearance" || section === "keys") {
+        if (section !== "appearance" && useSettings.getState().draft) cancelDraft();
+        useUi.getState().set({ settings: section });
+      }
+    };
+    choose((window as Window & { chimeraSection?: string }).chimeraSection ?? "general");
+    const change = (e: Event) => choose((e as CustomEvent).detail);
+    const close = (e: KeyboardEvent) => {
+      if (e.metaKey && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        void finishPreferences();
+      }
+    };
+    const nativeClose = (event: Event) => {
+      event.preventDefault();
+      void finishPreferences();
+    };
+    window.addEventListener("chimera-close", nativeClose);
+    window.addEventListener("chimera-section", change);
+    window.addEventListener("keydown", close);
+    void invokeCommand("settings_get").then((raw) => useSettings.getState().hydrate(raw), () => useSettings.setState({ loaded: true }));
+    return () => {
+      window.removeEventListener("chimera-close", nativeClose);
+      window.removeEventListener("chimera-section", change);
+      window.removeEventListener("keydown", close);
+    };
+  }, []);
+  return loaded ? <><SettingsDialog /><Toast /></> : null;
+}
+
+export function App() {
+  useAppearance();
+  const preferences = window.chimeraMacWindow === "preferences";
+  useEffect(() => {
+    if (!window.chimeraMacWindow) return;
+    window.addEventListener("chimera-preferences", refreshPreferences);
+    if (!preferences) window.addEventListener("chimera-import", openV1Import);
+    return () => {
+      window.removeEventListener("chimera-preferences", refreshPreferences);
+      window.removeEventListener("chimera-import", openV1Import);
+    };
+  }, [preferences]);
+  return preferences ? <PreferencesApp /> : <ReaderApp />;
 }

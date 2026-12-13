@@ -20,4 +20,6 @@ if (root) {
 }
 
 // 仅在构建时设置 VITE_CHIMERA_WALKTHROUGH=1 才打包（否则整段被常量折叠删除）：在真实应用里自动走查。
-if (import.meta.env.VITE_CHIMERA_WALKTHROUGH === "1") void import("./dev/walkthrough").then((m) => m.runWalkthrough());
+if (import.meta.env.VITE_CHIMERA_WALKTHROUGH === "1") {
+  void import("./dev/walkthrough").then((m) => window.chimeraMacWindow === "preferences" ? m.checkPreferences() : m.runWalkthrough());
+}

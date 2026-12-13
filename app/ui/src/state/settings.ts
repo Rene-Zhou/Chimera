@@ -1,5 +1,5 @@
 /**
- * 设置（持久化经 IPC `settings_get` / `settings_merge`，后者按顶层键浅合并）。
+ * 设置（持久化经 IPC `settings_get` / `settings_merge`，按顶层键浅合并，macOS 双窗口下 reading.defaults 按字段合并）。
  *
  * 顶层键（DESIGN §3.5.1 的四项加上外壳自己的偏好）：
  * `appearance.mode`、`appearance.scheme`、`appearance.customSchemes`、`reading.pageScheme`、
@@ -201,7 +201,8 @@ export function parseSettings(raw: JsonObject): Settings {
   if (typeof scheme === "string" && (scheme in presetSchemes || s.customSchemes.some((c) => c.id === scheme))) s.scheme = scheme;
   const page = raw[k.pageScheme];
   if (page === "follow" || page === "original" || readingSchemeIds.includes(page as never)) s.pageScheme = page as PageSchemeChoice;
-  s.reading = parseReading(raw[k.reading] ?? legacy.reading);
+  const reading = raw[k.reading];
+  s.reading = parseReading(isObj(reading) ? { ...legacy.reading, ...reading } : legacy.reading);
   const lang = raw[k.language] ?? legacy.language;
   if (lang === "system" || lang === "zh-CN" || lang === "en") s.language = lang;
   if (typeof raw[k.autoReveal] === "boolean") s.autoReveal = raw[k.autoReveal] as boolean;
@@ -275,23 +276,37 @@ export function persistRaw(key: string, value: Json) {
   persist(key, value);
 }
 
-/** 立即写入尚未保存的设置（窗口关闭、测试中等待落盘时使用）。 */
+let saving: Promise<void> | null = null;
+
+/** 同一窗口顺序提交。等待中的刷新必须等到在途写入与新改动全部完成。 */
 export async function flushSettings(): Promise<void> {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
-  if (!pending.size) return;
-  const patch: JsonObject = Object.fromEntries(pending);
-  pending.clear();
-  try {
-    await invokeCommand("settings_merge", { patch });
-  } catch {
-    // 存储失败不影响当前会话；下次修改时会再次写入整项。
+  while (saving || pending.size) {
+    if (saving) {
+      await saving;
+      continue;
+    }
+    const patch: JsonObject = Object.fromEntries(pending);
+    pending.clear();
+    saving = invokeCommand("settings_merge", { patch }).catch(() => {
+      // 存储失败保留当前窗口的本地选择。
+    }).then(() => { saving = null; });
+    await saving;
   }
+}
+
+function macWindow() {
+  return typeof window !== "undefined" && window.chimeraMacWindow;
 }
 
 function persist(key: string, value: Json) {
   pending.set(key, value);
   if (flushTimer) clearTimeout(flushTimer);
+  if (macWindow() && key !== SETTING_KEYS.sessionTabs && key !== SETTING_KEYS.panels) {
+    queueMicrotask(() => void flushSettings());
+    return;
+  }
   flushTimer = setTimeout(() => void flushSettings(), 300);
 }
 
@@ -300,9 +315,16 @@ export const useSettings = create<SettingsState>((set, get) => ({
   loaded: false,
   draft: null,
   set(key, value) {
+    const previous = get().reading;
     set({ [key]: value } as Partial<SettingsState>);
     // 编辑配色期间明暗与方案只是预览，保存或取消时再写入。
     if (get().draft && (key === "mode" || key === "scheme")) return;
+    if (key === "reading" && macWindow()) {
+      const changed = Object.entries(get().reading).filter(([field, next]) => previous[field as keyof ReadingDefaults] !== next);
+      const queued = pending.get(SETTING_KEYS.reading);
+      if (changed.length) persist(SETTING_KEYS.reading, { ...(isObj(queued) ? queued : {}), ...Object.fromEntries(changed) });
+      return;
+    }
     persist(SETTING_KEYS[key], value as unknown as Json);
   },
   hydrate(raw) {
@@ -352,4 +374,36 @@ export function draftReport(draft: SchemeDraft): DeriveReport | null {
 /** WP2.5 读取：当前的完整阅读设置（书页配色 + 排版默认值）。 */
 export function readingSettings(state: Pick<Settings, "pageScheme" | "reading">): ReadingSettings {
   return { pageScheme: state.pageScheme, ...state.reading };
+}
+
+let refreshId = 0;
+
+/** 只同步另一窗口可编辑的字段，保留本窗口的标签、布局和待写入值。 */
+export async function refreshPreferences() {
+  const id = ++refreshId;
+  await flushSettings();
+  if (id !== refreshId) return;
+  const before = useSettings.getState();
+  const raw = await invokeCommand("settings_get").catch(() => null);
+  if (!raw || id !== refreshId) return;
+  const parsed = parseSettings(raw);
+  const current = useSettings.getState();
+  const patch: Partial<SettingsState> = {};
+  for (const key of ["mode", "scheme", "customSchemes", "pageScheme", "reading", "language", "autoReveal"] as const) {
+    if (current.draft && (key === "mode" || key === "scheme")) {
+      patch.draft = { ...current.draft, prevMode: parsed.mode, prevScheme: parsed.scheme };
+      continue;
+    }
+    if (key === "reading" && before.reading !== current.reading) {
+      const reading = { ...parsed.reading };
+      for (const field of Object.keys(current.reading) as (keyof ReadingDefaults)[]) {
+        if (before.reading[field] !== current.reading[field]) Object.assign(reading, { [field]: current.reading[field] });
+      }
+      patch.reading = reading;
+      continue;
+    }
+    if (before[key] !== current[key] || pending.has(SETTING_KEYS[key])) continue;
+    if (JSON.stringify(current[key]) !== JSON.stringify(parsed[key])) Object.assign(patch, { [key]: parsed[key] });
+  }
+  if (Object.keys(patch).length) useSettings.setState(patch);
 }

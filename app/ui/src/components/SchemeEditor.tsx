@@ -114,10 +114,9 @@ export function SchemeEditor() {
               </span>
             </div>
           </div>
-          <Checks />
+          <details><summary>{t("editor.contrast")}</summary><Checks /></details>
         </>
       )}
-      <p className="ce-hint">{t("editor.hint")}</p>
     </div>
   );
 }

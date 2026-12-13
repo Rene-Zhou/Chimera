@@ -13,7 +13,7 @@ const FIXTURES = join(here, "../../../../fixtures/chm-src");
 const BRIDGE = join(here, "../../../bridge/dist/_chimera/bridge.js");
 export const ORIGIN = "https://chm.test/";
 
-interface Node { title: string; path: string | null; fragment?: string | null; children?: Node[] }
+interface Node { image_number?: number; title: string; path: string | null; fragment?: string | null; children?: Node[] }
 interface BookDef { key: string; id: string; file: string; title: string; dir: string; defaultPage: string; toc: Node[]; index: Node[]; extra: Record<string, string> }
 
 const SIGNAL = "1".repeat(64);
@@ -105,8 +105,8 @@ export const BOOKS: BookDef[] = [
         title: "Signal Station",
         path: "/index.htm",
         children: [
-          { title: "Beacon", path: "/beacon.htm" },
-          { title: "Logbook", path: "/log.htm" },
+          { title: "Beacon", path: "/beacon.htm", image_number: 9 },
+          { title: "Logbook", path: "/log.htm", image_number: 11 },
         ],
       },
       { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
@@ -139,11 +139,11 @@ export const BOOKS: BookDef[] = [
 ];
 
 function flatten(nodes: Node[]) {
-  const out: { id: number; parent_id: number | null; title: string; path: string | null; fragment: string | null; href: null }[] = [];
+  const out: { image_number: number | null; id: number; parent_id: number | null; title: string; path: string | null; fragment: string | null; href: null }[] = [];
   const walk = (list: Node[], parent: number | null) => {
     for (const n of list) {
       const id = out.length;
-      out.push({ id, parent_id: parent, title: n.title, path: n.path, fragment: n.fragment ?? null, href: null });
+      out.push({ id, image_number: n.image_number ?? null, parent_id: parent, title: n.title, path: n.path, fragment: n.fragment ?? null, href: null });
       if (n.children) walk(n.children, id);
     }
   };

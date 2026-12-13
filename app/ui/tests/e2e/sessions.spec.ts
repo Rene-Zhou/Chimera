@@ -120,9 +120,9 @@ test("中屏浮层：Esc 关闭并把焦点还给活动栏按钮", async ({ page
   await button.focus();
   await page.keyboard.press("Enter");
   await expect(page.getByTestId("left-panel")).toHaveClass(/overlay/);
-  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("abc");
+  await page.getByPlaceholder("搜索全文").fill("abc");
   // 输入框有内容时 Esc 先交给输入框
-  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("");
+  await page.getByPlaceholder("搜索全文").fill("");
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("left-panel")).toHaveCount(0);
   await expect(button).toBeFocused();
@@ -131,11 +131,13 @@ test("中屏浮层：Esc 关闭并把焦点还给活动栏按钮", async ({ page
 test("中屏鼠标打开索引：Esc 先清空筛选，再关闭浮层并恢复按钮焦点", async ({ page }) => {
   await page.setViewportSize({ width: 760, height: 700 });
   await setup(page);
-  const button = page.getByRole("button", { name: "索引", exact: true });
+  const button = page.getByRole("button", { name: "关键词", exact: true });
   await button.click();
   const panel = page.getByTestId("left-panel");
   const input = panel.getByRole("textbox");
   await input.fill("Beacon");
+  await expect(input).toHaveCSS("outline-style", "none");
+  await expect(panel.locator(".kw .m")).toHaveText("");
   await expect(panel.getByRole("listitem").getByRole("button", { name: "Beacon" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(input).toHaveValue("");

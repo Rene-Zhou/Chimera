@@ -160,7 +160,6 @@ function SearchBody() {
   if (!s.query.trim()) {
     return (
       <>
-        <p className="note">{t("search.emptyHint")}</p>
         {s.recent.length > 0 && (
           <>
             <div className="ssum">{t("search.recent")}</div>
@@ -198,15 +197,13 @@ function SearchBody() {
               <div className="note" style={{ display: "grid", gap: 10, justifyItems: "start" }} role="status">
                 <Icon icon={SearchX} size="lg" />
                 <b style={{ color: "var(--ch-fg)", fontWeight: 500 }}>{t("search.noResult", { query: s.ran?.query ?? s.query })}</b>
-                {s.ran?.scope === "chapter" ? (
+                {s.ran?.scope === "chapter" && (
                   <span>
                     {t("search.chapterOnly")}{" "}
                     <button className="link-btn" onClick={() => s.set({ scope: "book" })}>
                       {t("search.widen")}
                     </button>
                   </span>
-                ) : (
-                  <span>{t("search.noResultHint")}</span>
                 )}
               </div>
             )

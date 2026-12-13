@@ -213,7 +213,7 @@ function IndexList({
               <span className="t" title={entry.title}>
                 <HighlightText text={entry.title} query={query} />
               </span>
-              <span className="m">{multi ? t("index.targets", { count: entry.targets.length }) : entry.targets[0] !== undefined ? targetTitle(entry.targets[0]) : ""}</span>
+              <span className="m">{multi ? t("index.targets", { count: entry.targets.length }) : entry.targets[0] !== undefined && targetTitle(entry.targets[0]) !== entry.title ? targetTitle(entry.targets[0]) : ""}</span>
             </button>
             </div>
           );

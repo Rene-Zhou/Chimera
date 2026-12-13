@@ -15,6 +15,13 @@ pnpm --filter @chimera/ui typecheck
 **在应用中运行**：`pnpm --filter @chimera/ui build && cargo run -p chimera-app`；调试构建也可以用 `cargo tauri dev`
 （只接受与 devUrl 完全一致的 origin）。屏幕锁定时的开发走查见 `src/dev/walkthrough.ts`（`VITE_CHIMERA_WALKTHROUGH=1`）。
 
+## 桌面阅读
+
+- 侧栏“关键词”来自 CHM 的 `.hhk`。全文搜索使用独立的本地索引，打开书时开始预建。目录按 `.hhc` 的 `ImageNumber` 绘制内置图标，保留作者指定的问号纸张等标记。
+- macOS 顶栏与系统窗口按钮共用一行。设置使用独立窗口，侧栏上部给原生按钮留出空间。其他桌面平台在主窗口内打开设置，右上角关闭。
+- 同一会话跨文档导航时，旧书页先断开端口并禁用交互。新文档收到主题和定位后的首次位置上报再替换旧页。未接入 bridge 的资源页有超时回退。书籍切换直接卸载旧页。
+- macOS 两个窗口串行提交各自的改动，`reading.defaults` 按子字段同步。设置窗口不参与书库、标签和阅读器的启动流程。
+
 ## 目录
 
 | 路径 | 内容 |

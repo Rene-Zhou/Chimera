@@ -14,7 +14,7 @@ import { useBooks } from "../state/books";
 import { useBookmarks } from "../state/bookmarks";
 import { showLeft } from "../state/layout";
 import { useSearch } from "../state/search";
-import { useSettings } from "../state/settings";
+import { flushSettings, useSettings } from "../state/settings";
 import { useUi } from "../state/ui";
 import { activeTab, useTabs } from "../state/tabs";
 import { revealTocNode, useTocUi } from "../state/toc";
@@ -43,7 +43,7 @@ function log(line: string) {
 }
 
 /** 让出一次事件循环。窗口被遮挡（例如屏幕锁定）时 WebKit 会大幅节流定时器，这里用一次 IPC 往返代替 setTimeout。 */
-const tick = () => invokeCommand("library_list").then(() => undefined, () => undefined);
+const tick = () => invokeCommand(window.chimeraMacWindow === "preferences" ? "settings_get" : "library_list").then(() => undefined, () => undefined);
 
 async function until<T>(what: string, fn: () => T | null | undefined | false, ms = 20_000): Promise<T> {
   const t0 = performance.now();
@@ -60,6 +60,21 @@ async function sleep(ms: number) {
   while (performance.now() - t0 < ms) await tick();
 }
 const samePath = (a: string | null | undefined, b: string) => a === b;
+
+/** 只在独立设置窗口内验证原生窗口的偏好读写和最小权限。 */
+export async function checkPreferences() {
+  await until("native appearance", () => document.querySelector(".native [data-scheme-card]"));
+  const raw = await invokeCommand("settings_get");
+  if ("dev.walkthrough" in raw || document.querySelector(".dclose, iframe")) throw new Error("preferences scope");
+  if (await invokeCommand("library_list").then(() => true, () => false)) throw new Error("library access");
+  const target = useSettings.getState().scheme === "solarized" ? "github" : "solarized";
+  const button = document.querySelector<HTMLButtonElement>('.native [data-scheme-card="' + target + '"]');
+  if (!button) throw new Error("scheme missing");
+  button.click();
+  await flushSettings();
+  if ((await invokeCommand("settings_get"))["appearance.scheme"] !== target) throw new Error("save failed");
+  await invokeCommand("desktop_window", { action: "close" });
+}
 
 export async function runWalkthrough() {
   const reveals: string[] = [];
@@ -148,6 +163,14 @@ export async function runWalkthrough() {
     const items = document.querySelectorAll("[cmdk-item]").length;
     useUi.getState().set({ palette: false });
     log(`10b 设置对话框：方案卡片 ${cards} 张；命令面板：${items} 项；CSP 违规 ${violations.length}${violations.length ? "（" + [...new Set(violations)].join("，") + "）" : ""}`);
+    if (window.chimeraMacWindow === "main") {
+      await flushSettings();
+      const target = useSettings.getState().scheme === "solarized" ? "github" : "solarized";
+      await invokeCommand("desktop_window", { action: "appearance" });
+      await until("native preference sync", () => useSettings.getState().scheme === target);
+      if ((await invokeCommand("settings_get"))["appearance.scheme"] !== target) throw new Error("persist failed");
+      log("10c 原生设置窗口打开、权限隔离、配色同步通过");
+    }
     // 配色方案
     useSettings.getState().set("scheme", "github");
     await sleep(300);
@@ -212,10 +235,16 @@ async function readerWalkthrough(reveals: string[], sample: Locator, nodeIds: [n
   log(`13 目录同步：当前节点=${current === target[1]}，行高亮=${selected}`);
   const h = peekHistory(tab.id);
   const before = h?.entries.length ?? 0;
+  const started = performance.now();
   goHistory(tab.id, -1);
   await until("back", () => { const t = activeTab(); return t?.ready && t.path && entryPath(t.path) === pages[0]![0].path ? t : null; });
+  const visible = () => document.querySelector('iframe[data-testid="content-frame"]:not([hidden]):not([inert])');
+  await until("back painted", visible);
+  const back = performance.now();
   goHistory(tab.id, 1);
   await until("forward", () => { const t = activeTab(); return t?.ready && t.path && entryPath(t.path) === target[0].path ? t : null; });
+  await until("forward painted", visible);
+  log("14a 换页至可交互，后退 " + Math.round(back - started) + "ms，前进 " + Math.round(performance.now() - back) + "ms");
   log(`14 历史：${before} 项，后退与前进都回到对应页（reveal ${reveals[reveals.length - 1] ?? "无"}）`);
   // 缩放
   runShortcut("zoom.in");

@@ -254,7 +254,6 @@ test("目录同步：书页内链接跳页后目录展开并高亮当前页；�
   await station.locator(".tw").click();
   await expect(station).toHaveAttribute("aria-expanded", "false");
   await page.keyboard.press(`${MOD}+Comma`);
-  await page.getByRole("button", { name: "外观" }).click();
   await page.getByRole("switch", { name: "目录自动定位" }).click();
   await page.keyboard.press("Escape");
   await page.keyboard.press(`${MOD}+BracketLeft`);
@@ -367,7 +366,7 @@ test("页内查找保留查询词，跨页搜索定位优先，主动查找时�
   const find = page.getByPlaceholder("在本页中查找");
   await find.fill("brass shutter");
   await page.getByRole("button", { name: "搜索", exact: true }).click();
-  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("brass shutter");
+  await page.getByPlaceholder("搜索全文").fill("brass shutter");
   await page.getByRole("button", { name: "Many shutters 第 3 处命中" }).click();
   await expect(h.frame().locator("h1")).toHaveText("Many shutters");
   await expect(h.frame().locator("p").nth(2)).toBeInViewport();
@@ -381,7 +380,7 @@ test("页内查找保留查询词，跨页搜索定位优先，主动查找时�
 test("搜索：每一处命中可单独点击定位（C10），其余处数有提示", async ({ page }) => {
   const h = await setup(page);
   await page.getByRole("button", { name: "搜索", exact: true }).click();
-  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("brass shutter");
+  await page.getByPlaceholder("搜索全文").fill("brass shutter");
   await expect(page.getByRole("button", { name: "Many shutters 第 3 处命中" })).toBeVisible();
   await expect(page.getByText("其余 1 处未列出")).toBeVisible();
   await page.getByRole("button", { name: "Many shutters 第 3 处命中" }).click();
@@ -530,4 +529,32 @@ test("v1 导入引导：暂不导入后可在设置中再次打开；没有 v1 �
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "导入", exact: true }).click();
   await expect(dialog).toContainText("没有找到 Chimera v1 的数据");
+});
+
+test("慢页后退时保留不可交互的旧页，前进可中断尚未完成的切换", async ({ page }) => {
+  const h = await setup(page, { settings: { "reading.pageScheme": "black" } });
+  await openToc(page, "Signal Station", "Beacon");
+  const active = page.locator('iframe[data-testid="content-frame"]');
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect(active).toHaveCSS("opacity", "1");
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/index.htm", async (route) => {
+    await gate;
+    await route.fallback();
+  });
+  try {
+    await backButton(page).click();
+    const previous = page.locator(".doc iframe:not([data-testid])");
+    await expect(previous).toHaveCount(1);
+    await expect(previous).toHaveCSS("opacity", "1");
+    await expect(previous).toHaveAttribute("inert", "");
+    await expect(active).toHaveCSS("opacity", "0");
+    await forwardButton(page).click();
+    await expect(active).toHaveCSS("opacity", "1");
+    await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  } finally {
+    release();
+  }
+  await expect(page.locator(".doc iframe")).toHaveCount(1);
 });
