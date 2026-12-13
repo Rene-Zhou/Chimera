@@ -36,6 +36,58 @@ fn build(pages: Vec<PageInput>) -> (tempfile::TempDir, BookIndex) {
 }
 
 #[test]
+fn per_page_matches_keep_original_context_and_report_the_full_count() {
+    let body = (0..27)
+        .map(|i| format!("段落{i:02}{}🎲Café 结束", "相同".repeat(18)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (_tmp, index) = build(vec![page("a", &body)]);
+    let result = index.search(&query("CAFE")).unwrap();
+    let hit = &result.hits[0];
+    assert_eq!(hit.matches_total, 27);
+    assert_eq!(hit.matches.len(), 20);
+    for (i, occurrence) in hit.matches.iter().enumerate() {
+        let quote = occurrence.locator.quote.as_ref().unwrap();
+        let [(start, end)] = occurrence.snippet.highlights[..] else {
+            panic!("expected one highlight");
+        };
+        assert_eq!(&occurrence.snippet.text[start..end], "Café");
+        assert_eq!(quote.exact, "Café");
+        assert!(
+            quote
+                .prefix
+                .ends_with(&format!("段落{i:02}{}🎲", "相同".repeat(18)))
+        );
+        assert!(quote.suffix.starts_with(" 结束"));
+        assert_eq!(occurrence.locator.path, "/a.htm");
+    }
+    let json = serde_json::to_value(hit).unwrap();
+    assert!(json.get("matches").is_none());
+    assert!(json.get("matches_total").is_none());
+}
+
+#[test]
+fn per_page_exact_matches_include_overlaps_after_normalization() {
+    let (_tmp, index) = build(vec![page("a", "🎲ＡＡＡ 🎲aaa")]);
+    let mut q = query("aa");
+    q.mode = MatchMode::ExactPhrase;
+    let results = index.search(&q).unwrap();
+    let hit = &results.hits[0];
+    assert_eq!(hit.match_count, 2);
+    assert_eq!(hit.matches_total, 4);
+    assert_eq!(
+        hit.matches
+            .iter()
+            .map(|item| {
+                let (start, end) = item.snippet.highlights[0];
+                &item.snippet.text[start..end]
+            })
+            .collect::<Vec<_>>(),
+        ["ＡＡ", "ＡＡ", "aa", "aa"]
+    );
+}
+
+#[test]
 fn variants_single_char_word_folding_and_original_offsets() {
     let body = format!(
         "{}施放法術。法術與Café{}",

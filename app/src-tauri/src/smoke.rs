@@ -105,7 +105,7 @@ impl Smoke {
         if let Ok(mut counts) = self.counts.lock() {
             let stage = match url.host_str() {
                 Some("chimera-smoke.invalid") => "offsite",
-                _ if crate::is_shell_url(url) => "shell",
+                _ if crate::is_shell_url(url, None) => "shell",
                 _ if url.as_str() == format!("{}/__chimera_smoke_denied__", crate::APP_ORIGIN) => {
                     "shell-probe"
                 }
@@ -196,6 +196,7 @@ mod feature {
         Initialization,
         Setup,
         MainIpc,
+        IpcAdditions,
         PluginAcl,
         BookRender,
         Probe,

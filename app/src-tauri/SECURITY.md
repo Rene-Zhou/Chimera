@@ -6,6 +6,8 @@
 
 主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及由 Rust 原生对话框确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。Rust 原生对话框显示规范化后的 URL。凭证绑定窗口加载代次和来源会话，两分钟内仅能提交一次。仅在用户明确选择打开且窗口和会话仍有效时调用系统 opener。
 
+主界面处理已授权的同书 `navigate`（`newTab`）时，用 `fork_session` 取得独立会话再创建标签。Rust 在登记新凭证时复核来源会话和窗口代次。两份凭证分别计入 64 个会话的上限，分别撤销，并且都只授权各自登记的书。
+
 关闭会话或重载主界面的撤销生效点是持注册表写锁删除记录。协议响应在读取前确认会话，在交付给 WebView 的 responder 前持同一注册表的读锁复核会话并交付。先撤销时，以 403 替代未交付的内容。先交付时，关闭标签会移除已收到内容的 iframe。跨书打开在注册目标会话的同一次写锁内复核来源和窗口代次。两个工作线程处理读取与改写，队列满时返回 503。所有响应含 `no-store`、`no-referrer` 与 `nosniff`，授权拒绝的响应体为空。
 
 ## 平台与导航
@@ -22,6 +24,8 @@
 ## IPC 与 Tauri 内置命令
 
 唯一 capability 限于本地 `main` WebView，逐条列出应用命令。因为注册的协议可能被视为 Local，应用在 Rust `invoke_handler` 中额外检查主窗口标签和随机 IPC 授权值。该值由初始化脚本封装在可信应用文档的函数中。协议层不使用该值，测试覆盖书页、保留资源、错误和拒绝响应体。调用文件相关命令需要主界面的用户操作。生产 capability、命令表和 TypeScript 契约均无冒烟命令。
+
+Tauri 开发模式且编译启用 `debug_assertions` 时，主窗口导航和 IPC 初始化额外允许根配置 `build.devUrl` 的精确 origin `http://localhost:5173`，文档路径仍限于 `/` 与 `/index.html`。Tauri 将该开发地址识别为本地应用地址，应用继续检查主窗口和 IPC 授权值。开发模式下书页的 `frame-ancestors` 也允许这个 origin。正式构建与内嵌资源冒烟运行使用各平台的应用 origin。
 
 Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 capability 未授予任何插件权限。
 

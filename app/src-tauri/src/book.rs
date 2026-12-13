@@ -39,7 +39,7 @@ pub(crate) struct Book {
     toc: OnceLock<Toc>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct BookInfo {
     pub schema_version: u32,
     pub book: BookId,
@@ -60,6 +60,13 @@ pub(crate) struct Node {
     pub path: Option<String>,
     pub fragment: Option<String>,
     pub href: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AlinkPage {
+    pub title: String,
+    pub path: String,
+    pub fragment: Option<String>,
 }
 
 #[derive(Default)]
@@ -176,6 +183,32 @@ impl Book {
             })
             .map(|(entry, fragment)| (entry.path.clone(), fragment))
             .ok_or(ApiError::NotFound)
+    }
+
+    pub fn alink_pages(
+        &self,
+        keywords: &[&str],
+        limit: usize,
+    ) -> ApiResult<Option<Vec<AlinkPage>>> {
+        let Some(topics) = self.chm.alink_topics(keywords, limit)? else {
+            return Ok(None);
+        };
+        let mut seen = BTreeSet::new();
+        let pages = topics
+            .into_iter()
+            .filter_map(|topic| {
+                let (entry, fragment) = self.local("/", &topic.local)?;
+                if !is_page(entry) || !seen.insert((entry.path.as_str(), fragment.clone())) {
+                    return None;
+                }
+                Some(AlinkPage {
+                    title: topic.title.unwrap_or_else(|| entry.path.clone()),
+                    path: entry.path.clone(),
+                    fragment,
+                })
+            })
+            .collect();
+        Ok(Some(pages))
     }
 
     pub fn locator_page(&self, locator: &Locator) -> ApiResult<(String, Option<String>)> {

@@ -83,20 +83,31 @@ export interface SearchInput {
   limit: number;
 }
 
-/** 字段结构与 CLI search.schema.json 的 hit 共用。 */
+export interface SearchSnippet {
+  text: string;
+  /** 半开区间 [start, end)，以 UTF-16 code unit 计数，可直接用于 JS slice。 */
+  highlights: [start: number, end: number][];
+}
+
+export interface SearchMatch {
+  snippet: SearchSnippet;
+  locator: Locator;
+}
+
+/** 在 CLI 页级结果字段之外，提供主界面使用的逐处定位。 */
 export interface SearchHit {
   book: BookId;
   path: string;
   title: string;
   section_path: string[];
-  snippet: {
-    text: string;
-    /** 半开区间 [start, end)，以 UTF-16 code unit 计数，可直接用于 JS slice。 */
-    highlights: [start: number, end: number][];
-  };
+  snippet: SearchSnippet;
   locator: Locator;
   match_count: number;
   score: number;
+  /** 按正文顺序返回至多 20 处。精确模式显示连续短语，相关性模式显示各匹配词。 */
+  matches: SearchMatch[];
+  /** 逐处匹配的总数，包含超出上限的匹配和相互重叠的匹配。 */
+  matches_total: number;
 }
 
 export interface BookSearchHits {
@@ -131,7 +142,23 @@ export interface Bookmark {
   id: number;
   locator: Locator;
   title: string;
+  /** 至多 2000 个 Unicode 字符，未设置时省略。 */
+  note?: string;
   created_at: number;
+}
+
+export interface BookmarkPatch {
+  /** 至多 1024 个 Unicode 字符。 */
+  title?: string;
+  /** 至多 2000 个 Unicode 字符，传 null 清空，省略则保留原值。 */
+  note?: string | null;
+}
+
+export interface AlinkResult {
+  /** 缺少受支持的关联链接数据时为 false，前端可回退到关键词索引。 */
+  available: boolean;
+  /** 同一本书中的目标页，至多 100 项。 */
+  pages: { title: string; path: string; fragment: string | null }[];
 }
 
 export interface ImportReport {
@@ -159,20 +186,31 @@ export interface Commands {
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   open_book: { args: { path: string; locator?: Locator }; result: OpenedBook };
   close_session: { args: { session: SessionId }; result: null };
+  /** 只能由主界面根据已授权的同书 navigate（newTab）调用，返回新标签独立会话。 */
+  fork_session: { args: { session: SessionId }; result: OpenedBook };
   library_list: { args: undefined; result: Library };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   library_add: { args: { path: string }; result: LibraryBook };
   library_remove: { args: { book: BookId }; result: null };
   book_toc: { args: { session: SessionId }; result: Sitemap };
   book_index: { args: { session: SessionId }; result: Sitemap };
+  /** 仅由主界面响应用户选择 ALink 控件。最多 32 个名称，每项最多 256 个 Unicode 字符。 */
+  alink_lookup: { args: { book: BookId; keywords: string[] }; result: AlinkResult };
   search_start: { args: { request: SearchInput }; result: SearchJobId };
   /** 终态保留至多五分钟，最多八条任务。过期、淘汰或窗口重载后返回 not_found。 */
   search_status: { args: { job: SearchJobId }; result: SearchStatus };
   /** 请求取消，终态可查询。关闭对应标签或重载主界面时自动取消。 */
   search_cancel: { args: { job: SearchJobId }; result: null };
   bookmarks_list: { args: { book: BookId }; result: Bookmark[] };
-  bookmark_add: { args: { locator: Locator; title: string }; result: number };
+  /** 标题至多 1024 个 Unicode 字符，备注至多 2000 个。 */
+  bookmark_add: { args: { locator: Locator; title: string; note?: string }; result: number };
+  /** 仅由主界面的书签编辑操作触发，至少提供一个字段。 */
+  bookmark_update: { args: { id: number; patch: BookmarkPatch }; result: null };
   bookmark_remove: { args: { id: number }; result: null };
+  /** 仅由主界面在用户打开目录时调用。未保存时返回空数组。 */
+  toc_expansion_get: { args: { book: BookId }; result: number[] };
+  /** 仅由主界面的目录展开或收起操作触发。整体替换，最多 100000 个先序序号（0–99999）。 */
+  toc_expansion_set: { args: { book: BookId; ids: number[] }; result: null };
   position_get: { args: { book: BookId }; result: Locator | null };
   position_set: { args: { locator: Locator }; result: null };
   settings_get: { args: undefined; result: JsonObject };

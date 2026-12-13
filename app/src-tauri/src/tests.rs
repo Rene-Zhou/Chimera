@@ -87,6 +87,51 @@ fn association_and_bundle_id_require_the_release_overlay() {
 }
 
 #[test]
+fn application_dev_url_requires_debug_assertions_and_exact_origin() {
+    use url::Url;
+
+    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let url = |value: &str| Url::parse(value).unwrap();
+    let configured = url(config["build"]["devUrl"].as_str().unwrap());
+    let dev = crate::dev_shell_origin(Some(&configured));
+    assert_eq!(dev.is_some(), cfg!(debug_assertions));
+    assert_eq!(
+        crate::is_shell_url(&configured, dev.as_deref()),
+        cfg!(debug_assertions)
+    );
+    let script = crate::initialization_script("sample-value", false, dev.as_deref());
+    assert_eq!(
+        script.contains("http://localhost:5173"),
+        cfg!(debug_assertions)
+    );
+
+    for other in [
+        "http://localhost",
+        "http://localhost:5174",
+        "http://127.0.0.1:5173",
+        "https://localhost:5173",
+        "http://localhost.example.invalid:5173",
+    ] {
+        // 改变 devUrl 配置不能扩大编译时信任范围。
+        let other = url(other);
+        assert_eq!(crate::dev_shell_origin(Some(&other)), None);
+        assert!(!crate::is_shell_url(&other, dev.as_deref()));
+    }
+    assert!(!crate::is_shell_url(
+        &url("http://localhost:5173/other"),
+        dev.as_deref()
+    ));
+    assert!(!crate::is_shell_url(
+        &url("http://u@localhost:5173/"),
+        dev.as_deref()
+    ));
+    assert!(crate::is_shell_url(
+        &url(&format!("{}/index.html", crate::APP_ORIGIN)),
+        dev.as_deref()
+    ));
+}
+
+#[test]
 fn registered_a_cannot_read_or_embed_b_on_either_scheme() {
     for mapped in [false, true] {
         let sessions = Sessions::new(mapped);
@@ -204,7 +249,7 @@ fn protocol_response_bodies_never_contain_the_ipc_authorization_value() {
         let sessions = Sessions::new(mapped);
         let session = sessions.open(sample("anchors.chm"), 0, None).unwrap();
         let value = crate::protocol::random_token().unwrap();
-        let init = crate::initialization_script(&value, true);
+        let init = crate::initialization_script(&value, true, None);
         assert!(init.contains(&value));
 
         for (method, path) in [

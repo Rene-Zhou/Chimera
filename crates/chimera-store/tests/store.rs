@@ -167,7 +167,44 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
+}
+
+#[test]
+fn v4_bookmark_notes_upgrade_and_partial_updates() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("old", None);
+    let locator = Locator::page(saved.id.clone(), "/index.htm");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store.add_bookmark(&locator, "旧标题").unwrap()
+    };
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
+        .unwrap();
+    let before = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(before[0].note, None);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.bookmarks(&saved.id).unwrap(), before);
+    assert!(store.update_bookmark(id, None, Some(Some("注释"))).unwrap());
+    assert!(store.update_bookmark(id, Some("新标题"), None).unwrap());
+    let edited = &store.bookmarks(&saved.id).unwrap()[0];
+    assert_eq!((edited.id, edited.created_at), (id, before[0].created_at));
+    assert_eq!(edited.locator, locator);
+    assert_eq!(edited.title, "新标题");
+    assert_eq!(edited.note.as_deref(), Some("注释"));
+    assert!(store.update_bookmark(id, None, Some(None)).unwrap());
+    assert_eq!(store.bookmarks(&saved.id).unwrap()[0].note, None);
+    assert!(
+        !store
+            .update_bookmark(id + 1, Some("missing"), None)
+            .unwrap()
+    );
 }
 
 #[test]
@@ -238,7 +275,7 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     drop(reader);
 
     let writer = Store::open(&db).unwrap();
-    assert_eq!(version(), 4);
+    assert_eq!(version(), 5);
     assert_eq!(writer.books().unwrap(), expected);
     writer.remove_from_library(&opened.id).unwrap();
     assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);

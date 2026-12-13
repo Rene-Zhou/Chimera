@@ -11,8 +11,8 @@ use crate::container::{Container, ContainerRead, Entry, Limits};
 use crate::encoding::{Encoding, encoding_for_lcid};
 use crate::error::Result;
 use crate::meta::{
-    SystemInfo, TocNode, WindowDef, read_binary_toc, read_system, read_toc_topics, read_windows,
-    root_path,
+    SystemInfo, TocNode, Topic, WindowDef, read_alink_topics, read_binary_toc, read_system,
+    read_toc_topics, read_windows, root_path,
 };
 use crate::sitemap::{MAX_SITEMAP_BYTES, Sitemap, SitemapItem, parse_sitemap};
 use crate::source::{FileSource, RandomAccess};
@@ -151,6 +151,12 @@ impl Chm {
             flatten_index(items, &mut index.items);
             index
         }))
+    }
+
+    /// 对关联链接名称做区分大小写的精确匹配，只返回本书的主题。
+    /// 缺少受支持的关联链接索引时返回 `None`。
+    pub fn alink_topics(&self, keywords: &[&str], limit: usize) -> Result<Option<Vec<Topic>>> {
+        read_alink_topics(self.container.as_ref(), keywords, limit)
     }
 
     fn text_sitemap(

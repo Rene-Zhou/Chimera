@@ -222,6 +222,27 @@ export async function runSmoke() {
       return;
     }
 
+    stage = "ipc-additions";
+    const fork = await invoke("fork_session", { session: a.session });
+    require(fork.info.book === a.info.book && fork.content_base !== a.content_base);
+    await rejected(invoke("fork_session", { session: a.session, path: "extra.chm" }),
+      error => error?.code === "invalid_input");
+    await invoke("close_session", { session: fork.session });
+    await rejected(invoke("fork_session", { session: fork.session }),
+      error => error?.code === "session_closed");
+    const bookmark = await invoke("bookmark_add", {
+      locator: { book: a.info.book, path: a.info.default_topic },
+      title: "Smoke",
+    });
+    await invoke("bookmark_update", { id: bookmark, patch: { note: "验收" } });
+    const bookmarks = await invoke("bookmarks_list", { book: a.info.book });
+    require(bookmarks.some(entry => entry.id === bookmark && entry.note === "验收"));
+    await invoke("toc_expansion_set", { book: a.info.book, ids: [0] });
+    const expanded = await invoke("toc_expansion_get", { book: a.info.book });
+    require(expanded.length === 1 && expanded[0] === 0);
+    const related = await invoke("alink_lookup", { book: a.info.book, keywords: ["smoke"] });
+    require(!related.available && related.pages.length === 0);
+
     stage = "plugin-acl";
     await checkPlugins();
 

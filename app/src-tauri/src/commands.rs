@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use chimera_locator::{BookId, Locator};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
@@ -17,7 +17,7 @@ use crate::book::{
     Book, BookInfo, Node, hash_book, local_file, page_url, validate_file_path, validate_locator,
 };
 use crate::open_requests::OpenRequest;
-use crate::protocol::{Session, Sessions, random_token};
+use crate::protocol::{Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
@@ -66,6 +66,39 @@ pub(crate) struct Sitemap {
     schema_version: u32,
     book: BookId,
     nodes: Vec<Node>,
+}
+
+const MAX_BOOKMARK_TITLE: usize = 1024;
+const MAX_BOOKMARK_NOTE: usize = 2000;
+const MAX_TOC_NODES: usize = 100_000;
+const MAX_ALINK_KEYWORDS: usize = 32;
+const MAX_ALINK_KEYWORD: usize = 256;
+const MAX_ALINK_PAGES: usize = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BookmarkPatch {
+    #[serde(default, deserialize_with = "present_title")]
+    title: Option<String>,
+    // 字段缺失时保留原值，显式 null 时清空。
+    #[serde(default, deserialize_with = "present_note")]
+    note: Option<Option<String>>,
+}
+
+fn present_title<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+fn present_note<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(input).map(Some)
+}
+
+#[derive(Serialize)]
+pub(crate) struct AlinkResult {
+    available: bool,
+    pages: Vec<crate::book::AlinkPage>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -149,6 +182,54 @@ pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiR
     Ok(())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForkInput {
+    session: String,
+}
+
+fn fork_input(body: &tauri::ipc::InvokeBody) -> ApiResult<ForkInput> {
+    let tauri::ipc::InvokeBody::Json(value @ Value::Object(_)) = body else {
+        return Err(ApiError::InvalidInput);
+    };
+    let input = ForkInput::deserialize(value).map_err(|_| ApiError::InvalidInput)?;
+    if !valid_token(&input.session) {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(input)
+}
+
+/// 仅供主界面处理通过授权检查的同书 navigate（newTab）。
+#[tauri::command]
+pub(crate) async fn fork_session(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> ApiResult<OpenedBook> {
+    let input = fork_input(request.body())?;
+    let generation = state.sessions.generation()?;
+    let source = state.sessions.get(&input.session)?;
+    let sessions = state.sessions.clone();
+    blocking(move || fork_book(&sessions, &source, generation)).await
+}
+
+fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResult<OpenedBook> {
+    sessions.while_current(generation, Some(source), || Ok(()))?;
+    let book = &source.book;
+    let info = book.info()?;
+    let (path, fragment) = book.default_page()?;
+    let session = sessions.open(book.clone(), generation, Some(source))?;
+    let url = page_url(&session.base, &path, fragment.as_deref()).inspect_err(|_| {
+        let _ = sessions.close(&session.token);
+    })?;
+    Ok(OpenedBook {
+        info,
+        url,
+        session: session.token.clone(),
+        content_base: session.base.clone(),
+        locator: None,
+    })
+}
+
 #[tauri::command]
 pub(crate) async fn library_list(state: State<'_, AppState>) -> ApiResult<Library> {
     let store = state.store.clone();
@@ -206,6 +287,56 @@ pub(crate) async fn book_index(state: State<'_, AppState>, session: String) -> A
     .await
 }
 
+/// 仅由主界面在用户选择 ALink 控件时调用。
+#[tauri::command]
+pub(crate) async fn alink_lookup(
+    state: State<'_, AppState>,
+    book: BookId,
+    keywords: Vec<String>,
+) -> ApiResult<AlinkResult> {
+    validate_alink_keywords(&keywords)?;
+    let state = state.inner().clone();
+    blocking(move || {
+        let opened = match state.sessions.book(&book)? {
+            Some(opened) => opened,
+            None => {
+                let saved = state
+                    .store
+                    .books()?
+                    .into_iter()
+                    .find(|entry| entry.id == book)
+                    .ok_or(ApiError::NotFound)?;
+                let opened = Book::open(&saved.path)?;
+                if opened.id != book {
+                    return Err(ApiError::NotFound);
+                }
+                Arc::new(opened)
+            }
+        };
+        let keywords: Vec<_> = keywords.iter().map(|word| word.trim()).collect();
+        let pages = opened.alink_pages(&keywords, MAX_ALINK_PAGES)?;
+        Ok(AlinkResult {
+            available: pages.is_some(),
+            pages: pages.unwrap_or_default(),
+        })
+    })
+    .await
+}
+
+fn validate_alink_keywords(keywords: &[String]) -> ApiResult<()> {
+    if keywords.is_empty()
+        || keywords.len() > MAX_ALINK_KEYWORDS
+        || keywords.iter().any(|word| {
+            word.chars().take(MAX_ALINK_KEYWORD + 1).count() > MAX_ALINK_KEYWORD
+                || word.contains('\0')
+                || word.trim().is_empty()
+        })
+    {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn search_start(
     state: State<'_, AppState>,
@@ -255,10 +386,78 @@ pub(crate) async fn bookmark_add(
     state: State<'_, AppState>,
     locator: Locator,
     title: String,
+    note: Option<String>,
 ) -> ApiResult<i64> {
     validate_locator(&locator)?;
+    validate_bookmark_fields(Some(&title), note.as_deref())?;
     let store = state.store.clone();
-    blocking(move || Ok(store.add_bookmark(&locator, &title)?)).await
+    blocking(move || Ok(store.add_bookmark_with_note(&locator, &title, note.as_deref())?)).await
+}
+
+/// 仅由主界面在用户编辑书签时调用。
+#[tauri::command]
+pub(crate) async fn bookmark_update(
+    state: State<'_, AppState>,
+    id: i64,
+    patch: BookmarkPatch,
+) -> ApiResult<()> {
+    if !(1..=(1 << 53) - 1).contains(&id) || (patch.title.is_none() && patch.note.is_none()) {
+        return Err(ApiError::InvalidInput);
+    }
+    validate_bookmark_fields(
+        patch.title.as_deref(),
+        patch.note.as_ref().and_then(Option::as_deref),
+    )?;
+    let store = state.store.clone();
+    blocking(move || {
+        if !store.update_bookmark(
+            id,
+            patch.title.as_deref(),
+            patch.note.as_ref().map(Option::as_deref),
+        )? {
+            return Err(ApiError::NotFound);
+        }
+        Ok(())
+    })
+    .await
+}
+
+fn validate_bookmark_fields(title: Option<&str>, note: Option<&str>) -> ApiResult<()> {
+    for (value, max) in [(title, MAX_BOOKMARK_TITLE), (note, MAX_BOOKMARK_NOTE)] {
+        if value.is_some_and(|s| s.chars().take(max + 1).count() > max || s.contains('\0')) {
+            return Err(ApiError::InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+/// 仅由主界面为用户打开的目录恢复展开状态。
+#[tauri::command]
+pub(crate) async fn toc_expansion_get(
+    state: State<'_, AppState>,
+    book: BookId,
+) -> ApiResult<Vec<u32>> {
+    let store = state.store.clone();
+    blocking(move || Ok(store.toc_expansion(&book)?)).await
+}
+
+/// 仅由主界面在用户展开或合上目录时调用。
+#[tauri::command]
+pub(crate) async fn toc_expansion_set(
+    state: State<'_, AppState>,
+    book: BookId,
+    ids: Vec<u32>,
+) -> ApiResult<()> {
+    validate_expansion(&ids)?;
+    let store = state.store.clone();
+    blocking(move || Ok(store.set_toc_expansion(&book, &ids)?)).await
+}
+
+fn validate_expansion(ids: &[u32]) -> ApiResult<()> {
+    if ids.len() > MAX_TOC_NODES || ids.iter().any(|&id| id as usize >= MAX_TOC_NODES) {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -845,8 +1044,53 @@ mod tests {
             ApiError::Io,
             ApiError::Internal,
         ];
+        let locator: Locator = serde_json::from_value(json!({
+            "book": book, "path": "/index.htm", "quote": {"exact": "word"}
+        }))
+        .unwrap();
+        let bookmarks = [
+            chimera_store::Bookmark {
+                id: 4,
+                locator: locator.clone(),
+                title: "Sample".into(),
+                created_at: 1,
+                note: Some("记下".into()),
+            },
+            chimera_store::Bookmark {
+                id: 5,
+                locator,
+                title: "Plain".into(),
+                created_at: 2,
+                note: None,
+            },
+        ];
+        let forked = OpenedBook {
+            info: opened.info.clone(),
+            session: "sample-fork".into(),
+            content_base: "chm://localhost/fork/".into(),
+            url: "chm://localhost/fork/index.htm".into(),
+            locator: None,
+        };
+        let alink = [
+            AlinkResult {
+                available: true,
+                pages: vec![crate::book::AlinkPage {
+                    title: "Sample".into(),
+                    path: "/index.htm".into(),
+                    fragment: Some("part".into()),
+                }],
+            },
+            AlinkResult {
+                available: false,
+                pages: vec![],
+            },
+        ];
         let actual = json!({
             "opened": opened,
+            "forked": forked,
+            "bookmarks": bookmarks,
+            "toc_expansion": [0u32, 29],
+            "alink": alink,
             "search": crate::search::wire_sample(&book),
             "errors": errors,
             "external": external,
@@ -856,5 +1100,122 @@ mod tests {
         let expected: Value =
             serde_json::from_str(include_str!("../../ipc/wire-samples.json")).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn added_commands_reject_out_of_bounds_input() {
+        let no_note: BookmarkPatch =
+            serde_json::from_value(serde_json::json!({"title": "a"})).unwrap();
+        let clear_note: BookmarkPatch =
+            serde_json::from_value(serde_json::json!({"note": null})).unwrap();
+        assert_eq!(no_note.note, None);
+        assert_eq!(clear_note.note, Some(None));
+        assert!(
+            serde_json::from_value::<BookmarkPatch>(serde_json::json!({"title": null})).is_err()
+        );
+        assert!(
+            validate_bookmark_fields(Some(&"a".repeat(1024)), Some(&"🎲".repeat(2000))).is_ok()
+        );
+        assert_eq!(
+            validate_bookmark_fields(Some(&"a".repeat(1025)), None),
+            Err(ApiError::InvalidInput)
+        );
+        assert_eq!(
+            validate_bookmark_fields(None, Some(&"🎲".repeat(2001))),
+            Err(ApiError::InvalidInput)
+        );
+        assert!(validate_expansion(&[0, 99_999]).is_ok());
+        assert_eq!(validate_expansion(&[100_000]), Err(ApiError::InvalidInput));
+        assert_eq!(
+            validate_expansion(&vec![0; 100_001]),
+            Err(ApiError::InvalidInput)
+        );
+        assert!(validate_alink_keywords(&["甲".repeat(256)]).is_ok());
+        for keywords in [
+            vec![],
+            vec![" ".into()],
+            vec!["a\0".into()],
+            vec!["甲".repeat(257)],
+            vec!["甲".into(); 33],
+        ] {
+            assert_eq!(
+                validate_alink_keywords(&keywords),
+                Err(ApiError::InvalidInput)
+            );
+        }
+        let token = random_token().unwrap();
+        let input = |json| tauri::ipc::InvokeBody::Json(json);
+        assert!(fork_input(&input(serde_json::json!({"session": token}))).is_ok());
+        assert!(matches!(
+            fork_input(&input(
+                serde_json::json!({"session": token, "path": "extra.chm"})
+            )),
+            Err(ApiError::InvalidInput)
+        ));
+        assert!(matches!(
+            fork_input(&input(serde_json::json!({"session": "a".repeat(44)}))),
+            Err(ApiError::InvalidInput)
+        ));
+    }
+
+    #[test]
+    fn forked_book_sessions_are_independently_revoked_and_book_bound() {
+        use tauri::http::{Request, StatusCode};
+        for mapped in [false, true] {
+            let sessions = Sessions::new(mapped);
+            let generation = sessions.generation().unwrap();
+            let a = sessions
+                .open(crate::tests::sample("cross-book-a.chm"), generation, None)
+                .unwrap();
+            let b = sessions
+                .open(crate::tests::sample("cross-book-b.chm"), generation, None)
+                .unwrap();
+            let a_page = a.book.default_page().unwrap().0;
+            let a_url = format!("{}{}", a.base, a_page.trim_start_matches('/'));
+            let get = |url: &str| {
+                let request = Request::builder().uri(url).body(Vec::new()).unwrap();
+                sessions.serve(crate::MAIN, &request, false).status()
+            };
+            let first = fork_book(&sessions, &a, generation).unwrap();
+            assert_ne!(a.base, first.content_base);
+            assert_ne!(a.token, first.session);
+            assert_eq!(get(&first.url), StatusCode::OK);
+            sessions.close(&first.session).unwrap();
+            assert_eq!(get(&first.url), StatusCode::FORBIDDEN);
+            assert_eq!(get(&a_url), StatusCode::OK);
+
+            let second = fork_book(&sessions, &a, generation).unwrap();
+            let b_page = b.book.default_page().unwrap().0;
+            let b_wrong_base = b.base.replace(&b.token, &second.session);
+            assert_eq!(
+                get(&format!("{b_wrong_base}{}", b_page.trim_start_matches('/'))),
+                StatusCode::FORBIDDEN
+            );
+            sessions.close(&a.token).unwrap();
+            assert_eq!(get(&a_url), StatusCode::FORBIDDEN);
+            assert_eq!(get(&second.url), StatusCode::OK);
+            assert!(matches!(
+                fork_book(&sessions, &a, generation),
+                Err(ApiError::SessionClosed)
+            ));
+            assert!(matches!(
+                sessions.get(&a.token),
+                Err(ApiError::SessionClosed)
+            ));
+
+            let registered = sessions.get(&second.session).unwrap();
+            for _ in 2..crate::protocol::MAX_SESSIONS {
+                fork_book(&sessions, &registered, generation).unwrap();
+            }
+            assert!(matches!(
+                fork_book(&sessions, &registered, generation),
+                Err(ApiError::Busy)
+            ));
+            sessions.clear();
+            assert!(matches!(
+                fork_book(&sessions, &registered, generation),
+                Err(ApiError::SessionClosed)
+            ));
+        }
     }
 }

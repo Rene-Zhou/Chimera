@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use chimera_chm::encoding::{decode, detect_page_encoding};
 use chimera_content::text::extract_text;
 use chimera_index::{
-    BookIndex, IndexError, MatchMode, PageInput, PageSourceError, Scope, SearchHit, SearchQuery,
-    TocNodeId,
+    BookIndex, IndexError, MatchMode, PageInput, PageSourceError, Scope, SearchHit, SearchMatch,
+    SearchQuery, Snippet, TocNodeId,
 };
 use chimera_locator::BookId;
 use serde::{Deserialize, Serialize};
@@ -60,23 +60,49 @@ pub(crate) struct SearchReport {
 struct BookHits {
     book: BookId,
     total_pages: usize,
-    hits: Vec<SearchHit>,
+    hits: Vec<PageHit>,
+}
+
+#[derive(Clone, Serialize)]
+struct PageHit {
+    #[serde(flatten)]
+    summary: SearchHit,
+    matches: Vec<SearchMatch>,
+    matches_total: u32,
 }
 
 impl BookHits {
-    fn new(book: &BookId, mut result: chimera_index::SearchResults) -> ApiResult<Self> {
-        for hit in &mut result.hits {
-            for (start, end) in &mut hit.snippet.highlights {
-                *start = utf16_offset(&hit.snippet.text, *start)?;
-                *end = utf16_offset(&hit.snippet.text, *end)?;
-            }
-        }
+    fn new(book: &BookId, result: chimera_index::SearchResults) -> ApiResult<Self> {
+        let hits = result
+            .hits
+            .into_iter()
+            .map(|mut hit| {
+                utf16_highlights(&mut hit.snippet)?;
+                let mut matches = std::mem::take(&mut hit.matches);
+                for item in &mut matches {
+                    utf16_highlights(&mut item.snippet)?;
+                }
+                Ok(PageHit {
+                    matches,
+                    matches_total: hit.matches_total,
+                    summary: hit,
+                })
+            })
+            .collect::<ApiResult<_>>()?;
         Ok(Self {
             book: book.clone(),
             total_pages: result.total_pages,
-            hits: result.hits,
+            hits,
         })
     }
+}
+
+fn utf16_highlights(snippet: &mut Snippet) -> ApiResult<()> {
+    for (start, end) in &mut snippet.highlights {
+        *start = utf16_offset(&snippet.text, *start)?;
+        *end = utf16_offset(&snippet.text, *end)?;
+    }
+    Ok(())
 }
 
 fn utf16_offset(text: &str, byte_offset: usize) -> ApiResult<usize> {
@@ -466,7 +492,7 @@ fn build(
 
 #[cfg(test)]
 pub(crate) fn wire_sample(book: &BookId) -> [Status; 4] {
-    let hit = SearchHit {
+    let mut hit = SearchHit {
         book: book.clone(),
         path: "/index.htm".into(),
         title: "Sample".into(),
@@ -483,9 +509,38 @@ pub(crate) fn wire_sample(book: &BookId) -> [Status; 4] {
             }),
             ..chimera_locator::Locator::page(book.clone(), "/index.htm")
         },
-        match_count: 1,
+        match_count: 2,
+        matches: vec![],
+        matches_total: 2,
         score: 2.5,
     };
+    hit.matches = vec![
+        SearchMatch {
+            snippet: hit.snippet.clone(),
+            locator: chimera_locator::Locator {
+                quote: Some(chimera_locator::TextQuote {
+                    exact: "word".into(),
+                    prefix: "中😀".into(),
+                    suffix: "甲🦀word".into(),
+                }),
+                ..hit.locator.clone()
+            },
+        },
+        SearchMatch {
+            snippet: Snippet {
+                text: "甲🦀word".into(),
+                highlights: vec![(7, 11)],
+            },
+            locator: chimera_locator::Locator {
+                quote: Some(chimera_locator::TextQuote {
+                    exact: "word".into(),
+                    prefix: "中😀word甲🦀".into(),
+                    suffix: String::new(),
+                }),
+                ..hit.locator.clone()
+            },
+        },
+    ];
     [
         Status::Running {
             progress: Progress {
@@ -617,14 +672,14 @@ mod tests {
             assert_eq!(full.total_pages, 2);
             assert_eq!(limited.total_pages, 2);
             assert_eq!(limited.hits.len(), 1);
-            assert_eq!(limited.hits[0].path, full.hits[0].path);
+            assert_eq!(limited.hits[0].summary.path, full.hits[0].summary.path);
             let mut paths: Vec<_> = full
                 .hits
                 .iter()
                 .map(|hit| {
-                    assert_eq!(hit.book, id);
-                    assert_eq!(hit.locator.book, id);
-                    hit.path.as_str()
+                    assert_eq!(hit.summary.book, id);
+                    assert_eq!(hit.summary.locator.book, id);
+                    hit.summary.path.as_str()
                 })
                 .collect();
             paths.sort_unstable();
