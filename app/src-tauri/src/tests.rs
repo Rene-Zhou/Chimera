@@ -90,11 +90,22 @@ fn association_and_bundle_id_require_the_release_overlay() {
 fn application_dev_url_requires_debug_assertions_and_exact_origin() {
     use url::Url;
 
-    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let url = |value: &str| Url::parse(value).unwrap();
-    let configured = url(config["build"]["devUrl"].as_str().unwrap());
-    let dev = crate::dev_shell_origin(Some(&configured));
+    let mut context: tauri::Context<tauri::Wry> = tauri::generate_context!();
+    let configured = context.config().build.dev_url.clone().unwrap();
+    let dev = crate::configure_dev_origin(context.config_mut(), true);
+    if option_env!("TAURI_CONFIG")
+        .and_then(|config| serde_json::from_str::<Value>(config).ok())
+        .is_some_and(|config| config["identifier"] == "io.github.rene.chimera")
+    {
+        assert_eq!(context.config().identifier, "io.github.rene.chimera");
+        assert!(context.config().bundle.active);
+    }
     assert_eq!(dev.is_some(), cfg!(debug_assertions));
+    assert_eq!(
+        context.config().build.dev_url.is_some(),
+        cfg!(debug_assertions)
+    );
     assert_eq!(
         crate::is_shell_url(&configured, dev.as_deref()),
         cfg!(debug_assertions)
@@ -103,6 +114,27 @@ fn application_dev_url_requires_debug_assertions_and_exact_origin() {
     assert_eq!(
         script.contains("http://localhost:5173"),
         cfg!(debug_assertions)
+    );
+    let sessions = Sessions::with_dev_origin(dev.clone());
+    assert!(!sessions.allows_navigation(configured.as_str()));
+    let session = sessions
+        .open(
+            sample("basic-utf8.chm"),
+            sessions.generation().unwrap(),
+            None,
+        )
+        .unwrap();
+    let request = Request::builder()
+        .uri(format!("{}index.htm", session.base))
+        .body(Vec::new())
+        .unwrap();
+    let csp = sessions.serve(MAIN, &request, false);
+    assert_eq!(
+        csp.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .contains("http://localhost:5173"),
+        cfg!(all(debug_assertions, not(windows)))
     );
 
     for other in [

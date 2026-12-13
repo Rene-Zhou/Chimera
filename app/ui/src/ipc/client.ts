@@ -17,6 +17,7 @@ export type {
   LibraryBook,
   OpenedBook,
   OpenRequest,
+  PageTarget,
   SearchHit,
   SearchInput,
   SearchJobId,

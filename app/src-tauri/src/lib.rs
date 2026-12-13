@@ -198,6 +198,16 @@ fn dev_shell_origin(dev_url: Option<&Url>) -> Option<String> {
     (dev_url?.origin() == origin).then(|| origin.ascii_serialization())
 }
 
+fn configure_dev_origin(config: &mut tauri::Config, development: bool) -> Option<String> {
+    let origin = development
+        .then(|| dev_shell_origin(config.build.dev_url.as_ref()))
+        .flatten();
+    if origin.is_none() {
+        config.build.dev_url = None;
+    }
+    origin
+}
+
 fn is_shell_url(url: &Url, dev_origin: Option<&str>) -> bool {
     let candidate = url.as_str().split(['?', '#']).next();
     candidate.is_some_and(|value| {
@@ -254,14 +264,7 @@ pub fn run() -> anyhow::Result<()> {
 
 fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let mut context = tauri::generate_context!();
-    let dev_origin = if tauri::is_dev() && smoke.is_none() {
-        dev_shell_origin(context.config().build.dev_url.as_ref())
-    } else {
-        None
-    };
-    if dev_origin.is_none() {
-        context.config_mut().build.dev_url = None;
-    }
+    let dev_origin = configure_dev_origin(context.config_mut(), tauri::is_dev() && smoke.is_none());
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
     let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;

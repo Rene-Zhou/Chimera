@@ -56,6 +56,19 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 运行测试
         run: cargo test --workspace
+      - uses: pnpm/action-setup@v4
+        if: matrix.os == 'ubuntu-latest'
+      - uses: actions/setup-node@v5
+        if: matrix.os == 'ubuntu-latest'
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 测试正式配置
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build
+          TAURI_CONFIG="$(cat app/src-tauri/tauri.release.conf.json)" cargo test --release -p chimera-app
 
   frontend:
     runs-on: ubuntu-latest

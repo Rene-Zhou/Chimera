@@ -170,6 +170,48 @@ fn alink_listing_resolves_topic_ids_across_blocks() {
 }
 
 #[test]
+fn alink_rejects_malformed_leaf_records_and_out_of_range_topic() {
+    const ALINK: &str = "/$WWAssociativeLinks/BTree";
+    let leaf = |record: &[u8]| {
+        let mut tree = vec![0; 76 + 2048];
+        tree[..2].copy_from_slice(b";)");
+        tree[4..6].copy_from_slice(&2048u16.to_le_bytes());
+        tree[6..9].copy_from_slice(b"X44");
+        set(&mut tree, 38, 1);
+        set(&mut tree, 44, 1);
+        set(&mut tree, 56, 1);
+        let spare = u16::try_from(2048 - 12 - record.len()).unwrap();
+        tree[76..78].copy_from_slice(&spare.to_le_bytes());
+        tree[78..80].copy_from_slice(&1u16.to_le_bytes());
+        tree[88..88 + record.len()].copy_from_slice(record);
+        tree
+    };
+    let mut topic = vec![b'a', 0, 0, 0];
+    topic.extend([0; 28]);
+    set(&mut topic, 16, 1); // 一个主题引用。
+    set(&mut topic, 20, 1); // #TOPICS 只有序号 0。
+    let mut length = topic.clone();
+    set(&mut length, 16, 2);
+    for (case, record) in [
+        ("truncated UTF-16", &b"a"[..]),
+        ("missing terminator", &[b'a', 0, b'b', 0]),
+        ("unpaired surrogate", &[0, 0xd8, 0, 0]),
+        ("record length", &length),
+        ("missing footer", &topic[..topic.len() - 1]),
+        ("topic out of range", &topic),
+    ] {
+        let book = chm([(ALINK, Some(leaf(record))), ("/#TOPICS", Some(vec![0; 16]))]);
+        assert!(
+            matches!(
+                book.alink_topics(&["a"], 100),
+                Err(ChmError::Corrupt { .. })
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn system_reads_lcid_after_strings_and_distinguishes_title_from_toc() {
     let mut merge_header = vec![0; 0x54];
     merge_header[..4].copy_from_slice(b"T#SM");

@@ -14,7 +14,7 @@ import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
 import { errorCode, invokeCommand } from "../ipc/client";
 import { isMac } from "../lib/platform";
-import { fileName, pathKey, samePath } from "../lib/paths";
+import { entryPath, fileName } from "../lib/paths";
 import { nodeForPath } from "../lib/sitemap";
 import i18n from "../i18n";
 import { adoptOpened, bindingCurrent, closeSession, confirmDocument, loadIndex, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
@@ -46,7 +46,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "ready": {
       const model = tocModel(tab.bookId);
       const path = message.payload.path;
-      const node = model ? nodeForPath(model, path) : null;
+      const node = model ? nodeForPath(model, entryPath(path)) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
       const pending = tab.pendingReveal;
       const docUrl = confirmDocument(tab, path);
@@ -62,7 +62,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
         // 书页自己换了文档：清空上一页专属的状态。
         ...(samePage ? {} : { position: null, selection: null, scroll: null }),
       });
-      if (pending && samePath(pending.path, path)) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
+      if (pending && pending.path === path) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
       const updated = tabById(tab.id);
       if (updated) callHooks("onReady", updated, message.payload);
       return;
@@ -76,7 +76,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       switch (decision.kind) {
         case "page":
           if (newTab && (!isActive(tab) || !takeSensitive(tab.id, now))) return;
-          void openPage(tab.id, { path: decision.path, fragment: decision.fragment, url: decision.url, newTab, binding });
+          void openPage(tab.id, { href: decision.href, newTab, binding });
           return;
         case "open-book":
           if ((newTab && !isActive(tab)) || !takeSensitive(tab.id, now) || crossBookBusy) return;
@@ -167,7 +167,7 @@ async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[], 
     const seen = new Set<string>();
     for (const node of index.value.nodes) {
       if (!node.path || !wanted.has(node.title.trim().toLowerCase())) continue;
-      const key = pathKey(node.path) + "#" + (node.fragment ?? "");
+      const key = JSON.stringify([node.path, node.fragment]);
       if (seen.has(key)) continue;
       seen.add(key);
       targets.push({ title: node.title, path: node.path, fragment: node.fragment });

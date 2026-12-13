@@ -1,5 +1,6 @@
 //! 本地书籍、目录与内容 URL。序列化字段沿用 CLI 的 info/toc 结构。
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fs::Metadata;
 use std::io;
@@ -26,6 +27,10 @@ const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'.');
 const URL_PATH: &AsciiSet = &COMPONENT.remove(b'/');
+const MAX_ALINK_CANDIDATES: usize = 1024;
+
+#[cfg(test)]
+mod tests;
 
 pub(crate) struct Book {
     pub id: BookId,
@@ -190,7 +195,7 @@ impl Book {
         keywords: &[&str],
         limit: usize,
     ) -> ApiResult<Option<Vec<AlinkPage>>> {
-        let Some(topics) = self.chm.alink_topics(keywords, limit)? else {
+        let Some(topics) = self.chm.alink_topics(keywords, MAX_ALINK_CANDIDATES)? else {
             return Ok(None);
         };
         let mut seen = BTreeSet::new();
@@ -198,7 +203,10 @@ impl Book {
             .into_iter()
             .filter_map(|topic| {
                 let (entry, fragment) = self.local("/", &topic.local)?;
-                if !is_page(entry) || !seen.insert((entry.path.as_str(), fragment.clone())) {
+                if !is_page(entry)
+                    || page_url("", &entry.path, fragment.as_deref()).is_err()
+                    || !seen.insert((entry.path.as_str(), fragment.clone()))
+                {
                     return None;
                 }
                 Some(AlinkPage {
@@ -207,6 +215,7 @@ impl Book {
                     fragment,
                 })
             })
+            .take(limit)
             .collect();
         Ok(Some(pages))
     }
@@ -216,7 +225,11 @@ impl Book {
         if locator.book != self.id {
             return Err(ApiError::NotFound);
         }
-        let entry = self.entry(&locator.path).ok_or(ApiError::NotFound)?;
+        let path = entry_path(&locator.path);
+        let entry = self
+            .entry(&path)
+            .or_else(|| self.entry(&locator.path))
+            .ok_or(ApiError::NotFound)?;
         Ok((entry.path.clone(), locator.fragment.clone()))
     }
 
@@ -311,6 +324,15 @@ impl Toc {
 }
 
 pub(crate) fn page_url(base: &str, path: &str, fragment: Option<&str>) -> ApiResult<String> {
+    page_url_with_query(base, path, None, fragment)
+}
+
+pub(crate) fn page_url_with_query(
+    base: &str,
+    path: &str,
+    query: Option<&str>,
+    fragment: Option<&str>,
+) -> ApiResult<String> {
     if !page_length_fits(path, fragment)
         || !path.starts_with('/')
         || path
@@ -322,6 +344,10 @@ pub(crate) fn page_url(base: &str, path: &str, fragment: Option<&str>) -> ApiRes
     }
     let encoded_path = utf8_percent_encode(path.trim_start_matches('/'), URL_PATH);
     let mut url = format!("{base}{encoded_path}");
+    if let Some(query) = query {
+        url.push('?');
+        url.push_str(query);
+    }
     if let Some(fragment) = fragment {
         url.push('#');
         url.extend(utf8_percent_encode(fragment, COMPONENT));
@@ -336,9 +362,29 @@ fn page_length_fits(path: &str, fragment: Option<&str>) -> bool {
     path.len() <= MAX_LINK && fragment.is_none_or(|fragment| fragment.chars().count() <= 1024)
 }
 
+// Locator 禁止字面 #。同时转义与该表示冲突的 %23 / %25，避免两个条目共用位置。
+pub(crate) fn locator_path(path: &str) -> Cow<'_, str> {
+    if !path.contains(['#', '%']) {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(
+        path.replace("%25", "%2525")
+            .replace("%23", "%2523")
+            .replace('#', "%23"),
+    )
+}
+
+pub(crate) fn entry_path(locator_path: &str) -> Cow<'_, str> {
+    if !locator_path.contains('%') {
+        return Cow::Borrowed(locator_path);
+    }
+    Cow::Owned(locator_path.replace("%23", "#").replace("%25", "%"))
+}
+
 pub(crate) fn validate_locator(locator: &Locator) -> ApiResult<()> {
     let fragment = locator.fragment.as_deref();
-    if !page_length_fits(&locator.path, fragment)
+    let path = entry_path(&locator.path);
+    if !page_length_fits(&path, fragment)
         || locator
             .css
             .as_ref()
@@ -353,7 +399,7 @@ pub(crate) fn validate_locator(locator: &Locator) -> ApiResult<()> {
         return Err(ApiError::InvalidInput);
     }
     // 包括百分号转义的扩张，与 page_url 使用同一预算。
-    page_url("", &locator.path, fragment)?;
+    page_url("", &path, fragment)?;
     Ok(())
 }
 

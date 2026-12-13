@@ -10,7 +10,7 @@
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
-import { decodeRelativePath, documentKey, documentUrl, fileName, pageUrl, samePath } from "../lib/paths";
+import { documentUrl, entryPath, fileName, pageUrl } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks } from "./readerHooks";
@@ -182,9 +182,14 @@ export function openLibraryBook(book: LibraryBook) {
  */
 export async function forkTab(
   source: Tab,
-  target: { kind: "home" } | { kind: "page"; path: string; fragment: string | null; reveal?: { locator: PageLocator; highlight: boolean } | null },
+  target: { kind: "home" } | { kind: "page"; path: string; fragment: string | null; url?: string; reveal?: { locator: PageLocator; highlight: boolean } | null },
   opts: { binding?: FrameBinding; activate?: boolean } = {},
 ): Promise<Tab | null> {
+  const origin = sessionOf(source);
+  if (!origin) return null;
+  const resolved = target.kind === "page" && !target.url ? await resolveTarget(origin, target) : null;
+  const url = target.kind === "page" ? target.url ?? resolved?.url : null;
+  if (target.kind === "page" && !url?.startsWith(origin.contentBase)) return null;
   let opened: OpenedBook;
   try {
     opened = await invokeCommand("fork_session", { session: source.session });
@@ -193,7 +198,7 @@ export async function forkTab(
     return null;
   }
   const sourceNow = opts.binding ? bindingCurrent(opts.binding) : tabById(source.id);
-  if (!sourceNow || opened.info.book !== source.bookId) {
+  if (!sourceNow || sourceNow.session !== source.session || opened.info.book !== source.bookId) {
     void invokeCommand("close_session", { session: opened.session }).catch(() => {});
     return null;
   }
@@ -202,14 +207,12 @@ export async function forkTab(
   if (target.kind === "home") {
     tab = makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title });
   } else {
-    const url = pageUrl(s.contentBase, target.path, target.fragment);
-    if (!url) {
-      void closeSession(s.session);
-      notify(i18n.t("errors.linkTooLong"));
-      return null;
-    }
-    const reveal = target.reveal ?? (target.fragment ? { locator: { path: target.path, fragment: target.fragment }, highlight: false } : null);
-    tab = pageTabFor(s, { url, path: target.path, fragment: target.fragment, reveal });
+    const path = resolved ? resolved.path : target.path;
+    const fragment = resolved ? resolved.fragment : target.fragment;
+    const reveal = target.reveal ?? (fragment ? { locator: { path, fragment }, highlight: false } : null);
+    // 同一本书已由 Rust 解析。只把已核对的规范后缀接到新会话前缀。
+    const rebased = s.contentBase + url!.slice(origin.contentBase.length);
+    tab = pageTabFor(s, { url: rebased, path, fragment, reveal });
   }
   useTabs.getState().add(tab, { after: source.id, activate: opts.activate !== false });
   return tab;
@@ -245,16 +248,39 @@ async function capturePosition(tab: Tab, timeoutMs = 150) {
 
 // ───────────── 标签内导航 ─────────────
 
-export interface OpenTarget {
-  path: string;
-  fragment?: string | null;
+type PageAddress = { path: string; fragment?: string | null } | { href: string };
+
+export type OpenTarget = PageAddress & {
   /** 打开后定位（C10 搜索命中、书签、引用）。 */
   reveal?: { locator: PageLocator; highlight: boolean } | null;
   newTab?: boolean;
-  /** 已经按授权规则校验过的完整地址（内容链接）；省略时由路径生成。 */
-  url?: string;
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
   binding?: FrameBinding;
+};
+
+async function resolveTarget(session: OpenSession, target: OpenTarget) {
+  const href = "href" in target ? target.href : pageUrl(
+    session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment,
+  );
+  if (!href) {
+    notify(i18n.t("errors.linkTooLong"));
+    return null;
+  }
+  try {
+    const result = await invokeCommand("resolve_page_target", { session: session.session, href });
+    // 旧版 CLI 定位可能直接使用文件名中的百分号。
+    if (!result.exists && "path" in target && target.reveal && target.path.includes("%")) {
+      const legacy = pageUrl(session.contentBase, target.path, target.fragment);
+      if (legacy && legacy !== href) {
+        const fallback = await invokeCommand("resolve_page_target", { session: session.session, href: legacy });
+        if (fallback.exists) return fallback;
+      }
+    }
+    return result;
+  } catch (e) {
+    if (!("href" in target) && errorCode(e) === "invalid_input") notify(i18n.t("errors.linkTooLong"));
+    return null;
+  }
 }
 
 /**
@@ -269,31 +295,31 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   if (!tab) return null;
   const s = sessionOf(tab);
   if (!s) return null;
-  const fragment = target.fragment ?? null;
+  const resolved = await resolveTarget(s, target);
+  if (!resolved || !resolved.url.startsWith(s.contentBase)) return null;
+  const { path, fragment, url } = resolved;
+  const navigationCurrent = () => {
+    const current = tabById(tab.id);
+    return current?.session === tab.session && current.nav === tab.nav &&
+      (!target.binding || bindingCurrent(target.binding) !== null);
+  };
+  if (!navigationCurrent()) return null;
   if (target.newTab) {
-    return forkTab(tab, { kind: "page", path: target.path, fragment, reveal: target.reveal ?? null }, target.binding ? { binding: target.binding } : {});
+    return forkTab(tab, { kind: "page", path, fragment, url, reveal: target.reveal ?? null }, target.binding ? { binding: target.binding } : {});
   }
-  const url = target.url ?? pageUrl(s.contentBase, target.path, fragment);
-  if (!url || !url.startsWith(s.contentBase)) {
-    notify(i18n.t("errors.linkTooLong"));
-    return null;
-  }
-  const locator: PageLocator = target.reveal?.locator ?? { path: target.path, ...(fragment ? { fragment } : {}) };
+  const locator: PageLocator = target.reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
   const highlight = target.reveal?.highlight ?? false;
-  callHooks("beforeNavigate", tab, { path: target.path, fragment });
+  callHooks("beforeNavigate", tab, { path, fragment });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
-  const key = documentKey(url, s.contentBase);
-  if (tab.kind === "page" && tab.ready && conn?.isReady && key !== null && tab.docUrl !== null && key === documentKey(tab.docUrl, s.contentBase)) {
-    if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path: tab.path ?? target.path }, highlight);
-    else revealInTab(tab.id, { path: tab.path ?? target.path, progress: 0 }, false);
+  if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {
+    if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path }, highlight);
+    else revealInTab(tab.id, { path, progress: 0 }, false);
     useTabs.getState().update(tab.id, { fragment });
     return tabById(tab.id);
   }
   await capturePosition(tab);
-  const current = tabById(tab.id);
-  if (!current || current.session !== s.session) return null;
-  if (target.binding && !bindingCurrent(target.binding)) return null;
+  if (!navigationCurrent()) return null;
   lastRecorded.delete(tab.id);
   useTabs.getState().update(tab.id, (t) => ({
     kind: "page",
@@ -301,14 +327,14 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     docUrl: doc,
     nav: t.nav + 1,
     ready: false,
-    path: target.path,
+    path,
     fragment,
     headings: [],
     position: null,
     selection: null,
     scroll: null,
     error: null,
-    pendingReveal: target.reveal || fragment ? { path: target.path, locator, highlight } : null,
+    pendingReveal: target.reveal || fragment ? { path, locator, highlight } : null,
   }));
   return tabById(tab.id);
 }
@@ -373,11 +399,11 @@ export function openDefaultPage(tabId: string) {
 export function confirmDocument(tab: Tab, readyPath: string): string | null {
   const s = sessionOf(tab);
   if (!s || !tab.docUrl || !tab.docUrl.startsWith(s.contentBase)) return null;
-  const relative = tab.docUrl.slice(s.contentBase.length).split("?", 1)[0] ?? "";
-  return decodeRelativePath(relative) === readyPath ? tab.docUrl : null;
+  const samePath = tab.path === null
+    ? pageUrl(s.contentBase, entryPath(readyPath)) === tab.docUrl.split("?", 1)[0]
+    : tab.path === readyPath;
+  return samePath ? tab.docUrl : null;
 }
-
-export { samePath };
 
 // ───────────── 外链 ─────────────
 

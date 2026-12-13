@@ -19,3 +19,10 @@ path = "fuzz_targets/container.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "alink"
+path = "fuzz_targets/alink.rs"
+test = false
+doc = false
+bench = false

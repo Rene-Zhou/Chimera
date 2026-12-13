@@ -250,6 +250,24 @@ function mockIpc(data: {
       const source = sessions.get(a.session as string) ?? fail("session_closed");
       return open((source as { book: Book }).book);
     },
+    resolve_page_target: (a) => {
+      const source = sessions.get(a.session as string) ?? fail("session_closed");
+      const base = (source as { base: string }).base;
+      const href = a.href as string;
+      if (!href.startsWith(base)) fail("invalid_input");
+      const target = new URL(href);
+      if (!target.href.startsWith(base)) fail("invalid_input");
+      const raw = target.href.slice(base.length).split(/[?#]/, 1)[0]!;
+      const path = "/" + decodeURIComponent(raw).replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
+      if (path.toLowerCase().startsWith("/_chimera/")) fail("invalid_input");
+      return {
+        path,
+        query: target.search.slice(1) || null,
+        fragment: target.hash ? decodeURIComponent(target.hash.slice(1)) : null,
+        url: target.href,
+        exists: true,
+      };
+    },
     book_toc: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.toc }),
     book_index: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.index }),
     search_start: (a) => {
