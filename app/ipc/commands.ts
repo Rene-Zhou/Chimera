@@ -58,6 +58,8 @@ export interface Library {
 /** 同 CLI toc.schema.json。id 为从 0 开始的先序序号。 */
 export interface SitemapNode {
   id: number;
+  /** HTML Help 目录指定的 ImageNumber，未指定时按节点类型选图标。 */
+  image_number?: number | null;
   parent_id: number | null;
   title: string;
   path: string | null;
@@ -196,6 +198,8 @@ export interface ExternalConfirmation {
 }
 
 export interface Commands {
+  /** 仅桌面壳调用。窗口操作不接受 URL、脚本或目标窗口标识。 */
+  desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "keys" | "close" | "import" }; result: null };
   pick_book: { args: undefined; result: string | null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   open_book: { args: { path: string; locator?: Locator }; result: OpenedBook };
@@ -252,6 +256,8 @@ type Result<C extends Command> = Commands[C]["result"];
 
 declare global {
   interface Window {
+    /** macOS 原生窗口类型，由宿主在本地顶层文档中注入。 */
+    chimeraMacWindow?: "main" | "preferences";
     /** 由本地主 WebView 的初始化脚本提供。 */
     chimeraInvoke?: <C extends Command>(command: C, args?: Args<C>) => Promise<Result<C>>;
   }
