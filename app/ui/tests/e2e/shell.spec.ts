@@ -30,8 +30,18 @@ test("目录筛选与记住展开状态", async ({ page }) => {
   await expect(page.getByText("目录中没有“zzz”。")).toBeVisible();
   await page.getByPlaceholder(/筛选目录/).fill("");
   await openToc(page, "Tests", "Links");
-  await expect(page.getByRole("treeitem", { name: "Tests" })).toHaveAttribute("aria-expanded", "true");
-  await expect.poll(async () => (await h.ipc()).some((c) => c.command === "settings_merge" && JSON.stringify(c.args).includes("toc.expanded"))).toBe(true);
+  await expect(h.frame().locator("h1")).toHaveText("Links");
+  const tests = page.getByRole("treeitem", { name: "Tests" });
+  await expect(tests).toHaveAttribute("aria-expanded", "true");
+  // C8 自动展开祖先只改界面状态；用户的展开、收起才写回
+  expect((await h.ipc()).some((c) => c.command === "toc_expansion_set")).toBe(false);
+  await tests.locator(".tw").click();
+  await expect(tests).toHaveAttribute("aria-expanded", "false");
+  await tests.locator(".tw").click();
+  await expect(tests).toHaveAttribute("aria-expanded", "true");
+  // 展开状态经 toc_expansion_set 持久化（不再写入设置键 toc.expanded）
+  await expect.poll(async () => (await h.ipc()).some((c) => c.command === "toc_expansion_set" && (c.args as { ids: number[] }).ids.includes(3))).toBe(true);
+  expect((await h.ipc()).some((c) => c.command === "settings_merge" && JSON.stringify(c.args).includes("toc.expanded"))).toBe(false);
 });
 
 test("搜索 → 点击命中跳到这一处（C10）", async ({ page }) => {
@@ -40,7 +50,8 @@ test("搜索 → 点击命中跳到这一处（C10）", async ({ page }) => {
   await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("brass shutter");
   await expect(page.getByText("4 处，分布在 2 页")).toBeVisible();
   await expect(page.locator(".sgh").first()).toContainText("Tests");
-  await page.locator("button.hit", { hasText: "Many shutters" }).click();
+  // 每一处命中是独立按钮：点第二处
+  await page.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
   await expect(h.frame().locator("h1")).toHaveText("Many shutters");
   // bridge 闪烁的是第二处命中所在段落，而不是页面上的第一处
   const flashed = h.frame().locator("[data-chimera-flash]");

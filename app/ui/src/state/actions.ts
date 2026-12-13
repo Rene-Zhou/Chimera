@@ -13,7 +13,7 @@ import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../
 import { decodeRelativePath, documentKey, documentUrl, fileName, pageUrl, samePath } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
-import { callHooks } from "./readerHooks";
+import { callHooks, hooksOpenLocator } from "./readerHooks";
 import { makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
 import { useLibrary } from "./library";
@@ -130,11 +130,24 @@ function pageTabFor(s: OpenSession, opts: { url?: string; path?: string | null; 
   });
 }
 
-/** 打开一本书（用户操作或系统打开请求）。在新标签中显示默认页或深链接位置。 */
+/**
+ * 打开一本书（用户操作或系统打开请求）。在新标签中显示深链接位置；未指定位置时恢复上次的阅读位置（F11），
+ * 没有保存的位置时显示默认页。保存的位置失效（页面已不存在）时退回默认页。
+ */
 export async function openBookFile(path: string, locator?: Locator | null): Promise<boolean> {
   try {
-    const opened = await invokeCommand("open_book", locator ? { path, locator } : { path });
-    adoptOpened(opened, { newTab: true });
+    let opened: OpenedBook;
+    let highlight = true;
+    const saved = locator ? null : await hooksOpenLocator(path);
+    if (saved) {
+      highlight = false;
+      try {
+        opened = await invokeCommand("open_book", { path, locator: saved });
+      } catch {
+        opened = await invokeCommand("open_book", { path });
+      }
+    } else opened = await invokeCommand("open_book", locator ? { path, locator } : { path });
+    adoptOpened(opened, { newTab: true, highlight });
     void useLibrary.getState().refresh();
     return true;
   } catch (e) {
@@ -144,10 +157,15 @@ export async function openBookFile(path: string, locator?: Locator | null): Prom
 }
 
 /** 登记新会话并在新标签中显示，或替换指定标签（换书：旧会话随即关闭）。 */
-export function adoptOpened(opened: OpenedBook, opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null }): Tab {
+export function adoptOpened(
+  opened: OpenedBook,
+  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean },
+): Tab {
   const s = useBooks.getState().addSession(opened);
   const locator = opened.locator;
-  const tab = pageTabFor(s, locator ? { path: locator.path, reveal: { locator: stripBook(locator), highlight: true } } : {});
+  const tab = opts.home
+    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title })
+    : pageTabFor(s, locator ? { path: locator.path, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
   const tabs = useTabs.getState();
   if (!opts.newTab && opts.replace) {
     // 同一标签换书：新会话 → ContentFrame 以新的 key 换一个 iframe 元素（不同书不共享浏览上下文）。
@@ -255,6 +273,8 @@ export interface OpenTarget {
   url?: string;
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
   binding?: FrameBinding;
+  /** 历史前进后退自身发起的导航：不新增历史项。 */
+  replace?: boolean;
 }
 
 /**
@@ -280,7 +300,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   }
   const locator: PageLocator = target.reveal?.locator ?? { path: target.path, ...(fragment ? { fragment } : {}) };
   const highlight = target.reveal?.highlight ?? false;
-  callHooks("beforeNavigate", tab, { path: target.path, fragment });
+  callHooks("beforeNavigate", tab, { path: target.path, fragment, ...(target.replace && { replace: true }) });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   const key = documentKey(url, s.contentBase);

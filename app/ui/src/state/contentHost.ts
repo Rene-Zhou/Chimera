@@ -14,7 +14,7 @@ import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
 import { errorCode, invokeCommand } from "../ipc/client";
 import { isMac } from "../lib/platform";
-import { fileName, pathKey, samePath } from "../lib/paths";
+import { fileName, samePath } from "../lib/paths";
 import { nodeForPath } from "../lib/sitemap";
 import i18n from "../i18n";
 import { adoptOpened, bindingCurrent, closeSession, confirmDocument, loadIndex, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
@@ -23,7 +23,7 @@ import { limitsFor, takeNavigate, takeSensitive } from "./limits";
 import { callHooks } from "./readerHooks";
 import { runShortcut } from "./shortcuts";
 import { tabById, useTabs, type Tab } from "./tabs";
-import { notify, useUi } from "./ui";
+import { notify, useUi, type KlinkChoice } from "./ui";
 
 /** 规范化页面标题：去掉控制字符，合并空白。 */
 export function cleanTitle(title: string): string {
@@ -153,28 +153,56 @@ async function crossBook(tab: Tab, href: string, newTab: boolean, binding: Frame
 }
 
 /**
- * HHCtrl ALink/KLink 降级链接：只在当前书的关键词索引中查询这些关键词，列出页面让用户选择。
- * 契约暂未提供 ALink（关联主题）数据（WP2.2b 的 alink_lookup 合入前），ALink 也按关键词索引查询。
+ * HHCtrl ALink/KLink 降级链接：只在当前书中查询这些关键词，列出页面让用户选择。
+ * - ALink：`alink_lookup`（关联主题数据）；书中没有受支持的 ALink 数据（`available: false`）或查询失败时，
+ *   退化为在关键词索引中查询；
+ * - KLink：在关键词索引（.hhk）中查询。
  * 列表保存来源绑定；查询完成与用户点击候选项时都重新核对，过期则丢弃。
  */
 async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[], binding: FrameBinding) {
-  await loadIndex(tab);
-  if (!bindingCurrent(binding)) return;
-  const index = bookData(tab.bookId).index;
-  const targets: { title: string; path: string; fragment: string | null }[] = [];
-  if (index.status === "ready") {
-    const wanted = new Set(keywords.map((k) => k.toLowerCase()));
-    const seen = new Set<string>();
-    for (const node of index.value.nodes) {
-      if (!node.path || !wanted.has(node.title.trim().toLowerCase())) continue;
-      const key = pathKey(node.path) + "#" + (node.fragment ?? "");
-      if (seen.has(key)) continue;
-      seen.add(key);
-      targets.push({ title: node.title, path: node.path, fragment: node.fragment });
-      if (targets.length >= 200) break;
+  let targets: KlinkChoice["targets"] | null = null;
+  if (type === "alink") {
+    try {
+      const result = await invokeCommand("alink_lookup", { book: tab.bookId, keywords: keywords.slice(0, 32).map((k) => [...k].slice(0, 256).join("")) });
+      if (result.available) targets = dedupeTargets(result.pages);
+    } catch {
+      targets = null;
     }
+    if (!bindingCurrent(binding)) return;
   }
+  if (targets === null) {
+    await loadIndex(tab);
+    if (!bindingCurrent(binding)) return;
+    targets = indexTargets(tab.bookId, keywords);
+  }
+  if (!isActive(tab)) return;
   useUi.getState().set({ klink: { binding, type, keywords, targets } });
+}
+
+/** 候选项去重：按条目身份（路径原文与锚点）判断，不折叠大小写。 */
+function dedupeTargets(pages: readonly { title: string; path: string; fragment: string | null }[]): KlinkChoice["targets"] {
+  const seen = new Set<string>();
+  const out: KlinkChoice["targets"] = [];
+  for (const p of pages) {
+    const key = p.path + "#" + (p.fragment ?? "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ title: p.title, path: p.path, fragment: p.fragment });
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+/** 在关键词索引中查询（关键词大小写不敏感，目标按条目身份去重）。 */
+function indexTargets(book: string, keywords: string[]): KlinkChoice["targets"] {
+  const index = bookData(book).index;
+  if (index.status !== "ready") return [];
+  const wanted = new Set(keywords.map((k) => k.trim().toLowerCase()));
+  const pages: { title: string; path: string; fragment: string | null }[] = [];
+  for (const node of index.value.nodes) {
+    if (node.path && wanted.has(node.title.trim().toLowerCase())) pages.push({ title: node.title, path: node.path, fragment: node.fragment });
+  }
+  return dedupeTargets(pages);
 }
 
 /** 用户在 klink 列表中选择候选项：绑定仍有效才在来源标签打开。 */

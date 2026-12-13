@@ -58,13 +58,13 @@ const LINKS = `<!doctype html><html><head><meta charset="utf-8"><title>Links</ti
 <p><a id="cross" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Fchapter.htm&amp;fragment=after-image">Other book</a></p>
 <p><a id="slow" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Findex.htm&amp;slow=1">Slow other book</a></p>
 <p><a id="ext" href="https://example.com/rules?x=1">External site</a></p>
-<p><a id="klink" href="__KLINK__">Related</a></p>
+<p><a id="klink" href="__KLINK__">Related</a> <a id="alink" href="__ALINK__">Associated topics</a> <a id="alink-none" href="__ALINK_NONE__">Associated fallback</a></p>
 <p><a id="reserved" href="__RESERVED__">Reserved</a></p>
 <div style="height:1600px"></div><h2 id="first">First</h2><div style="height:1600px"></div><h2 id="second">Second</h2><div style="height:1600px"></div>
 </body></html>`;
 
 const MANY = `<!doctype html><html><head><meta charset="utf-8"><title>Many shutters</title></head><body>
-<h1>Many shutters</h1>
+<h1 id="top">Many shutters</h1>
 <p>The first brass shutter is in the cellar.</p>
 <div style="height:1500px"></div>
 <p>Then a second brass shutter here, near the lamp.</p>
@@ -154,35 +154,53 @@ function mockIpc(data: {
   books: { id: string; file: string; title: string; defaultPage: string; toc: unknown[]; index: unknown[] }[];
   pick: string | null;
   initial: string | null;
+  emptyLibrary: boolean;
+  v1: "ok" | "missing";
 }) {
   type Book = (typeof data.books)[number];
   const w = window as unknown as Record<string, unknown>;
   const log: { command: string; args: unknown }[] = [];
   w.__ipcLog = log;
   const sessions = new Map<string, { book: Book; base: string }>();
-  const settings: Record<string, unknown> = JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}");
-  const bookmarks: { id: number; locator: { book: string; path: string }; title: string; created_at: number }[] = [];
-  const library = data.books.map((b, i) => ({ book: b.id, file: b.file, title: b.title, size: 1, mtime: 1, added_at: 1_700_000_000 + i, last_opened_at: null as number | null }));
-  let seq = 0;
-  let initial = data.initial;
+  // 设置、书签、位置、目录展开存在 sessionStorage 中：同一测试内重新加载页面（模拟重启应用）后仍在。
+  const store = <T,>(key: string, fallback: T): T => JSON.parse(sessionStorage.getItem(key) ?? "null") ?? fallback;
+  const save = (key: string, value: unknown) => sessionStorage.setItem(key, JSON.stringify(value));
+  const settings: Record<string, unknown> = store("mock-settings", {});
+  type Mark = { id: number; locator: { book: string; path: string }; title: string; note?: string; created_at: number };
+  const bookmarks: Mark[] = store("mock-bookmarks", []);
+  const positions: Record<string, unknown> = store("mock-positions", {});
+  const expansion: Record<string, number[]> = store("mock-toc", {});
+  const allBooks = data.books.map((b, i) => ({ book: b.id, file: b.file, title: b.title, size: 1, mtime: 1, added_at: 1_700_000_000 + i, last_opened_at: null as number | null }));
+  const library = store<typeof allBooks>("mock-library", data.emptyLibrary ? [] : allBooks);
+  let seq = Number(sessionStorage.getItem("mock-seq") ?? "0");
+  // 系统打开请求只在第一次加载时出现（重新加载页面模拟重启，不再重复）。
+  let initial = sessionStorage.getItem("mock-initial-taken") ? null : data.initial;
+  const delays = () => (w.__delays ?? {}) as Record<string, number>;
+  const failures = () => (w.__failures ?? {}) as Record<string, string>;
   const jobs = new Map<string, { query: string; polls: number; book: string | null }>();
   const fail = (code: string) => {
     throw { code };
   };
-  const registry = (w.__registry as (op: string, token: string) => Promise<void>) ?? (async () => {});
+  const registry = (w.__registry as (op: string, token: string, book?: string) => Promise<void>) ?? (async () => {});
   const tokens = new Map<string, string>();
   // 登记先于命令返回完成，避免 iframe 请求先于注册表更新到达。
   let pending: Promise<void>[] = [];
   const open = (book: Book, locator: unknown = null) => {
     seq += 1;
+    sessionStorage.setItem("mock-seq", String(seq));
     const token = `TOKEN${seq}`.padEnd(43, "x");
     const base = `${data.origin}${book.id}/${token}/`;
     const session = `S${seq}`;
     sessions.set(session, { book, base });
     tokens.set(session, token);
-    pending.push(registry("open", token));
-    const lib = library.find((l) => l.book === book.id);
-    if (lib) lib.last_opened_at = 1_800_000_000 + seq;
+    pending.push(registry("open", token, book.id));
+    let lib = library.find((l) => l.book === book.id);
+    if (!lib) {
+      lib = { ...allBooks.find((l) => l.book === book.id)! };
+      library.push(lib);
+    }
+    lib.last_opened_at = 1_800_000_000 + seq;
+    save("mock-library", library);
     return {
       info: { schema_version: 1, book: book.id, file: book.file, title: book.title, default_topic: book.defaultPage, lcid: 1033, encoding: "utf-8", entry_count: 10, keyword_count: book.index.length },
       session,
@@ -207,6 +225,12 @@ function mockIpc(data: {
             locator: { book: data.books[0]!.id, path: "/many.htm", css: "body>p:nth-of-type(2)", quote: { prefix: "Then a second ", exact: "brass shutter", suffix: " here" } },
             match_count: 3,
             score: 2,
+            matches: [
+              { snippet: { text: "The first brass shutter is in the cellar.", highlights: [[10, 23]] }, locator: { book: data.books[0]!.id, path: "/many.htm", css: "body>p:nth-of-type(1)", quote: { prefix: "The first ", exact: "brass shutter", suffix: " is in" } } },
+              { snippet: { text: "Then a second brass shutter here, near the lamp.", highlights: [[14, 27]] }, locator: { book: data.books[0]!.id, path: "/many.htm", css: "body>p:nth-of-type(2)", quote: { prefix: "Then a second ", exact: "brass shutter", suffix: " here" } } },
+              { snippet: { text: "A third brass shutter at the top.", highlights: [[8, 21]] }, locator: { book: data.books[0]!.id, path: "/many.htm", css: "body>p:nth-of-type(3)", quote: { prefix: "A third ", exact: "brass shutter", suffix: " at the" } } },
+            ],
+            matches_total: 4,
           },
           {
             book: data.books[0]!.id,
@@ -217,6 +241,8 @@ function mockIpc(data: {
             locator: { book: data.books[0]!.id, path: "/beacon.htm", quote: { prefix: "A ", exact: "brass shutter", suffix: " controls" } },
             match_count: 1,
             score: 1,
+            matches: [{ snippet: { text: "A brass shutter controls the hilltop beacon.", highlights: [[2, 15]] }, locator: { book: data.books[0]!.id, path: "/beacon.htm", quote: { prefix: "A ", exact: "brass shutter", suffix: " controls" } } }],
+            matches_total: 1,
           },
         ],
       });
@@ -269,17 +295,48 @@ function mockIpc(data: {
     search_cancel: () => null,
     bookmarks_list: (a) => bookmarks.filter((b) => b.locator.book === a.book),
     bookmark_add: (a) => {
-      const id = bookmarks.length + 100;
+      const id = Math.max(99, ...bookmarks.map((b) => b.id)) + 1;
       bookmarks.push({ id, locator: a.locator as { book: string; path: string }, title: a.title as string, created_at: Math.floor(Date.now() / 1000) });
+      save("mock-bookmarks", bookmarks);
       return id;
+    },
+    bookmark_update: (a) => {
+      const b = bookmarks.find((x) => x.id === a.id) ?? fail("not_found");
+      const patch = a.patch as { title?: string; note?: string | null };
+      if (patch.title !== undefined) (b as Mark).title = patch.title;
+      if (patch.note === null) delete (b as Mark).note;
+      else if (patch.note !== undefined) (b as Mark).note = patch.note;
+      save("mock-bookmarks", bookmarks);
+      return null;
     },
     bookmark_remove: (a) => {
       const i = bookmarks.findIndex((b) => b.id === a.id);
       if (i >= 0) bookmarks.splice(i, 1);
+      save("mock-bookmarks", bookmarks);
       return null;
     },
-    position_get: () => null,
-    position_set: () => null,
+    position_get: (a) => positions[a.book as string] ?? null,
+    position_set: (a) => {
+      const locator = a.locator as { book: string };
+      positions[locator.book] = locator;
+      save("mock-positions", positions);
+      return null;
+    },
+    toc_expansion_get: (a) => expansion[a.book as string] ?? [],
+    toc_expansion_set: (a) => {
+      expansion[a.book as string] = a.ids as number[];
+      save("mock-toc", expansion);
+      return null;
+    },
+    alink_lookup: (a) => {
+      const keywords = a.keywords as string[];
+      if (!keywords.includes("Signals")) return { available: false, pages: [] };
+      return { available: true, pages: [{ title: "Logbook entries", path: "/log.htm", fragment: null }, { title: "Logbook entries", path: "/log.htm", fragment: null }] };
+    },
+    import_v1: () => {
+      if (data.v1 !== "ok") fail("not_found");
+      return { books: 2, bookmarks: 5, positions: 3, settings: true, skipped: ["/gone.chm"] };
+    },
     prepare_external_link: (a) => ({ url: a.url, token: "ext-token" }),
     open_external_link: () => ({ opened: true }),
     resolve_open_book: (a) => {
@@ -293,6 +350,7 @@ function mockIpc(data: {
     },
     take_open_requests: () => {
       const r = initial ? [{ type: "file", path: initial }] : [];
+      if (initial) sessionStorage.setItem("mock-initial-taken", "1");
       initial = null;
       return r;
     },
@@ -308,6 +366,10 @@ function mockIpc(data: {
     if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
     const h = handlers[command];
     if (!h) throw { code: "internal" };
+    const delay = delays()[command];
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    const failure = failures()[command];
+    if (failure) throw { code: failure };
     const result = structuredClone(await h(args));
     const wait = pending;
     pending = [];
@@ -319,8 +381,8 @@ function mockIpc(data: {
 export interface Harness {
   page: Page;
   dialogs: string[];
-  /** 已登记且未撤销的内容凭证（模拟 Rust 的会话注册表）。 */
-  active: Set<string>;
+  /** 已登记且未撤销的内容凭证（模拟 Rust 的会话注册表），值为凭证所属的 BookId。 */
+  active: Map<string, string>;
   revoked: Set<string>;
   /** 内容请求的应答记录：凭证与 HTTP 状态。 */
   served: { token: string; path: string; status: number }[];
@@ -329,13 +391,24 @@ export interface Harness {
   ipc(): Promise<{ command: string; args: unknown }[]>;
 }
 
-export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<Harness> {
+export interface SetupOptions {
+  /** false：启动时没有系统打开请求（不打开任何书）。 */
+  open?: boolean;
+  /** 书库初始为空（首次启动）。 */
+  emptyLibrary?: boolean;
+  /** v1 导入的模拟结果。 */
+  v1?: "ok" | "missing";
+  /** 预置的设置（模拟上次运行留下的设置）。 */
+  settings?: Record<string, unknown>;
+}
+
+export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harness> {
   const dialogs: string[] = [];
-  const active = new Set<string>();
+  const active = new Map<string, string>();
   const revoked = new Set<string>();
   const served: { token: string; path: string; status: number }[] = [];
-  await page.exposeFunction("__registry", (op: string, token: string) => {
-    if (op === "open") active.add(token);
+  await page.exposeFunction("__registry", (op: string, token: string, book?: string) => {
+    if (op === "open") active.set(token, book ?? "");
     else if (active.delete(token)) revoked.add(token);
   });
   page.on("dialog", (d) => {
@@ -347,8 +420,8 @@ export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<
     const [, bookId, token, ...rest] = url.pathname.split("/");
     const base = `${ORIGIN}${bookId}/${token}/`;
     const path = "/" + rest.map(decodeURIComponent).join("/");
-    // 与 Rust 协议层一致：只为已登记、未撤销的会话凭证提供内容。
-    if (!active.has(token ?? "")) {
+    // 与 Rust 协议层一致：只为已登记、未撤销、且属于这本书的会话凭证提供内容。
+    if (active.get(token ?? "") !== bookId) {
       served.push({ token: token ?? "", path, status: 403 });
       return route.fulfill({ status: 403, body: "" });
     }
@@ -368,14 +441,23 @@ export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<
     html = html
       .replaceAll("__BASE__", token ?? "")
       .replace("__KLINK__", base + "_chimera/klink?type=klink&keywords=Shutter%3BNope&file=evil.chm")
+      .replace("__ALINK__", base + "_chimera/klink?type=alink&keywords=Signals")
+      .replace("__ALINK_NONE__", base + "_chimera/klink?type=alink&keywords=Shutter")
       .replace("__RESERVED__", base + "_chimera/bridge.js");
     return route.fulfill({ contentType: "text/html; charset=utf-8", body: inject(html, base) });
   });
+  if (opts.settings) {
+    await page.addInitScript((preset) => {
+      if (!sessionStorage.getItem("mock-settings")) sessionStorage.setItem("mock-settings", JSON.stringify(preset));
+    }, opts.settings);
+  }
   await page.addInitScript(mockIpc, {
     origin: ORIGIN,
     books: BOOKS.map((b) => ({ id: b.id, file: b.file, title: b.title, defaultPage: b.defaultPage, toc: flatten(b.toc), index: flatten(b.index) })),
     pick: BOOKS[0]!.file,
     initial: opts.open === false ? null : BOOKS[0]!.file,
+    emptyLibrary: opts.emptyLibrary ?? false,
+    v1: opts.v1 ?? "missing",
   });
   await page.goto("/");
   const h: Harness = {

@@ -5,7 +5,7 @@
  * 注册：`registerReaderHooks({ ... })`，返回注销函数。所有钩子都在主界面运行，参数中的标签状态只读。
  */
 import { create } from "zustand";
-import type { ContentToHost, HostToContent } from "../../../bridge/protocol";
+import type { ContentToHost, HostToContent, Locator } from "../../../bridge/protocol";
 import type { ContentShortcut } from "../bridge/keys";
 import type { Tab } from "./tabs";
 
@@ -38,6 +38,8 @@ export interface ReaderHooks {
   onShortcut?(action: ContentShortcut, tab: Tab | null): boolean;
   /** 后退 / 前进是否可用（页面工具栏按钮状态）。 */
   canGo?(tab: Tab, direction: -1 | 1): boolean;
+  /** 用户打开一本书（未指定位置）时要恢复的阅读位置（F11）。 */
+  resolveOpenLocator?(file: string): Promise<Locator | null>;
 }
 
 const registered: ReaderHooks[] = [];
@@ -61,6 +63,20 @@ export function handledByHooks(action: ContentShortcut, tab: Tab | null): boolea
 
 export function hooksCanGo(tab: Tab, direction: -1 | 1): boolean {
   return registered.some((h) => h.canGo?.(tab, direction) === true);
+}
+
+/** 第一个给出结果的 `resolveOpenLocator`。 */
+export async function hooksOpenLocator(file: string): Promise<Locator | null> {
+  for (const h of registered) {
+    if (!h.resolveOpenLocator) continue;
+    try {
+      const locator = await h.resolveOpenLocator(file);
+      if (locator) return locator;
+    } catch {
+      // 位置读取失败时按默认页打开。
+    }
+  }
+  return null;
 }
 
 export function hasHook(name: keyof ReaderHooks): boolean {

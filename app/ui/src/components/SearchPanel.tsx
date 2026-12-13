@@ -2,7 +2,7 @@
  * 搜索面板（DESIGN §4.5，F5、S-4、S-5、C10）：范围（本书 / 当前章 / 书库）、精确短语、进度、
  * 按书与章节分组的结果；点击一条结果跳到**这一处**命中并高亮（bridge `reveal`）。
  */
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, FileText, Quote, Search, SearchX, X } from "lucide-react";
 import type { SearchHit } from "../ipc/client";
@@ -269,35 +269,70 @@ function SearchBody() {
   );
 }
 
+/** 每页默认展开的逐处命中数（DESIGN §4.5）。 */
+export const MATCHES_SHOWN = 3;
+
+/**
+ * 一页的结果：页面标题（打开第一处命中）+ 每一处命中（最多三处，其余“还有 n 处”可展开）。
+ * 每处命中是独立按钮，点击跳到**这一处**并设为当前命中（C10）。契约旧版本没有逐处定位时显示整页摘要。
+ */
 function HitButton({ hit }: { hit: SearchHit }) {
   const { t } = useTranslation();
   const selected = useSearch((s) => s.selected);
-  const key = hit.book + "\u0001" + hit.path;
-  const open = (newTab: boolean) => {
+  const [expanded, setExpanded] = useState(false);
+  const pageKey = hit.book + "\u0001" + hit.path;
+  const open = (locator: SearchHit["locator"], key: string, newTab: boolean) => {
     useSearch.getState().set({ selected: key });
-    void openLocator(hit.locator, { newTab, highlight: true });
+    void openLocator(locator, { newTab, highlight: true });
   };
+  const handlers = (locator: SearchHit["locator"], key: string) => ({
+    onClick: (e: React.MouseEvent) => open(locator, key, e.metaKey || e.ctrlKey),
+    onAuxClick: (e: React.MouseEvent) => e.button === 1 && open(locator, key, true),
+    onKeyDown: (e: React.KeyboardEvent) => {
+      if (e.key === "Enter") {
+        open(locator, key, e.metaKey || e.ctrlKey);
+        e.preventDefault();
+      }
+    },
+  });
+  const matches = hit.matches ?? [];
+  const total = Math.max(hit.matches_total ?? 0, matches.length, hit.match_count);
+  const shown = expanded ? matches : matches.slice(0, MATCHES_SHOWN);
+  const more = total - shown.length;
+  const first = matches[0]?.locator ?? hit.locator;
   return (
-    <button
-      className="hit"
-      aria-current={selected === key}
-      onClick={(e) => open(e.metaKey || e.ctrlKey)}
-      onAuxClick={(e) => e.button === 1 && open(true)}
-      onKeyDown={(e) => {
-        if (e.key === "Enter") {
-          open(e.metaKey || e.ctrlKey);
-          e.preventDefault();
-        }
-      }}
-    >
-      <span className="st">
-        <Icon icon={FileText} size="sm" />
-        <span className="t">{hit.title}</span>
-        {hit.match_count > 1 && <span className="count">{t("search.matches", { count: hit.match_count })}</span>}
-      </span>
-      <span className="sn">
-        <Snippet text={hit.snippet.text} highlights={hit.snippet.highlights} />
-      </span>
-    </button>
+    <div className="hit-page">
+      <button className="hit" aria-current={selected === pageKey} {...handlers(first, pageKey)}>
+        <span className="st">
+          <Icon icon={FileText} size="sm" />
+          <span className="t">{hit.title}</span>
+          {total > 1 && <span className="count">{t("search.matches", { count: total })}</span>}
+        </span>
+        {matches.length === 0 && (
+          <span className="sn">
+            <Snippet text={hit.snippet.text} highlights={hit.snippet.highlights} />
+          </span>
+        )}
+      </button>
+      {shown.map((m, i) => {
+        const key = pageKey + "\u0001" + i;
+        return (
+          <button key={i} className="hit match" aria-current={selected === key} aria-label={t("search.matchLabel", { n: i + 1, title: hit.title })} {...handlers(m.locator, key)}>
+            <span className="sn">
+              <Snippet text={m.snippet.text} highlights={m.snippet.highlights} />
+            </span>
+          </button>
+        );
+      })}
+      {matches.length > 0 && more > 0 && (
+        expanded || matches.length <= MATCHES_SHOWN ? (
+          <span className="hit-more">{t("search.moreMatchesHidden", { count: more })}</span>
+        ) : (
+          <button className="hit-more link-btn" onClick={() => setExpanded(true)}>
+            {t("search.moreMatches", { count: more })}
+          </button>
+        )
+      )}
+    </div>
   );
 }

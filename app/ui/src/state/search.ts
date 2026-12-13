@@ -19,6 +19,8 @@ interface SearchState {
   collapsed: ReadonlySet<string>;
   selected: string | null;
   recent: string[];
+  /** 检索完成过的书（索引已建立），状态栏显示“索引已就绪”。 */
+  indexed: string[];
   set(p: Partial<Pick<SearchState, "query" | "scope" | "exact" | "collapsed" | "selected">>): void;
 }
 
@@ -34,6 +36,7 @@ export const useSearch = create<SearchState>((set) => ({
   collapsed: new Set(),
   selected: null,
   recent: [],
+  indexed: [],
   set(p) {
     set(p);
   },
@@ -111,7 +114,10 @@ export async function runSearch(input: SearchInput, book: string | null) {
       current.job = null;
       if (status.state === "finished") {
         const recent = [input.query, ...useSearch.getState().recent.filter((q) => q !== input.query)].slice(0, 8);
-        useSearch.setState({ status: "done", report: status.result, progress: null, recent });
+        const indexed = new Set(useSearch.getState().indexed);
+        for (const g of status.result.groups) indexed.add(g.book);
+        if (book && !status.result.unavailable_books.includes(book)) indexed.add(book);
+        useSearch.setState({ status: "done", report: status.result, progress: null, recent, indexed: [...indexed].slice(-64) });
       } else if (status.state === "failed") useSearch.setState({ status: "error", error: status.error.code, progress: null });
       else useSearch.setState({ status: "idle", progress: null });
       return;

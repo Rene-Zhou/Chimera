@@ -9,12 +9,15 @@ import { KlinkDialog } from "../components/KlinkDialog";
 import { SettingsDialog } from "../components/SettingsDialog";
 import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
-import { backendAvailable, invokeCommand } from "../ipc/client";
+import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client";
+import { installReader, startReader } from "../reader";
+import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
 import { effectiveScheme, flushSettings, useSettings } from "../state/settings";
 import { handleKeydown } from "../state/shortcuts";
+import { flushTocExpansion } from "../state/toc";
 import { notify } from "../state/ui";
 import { WideShell } from "../shell-wide/WideShell";
 import { applyAppearance } from "./appearance";
@@ -31,14 +34,18 @@ function useBootstrap() {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
+      let raw: JsonObject = {};
       try {
-        useSettings.getState().hydrate(await invokeCommand("settings_get"));
+        raw = await invokeCommand("settings_get");
+        useSettings.getState().hydrate(raw);
       } catch {
         useSettings.setState({ loaded: true });
       }
       const p = useSettings.getState().panels;
       useLayout.getState().patch({ leftOpen: p.leftOpen, leftWidth: p.leftWidth, leftView: p.leftView, rightOpen: p.rightOpen, rightWidth: p.rightWidth });
       void useLibrary.getState().refresh();
+      // 迁移旧设置、恢复上次的标签、首次启动的 v1 导入引导；完成后再处理系统打开请求。
+      await startReader(raw);
       const poll = async () => {
         try {
           await handleOpenRequests();
@@ -49,7 +56,10 @@ function useBootstrap() {
       };
       void poll();
     })();
-    const flush = () => void flushSettings();
+    const flush = () => {
+      flushTocExpansion();
+      void flushSettings();
+    };
     window.addEventListener("pagehide", flush);
     return () => {
       stopped = true;
@@ -100,7 +110,13 @@ function useKeyboard() {
   }, []);
 }
 
+/** 阅读功能（WP2.5）的钩子与订阅；须先于启动流程注册。 */
+function useReader() {
+  useEffect(() => installReader(), []);
+}
+
 export function App() {
+  useReader();
   useBootstrap();
   usePanelPersistence();
   useAppearance();
@@ -111,6 +127,7 @@ export function App() {
       <CommandPalette />
       <SettingsDialog />
       <KlinkDialog />
+      <V1ImportDialog />
       <Toast />
     </>
   );

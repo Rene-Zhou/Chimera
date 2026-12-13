@@ -1,24 +1,26 @@
 /**
  * 页面工具栏（DESIGN §4.10）：后退/前进（WP2.5 经 readerHooks 接入）、章节路径、页内查找（WP2.5）、
- * 书签开关、阅读设置、更多菜单。
+ * 书签开关、阅读设置（Aa 弹层，reader/ReadingPopover.tsx）、更多菜单。
  */
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import { ALargeSmall, ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
+import { ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
 import { formatShortcut } from "../lib/platform";
-import { nodeForPath, ancestors } from "../lib/sitemap";
+import { ancestors } from "../lib/sitemap";
 import { openPage } from "../state/actions";
 import { toggleBookmark } from "../state/bookmarkActions";
-import { bookmarkForPath, useBookmarks } from "../state/bookmarks";
+import { bookmarkForPage, useBookmarks } from "../state/bookmarks";
 import { useBooks } from "../state/books";
 import { showLeft } from "../state/layout";
 import { hasHook, hooksCanGo, useReaderSignal } from "../state/readerHooks";
 import { runShortcut, shortcutFor, type ShellAction } from "../state/shortcuts";
 import type { Tab } from "../state/tabs";
 import { revealTocNode } from "../state/toc";
-import { toast, useUi } from "../state/ui";
+import { toast } from "../state/ui";
 import { Icon } from "../components/Icon";
+import { ReadingButton } from "../reader/ReadingPopover";
+import { tocNodeFor } from "../reader/tocSync";
 
 function tip(label: string, action: ShellAction) {
   const s = shortcutFor(action);
@@ -43,9 +45,9 @@ export function PageBar({ tab }: { tab: Tab }) {
   }, [tab.bookId]);
   useReaderSignal((s) => s.version);
   const isPage = tab.kind === "page";
-  const node = model && tab.path ? nodeForPath(model, tab.path, tab.fragment) : null;
+  const node = model && tab.path ? tocNodeFor(model, tab.path, tab.fragment) : null;
   const chain = model && node !== null ? [...ancestors(model, node), node] : [];
-  const marked = isPage && Boolean(bookmarkForPath(bookmarks, tab.path));
+  const marked = isPage && Boolean(bookmarkForPage(bookmarks, tab.bookId, tab.path));
   const historyReady = hasHook("canGo");
   const findReady = hasHook("onShortcut");
 
@@ -99,9 +101,7 @@ export function PageBar({ tab }: { tab: Tab }) {
       >
         <Icon icon={Bookmark} />
       </button>
-      <button className="ibtn" aria-label={t("pagebar.reading")} data-tip={t("pagebar.reading")} data-tip-pos="end" onClick={() => useUi.getState().set({ settings: "appearance" })}>
-        <Icon icon={ALargeSmall} />
-      </button>
+      <ReadingButton />
       <Menu.Root>
         <Menu.Trigger className="ibtn" aria-label={t("pagebar.more")}>
           <Icon icon={Ellipsis} />
@@ -112,7 +112,7 @@ export function PageBar({ tab }: { tab: Tab }) {
               className="mi"
               disabled={!isPage || !tab.path}
               onSelect={() => {
-                const locator = tab.position && tab.path && tab.position.path.toLowerCase() === tab.path.toLowerCase() ? tab.position : { book: tab.bookId, path: tab.path ?? "/" };
+                const locator = tab.position && tab.path && tab.position.path === tab.path ? tab.position : { book: tab.bookId, path: tab.path ?? "/" };
                 void navigator.clipboard?.writeText(citationLink(locator)).then(() => toast(t("pagebar.copied")), () => {});
               }}
             >

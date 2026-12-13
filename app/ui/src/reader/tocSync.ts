@@ -1,0 +1,62 @@
+/**
+ * 目录同步（C8）：激活标签的当前页（路径与锚点）在目录树中高亮；设置 `toc.autoReveal` 打开时
+ * 同时展开祖先并把该行滚动到可见（不抢滚动：block nearest），关闭时只高亮。
+ *
+ * 触发：激活标签的书、路径、锚点或就绪状态变化，目录加载完成，以及开关从关到开。
+ * 当前项按条目身份判断：路径与目录项完全一致（不折叠大小写），有锚点时优先取同锚点的目录项。
+ */
+import type { TreeModel } from "../lib/sitemap";
+import { tocModel, useBooks } from "../state/books";
+import { useSettings } from "../state/settings";
+import { activeTab, useTabs } from "../state/tabs";
+import { revealTocNode, setTocCurrent } from "../state/toc";
+
+/** 目录中与页面对应的节点：路径精确一致；有锚点时优先同锚点的项，否则取该页的第一项。 */
+export function tocNodeFor(model: TreeModel, path: string, fragment: string | null): number | null {
+  const first = model.byExactPath.get(path);
+  if (first === undefined) return null;
+  if (fragment) {
+    for (let i = first; i < model.nodes.length; i += 1) {
+      const n = model.nodes[i]!;
+      if (n.path === path && n.fragment === fragment) return i;
+    }
+  }
+  return first;
+}
+
+let lastKey = "";
+
+/** 按激活标签同步一次。`force` 为 true 时即使状态未变也重新定位。 */
+export function syncToc(force = false) {
+  const tab = activeTab();
+  if (!tab || tab.kind !== "page" || !tab.ready || !tab.path) {
+    lastKey = "";
+    return;
+  }
+  const model = tocModel(tab.bookId);
+  if (!model) return;
+  const auto = useSettings.getState().autoReveal;
+  const key = [tab.id, tab.bookId, tab.path, tab.fragment ?? "", auto].join("\u0000");
+  if (!force && key === lastKey) return;
+  lastKey = key;
+  const node = tocNodeFor(model, tab.path, tab.fragment);
+  setTocCurrent(tab.bookId, node);
+  if (node !== null && auto) revealTocNode(tab.bookId, node, false, false);
+}
+
+/** 订阅标签、目录与开关的变化，返回注销函数。 */
+export function watchTocSync(): () => void {
+  const offTabs = useTabs.subscribe(() => syncToc());
+  const offBooks = useBooks.subscribe((s, prev) => {
+    if (s.data !== prev.data) syncToc();
+  });
+  const offSettings = useSettings.subscribe((s, prev) => {
+    if (s.autoReveal !== prev.autoReveal) syncToc(true);
+  });
+  syncToc(true);
+  return () => {
+    offTabs();
+    offBooks();
+    offSettings();
+  };
+}

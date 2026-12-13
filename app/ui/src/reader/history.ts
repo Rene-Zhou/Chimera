@@ -1,0 +1,120 @@
+/**
+ * 每个标签的后退 / 前进历史（F8，含同文档锚点）。
+ *
+ * 历史项记录页面路径、锚点与离开时的阅读位置（Locator，C9）：后退时回到离开那一刻的段落，而不只是页首。
+ * - 主界面发起的导航经 `beforeNavigate` 入栈（截断前进分支）；历史自身发起的导航带 `replace`，只移动指针。
+ * - 书页自己换了文档（脚本导航、`openDefaultPage` 等不经过 `beforeNavigate` 的情况）：`ready` 的路径
+ *   与当前项对不上时补一项。
+ * - 标签换书（会话变化）时历史清空：历史项只在同一本书、同一会话内有效。
+ *
+ * 纯数据结构 {@link TabHistory} 便于单元测试；模块级的 Map 按标签保存，变化后调用 `notifyReaderChanged()`。
+ */
+import type { PageLocator } from "../../../bridge/protocol";
+import { samePath } from "../lib/paths";
+
+export interface HistoryEntry {
+  path: string;
+  fragment: string | null;
+  /** 离开（或最近一次停留）时的阅读位置；没有时按锚点或页首定位。 */
+  locator: PageLocator | null;
+}
+
+/** 历史项上限：超过时丢弃最早的项。 */
+export const HISTORY_LIMIT = 200;
+
+export class TabHistory {
+  entries: HistoryEntry[] = [];
+  index = -1;
+  /** 正在离开的历史项（跨文档导航时，导航前取回的位置属于它）。 */
+  leaving: number | null = null;
+
+  constructor(readonly session: string) {}
+
+  get current(): HistoryEntry | null {
+    return this.entries[this.index] ?? null;
+  }
+
+  canGo(direction: -1 | 1): boolean {
+    const i = this.index + direction;
+    return i >= 0 && i < this.entries.length;
+  }
+
+  /** 新导航：截断前进分支并入栈。与当前项完全相同（路径与锚点）时不重复入栈。 */
+  push(path: string, fragment: string | null) {
+    const cur = this.current;
+    if (cur && samePath(cur.path, path) && cur.fragment === fragment) return;
+    this.leaving = this.index >= 0 ? this.index : null;
+    this.entries = this.entries.slice(0, this.index + 1);
+    this.entries.push({ path, fragment, locator: null });
+    if (this.entries.length > HISTORY_LIMIT) {
+      const drop = this.entries.length - HISTORY_LIMIT;
+      this.entries = this.entries.slice(drop);
+      if (this.leaving !== null) this.leaving = this.leaving - drop >= 0 ? this.leaving - drop : null;
+    }
+    this.index = this.entries.length - 1;
+  }
+
+  /** 移动指针（历史自身发起的导航），返回目标项。 */
+  go(direction: -1 | 1): HistoryEntry | null {
+    if (!this.canGo(direction)) return null;
+    this.leaving = this.index;
+    this.index += direction;
+    return this.current;
+  }
+
+  /**
+   * 记录阅读位置：属于当前项时写入当前项；属于正在离开的项（跨文档导航前取回的位置）时写入那一项。
+   * 当前项与离开项路径相同（同文档锚点跳转）时写入当前项。
+   */
+  recordPosition(locator: PageLocator) {
+    const cur = this.current;
+    if (cur && samePath(cur.path, locator.path)) {
+      cur.locator = locator;
+      return;
+    }
+    const left = this.leaving !== null ? this.entries[this.leaving] : undefined;
+    if (left && samePath(left.path, locator.path)) left.locator = locator;
+  }
+
+  /**
+   * 书页 ready：当前项路径对不上（书页自己导航）时入栈一项；对得上时用规范化路径替换写法。
+   * 返回 true 表示历史有变化。
+   */
+  ready(path: string, fragment: string | null): boolean {
+    this.leaving = null;
+    const cur = this.current;
+    if (cur && samePath(cur.path, path)) {
+      if (cur.path !== path) cur.path = path;
+      return false;
+    }
+    this.push(path, fragment);
+    this.leaving = null;
+    return true;
+  }
+}
+
+const histories = new Map<string, TabHistory>();
+
+/** 标签的历史；会话变化（换书）时重建。 */
+export function historyFor(tabId: string, session: string): TabHistory {
+  let h = histories.get(tabId);
+  if (!h || h.session !== session) {
+    h = new TabHistory(session);
+    histories.set(tabId, h);
+  }
+  return h;
+}
+
+export function peekHistory(tabId: string): TabHistory | null {
+  return histories.get(tabId) ?? null;
+}
+
+/** 清理已关闭标签的历史。 */
+export function pruneHistories(live: ReadonlySet<string>) {
+  for (const id of histories.keys()) if (!live.has(id)) histories.delete(id);
+}
+
+/** 测试用：清空全部历史。 */
+export function resetHistories() {
+  histories.clear();
+}

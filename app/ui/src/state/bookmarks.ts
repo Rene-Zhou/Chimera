@@ -1,24 +1,32 @@
 /**
  * 书签（F9）：按书缓存，存完整 Locator（C9），字号、宽度变化后仍回到同一段落。
- * 契约中书签只有 title，没有备注字段，也没有更新命令；备注暂存在设置 `bookmarks.notes`（按书签 ID），
- * 删除书签时一并删除。见交付报告中的契约变更建议。
+ * 备注随书签保存（`bookmark_update` 的 `note`，WP2.2b）；WP2.4 暂存在设置 `bookmarks.notes` 的旧备注
+ * 由 reader/migrate.ts 在启动时迁移。
+ *
+ * 列表状态区分“加载中”“加载失败”“已加载”：失败时不能当作“没有书签”（否则 ⌘D 会重复添加）。
  */
 import { create } from "zustand";
 import type { Locator } from "../../../bridge/protocol";
-import { errorCode, invokeCommand, type Bookmark } from "../ipc/client";
-import { NOTE_MAX, useSettings } from "./settings";
+import { invokeCommand, type Bookmark } from "../ipc/client";
+import { NOTE_MAX } from "./settings";
+
+export type BookmarkListStatus = "loading" | "ready" | "error";
 
 interface BookmarksState {
   byBook: Record<string, Bookmark[]>;
-  status: Record<string, "loading" | "ready" | "error">;
-  load(book: string, force?: boolean): Promise<void>;
+  status: Record<string, BookmarkListStatus>;
+  /** 加载（或强制重新加载）一本书的书签；返回加载后的状态。 */
+  load(book: string, force?: boolean): Promise<BookmarkListStatus>;
   add(locator: Locator, title: string): Promise<number | null>;
   remove(id: number, book: string): Promise<boolean>;
-  setNote(id: number, note: string): void;
+  /** 修改备注（空字符串清空）。成功时更新本地列表。 */
+  setNote(id: number, book: string, note: string): Promise<boolean>;
+  /** 清空缓存（v1 导入之后）。 */
+  reset(): void;
 }
 
 /** 在途的列表加载：判断“当前页是否已有书签”前必须等它完成。 */
-const inflight = new Map<string, Promise<void>>();
+const inflight = new Map<string, Promise<BookmarkListStatus>>();
 
 export const useBookmarks = create<BookmarksState>((set, get) => ({
   byBook: {},
@@ -26,16 +34,19 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
   load(book, force = false) {
     const pending = inflight.get(book);
     if (pending && !force) return pending;
-    if (!force && get().status[book] === "ready") return Promise.resolve();
+    if (!force && get().status[book] === "ready") return Promise.resolve("ready");
     set((s) => ({ status: { ...s.status, [book]: "loading" } }));
-    const run: Promise<void> = (async () => {
+    const run: Promise<BookmarkListStatus> = (async () => {
       await Promise.resolve();
       try {
         const list = await invokeCommand("bookmarks_list", { book });
-        set((s) => ({ byBook: { ...s.byBook, [book]: list }, status: { ...s.status, [book]: "ready" } }));
-      } catch (e) {
-        void errorCode(e);
-        set((s) => ({ status: { ...s.status, [book]: "error" } }));
+        // 只接受属于这本书的项（防御：列表由 Rust 按 BookId 过滤）。
+        const own = list.filter((b) => b.locator.book === book);
+        if (inflight.get(book) === run!) set((s) => ({ byBook: { ...s.byBook, [book]: own }, status: { ...s.status, [book]: "ready" } }));
+        return "ready" as const;
+      } catch {
+        if (inflight.get(book) === run!) set((s) => ({ status: { ...s.status, [book]: "error" } }));
+        return "error" as const;
       } finally {
         if (inflight.get(book) === run!) inflight.delete(book);
       }
@@ -45,7 +56,7 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
   },
   async add(locator, title) {
     try {
-      const id = await invokeCommand("bookmark_add", { locator, title: title.slice(0, 512) });
+      const id = await invokeCommand("bookmark_add", { locator, title: [...title].slice(0, 1024).join("") });
       await get().load(locator.book, true);
       return id;
     } catch {
@@ -56,28 +67,41 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
     try {
       await invokeCommand("bookmark_remove", { id });
       set((s) => ({ byBook: { ...s.byBook, [book]: (s.byBook[book] ?? []).filter((b) => b.id !== id) } }));
-      const notes = useSettings.getState().bookmarkNotes;
-      if (String(id) in notes) {
-        const { [String(id)]: _gone, ...rest } = notes;
-        useSettings.getState().set("bookmarkNotes", rest);
-      }
       return true;
     } catch {
       return false;
     }
   },
-  setNote(id, note) {
-    const notes = { ...useSettings.getState().bookmarkNotes };
-    const text = note.trim().slice(0, NOTE_MAX);
-    if (text) notes[String(id)] = text;
-    else delete notes[String(id)];
-    useSettings.getState().set("bookmarkNotes", notes);
+  async setNote(id, book, note) {
+    const text = [...note.trim()].slice(0, NOTE_MAX).join("");
+    try {
+      await invokeCommand("bookmark_update", { id, patch: { note: text ? text : null } });
+    } catch {
+      return false;
+    }
+    set((s) => ({
+      byBook: {
+        ...s.byBook,
+        [book]: (s.byBook[book] ?? []).map((b) => {
+          if (b.id !== id) return b;
+          const { note: _old, ...rest } = b;
+          return text ? { ...rest, note: text } : rest;
+        }),
+      },
+    }));
+    return true;
+  },
+  reset() {
+    inflight.clear();
+    set({ byBook: {}, status: {} });
   },
 }));
 
-/** 当前页的书签：先精确匹配路径，再大小写不敏感匹配（与 Rust `PathIndex::lookup` 一致）。 */
-export function bookmarkForPath(list: readonly Bookmark[] | undefined, path: string | null): Bookmark | null {
+/**
+ * 当前页的书签：书签的 BookId 与路径都必须与当前页完全一致（路径是条目的规范写法，不折叠大小写；
+ * 删除等破坏性操作不能依据模糊匹配）。
+ */
+export function bookmarkForPage(list: readonly Bookmark[] | undefined, book: string, path: string | null): Bookmark | null {
   if (!list || !path) return null;
-  const key = path.toLowerCase();
-  return list.find((b) => b.locator.path === path) ?? list.find((b) => b.locator.path.toLowerCase() === key) ?? null;
+  return list.find((b) => b.locator.book === book && b.locator.path === path) ?? null;
 }

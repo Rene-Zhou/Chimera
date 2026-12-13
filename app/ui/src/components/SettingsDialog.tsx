@@ -18,6 +18,7 @@ import { useUi, type SettingsSection } from "../state/ui";
 import { PageSwatches, SchemeCards, Thumb } from "./Appearance";
 import { Icon } from "./Icon";
 import { SchemeEditor } from "./SchemeEditor";
+import { openV1Import } from "../reader/v1Import";
 
 const NAV: [SettingsSection, LucideIcon][] = [
   ["general", Settings],
@@ -37,11 +38,11 @@ export function useSystemDark() {
   return useSyncExternalStore(subscribeDark, systemDark, () => false);
 }
 
-function Switch({ checked, label, onChange }: { checked: boolean; label: string; onChange: (v: boolean) => void }) {
+export function Switch({ checked, label, onChange }: { checked: boolean; label: string; onChange: (v: boolean) => void }) {
   return <button className="switch" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} />;
 }
 
-function Seg<T extends string | number>({ value, options, label, onChange }: { value: T; options: [T, string][]; label: string; onChange: (v: T) => void }) {
+export function Seg<T extends string | number>({ value, options, label, onChange }: { value: T; options: [T, string][]; label: string; onChange: (v: T) => void }) {
   return (
     <div className="seg" role="group" aria-label={label}>
       {options.map(([v, n]) => (
@@ -124,6 +125,15 @@ function General() {
       <div className="set">
         <span className="l">{t("settings.offline")}</span>
         <span className="d">{t("settings.offlineDesc")}</span>
+      </div>
+      <div className="set">
+        <span className="l">{t("settings.v1Import")}</span>
+        <span className="d">{t("settings.v1ImportDesc")}</span>
+        <span className="c">
+          <button className="btn" onClick={openV1Import}>
+            {t("settings.v1ImportButton")}
+          </button>
+        </span>
       </div>
     </>
   );

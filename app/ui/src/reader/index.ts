@@ -1,0 +1,155 @@
+/**
+ * 阅读功能（WP2.5）：经 `registerReaderHooks()` 接入外壳。
+ *
+ * - F8 历史与横滑翻页（history.ts、swipe.ts）；缩放（zoom.ts）；
+ * - U3 书页配色与排版下发（theme.ts）；C8 目录同步（tocSync.ts）；
+ * - F11/C9 阅读位置与标签恢复（positions.ts、restore.ts）；F6 页内查找（find.ts）；
+ * - 启动：旧设置迁移（migrate.ts）、v1 导入引导（v1Import.ts）。
+ */
+import type { ContentShortcut } from "../bridge/keys";
+import type { JsonObject } from "../ipc/client";
+import { openPage } from "../state/actions";
+import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
+import { useLibrary } from "../state/library";
+import { useSettings } from "../state/settings";
+import { tabById, useTabs, type Tab } from "../state/tabs";
+import { closeFind, findStep, onActiveTabChanged, onFindPageReady, onFindResult, openFind } from "./find";
+import { historyFor, peekHistory, pruneHistories } from "./history";
+import { migrateLegacySettings } from "./migrate";
+import { flushPositions, positionForFile, rememberPosition } from "./positions";
+import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
+import { updateSwipe } from "./swipe";
+import { sendTheme, watchTheme } from "./theme";
+import { watchTocSync } from "./tocSync";
+import { maybePromptV1Import } from "./v1Import";
+import { stepZoom, ZOOM_DEFAULT } from "./zoom";
+
+function canGo(tab: Tab, direction: -1 | 1): boolean {
+  const h = peekHistory(tab.id);
+  return Boolean(h && h.session === tab.session && h.canGo(direction));
+}
+
+/** 后退 / 前进：移动历史指针，按离开时的位置（或锚点）重新打开。 */
+export function goHistory(tabId: string, direction: -1 | 1): boolean {
+  const tab = tabById(tabId);
+  if (!tab || !canGo(tab, direction)) return false;
+  const entry = historyFor(tab.id, tab.session).go(direction);
+  if (!entry) return false;
+  notifyReaderChanged();
+  void openPage(tab.id, {
+    path: entry.path,
+    fragment: entry.fragment,
+    reveal: entry.locator ? { locator: entry.locator, highlight: false } : null,
+    replace: true,
+  });
+  return true;
+}
+
+function runShortcut(action: ContentShortcut, tab: Tab | null): boolean {
+  switch (action) {
+    case "history.back":
+    case "history.forward":
+      if (tab) goHistory(tab.id, action === "history.back" ? -1 : 1);
+      return true;
+    case "find.open":
+      if (tab?.kind === "page") openFind(tab.id);
+      return true;
+    case "find.next":
+    case "find.prev":
+      if (tab?.kind === "page") findStep(tab.id, action === "find.next" ? "next" : "prev");
+      return true;
+    case "zoom.in":
+    case "zoom.out":
+    case "zoom.reset": {
+      const s = useSettings.getState();
+      const next = action === "zoom.reset" ? ZOOM_DEFAULT : stepZoom(s.zoom, action === "zoom.in" ? 1 : -1);
+      if (next !== s.zoom) s.set("zoom", next);
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+/** 注册阅读钩子与订阅，返回注销函数（App 挂载时调用一次）。 */
+export function installReader(): () => void {
+  const offHooks = registerReaderHooks({
+    onReady(tab, payload) {
+      sendTheme(tab.id);
+      historyFor(tab.id, tab.session).ready(payload.path, tab.fragment);
+      onFindPageReady(tab.id);
+      notifyReaderChanged();
+    },
+    onPosition(tab) {
+      const pos = tab.position;
+      if (!pos) return;
+      const { book: _book, ...page } = pos;
+      peekHistory(tab.id)?.recordPosition(page);
+      rememberPosition(pos);
+    },
+    beforeNavigate(tab, target) {
+      if (!target.replace) historyFor(tab.id, tab.session).push(target.path, target.fragment);
+      notifyReaderChanged();
+    },
+    onSwipe(tab, payload) {
+      if (useTabs.getState().activeId !== tab.id) return;
+      const dir = updateSwipe(tab.id, payload.deltaX, payload.end, (d) => canGo(tab, d));
+      if (dir) goHistory(tab.id, dir);
+    },
+    onFindResult(tab, payload) {
+      onFindResult(tab.id, payload);
+    },
+    onShortcut: runShortcut,
+    canGo,
+    resolveOpenLocator: positionForFile,
+  });
+  const offTheme = watchTheme();
+  const offToc = watchTocSync();
+  const offRestore = watchTabsForRestore();
+  const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.activeId !== prev.activeId) onActiveTabChanged(s.activeId);
+    if (s.tabs !== prev.tabs) {
+      if (s.tabs.length < prev.tabs.length) {
+        const live = new Set(s.tabs.map((t) => t.id));
+        pruneHistories(live);
+        if (!live.has(prev.activeId ?? "")) closeFind();
+        void flushPositions();
+      }
+      notifyReaderChanged();
+    }
+  });
+  const onHide = () => {
+    void flushPositions();
+    saveTabsNow();
+  };
+  window.addEventListener("pagehide", onHide);
+  return () => {
+    offHooks();
+    offTheme();
+    offToc();
+    offRestore();
+    offTabs();
+    window.removeEventListener("pagehide", onHide);
+  };
+}
+
+/**
+ * 启动步骤（设置已读取之后、开始处理系统打开请求之前）：迁移旧设置、恢复上次的标签、必要时弹出 v1 导入引导。
+ */
+let started = false;
+
+export async function startReader(raw: JsonObject): Promise<void> {
+  // 开发模式下 StrictMode 会重复执行启动副作用：只运行一次。
+  if (started) return;
+  started = true;
+  try {
+    await migrateLegacySettings(raw);
+  } catch {
+    // 迁移失败不影响启动。
+  }
+  const restored = await restoreTabs();
+  if (restored === 0) {
+    await useLibrary.getState().refresh();
+    maybePromptV1Import();
+  }
+}
