@@ -55,7 +55,7 @@ pnpm --filter @chimera/ui typecheck
 | `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。同会话换页后重新查找，切换标签或换书立即撤销查询和待发请求 |
 | `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
 | `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |
-| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）引导 `import_v1`；设置“通用”可再次打开 |
+| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）先询问，确认后才调用 `import_v1`；设置“通用”可再次打开 |
 
 v1 导入保留原设置键。`state/v1Settings.ts` 在缺少 v2 对应偏好时读取外观、界面语言、字号、行高和缩放。
 字体按衬线与无衬线归类，行宽按原字号换算到最接近的档位。首次打开导入的书时，Rust 将目录索引路径换算成先序序号。
@@ -71,7 +71,7 @@ v1 导入保留原设置键。`state/v1Settings.ts` 在缺少 v2 对应偏好时
   外链不弹确认框；过期的 fork、跨书结果经 `closeSession` 释放，失败统一提示。
 - 主界面决定跨文档导航时同步 `FrameConnection.invalidate()`（递增加载代次），不等设置 src。
 - 每次 `ready` 清空选区、滚动、位置与位置去重记录；跨书在原标签替换前先采集位置。
-- 搜索结果保存完整上下文（书、会话、查询、范围、章节），激活标签不一致时在状态层清除（`watchSearchContext`）。
+- 搜索结果保存完整上下文（书、会话、查询、范围、章节），查询、精确模式、范围、当前章或来源会话失效时在状态层取消任务并清除（`watchSearchContext`）。
 - 书签按 `(BookId, 路径)` 精确匹配，操作固定来源（标签、会话、书、路径、导航代次），每个异步边界后复核。
 
 ## 外壳留给阅读功能的接口（WP2.4）
@@ -79,7 +79,7 @@ v1 导入保留原设置键。`state/v1Settings.ts` 在缺少 v2 对应偏好时
 - `registerReaderHooks()`（`state/readerHooks.ts`）：`onReady`（下发 theme、C8、F11）、`onPosition`、`beforeNavigate`（历史）、
   `onSwipe`、`onFindResult`、`onRevealResult`、`onShortcut`（历史、查找、缩放）、`canGo`；状态变化后调 `notifyReaderChanged()` 刷新工具栏按钮。
 - `sendToTab(tabId, message)`、`revealInTab()`、`connectionFor(tabId).requestPosition()`（`state/actions.ts`）。
-- `openPage(tabId, { path, fragment, reveal, newTab })`：同一文档只发 `reveal`，跨文档先取位置再导航。
+- `openPage(tabId, { path, fragment, reveal, newTab })`：先采集位置，再按文档身份决定用 `reveal` 定位或加载新文档。
 - 目录同步：`setTocCurrent(book, node)`、`revealTocNode(book, node)`（`state/toc.ts`），开关为设置 `autoReveal`。
 - 阅读设置：`readingSettings(useSettings.getState())` 与 `effectiveScheme()`、`resolvedMode()`，交给 `buildThemePayload()`。
 - **位置持久化（F11）**：位置只经 `recordPosition(tabId, pageLocator)` 进入标签状态（补全 book、去重），每个新位置调用
