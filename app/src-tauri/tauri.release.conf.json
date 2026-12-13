@@ -2,12 +2,36 @@
   "identifier": "io.github.rene.chimera",
   "bundle": {
     "active": true,
+    "targets": ["dmg", "nsis", "msi", "appimage", "deb", "rpm"],
+    "createUpdaterArtifacts": false,
+    "macOS": {
+      "minimumSystemVersion": "14.0"
+    },
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    },
+    "linux": {
+      "deb": {
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+      },
+      "rpm": {
+        "depends": ["webkit2gtk4.1", "gtk3"]
+      }
+    },
     "fileAssociations": [
       {
         "ext": ["chm"],
         "name": "CHM Help Book",
         "role": "Viewer",
-        "mimeType": "application/vnd.ms-htmlhelp"
+        "mimeType": "application/vnd.ms-htmlhelp",
+        "exportedType": {
+          "identifier": "io.github.rene.chimera.chm",
+          "conformsTo": ["public.data", "public.content"]
+        }
       }
     ]
   },
