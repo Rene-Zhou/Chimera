@@ -13,7 +13,14 @@ import { useSearch } from "../state/search";
 import { useSettings } from "../state/settings";
 import { useUi } from "../state/ui";
 import { activeTab, useTabs } from "../state/tabs";
-import { revealTocNode } from "../state/toc";
+import { revealTocNode, useTocUi } from "../state/toc";
+import { closeFind, findStep, openFind, setFindQuery, useFind } from "../reader/find";
+import { goHistory } from "../reader";
+import { flushPositions } from "../reader/positions";
+import { peekHistory } from "../reader/history";
+import { closeTab, openBookFile } from "../state/actions";
+import { useLibrary } from "../state/library";
+import { runShortcut } from "../state/shortcuts";
 
 const lines: string[] = [];
 let panel: HTMLPreElement | null = null;
@@ -140,8 +147,86 @@ export async function runWalkthrough() {
     await sleep(2500);
     useSettings.getState().set("scheme", "nord");
     showLeft("toc");
+    await readerWalkthrough(reveals);
     log("走查完成");
   } catch (e) {
     log("走查失败：" + String(e));
   }
+}
+
+/** WP2.5 阅读功能：F6 页内查找、F8 历史、C8 目录同步、缩放、书页配色、F11 位置恢复。只记录计数与是否一致。 */
+async function readerWalkthrough(reveals: string[]) {
+  const tab = await until("active page", () => { const t = activeTab(); return t?.kind === "page" && t.ready ? t : null; });
+  // F6
+  openFind(tab.id);
+  setFindQuery("法术", 0);
+  await until("find result", () => useFind.getState().pending === null && useFind.getState().total > 0, 10_000).catch(() => null);
+  const total = useFind.getState().total;
+  findStep(tab.id, "next");
+  await until("find next", () => useFind.getState().pending === null, 5000).catch(() => null);
+  const second = useFind.getState().index;
+  findStep(tab.id, "prev");
+  await until("find prev", () => useFind.getState().pending === null, 5000).catch(() => null);
+  log(`12 页内查找“法术”：共 ${total} 处，下一个 → 第 ${second} 处，上一个 → 第 ${useFind.getState().index} 处`);
+  closeFind();
+  // F8 + C8：目录点两页，后退、前进
+  const toc = useBooks.getState().data[tab.bookId]?.toc;
+  const model = toc?.status === "ready" ? toc.value : null;
+  if (model) {
+    const pages = model.nodes.map((n, i) => [n, i] as const).filter(([n]) => n.path && !samePath(n.path, tab.path ?? "")).slice(3, 5);
+    for (const [n, id] of pages) {
+      revealTocNode(tab.bookId, id);
+      const row = await until("toc row " + id, () => document.querySelector<HTMLElement>(`.row[data-node="${id}"]`));
+      row.click();
+      await until("toc page", () => { const t = activeTab(); return t?.ready && samePath(t.path, n.path!) ? t : null; });
+      await sleep(600);
+    }
+    const target = pages[1]!;
+    const current = useTocUi.getState().current[tab.bookId];
+    const selected = document.querySelector(`.row[data-node="${target[1]}"]`)?.getAttribute("aria-selected");
+    log(`13 目录同步：当前节点=${current === target[1]}，行高亮=${selected}`);
+    const h = peekHistory(tab.id);
+    const before = h?.entries.length ?? 0;
+    goHistory(tab.id, -1);
+    await until("back", () => { const t = activeTab(); return t?.ready && samePath(t.path, pages[0]![0].path!) ? t : null; });
+    goHistory(tab.id, 1);
+    await until("forward", () => { const t = activeTab(); return t?.ready && samePath(t.path, target[0].path!) ? t : null; });
+    log(`14 历史：${before} 项，后退与前进都回到对应页（reveal ${reveals[reveals.length - 1] ?? "无"}）`);
+  }
+  // 缩放
+  runShortcut("zoom.in");
+  await sleep(200);
+  const zoomText = document.querySelector('[data-testid="zoom-status"]')?.textContent;
+  runShortcut("zoom.reset");
+  log(`15 缩放：⌘+ 后状态栏“${zoomText}”，⌘0 后“${document.querySelector('[data-testid="zoom-status"]')?.textContent}”`);
+  // 书页配色
+  const doc = document.querySelector<HTMLElement>(".doc")!;
+  const colors: string[] = [];
+  for (const choice of ["sepia", "black", "original", "follow"] as const) {
+    useSettings.getState().set("pageScheme", choice);
+    await sleep(700);
+    colors.push(`${choice}=${doc.style.getPropertyValue("--ch-frame-paper")}`);
+  }
+  log(`16 书页配色：${colors.join("，")}`);
+  // F11：位置写入后关闭标签，再从书库打开回到同一页
+  const page = activeTab()!;
+  const pos = await connectionReport(page.id);
+  await flushPositions();
+  const saved = await invokeCommand("position_get", { book: page.bookId });
+  log(`17 位置：已保存 ${saved ? "是" : "否"}，页面一致=${samePath(saved?.path, page.path ?? "")}，含 css=${Boolean(saved?.css)} progress=${saved?.progress !== undefined}${pos ? "" : "（未取到实时位置）"}`);
+  const file = useLibrary.getState().books.find((b) => b.book === page.bookId)?.file;
+  const open = useTabs.getState().tabs;
+  for (const t of open) await closeTab(t.id);
+  if (file) {
+    const before = reveals.length;
+    await openBookFile(file);
+    const reopened = await until("reopen", () => { const t = activeTab(); return t?.ready ? t : null; }, 30_000);
+    await until("reveal", () => reveals.length > before, 5000).catch(() => null);
+    log(`18 关闭后从书库重开：回到同一页=${samePath(reopened.path, saved?.path ?? "")}，定位 ${reveals[reveals.length - 1] ?? "无"}`);
+  }
+}
+
+async function connectionReport(tabId: string) {
+  const { connectionFor } = await import("../state/actions");
+  return connectionFor(tabId)?.requestPosition(500) ?? null;
 }

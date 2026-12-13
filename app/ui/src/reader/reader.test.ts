@@ -1,0 +1,322 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { HostToContent } from "../../../bridge/protocol";
+import type { FrameConnection } from "../bridge/connection";
+import { buildThemePayload, readingSchemes } from "../design";
+import { buildTree } from "../lib/sitemap";
+import { installIpc, type IpcMock } from "../test/ipc";
+import { registerConnection } from "../state/actions";
+import { useBooks } from "../state/books";
+import { defaultSettings, parseSettings, SETTING_KEYS, useSettings } from "../state/settings";
+import { makeTab, useTabs } from "../state/tabs";
+import { closeFind, findStep, onActiveTabChanged, onFindPageReady, onFindResult, openFind, setFindQuery, useFind } from "./find";
+import { HISTORY_LIMIT, TabHistory } from "./history";
+import { migrateLegacySettings } from "./migrate";
+import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
+import { snapshotTabs } from "./restore";
+import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe } from "./swipe";
+import { pageVarsFor, themePayloadFor } from "./theme";
+import { tocNodeFor } from "./tocSync";
+import { closeV1Import, maybePromptV1Import, runV1Import, useV1Import } from "./v1Import";
+import { clampZoom, stepZoom, zoomCss } from "./zoom";
+import { useLibrary } from "../state/library";
+
+const BOOK = "a".repeat(64);
+const flush = async () => {
+  for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0));
+};
+
+describe("历史（F8）", () => {
+  it("新导航截断前进分支；相同项不重复入栈", () => {
+    const h = new TabHistory("S1");
+    h.ready("/a.htm", null);
+    h.push("/b.htm", null);
+    h.push("/b.htm", null);
+    h.push("/b.htm", "x");
+    expect(h.entries.map((e) => [e.path, e.fragment])).toEqual([["/a.htm", null], ["/b.htm", null], ["/b.htm", "x"]]);
+    expect(h.go(-1)?.fragment).toBeNull();
+    expect(h.go(-1)?.path).toBe("/a.htm");
+    expect(h.canGo(-1)).toBe(false);
+    h.push("/c.htm", null);
+    expect(h.entries.map((e) => e.path)).toEqual(["/a.htm", "/c.htm"]);
+    expect(h.canGo(1)).toBe(false);
+  });
+  it("位置写入当前项；跨文档导航前取回的位置写入正在离开的项", () => {
+    const h = new TabHistory("S1");
+    h.ready("/a.htm", null);
+    h.recordPosition({ path: "/a.htm", progress: 0.3 });
+    h.push("/b.htm", null);
+    // 导航前有时限采集到的位置（属于 a）
+    h.recordPosition({ path: "/a.htm", progress: 0.6 });
+    h.ready("/b.htm", null);
+    h.recordPosition({ path: "/b.htm", progress: 0.1 });
+    expect(h.entries.map((e) => e.locator?.progress)).toEqual([0.6, 0.1]);
+    // 路径按条目身份精确比较
+    h.recordPosition({ path: "/B.htm", progress: 0.9 });
+    expect(h.current?.locator?.progress).toBe(0.1);
+  });
+  it("书页自己导航（ready 路径与当前项不符）时补一项", () => {
+    const h = new TabHistory("S1");
+    expect(h.ready("/a.htm", null)).toBe(true);
+    expect(h.ready("/a.htm", null)).toBe(false);
+    expect(h.ready("/b.htm", null)).toBe(true);
+    expect(h.entries.map((e) => e.path)).toEqual(["/a.htm", "/b.htm"]);
+  });
+  it("超过上限时丢弃最早的项", () => {
+    const h = new TabHistory("S1");
+    for (let i = 0; i < HISTORY_LIMIT + 10; i += 1) h.push(`/p${i}.htm`, null);
+    expect(h.entries).toHaveLength(HISTORY_LIMIT);
+    expect(h.current?.path).toBe(`/p${HISTORY_LIMIT + 9}.htm`);
+    expect(h.index).toBe(HISTORY_LIMIT - 1);
+  });
+});
+
+describe("横滑（F8）", () => {
+  afterEach(() => vi.useRealTimers());
+  it("方向：负值后退，正值前进；死区内无方向", () => {
+    expect(swipeDirection(-30)).toBe(-1);
+    expect(swipeDirection(30)).toBe(1);
+    expect(swipeDirection(5)).toBeNull();
+    expect(swipeProgress(SWIPE_THRESHOLD)).toBe(1);
+    expect(swipeProgress(-SWIPE_THRESHOLD * 2)).toBe(1);
+    expect(swipeProgress(SWIPE_THRESHOLD / 2)).toBeGreaterThan(0);
+    expect(swipeProgress(SWIPE_THRESHOLD / 2)).toBeLessThan(1);
+  });
+  it("越过阈值且该方向有历史时，松手才翻页；没有历史时不反馈", () => {
+    vi.useFakeTimers();
+    expect(updateSwipe("t1", -60, false, () => true)).toBeNull();
+    expect(useSwipe.getState()).toMatchObject({ tabId: "t1", direction: -1 });
+    expect(updateSwipe("t1", -60, true, () => true)).toBeNull();
+    expect(updateSwipe("t1", -SWIPE_THRESHOLD - 5, true, () => true)).toBe(-1);
+    expect(useSwipe.getState().committed).toBe(true);
+    vi.runAllTimers();
+    expect(useSwipe.getState().direction).toBeNull();
+    expect(updateSwipe("t1", SWIPE_THRESHOLD + 50, false, () => false)).toBeNull();
+    expect(useSwipe.getState()).toMatchObject({ direction: null, progress: 0 });
+    expect(updateSwipe("t1", SWIPE_THRESHOLD + 50, true, () => false)).toBeNull();
+  });
+});
+
+describe("缩放", () => {
+  it("按档位步进，越界与非法值回退", () => {
+    expect(stepZoom(100, 1)).toBe(110);
+    expect(stepZoom(100, -1)).toBe(90);
+    expect(stepZoom(200, 1)).toBe(200);
+    expect(stepZoom(50, -1)).toBe(50);
+    expect(stepZoom(105, 1)).toBe(110);
+    expect(stepZoom(105, -1)).toBe(100);
+    expect(clampZoom("x")).toBe(100);
+    expect(clampZoom(1000)).toBe(200);
+  });
+  it("100% 不追加规则；其他比例写入 :root zoom", () => {
+    expect(zoomCss(100)).toBe("");
+    expect(zoomCss(110)).toBe(":root{zoom:1.1}");
+    expect(zoomCss(125)).toBe(":root{zoom:1.25}");
+    expect(zoomCss(50)).toBe(":root{zoom:0.5}");
+  });
+  it("设置中的缩放比例按范围读取", () => {
+    expect(parseSettings({ [SETTING_KEYS.zoom]: 33 }).zoom).toBe(50);
+    expect(parseSettings({}).zoom).toBe(100);
+  });
+});
+
+describe("书页主题下发（U3）", () => {
+  const state = { ...defaultSettings, draft: null };
+  it("跟随界面：与 buildThemePayload 一致，缩放追加在 css 末尾", () => {
+    const p = themePayloadFor(state, false);
+    expect(p.remap).not.toBeNull();
+    const z = themePayloadFor({ ...state, zoom: 125 }, false);
+    expect(z.css.endsWith(":root{zoom:1.25}")).toBe(true);
+    expect(z.css.startsWith(p.css)).toBe(true);
+  });
+  it("白纸 remap 为 null；米黄与深色需要重映射；书的原样不注入颜色", () => {
+    expect(themePayloadFor({ ...state, pageScheme: "paper" }, false).remap).toBeNull();
+    expect(themePayloadFor({ ...state, pageScheme: "sepia" }, false).remap).toEqual({ paper: readingSchemes.sepia.page.paper, ink: readingSchemes.sepia.page.ink, link: readingSchemes.sepia.page.link, dark: false });
+    expect(themePayloadFor({ ...state, mode: "dark" }, false).remap?.dark).toBe(true);
+    expect(themePayloadFor({ ...state, mode: "system" }, true).remap?.dark).toBe(true);
+    const original = themePayloadFor({ ...state, pageScheme: "original" }, false);
+    expect(original.remap).toBeNull();
+    expect(original.css).not.toContain("--chimera-paper");
+    expect(original.css).toBe(buildThemePayload({ ...defaultSettings.reading, pageScheme: "original" }, { scheme: { id: "nord" } as never, mode: "light" }).css);
+  });
+  it("iframe 底色跟随书页纸色；书的原样为白纸", () => {
+    expect(pageVarsFor({ ...state, pageScheme: "sepia" }, false)["--ch-frame-paper"]).toBe(readingSchemes.sepia.page.paper);
+    expect(pageVarsFor({ ...state, pageScheme: "black" }, false)["--ch-frame-scheme"]).toBe("dark");
+    expect(pageVarsFor({ ...state, pageScheme: "original" }, true)["--ch-frame-paper"]).toBe("#ffffff");
+  });
+});
+
+describe("目录同步（C8）", () => {
+  const model = buildTree([
+    { id: 0, parent_id: null, title: "A", path: "/Dir/Page.htm", fragment: null, href: null },
+    { id: 1, parent_id: 0, title: "A2", path: "/Dir/Page.htm", fragment: "two", href: null },
+    { id: 2, parent_id: null, title: "lower", path: "/dir/page.htm", fragment: null, href: null },
+    { id: 3, parent_id: null, title: "hash", path: "/a#b.htm", fragment: null, href: null },
+  ]);
+  it("按条目身份精确匹配，不折叠大小写；锚点优先", () => {
+    expect(tocNodeFor(model, "/Dir/Page.htm", null)).toBe(0);
+    expect(tocNodeFor(model, "/Dir/Page.htm", "two")).toBe(1);
+    expect(tocNodeFor(model, "/Dir/Page.htm", "none")).toBe(0);
+    expect(tocNodeFor(model, "/dir/page.htm", "two")).toBe(2);
+    expect(tocNodeFor(model, "/DIR/PAGE.htm", null)).toBeNull();
+  });
+  it("Locator 写法的 %23 还原为条目中的 #", () => {
+    expect(tocNodeFor(model, "/a%23b.htm", null)).toBe(3);
+  });
+});
+
+describe("页内查找（F6）", () => {
+  let sent: HostToContent[];
+  beforeEach(() => {
+    sent = [];
+    useTabs.setState({ tabs: [], activeId: null });
+    useFind.setState({ tabId: null, open: false, query: "", index: 0, total: 0, pending: null, focusSeq: 0 });
+    const conn = { isReady: true, isClosed: false, send: (m: HostToContent) => (sent.push(m), true), close() {}, invalidate() {} } as unknown as FrameConnection;
+    registerConnection("t1", conn);
+    registerConnection("t2", { ...conn, send: () => true } as unknown as FrameConnection);
+  });
+  const finds = () => sent.filter((m): m is Extract<HostToContent, { type: "find" }> => m.type === "find").map((m) => [m.payload.query, m.payload.direction]);
+  it("输入即查，Enter/⌘G 下一个，只接受最近一次请求的结果", () => {
+    openFind("t1");
+    setFindQuery("brass", 0);
+    findStep("t1", "next");
+    findStep("t1", "prev");
+    expect(finds()).toEqual([["brass", "next"], ["brass", "next"], ["brass", "prev"]]);
+    const last = sent.at(-1) as Extract<HostToContent, { type: "find" }>;
+    onFindResult("t1", { requestId: last.payload.requestId - 1, index: 9, total: 9 });
+    expect(useFind.getState().total).toBe(0);
+    onFindResult("t1", { requestId: last.payload.requestId, index: 2, total: 3 });
+    expect(useFind.getState()).toMatchObject({ index: 2, total: 3, pending: null });
+  });
+  it("关闭时发送空查询清除高亮；切换标签关闭原标签的查找", () => {
+    openFind("t1");
+    setFindQuery("x", 0);
+    onActiveTabChanged("t2");
+    expect(useFind.getState().open).toBe(false);
+    expect(finds().at(-1)).toEqual(["", "next"]);
+  });
+  it("换页后在新页上重新查找；查找条未打开时 ⌘G 先打开", () => {
+    findStep("t1", "next");
+    expect(useFind.getState()).toMatchObject({ open: true, tabId: "t1" });
+    setFindQuery("y", 0);
+    sent.length = 0;
+    onFindPageReady("t1");
+    expect(finds()).toEqual([["y", "next"]]);
+    closeFind();
+  });
+});
+
+describe("阅读位置（F11）", () => {
+  let ipc: IpcMock;
+  beforeEach(() => {
+    resetPositions();
+    ipc = installIpc({
+      position_set: () => null,
+      position_get: (a) => ((a as { book: string }).book === BOOK ? { book: BOOK, path: "/saved.htm", progress: 0.4 } : null),
+      library_list: () => ({ schema_version: 1, books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null }] }),
+    });
+    useLibrary.setState({ books: [], status: "idle" });
+  });
+  it("节流写入：同一本书只写最后一次", async () => {
+    rememberPosition({ book: BOOK, path: "/x.htm", progress: 0.1 });
+    rememberPosition({ book: BOOK, path: "/x.htm", progress: 0.2 });
+    await flushPositions();
+    expect(ipc.calls.filter((c) => c.command === "position_set").map((c) => c.args)).toEqual([{ locator: { book: BOOK, path: "/x.htm", progress: 0.2 } }]);
+  });
+  it("尚未写入的位置优先；打开文件时按书库找到 BookId 再取位置", async () => {
+    rememberPosition({ book: BOOK, path: "/pending.htm", progress: 0.7 });
+    expect((await savedPosition(BOOK))?.path).toBe("/pending.htm");
+    resetPositions();
+    expect((await positionForFile("/b/a.chm"))?.path).toBe("/saved.htm");
+    expect(await positionForFile("/b/other.chm")).toBeNull();
+  });
+});
+
+describe("标签恢复（F11）", () => {
+  beforeEach(() => {
+    useTabs.setState({ tabs: [], activeId: null });
+    useBooks.setState({ sessions: {}, data: {} });
+    useLibrary.setState({ books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null }], status: "ready" });
+  });
+  it("快照只含文件、BookId 与 Locator，不含会话凭证；位置不属于当前页时退回路径", () => {
+    useTabs.getState().add(makeTab({ kind: "page", session: "S1", bookId: BOOK, title: "x", url: "chm://x/TOKEN/p.htm", path: "/p.htm", position: { book: BOOK, path: "/p.htm", css: "body>p", progress: 0.5 } }));
+    const second = makeTab({ kind: "page", session: "S2", bookId: BOOK, title: "y", url: "chm://x/TOKEN2/q.htm", path: "/q.htm", fragment: "f", position: { book: BOOK, path: "/old.htm", progress: 0.9 } });
+    useTabs.getState().add(second);
+    useTabs.getState().add(makeTab({ kind: "home", session: "S3", bookId: BOOK, title: "home" }), { activate: false });
+    useTabs.getState().add(makeTab({ kind: "page", session: "S4", bookId: "b".repeat(64), title: "unknown" }), { activate: false });
+    const snap = snapshotTabs();
+    expect(snap).toEqual({
+      tabs: [
+        { file: "/b/a.chm", book: BOOK, kind: "page", locator: { book: BOOK, path: "/p.htm", css: "body>p", progress: 0.5 } },
+        { file: "/b/a.chm", book: BOOK, kind: "page", locator: { book: BOOK, path: "/q.htm", fragment: "f" } },
+        { file: "/b/a.chm", book: BOOK, kind: "home", locator: null },
+      ],
+      active: 1,
+    });
+    expect(JSON.stringify(snap)).not.toContain("TOKEN");
+  });
+});
+
+describe("旧设置迁移", () => {
+  it("备注经 bookmark_update 写入，书签已不存在的丢弃；展开状态与已保存的取并集；旧键清空", async () => {
+    const saved: Record<string, number[]> = { [BOOK]: [7] };
+    const ipc = installIpc({
+      bookmark_update: (a) => {
+        if ((a as { id: number }).id === 2) throw { code: "not_found" };
+        if ((a as { id: number }).id === 3) throw { code: "storage" };
+        return null;
+      },
+      toc_expansion_get: (a) => saved[(a as { book: string }).book] ?? [],
+      toc_expansion_set: (a) => {
+        saved[(a as { book: string }).book] = (a as { ids: number[] }).ids;
+        return null;
+      },
+      settings_merge: () => null,
+    });
+    const result = await migrateLegacySettings({
+      "bookmarks.notes": { "1": " 备注 ", "2": "gone", "3": "retry", x: "bad" },
+      "toc.expanded": { [BOOK]: [3, 7, -1], short: [1] },
+    });
+    expect(result).toEqual({ notes: 1, books: 1 });
+    expect(ipc.calls.find((c) => c.command === "bookmark_update")?.args).toEqual({ id: 1, patch: { note: "备注" } });
+    expect(saved[BOOK]).toEqual([3, 7]);
+    const { flushSettings } = await import("../state/settings");
+    await flushSettings();
+    const patch = ipc.calls.filter((c) => c.command === "settings_merge").pop()?.args as { patch: Record<string, unknown> };
+    expect(patch.patch).toEqual({ "bookmarks.notes": { "3": "retry" }, "toc.expanded": null });
+  });
+});
+
+describe("v1 导入引导", () => {
+  beforeEach(() => {
+    useSettings.setState({ v1Import: null });
+    useV1Import.setState({ open: false, phase: "ask", report: null, error: null, firstRun: false });
+    useLibrary.setState({ books: [], status: "ready" });
+  });
+  it("首次启动、书库为空且是 macOS 时询问；已决定或非 macOS 时不问", () => {
+    expect(maybePromptV1Import(false)).toBe(false);
+    expect(maybePromptV1Import(true)).toBe(true);
+    useV1Import.setState({ open: false });
+    useSettings.setState({ v1Import: "dismissed" });
+    expect(maybePromptV1Import(true)).toBe(false);
+  });
+  it("暂不导入记为 dismissed；导入成功记为 done 并刷新书库与书签；没有 v1 数据时说明", async () => {
+    const ipc = installIpc({
+      import_v1: () => ({ books: 1, bookmarks: 2, positions: 3, settings: false, skipped: [] }),
+      library_list: () => ({ schema_version: 1, books: [] }),
+      settings_merge: () => null,
+    });
+    maybePromptV1Import(true);
+    closeV1Import();
+    expect(useSettings.getState().v1Import).toBe("dismissed");
+    await runV1Import();
+    expect(useV1Import.getState()).toMatchObject({ phase: "done", report: { books: 1 } });
+    expect(useSettings.getState().v1Import).toBe("done");
+    expect(ipc.calls.map((c) => c.command)).toContain("library_list");
+    ipc.handlers.import_v1 = () => {
+      throw { code: "not_found" };
+    };
+    await runV1Import();
+    expect(useV1Import.getState().phase).toBe("missing");
+    await flush();
+  });
+});
