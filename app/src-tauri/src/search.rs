@@ -1,10 +1,10 @@
-//! 后台检索任务。每个进程至多并行构建一个索引，进度可由主界面轮询。
+//! 后台检索任务。后台预建和用户搜索各一个工作线程，同一索引仅构建一次，进度可由主界面轮询。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use chimera_chm::encoding::{decode, detect_page_encoding};
@@ -480,8 +480,13 @@ impl Warmup {
                         WarmRequest::Book(weak) => {
                             if let Some(book) = weak.upgrade() {
                                 // 预建失败不妨碍阅读，实际搜索时重试并显示错误。
-                                let _ =
-                                    index_for(&book, &root, &AtomicBool::new(false), &|_, _| {});
+                                let cancelled = AtomicBool::new(false);
+                                let _ = index_for(&book, &root, &cancelled, &|_, _| {
+                                    // 预建线程是最后一个持有者时，该打开实例的全部标签都已关闭。
+                                    if Arc::strong_count(&book) == 1 {
+                                        cancelled.store(true, Ordering::Relaxed);
+                                    }
+                                });
                             }
                         }
                         #[cfg(test)]
@@ -499,13 +504,65 @@ impl Warmup {
     }
 }
 
+// 只在登记和更新进度时持锁。不同书可同时预建与检索，取消不依赖构建线程退出。
+type Builds = HashMap<PathBuf, (usize, usize)>;
+static BUILDS: LazyLock<Mutex<Builds>> = LazyLock::new(Mutex::default);
+static FINISHED: Condvar = Condvar::new();
+
+struct BuildGuard<'a>(&'a Path);
+
+impl<'a> BuildGuard<'a> {
+    fn acquire(
+        dir: &'a Path,
+        cancelled: &AtomicBool,
+        progress: chimera_index::Progress<'_>,
+    ) -> ApiResult<Self> {
+        let mut last = (0, 0);
+        loop {
+            check_cancelled(cancelled)?;
+            let mut builds = BUILDS.lock().map_err(|_| ApiError::Internal)?;
+            let Some(&current) = builds.get(dir) else {
+                builds.insert(dir.to_owned(), (0, 0));
+                return Ok(Self(dir));
+            };
+            if current != last {
+                drop(builds);
+                progress(current.0, current.1);
+                last = current;
+            } else {
+                drop(
+                    FINISHED
+                        .wait_timeout(builds, Duration::from_millis(32))
+                        .map_err(|_| ApiError::Internal)?,
+                );
+            }
+        }
+    }
+
+    fn report(&self, done: usize, total: usize) {
+        if let Ok(mut builds) = BUILDS.lock()
+            && let Some(current) = builds.get_mut(self.0)
+        {
+            *current = (done, total);
+        }
+    }
+}
+
+impl Drop for BuildGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut builds) = BUILDS.lock() {
+            builds.remove(self.0);
+        }
+        FINISHED.notify_all();
+    }
+}
+
 fn index_for(
     book: &Book,
     index_root: &Path,
     cancelled: &AtomicBool,
     progress: chimera_index::Progress<'_>,
 ) -> ApiResult<BookIndex> {
-    static BUILD: Mutex<()> = Mutex::new(());
     check_cancelled(cancelled)?;
     let dir = index_directory(index_root, &book.id)?;
     let cached = || {
@@ -516,12 +573,14 @@ fn index_for(
     if let Some(index) = cached()? {
         return Ok(index);
     }
-    // 预建和即时搜索共用同一把锁。等待期间可能已有可用索引，获锁后重新确认。
-    let _guard = BUILD.lock().map_err(|_| ApiError::Internal)?;
+    let guard = BuildGuard::acquire(&dir, cancelled, progress)?;
     check_cancelled(cancelled)?;
     match cached()? {
         Some(index) => Ok(index),
-        None => build(book, &dir, cancelled, progress),
+        None => build(book, &dir, cancelled, &|done, total| {
+            guard.report(done, total);
+            progress(done, total);
+        }),
     }
 }
 
@@ -723,6 +782,25 @@ mod tests {
         assert!(serde_json::to_vec(&report).unwrap().len() <= limit);
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn build_waits_only_for_the_same_book_and_can_be_cancelled() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        let flag = AtomicBool::new(false);
+        let guard = BuildGuard::acquire(&a, &flag, &|_, _| {}).unwrap();
+        guard.report(2, 3);
+        let _independent = BuildGuard::acquire(&b, &flag, &|_, _| {}).unwrap();
+        let waiting = BuildGuard::acquire(&a, &flag, &|done, total| {
+            assert_eq!((done, total), (2, 3));
+            flag.store(true, Ordering::Relaxed);
+        });
+        assert!(waiting.is_err());
+        drop(guard);
+        flag.store(false, Ordering::Relaxed);
+        assert!(BuildGuard::acquire(&a, &flag, &|_, _| {}).is_ok());
+    }
 
     #[test]
     fn opening_a_book_builds_the_index_before_the_first_query() {

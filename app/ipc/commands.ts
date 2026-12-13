@@ -235,6 +235,7 @@ export interface Commands {
   position_get: { args: { book: BookId }; result: Locator | null };
   position_set: { args: { locator: Locator }; result: null };
   settings_get: { args: undefined; result: JsonObject };
+  /** 按顶层键合并。macOS 主窗口和设置窗口对 reading.defaults 仅提交有改动的子字段。 */
   settings_merge: { args: { patch: JsonObject }; result: null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   import_v1: { args: { directory?: string }; result: ImportReport };
