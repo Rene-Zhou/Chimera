@@ -17,8 +17,9 @@ export type RevealResult = Extract<ContentToHost, { type: "revealResult" }>["pay
 export interface NavigationTarget {
   path: string;
   fragment: string | null;
-  /** true：替换当前历史项（例如历史前进后退自身发起的导航）。 */
-  replace?: boolean;
+  query: string | null;
+  /** 前进后退在导航确认后才移动指针。 */
+  historyDirection?: -1 | 1;
 }
 
 export interface ReaderHooks {

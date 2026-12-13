@@ -20,7 +20,7 @@ import { revealTocNode } from "../state/toc";
 import { toast } from "../state/ui";
 import { Icon } from "../components/Icon";
 import { ReadingButton } from "../reader/ReadingPopover";
-import { tocNodeFor } from "../reader/tocSync";
+import { currentFragment, tocNodeFor } from "../reader/tocSync";
 
 function tip(label: string, action: ShellAction) {
   const s = shortcutFor(action);
@@ -45,7 +45,7 @@ export function PageBar({ tab }: { tab: Tab }) {
   }, [tab.bookId]);
   useReaderSignal((s) => s.version);
   const isPage = tab.kind === "page";
-  const node = model && tab.path ? tocNodeFor(model, tab.path, tab.fragment) : null;
+  const node = model && tab.path ? tocNodeFor(model, tab.path, currentFragment(tab)) : null;
   const chain = model && node !== null ? [...ancestors(model, node), node] : [];
   const marked = isPage && Boolean(bookmarkForPage(bookmarks, tab.bookId, tab.path));
   const historyReady = hasHook("canGo");

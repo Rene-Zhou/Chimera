@@ -33,13 +33,13 @@ function canGo(tab: Tab, direction: -1 | 1): boolean {
 /** 后退 / 前进：移动历史指针，按离开时的位置（或锚点）重新打开。 */
 export function goHistory(tabId: string, direction: -1 | 1): boolean {
   const tab = tabById(tabId);
-  if (!tab || !canGo(tab, direction)) return false;
-  const entry = historyFor(tab.id, tab.session).go(direction);
+  if (!tab || tab.closing || !canGo(tab, direction)) return false;
+  const history = historyFor(tab.id, tab.session);
+  const entry = history.entries[history.index + direction];
   if (!entry) return false;
-  notifyReaderChanged();
   // 历史项的路径是 Locator 写法：总是带上 reveal（没有离开时的位置就按锚点或页首）。
   const locator = entry.locator ?? { path: entry.path, ...(entry.fragment ? { fragment: entry.fragment } : { progress: 0 }) };
-  void openPage(tab.id, { path: entry.path, fragment: entry.fragment, reveal: { locator, highlight: false }, replace: true });
+  void openPage(tab.id, { path: entry.path, query: entry.query, fragment: entry.fragment, reveal: { locator, highlight: false }, historyDirection: direction });
   return true;
 }
 
@@ -74,7 +74,9 @@ export function installReader(): () => void {
   const offHooks = registerReaderHooks({
     onReady(tab, payload) {
       sendTheme(tab.id);
-      historyFor(tab.id, tab.session).ready(payload.path, tab.fragment);
+      const doc = tab.docUrl ?? "";
+      const q = doc.indexOf("?");
+      historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, q < 0 ? null : doc.slice(q + 1));
       onFindPageReady(tab.id);
       notifyReaderChanged();
     },
@@ -86,7 +88,9 @@ export function installReader(): () => void {
       rememberPosition(pos);
     },
     beforeNavigate(tab, target) {
-      if (!target.replace) historyFor(tab.id, tab.session).push(target.path, target.fragment);
+      const history = historyFor(tab.id, tab.session);
+      if (target.historyDirection) history.go(target.historyDirection);
+      else history.push(target.path, target.fragment, target.query);
       notifyReaderChanged();
     },
     onSwipe(tab, payload) {

@@ -8,7 +8,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { Search, X } from "lucide-react";
 import { buildIndex, type TreeModel } from "../lib/sitemap";
 import { entryPath, fileName } from "../lib/paths";
-import { tocNodeFor } from "../reader/tocSync";
+import { nodeForPath } from "../lib/sitemap";
 import { loadIndex, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { activeTab, useTabs } from "../state/tabs";
@@ -159,7 +159,7 @@ function IndexList({
   const targetTitle = (node: number) => {
     const n = model.nodes[node]!;
     if (!n.path) return "";
-    const id = toc ? tocNodeFor(toc, n.path, n.fragment) : null;
+    const id = toc ? nodeForPath(toc, n.path, n.fragment) : null;
     return id !== null && toc ? toc.nodes[id]!.title : fileName(n.path);
   };
   const openNode = (node: number, newTab: boolean) => {

@@ -16,8 +16,9 @@ type ThemeInputs = Pick<Settings, "pageScheme" | "reading" | "scheme" | "customS
 /** 由设置与系统明暗生成 theme 消息的 payload。 */
 export function themePayloadFor(state: ThemeInputs, dark: boolean): ThemePayload {
   const ctx = { scheme: effectiveScheme(state), mode: resolvedMode(state.mode, dark) };
-  const payload = buildThemePayload(readingSettings(state), ctx);
-  const zoom = zoomCss(state.zoom);
+  const settings = readingSettings(state);
+  const payload = buildThemePayload(settings, ctx);
+  const zoom = zoomCss(state.zoom, settings.refineTypography ? settings.fontSize : null);
   return zoom ? { css: payload.css + "\n" + zoom, remap: payload.remap } : payload;
 }
 

@@ -6,6 +6,9 @@
  */
 import { create } from "zustand";
 import { errorCode, invokeCommand, type SearchInput, type SearchProgress, type SearchReport } from "../ipc/client";
+import { chapterOf } from "../lib/sitemap";
+import { tocModel } from "./books";
+import { useTocUi } from "./toc";
 import { activeTab, useTabs } from "./tabs";
 
 export type SearchScope = "book" | "chapter" | "library";
@@ -101,7 +104,8 @@ export function searchInput(
   if (!q) return null;
   if (scope === "library") return { scope: ctx.session ? { type: "library", session: ctx.session } : { type: "library" }, query: q, exact, limit: SEARCH_LIMIT };
   if (!ctx.session) return null;
-  if (scope === "chapter" && ctx.chapterNode !== null) {
+  if (scope === "chapter") {
+    if (ctx.chapterNode === null) return null;
     return { scope: { type: "session", session: ctx.session, toc_node: ctx.chapterNode }, query: q, exact, limit: SEARCH_LIMIT };
   }
   return { scope: { type: "session", session: ctx.session }, query: q, exact, limit: SEARCH_LIMIT };
@@ -127,14 +131,29 @@ export function resultsValidFor(ran: SearchContext | null, tab: { bookId: string
   return tab !== null && ran.book === tab.bookId && ran.session === tab.session;
 }
 
-/** 订阅激活标签：书内结果的上下文与激活标签不一致时清除（含正在运行的任务）。返回注销函数。 */
+/** 面板卸载后仍核对查询条件、标签与当前章。清空的同时取消任务，迟到的响应不能再写回。 */
 export function watchSearchContext(): () => void {
-  return useTabs.subscribe(() => {
-    const { ran, status } = useSearch.getState();
+  function check() {
+    const { ran, status, query, exact, scope } = useSearch.getState();
     if (!ran || status === "idle") return;
-    const tab = activeTab();
-    if (!resultsValidFor(ran, tab)) clearResults();
+    if (!resultsValidFor(ran, activeTab()) || ran.query !== query.trim() || ran.scope !== scope || ran.exact !== exact) {
+      clearResults();
+      return;
+    }
+    if (ran.scope === "chapter" && ran.book) {
+      const model = tocModel(ran.book);
+      const node = useTocUi.getState().current[ran.book];
+      if (!model || node == null || chapterOf(model, node) !== ran.chapterNode) clearResults();
+    }
+  }
+  const offTabs = useTabs.subscribe(check);
+  const offToc = useTocUi.subscribe((s, prev) => {
+    if (s.current !== prev.current) check();
   });
+  const offSearch = useSearch.subscribe((s, prev) => {
+    if (s.query !== prev.query || s.exact !== prev.exact || s.scope !== prev.scope) check();
+  });
+  return () => { offTabs(); offToc(); offSearch(); };
 }
 
 export async function runSearch(input: SearchInput, book: string | null) {

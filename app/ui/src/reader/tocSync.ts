@@ -6,10 +6,10 @@
  * 当前项按条目身份判断：路径与目录项完全一致（不折叠大小写），有锚点时优先取同锚点的目录项。
  */
 import { entryPath } from "../lib/paths";
-import type { TreeModel } from "../lib/sitemap";
+import { nodeForPath, type TreeModel } from "../lib/sitemap";
 import { tocModel, useBooks } from "../state/books";
 import { useSettings } from "../state/settings";
-import { activeTab, useTabs } from "../state/tabs";
+import { activeTab, useTabs, type Tab } from "../state/tabs";
 import { revealTocNode, setTocCurrent } from "../state/toc";
 
 /**
@@ -18,17 +18,19 @@ import { revealTocNode, setTocCurrent } from "../state/toc";
  * 有锚点时优先同锚点的项，否则取该页的第一项。
  */
 export function tocNodeFor(model: TreeModel, path: string, fragment: string | null): number | null {
-  const entry = entryPath(path);
-  const first = model.byExactPath.get(entry) ?? model.byExactPath.get(path);
-  if (first === undefined) return null;
-  const target = model.nodes[first]!.path;
-  if (fragment) {
-    for (let i = first; i < model.nodes.length; i += 1) {
-      const n = model.nodes[i]!;
-      if (n.path === target && n.fragment === fragment) return i;
-    }
-  }
-  return first;
+  return nodeForPath(model, entryPath(path), fragment);
+}
+
+/** 位置落在具体标题上时，使用 ready 的标题锚点。不同标签的 nth-of-type 无法比较先后，不能凭序号猜测。 */
+export function currentFragment(tab: Tab): string | null {
+  const pos = tab.position;
+  if (!pos || pos.book !== tab.bookId || pos.path !== tab.path) return tab.fragment;
+  if (pos.fragment) return pos.fragment;
+  if (pos.css) {
+    const heading = tab.headings.find(({ locator }) => locator.path === pos.path && locator.css === pos.css);
+    if (heading?.locator.fragment) return heading.locator.fragment;
+  } else if (pos.progress === 0) return null;
+  return tab.fragment;
 }
 
 let lastKey = "";
@@ -43,17 +45,20 @@ export function syncToc(force = false) {
   const model = tocModel(tab.bookId);
   if (!model) return;
   const auto = useSettings.getState().autoReveal;
-  const key = [tab.id, tab.bookId, tab.path, tab.fragment ?? "", auto].join("\u0000");
+  const fragment = currentFragment(tab);
+  const key = [tab.id, tab.bookId, tab.path, fragment ?? "", auto].join("\u0000");
   if (!force && key === lastKey) return;
   lastKey = key;
-  const node = tocNodeFor(model, tab.path, tab.fragment);
+  const node = tocNodeFor(model, tab.path, fragment);
   setTocCurrent(tab.bookId, node);
   if (node !== null && auto) revealTocNode(tab.bookId, node, false, false);
 }
 
 /** 订阅标签、目录与开关的变化，返回注销函数。 */
 export function watchTocSync(): () => void {
-  const offTabs = useTabs.subscribe(() => syncToc());
+  const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.activeId !== prev.activeId || s.tabs !== prev.tabs) syncToc();
+  });
   const offBooks = useBooks.subscribe((s, prev) => {
     if (s.data !== prev.data) syncToc();
   });

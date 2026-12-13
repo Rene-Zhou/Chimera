@@ -15,7 +15,7 @@ import { flushPositions, positionForFile, rememberPosition, resetPositions, save
 import { snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
-import { tocNodeFor } from "./tocSync";
+import { currentFragment, tocNodeFor } from "./tocSync";
 import { closeV1Import, maybePromptV1Import, runV1Import, useV1Import } from "./v1Import";
 import { clampZoom, stepZoom, zoomCss } from "./zoom";
 import { useLibrary } from "../state/library";
@@ -60,6 +60,15 @@ describe("历史（F8）", () => {
     expect(h.ready("/a.htm", null)).toBe(false);
     expect(h.ready("/b.htm", null)).toBe(true);
     expect(h.entries.map((e) => e.path)).toEqual(["/a.htm", "/b.htm"]);
+  });
+  it("查询串属于历史文档身份，空查询与无查询也不同", () => {
+    const h = new TabHistory("s");
+    h.ready("/a.htm", null);
+    h.push("/a.htm", null, "");
+    h.push("/a.htm", "end", "a=1&b=%23");
+    h.ready("/a.htm", "end", "a=1&b=%23");
+    expect(h.entries.map((e) => e.query)).toEqual([null, "", "a=1&b=%23"]);
+    expect(h.go(-1)?.query).toBe("");
   });
   it("超过上限时丢弃最早的项", () => {
     const h = new TabHistory("S1");
@@ -107,11 +116,11 @@ describe("缩放", () => {
     expect(clampZoom("x")).toBe(100);
     expect(clampZoom(1000)).toBe(200);
   });
-  it("100% 不追加规则；其他比例写入 :root zoom", () => {
-    expect(zoomCss(100)).toBe("");
-    expect(zoomCss(110)).toBe(":root{zoom:1.1}");
-    expect(zoomCss(125)).toBe(":root{zoom:1.25}");
-    expect(zoomCss(50)).toBe(":root{zoom:0.5}");
+  it("只调整文字，关闭优化排版时按原来的继承字号缩放", () => {
+    expect(zoomCss(100, 17)).toBe("");
+    expect(zoomCss(110, 17)).toBe("body{font-size:18.7px!important}");
+    expect(zoomCss(125, 22)).toBe("body{font-size:27.5px!important}");
+    expect(zoomCss(50, null)).toBe("body{font-size:50%!important}");
   });
   it("设置中的缩放比例按范围读取", () => {
     expect(parseSettings({ [SETTING_KEYS.zoom]: 33 }).zoom).toBe(50);
@@ -125,7 +134,8 @@ describe("书页主题下发（U3）", () => {
     const p = themePayloadFor(state, false);
     expect(p.remap).not.toBeNull();
     const z = themePayloadFor({ ...state, zoom: 125 }, false);
-    expect(z.css.endsWith(":root{zoom:1.25}")).toBe(true);
+    expect(z.css.endsWith("body{font-size:21.25px!important}")).toBe(true);
+    expect(z.css).not.toContain("zoom:");
     expect(z.css.startsWith(p.css)).toBe(true);
   });
   it("白纸 remap 为 null；米黄与深色需要重映射；书的原样不注入颜色", () => {
@@ -159,6 +169,16 @@ describe("目录同步（C8）", () => {
     expect(tocNodeFor(model, "/dir/page.htm", "two")).toBe(2);
     expect(tocNodeFor(model, "/DIR/PAGE.htm", null)).toBeNull();
   });
+  it("滚动到带锚点的标题时，按同页位置与标题结构同步目录", () => {
+    const path = "/Dir/Page.htm";
+    const css = "body>h2:nth-of-type(2)";
+    const tab = makeTab({ kind: "page", title: "", session: "S", bookId: BOOK, path, fragment: "one",
+      headings: [{ text: "Heading", level: 2, locator: { path, css, fragment: "two" } }],
+      position: { book: BOOK, path, css, progress: 0.1 } });
+    expect(currentFragment(tab)).toBe("two");
+    expect(currentFragment({ ...tab, position: { ...tab.position!, path: "/other.htm" } })).toBe("one");
+    expect(currentFragment({ ...tab, position: { book: BOOK, path, progress: 0 } })).toBeNull();
+  });
   it("Locator 写法的 %23 还原为条目中的 #", () => {
     expect(tocNodeFor(model, "/a%23b.htm", null)).toBe(3);
   });
@@ -186,6 +206,22 @@ describe("页内查找（F6）", () => {
     expect(useFind.getState().total).toBe(0);
     onFindResult("t1", { requestId: last.payload.requestId, index: 2, total: 3 });
     expect(useFind.getState()).toMatchObject({ index: 2, total: 3, pending: null });
+  });
+  it("防抖期间丢弃旧查询的响应；新页面就绪后只下发一次", () => {
+    vi.useFakeTimers();
+    try {
+      openFind("t1");
+      setFindQuery("old", 0);
+      const requestId = useFind.getState().pending!;
+      setFindQuery("new");
+      onFindResult("t1", { requestId, index: 1, total: 8 });
+      expect(useFind.getState().total).toBe(0);
+      onFindPageReady("t1");
+      vi.runAllTimers();
+      expect(finds()).toEqual([["old", "next"], ["new", "next"]]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("关闭时发送空查询清除高亮；切换标签关闭原标签的查找", () => {
     openFind("t1");

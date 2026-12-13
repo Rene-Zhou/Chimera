@@ -204,7 +204,7 @@ function dedupeTargets(pages: readonly { title: string; path: string; fragment: 
   const seen = new Set<string>();
   const out: KlinkChoice["targets"] = [];
   for (const p of pages) {
-    const key = p.path + "#" + (p.fragment ?? "");
+    const key = JSON.stringify([p.path, p.fragment ?? ""]);
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ title: p.title, path: p.path, fragment: p.fragment });

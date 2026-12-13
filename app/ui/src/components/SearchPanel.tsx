@@ -50,7 +50,7 @@ export function SearchPanel({ book }: { book: string | null }) {
       useSearch.setState({ status: "idle", report: null, progress: null });
       return;
     }
-    if (!immediate && key === lastRun.current) return;
+    if (!immediate && state.ran && key === lastRun.current) return;
     lastRun.current = key;
     void runSearch(input, book);
   };

@@ -54,6 +54,7 @@ addEventListener("message", (e) => {
 
 const LINKS = `<!doctype html><html><head><meta charset="utf-8"><title>Links</title></head><body style="margin:0">
 <h1>Links</h1>
+<a id="query" href="links.htm?view=2&amp;source=a%23b#second">Query</a>
 <p><a id="a1" href="#first">to first</a> <a id="a2" href="#second">to second</a> <a id="beacon" href="beacon.htm">Beacon page</a></p>
 <p><a id="cross" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Fchapter.htm&amp;fragment=after-image">Other book</a></p>
 <p><a id="slow" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Findex.htm&amp;slow=1">Slow other book</a></p>

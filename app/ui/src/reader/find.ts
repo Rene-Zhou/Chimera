@@ -64,7 +64,7 @@ export function setFindQuery(query: string, debounceMs = 120) {
   const s = useFind.getState();
   if (!s.open || !s.tabId) return;
   const tabId = s.tabId;
-  useFind.setState({ query, ...(query ? {} : { index: 0, total: 0, pending: null }) });
+  useFind.setState({ query, index: 0, total: 0, pending: null });
   cancelTyping();
   const run = () => {
     typingTimer = null;
@@ -99,6 +99,7 @@ export function onFindResult(tabId: string, payload: { requestId: number; index:
 export function onFindPageReady(tabId: string) {
   const s = useFind.getState();
   if (!s.open || s.tabId !== tabId) return;
+  cancelTyping();
   useFind.setState({ index: 0, total: 0, pending: null });
   if (s.query) send(tabId, s.query, "next");
 }

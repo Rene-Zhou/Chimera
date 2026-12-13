@@ -51,6 +51,21 @@ test("历史：同文档锚点与跨文档都入栈，后退回到离开时的�
   await expect(forwardButton(page)).toBeDisabled();
 });
 
+test("历史：同路径不同查询的页面分别入栈，前进时保留查询串和锚点", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Tests", "Links");
+  const source = () => h.frame().locator("body").evaluate(() => location.search);
+  await h.frame().locator("#query").click();
+  await expect.poll(source).toBe("?view=2&source=a%23b");
+  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+  await backButton(page).click();
+  await expect.poll(source).toBe("");
+  await expect(h.frame().locator("h1")).toHaveText("Links");
+  await forwardButton(page).click();
+  await expect.poll(source).toBe("?view=2&source=a%23b");
+  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+});
+
 test("历史：每个标签独立；书页获得焦点时 ⌘[ 经 bridge 转发", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Signal Station", "Beacon");
@@ -94,26 +109,28 @@ test("横滑：越过阈值才翻页，边缘箭头给出反馈；没有历史�
 
 test("缩放：⌘+ / ⌘- / ⌘0 写入书页主题，状态栏显示比例并持久化", async ({ page }) => {
   const h = await setup(page);
-  const zoom = () => h.frame().locator("html").evaluate((el) => getComputedStyle(el).zoom);
+  const font = () => h.frame().locator("body").evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
   await expect(page.getByTestId("zoom-status")).toHaveText("缩放 100%");
   await page.keyboard.press(`${MOD}+Equal`);
   await expect(page.getByTestId("zoom-status")).toHaveText("缩放 110%");
-  await expect.poll(zoom).toBe("1.1");
+  await expect.poll(font).toBeCloseTo(18.7);
+  await expect.poll(() => h.frame().locator("html").evaluate((el) => getComputedStyle(el).zoom)).toBe("1");
   await page.keyboard.press(`${MOD}+Minus`);
   await page.keyboard.press(`${MOD}+Minus`);
   await expect(page.getByTestId("zoom-status")).toHaveText("缩放 90%");
-  await expect.poll(zoom).toBe("0.9");
+  await expect.poll(font).toBeCloseTo(15.3);
   // 书页获得焦点时同样可用（bridge 转发）
   await h.frame().locator("h1").click();
   await page.keyboard.press(`${MOD}+Digit0`);
   await expect(page.getByTestId("zoom-status")).toHaveText("缩放 100%");
-  await expect.poll(zoom).toBe("1");
+  await expect.poll(font).toBe(17);
   await page.keyboard.press(`${MOD}+Equal`);
   await expect.poll(async () => (await h.ipc()).some((c) => c.command === "settings_merge" && JSON.stringify(c.args).includes('"reading.zoom":110'))).toBe(true);
   // 新页面加载后仍按当前比例
   await openToc(page, "Signal Station", "Beacon");
   await expect(h.frame().locator("h1")).toHaveText("Beacon");
-  await expect.poll(zoom).toBe("1.1");
+  await expect.poll(font).toBeCloseTo(18.7);
+  await expect.poll(() => h.frame().locator("html").evaluate((el) => getComputedStyle(el).zoom)).toBe("1");
 });
 
 test("Aa：书页配色、排版即时生效，颜色重映射按方案开关；iframe 底色跟随书页", async ({ page }) => {

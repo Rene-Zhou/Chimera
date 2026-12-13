@@ -2,7 +2,7 @@
  * 每个标签的后退 / 前进历史（F8，含同文档锚点）。
  *
  * 历史项记录页面路径、锚点与离开时的阅读位置（Locator，C9）：后退时回到离开那一刻的段落，而不只是页首。
- * - 主界面发起的导航经 `beforeNavigate` 入栈（截断前进分支）；历史自身发起的导航带 `replace`，只移动指针。
+ * - 主界面发起的导航经 `beforeNavigate` 入栈（截断前进分支）；历史自身发起的导航带移动方向，只移动指针。
  * - 书页自己换了文档（脚本导航、`openDefaultPage` 等不经过 `beforeNavigate` 的情况）：`ready` 的路径
  *   与当前项对不上时补一项。
  * - 标签换书（会话变化）时历史清空：历史项只在同一本书、同一会话内有效。
@@ -13,6 +13,8 @@ import type { PageLocator } from "../../../bridge/protocol";
 
 export interface HistoryEntry {
   path: string;
+  /** Rust 返回的原始查询串。null 与空串是不同的文档。 */
+  query: string | null;
   fragment: string | null;
   /** 离开（或最近一次停留）时的阅读位置；没有时按锚点或页首定位。 */
   locator: PageLocator | null;
@@ -38,13 +40,13 @@ export class TabHistory {
     return i >= 0 && i < this.entries.length;
   }
 
-  /** 新导航：截断前进分支并入栈。与当前项完全相同（路径与锚点）时不重复入栈。 */
-  push(path: string, fragment: string | null) {
+  /** 新导航：截断前进分支并入栈。与当前项完全相同（路径、查询串与锚点）时不重复入栈。 */
+  push(path: string, fragment: string | null, query: string | null = null) {
     const cur = this.current;
-    if (cur && cur.path === path && cur.fragment === fragment) return;
+    if (cur && cur.path === path && cur.query === query && cur.fragment === fragment) return;
     this.leaving = this.index >= 0 ? this.index : null;
     this.entries = this.entries.slice(0, this.index + 1);
-    this.entries.push({ path, fragment, locator: null });
+    this.entries.push({ path, query, fragment, locator: null });
     if (this.entries.length > HISTORY_LIMIT) {
       const drop = this.entries.length - HISTORY_LIMIT;
       this.entries = this.entries.slice(drop);
@@ -79,11 +81,11 @@ export class TabHistory {
    * 书页 ready：当前项路径对不上（书页自己导航）时入栈一项。路径按条目身份精确比较。
    * 返回 true 表示历史有变化。
    */
-  ready(path: string, fragment: string | null): boolean {
+  ready(path: string, fragment: string | null, query: string | null = null): boolean {
     this.leaving = null;
     const cur = this.current;
-    if (cur && cur.path === path) return false;
-    this.push(path, fragment);
+    if (cur && cur.path === path && cur.query === query) return false;
+    this.push(path, fragment, query);
     this.leaving = null;
     return true;
   }

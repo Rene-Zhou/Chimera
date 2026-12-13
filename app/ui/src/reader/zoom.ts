@@ -1,8 +1,7 @@
 /**
  * 书页缩放（⌘+ / ⌘- / ⌘0，状态栏显示比例）。全局一个比例，持久化到设置 `reading.zoom`（百分比整数）。
  *
- * 缩放写入 bridge `theme.css`（`:root{zoom:…}`），由书页自己重新排版：不用 WebView 的整页缩放，
- * 主界面不受影响；位置用 Locator 记录，缩放前后回到同一段落（C9）。
+ * 只调整正文基准字号，图片、固定宽度与主界面保持原尺寸。关闭优化排版时使用相对字号。
  */
 
 /** 可选的缩放档位（百分比），与浏览器常见档位一致。 */
@@ -24,8 +23,9 @@ export function stepZoom(current: number, direction: -1 | 1): number {
 }
 
 /** 追加到主题 CSS 的缩放规则；100% 时为空字符串。 */
-export function zoomCss(zoom: number): string {
+export function zoomCss(zoom: number, baseSize: number | null): string {
   const z = clampZoom(zoom);
   if (z === ZOOM_DEFAULT) return "";
-  return `:root{zoom:${(z / 100).toFixed(2).replace(/\.?0+$/, "")}}`;
+  const size = baseSize === null ? z + "%" : (Math.round(baseSize * z) / 100) + "px";
+  return "body{font-size:" + size + "!important}";
 }

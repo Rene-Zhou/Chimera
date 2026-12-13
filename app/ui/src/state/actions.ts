@@ -176,7 +176,7 @@ export function adoptOpened(
   const locator = opened.locator;
   const tab = opts.home
     ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title })
-    : pageTabFor(s, locator ? { path: locator.path, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
+    : pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
   const tabs = useTabs.getState();
   if (!opts.newTab && opts.replace) {
     // 同一标签换书：新会话 → ContentFrame 以新的 key 换一个 iframe 元素（不同书不共享浏览上下文）。
@@ -289,7 +289,7 @@ async function capturePosition(tab: Tab, timeoutMs = 150) {
 
 // ───────────── 标签内导航 ─────────────
 
-type PageAddress = { path: string; fragment?: string | null } | { href: string };
+type PageAddress = { path: string; fragment?: string | null; query?: string | null } | { href: string };
 
 export type OpenTarget = PageAddress & {
   /** 打开后定位（C10 搜索命中、书签、引用）。 */
@@ -298,12 +298,12 @@ export type OpenTarget = PageAddress & {
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
   binding?: FrameBinding;
   /** 历史前进后退自身发起的导航：不新增历史项。 */
-  replace?: boolean;
+  historyDirection?: -1 | 1;
 };
 
 async function resolveTarget(session: OpenSession, target: OpenTarget) {
   const href = "href" in target ? target.href : pageUrl(
-    session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment,
+    session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment, target.query,
   );
   if (!href) {
     notify(i18n.t("errors.linkTooLong"));
@@ -313,7 +313,7 @@ async function resolveTarget(session: OpenSession, target: OpenTarget) {
     const result = await invokeCommand("resolve_page_target", { session: session.session, href });
     // 旧版 CLI 定位可能直接使用文件名中的百分号。
     if (!result.exists && "path" in target && target.reveal && target.path.includes("%")) {
-      const legacy = pageUrl(session.contentBase, target.path, target.fragment);
+      const legacy = pageUrl(session.contentBase, target.path, target.fragment, target.query);
       if (legacy && legacy !== href) {
         const fallback = await invokeCommand("resolve_page_target", { session: session.session, href: legacy });
         if (fallback.exists) return fallback;
@@ -344,7 +344,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   const { path, fragment, url } = resolved;
   const navigationCurrent = () => {
     const current = tabById(tab.id);
-    return current?.session === tab.session && current.nav === tab.nav && !current.closing &&
+    return current?.session === tab.session && current.nav === tab.nav && current.fragment === tab.fragment && !current.closing &&
       (!target.binding || bindingCurrent(target.binding) !== null);
   };
   if (!navigationCurrent()) return null;
@@ -353,17 +353,19 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   }
   const locator: PageLocator = target.reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
   const highlight = target.reveal?.highlight ?? false;
-  callHooks("beforeNavigate", tab, { path, fragment, ...(target.replace && { replace: true }) });
+  // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
+  await capturePosition(tab);
+  if (!navigationCurrent()) return null;
+  callHooks("beforeNavigate", tab, { path, fragment, query: resolved.query, ...(target.historyDirection && { historyDirection: target.historyDirection }) });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {
     if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path }, highlight);
     else revealInTab(tab.id, { path, progress: 0 }, false);
-    useTabs.getState().update(tab.id, { fragment });
+    lastRecorded.delete(tab.id);
+    useTabs.getState().update(tab.id, { fragment, position: null });
     return tabById(tab.id);
   }
-  await capturePosition(tab);
-  if (!navigationCurrent()) return null;
   lastRecorded.delete(tab.id);
   // 同步递增加载代次：旧文档此后的消息与以旧代次为绑定的异步结果立即失效（不等 ContentFrame 设置 src）。
   connections.get(tab.id)?.invalidate();

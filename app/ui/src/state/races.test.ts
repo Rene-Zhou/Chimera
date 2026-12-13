@@ -2,11 +2,14 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FrameConnection } from "../bridge/connection";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { registerConnection } from "./actions";
+import { connectionFor, registerConnection } from "./actions";
 import { addBookmark, toggleBookmark } from "./bookmarkActions";
 import { useBookmarks } from "./bookmarks";
 import { clearResults, resultsValidFor, runSearch, useSearch, watchSearchContext } from "./search";
 import { makeTab, useTabs, type Tab } from "./tabs";
+import { buildTree } from "../lib/sitemap";
+import { useBooks } from "./books";
+import { setTocCurrent } from "./toc";
 import { useUi } from "./ui";
 
 const A = "a".repeat(64);
@@ -26,6 +29,8 @@ let tabB: Tab;
 
 beforeEach(() => {
   useBookmarks.getState().reset();
+  clearResults();
+  useSearch.setState({ query: "x", scope: "book", exact: false });
   useUi.setState({ notice: null, toast: null });
   useTabs.setState({ tabs: [], activeId: null });
   tabA = makeTab({ kind: "page", session: "SA", bookId: A, title: "A page", path: "/a.htm", ready: true, nav: 1 });
@@ -60,6 +65,17 @@ describe("S2：书签操作固定来源", () => {
     gate.resolve([]);
     await pending;
     expect(ipc.calls.map((c) => c.command)).not.toContain("bookmark_add");
+  });
+  it.each(["closing", "reload"])("列表加载时标签关闭或同路径重载，不能删除书签（%s）", async (kind) => {
+    const gate = deferred<unknown>();
+    ipc = installIpc({ bookmarks_list: () => gate.promise, bookmark_remove: () => null });
+    const pending = toggleBookmark();
+    await flush();
+    if (kind === "closing") useTabs.getState().update(tabA.id, { closing: true });
+    else Object.assign(connectionFor(tabA.id)!, { currentGeneration: 2 });
+    gate.resolve([{ id: 1, title: "", locator: { book: A, path: "/a.htm" } }]);
+    await pending;
+    expect(ipc.calls.map((c) => c.command)).not.toContain("bookmark_remove");
   });
   it("加载失败与没有书签分开处理：失败时提示，不添加", async () => {
     ipc = installIpc({
@@ -103,6 +119,41 @@ describe("S5：搜索上下文在状态层核对", () => {
     expect(useSearch.getState().status).toBe("idle");
     off();
     clearResults();
+  });
+  it.each([{ query: "y" }, { scope: "library" as const }, { exact: true }])("面板已卸载时修改查询条件 %j，取消在途任务", async (change) => {
+    const gate = deferred<unknown>();
+    ipc = installIpc({ search_start: () => gate.promise, search_cancel: () => null });
+    const off = watchSearchContext();
+    try {
+      const job = runSearch({ scope: { type: "session", session: "SA" }, query: "x", exact: false, limit: 10 }, A);
+      useSearch.getState().set(change);
+      gate.resolve("job");
+      await job;
+      expect(useSearch.getState().status).toBe("idle");
+      expect(ipc.calls.map((c) => c.command)).toEqual(["search_start", "search_cancel"]);
+    } finally {
+      off();
+    }
+  });
+  it("面板已卸载时切换章节，清空当前章结果", async () => {
+    installIpc({
+      search_start: () => "job",
+      search_status: () => ({ state: "finished", result: { schema_version: 1, groups: [], unavailable_books: [] } }),
+    });
+    useSearch.setState({ scope: "chapter" });
+    useBooks.getState().setData(A, "toc", { status: "ready", value: buildTree([0, 1].map((id) => ({
+      id, parent_id: null, title: "Chapter " + id, path: "/chapter" + id, fragment: null, href: null,
+    }))) });
+    setTocCurrent(A, 0);
+    const off = watchSearchContext();
+    try {
+      await runSearch({ scope: { type: "session", session: "SA", toc_node: 0 }, query: "x", exact: false, limit: 10 }, A);
+      expect(useSearch.getState().status).toBe("done");
+      setTocCurrent(A, 1);
+      expect(useSearch.getState()).toMatchObject({ status: "idle", report: null, ran: null });
+    } finally {
+      off();
+    }
   });
   it("书库范围的结果与标签无关；会话变了的书内结果失效", () => {
     expect(resultsValidFor({ query: "q", scope: "library", exact: false, book: null, session: null, chapterNode: null }, null)).toBe(true);
