@@ -66,21 +66,24 @@ export function gestures(send: Send) {
   function report(deltaX: number, end: boolean) {
     send({ type: "swipe", payload: { deltaX, end } });
   }
-  let wheelX = 0, timer = 0, pending = false;
+  let wheelX = 0, timer = 0, pending = false, generation = 0;
   listen("wheel", e => {
     if (e.ctrlKey || Math.abs(e.deltaY) >= Math.abs(e.deltaX) || canScroll(e.target, e.deltaX)) return;
     wheelX += e.deltaX * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerWidth : 1);
     if (!pending) {
       pending = true;
+      const epoch = generation;
       nextFrame(() => {
-        if (pending) report(wheelX, false);
+        if (epoch !== generation) return;
+        if (pending) send({ type: "swipe", payload: { deltaX: wheelX, end: false, wheel: true } });
         pending = false;
       });
     }
     cancel(timer);
     timer = later(() => {
+      if (pending) send({ type: "swipe", payload: { deltaX: wheelX, end: false, wheel: true } });
       pending = false;
-      report(wheelX, true);
+      send({ type: "swipe", payload: { deltaX: wheelX, end: true, wheel: true } });
       wheelX = 0;
     }, 150);
   }, { capture: true, passive: true });
@@ -114,4 +117,12 @@ export function gestures(send: Send) {
       key: e.key, meta: e.metaKey, ctrl: e.ctrlKey, shift: e.shiftKey, alt: e.altKey,
     } });
   }, true);
+
+  return () => {
+    generation++;
+    cancel(timer);
+    wheelX = touchX = 0;
+    pending = false;
+    start = undefined;
+  };
 }

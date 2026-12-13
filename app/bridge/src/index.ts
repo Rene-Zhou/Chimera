@@ -5,7 +5,7 @@ import { clipped, pagePath } from "./input";
 import { gestures, navigation } from "./events";
 import { headings, position, resolve, selected } from "./locator";
 import {
-  cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
+  all, cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
   nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
   clientHeightOf, scrollHeightOf, scrollTopOf,
 } from "./native";
@@ -18,6 +18,9 @@ const path = pagePath(location.pathname, new URL(script.src).pathname);
 const parentWindow = window.parent;
 let port: MessagePort | undefined;
 let ready = false;
+let handshake: string | undefined;
+let resumed = false;
+let appliedTheme: string | undefined;
 type ScrollState = Extract<ContentToHost, { type: "scroll" }>["payload"];
 let scrollState: ScrollState | undefined;
 let lastScrollTop = 0, scrollTravel = 0;
@@ -35,24 +38,35 @@ function begin() {
   const query = q < 0 ? null : doc.slice(q + 1);
   send({ type: "ready", payload: { path, query, title: clipped(document.title, 512), headings: headings(path) } });
   reportScroll();
-  listenOn.call(port, "message", event => receive(messageData.call(event)));
+  const channel = port;
+  listenOn.call(channel, "message", event => {
+    if (port === channel) receive(messageData.call(event));
+  });
   startPort.call(port);
 }
 
 // 不透明 sandbox 的接收方仍能校验发送窗口。session 只标记本次握手，不参与授权。
 // 内层 frame 没有主界面端口，保留其原生导航和键盘事件。
 if (parentWindow === window.top && parentWindow !== window) {
+  const resetGestures = gestures(send);
   listen("message", event => {
-    if (port || !event.isTrusted || messageSource.call(event) !== parentWindow || !isHello(messageData.call(event))) return;
+    if (!event.isTrusted || messageSource.call(event) !== parentWindow) return;
+    const hello = messageData.call(event);
+    if (!isHello(hello) || hello.resumeOf !== handshake || handshake === hello.session) return;
     const ports: readonly MessagePort[] = messagePorts.call(event);
     if (ports.length !== 1) return;
     stop.call(event);
+    resumed = port !== undefined;
+    if (resumed) resetGestures();
+    port?.close();
+    handshake = hello.session;
+    ready = false;
+    scrollState = undefined;
     port = ports[0];
     begin();
   }, true);
   listen("DOMContentLoaded", begin, { once: true });
   navigation(send);
-  gestures(send);
 }
 
 let positionTimer = 0, lastPosition = -Infinity;
@@ -162,11 +176,26 @@ function receive(message: HostToContent) {
 
 function handle(message: HostToContent) {
   switch (message.type) {
-    case "theme":
-      theme(message.payload.css, message.payload.remap);
+    case "theme": {
+      const channel = port;
+      const { css, remap, requestId = 0 } = message.payload;
+      const key = JSON.stringify([css, remap]);
+      const complete = () => {
+        if (channel !== port) return;
+        appliedTheme = key;
+        send({ type: "themeApplied", payload: { requestId, large: all("body *").length >= 500 } });
+      };
+      const reuse = resumed && appliedTheme === key;
+      resumed = false;
+      if (reuse) complete();
+      else {
+        appliedTheme = undefined;
+        theme(css, remap, complete);
+      }
       realign();
       nextFrame(reportScroll);
       break;
+    }
     case "requestPosition":
       reportPosition();
       break;

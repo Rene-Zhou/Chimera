@@ -54,7 +54,7 @@ interface Change {
 }
 
 // 分开读写，防止继承色已被父节点改写。切换主题使旧批次立即过期。
-function recolor(theme: ContentRemap, generation: number) {
+function recolor(theme: ContentRemap, generation: number, complete: () => void) {
   const backgrounds = new Map<string, string | undefined>();
   const inks = new Map<string, string | undefined>();
   const surfaces = new WeakMap<Element, string>();
@@ -88,7 +88,7 @@ function recolor(theme: ContentRemap, generation: number) {
     if (filter) el.style.setProperty("filter", filter, "important");
   }
 
-  function schedule(elements: ArrayLike<Element>) {
+  function schedule(elements: ArrayLike<Element>, done?: () => void) {
     const changes: Change[] = [];
     let read = 0, written = 0;
     function batch() {
@@ -97,7 +97,7 @@ function recolor(theme: ContentRemap, generation: number) {
       do {
         if (read < elements.length) measure(elements[read++], changes);
         else if (written < changes.length) apply(changes[written++]);
-        else return;
+        else { done?.(); return; }
       } while (now() < deadline);
       later(batch, 0);
     }
@@ -114,11 +114,11 @@ function recolor(theme: ContentRemap, generation: number) {
     if (added.size) schedule(Array.from(added));
   });
   additions.observe(document.documentElement, { childList: true, subtree: true });
-  schedule(all("html, body, body *"));
+  schedule(all("html, body, body *"), complete);
 }
 
 /** 替换整个主题，恢复原始内联样式（包括原来没有 style 的情形）。 */
-export function theme(css: string, remap: ContentRemap | null) {
+export function theme(css: string, remap: ContentRemap | null, complete: () => void) {
   revision++;
   additions?.disconnect();
   additions = undefined;
@@ -140,5 +140,6 @@ export function theme(css: string, remap: ContentRemap | null) {
     document.documentElement.append(sheet);
   }
   wrapTables();
-  if (remap) recolor(remap, revision);
+  if (remap) recolor(remap, revision, complete);
+  else complete();
 }

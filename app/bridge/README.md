@@ -17,7 +17,8 @@ pnpm -C app/bridge build
 
 - 在打包应用前构建，将单文件 IIFE `dist/_chimera/bridge.js` 作为应用资源嵌入。构建产物不入库。
 - `chimera-content` 已在显式或隐式 head 的起始位置注入同步脚本。WP2.2 协议处理器应在查书内条目之前识别 `ServeOptions::bridge_script_url()` 对应的保留地址，以 JavaScript MIME 类型返回上述资源。保留地址为每本书的 `<origin_base>_chimera/bridge.js`，脚本从此地址推导书根。
-- 接到 ready 后可通过端口发送 theme。样式表追加到 documentElement 末尾。传入新 css 时替换旧样式，remap 为空时撤销颜色重映射，清空 css 且 remap 为空时一并撤销表格包裹。重映射也处理新增节点。深色方案下不读取纹理像素，统一隐藏背景图和渐变，图片与视频元素仅降亮度。
+- 触控板横滑由带有 `wheel: true` 的 swipe 消息逐帧上报，达到阈值时由外壳切页。end 只用于结束该轮滚动。
+- 接到 ready 后可通过端口发送 theme。初次配色批次写入完成后，经原端口回传带请求号的 themeApplied。样式表追加到 documentElement 末尾。传入新 css 时替换旧样式，remap 为空时撤销颜色重映射，清空 css 且 remap 为空时一并撤销表格包裹。重映射也处理新增节点。深色方案下不读取纹理像素，统一隐藏背景图和渐变，图片与视频元素仅降亮度。
 - 页内查找只标记前 5000 个命中，超出时 total 仍为 5000，在这些命中间循环。空 find 清除命中。reveal 和 find 共用一套命中标记。
 - 消息长度按 UTF-16 码元计。标题至多 512，大纲至多 2000 条，每条文字至多 256，选区和引用正文至多 16384。id 或结构路径超过 1024 时省略该字段。协议要求大纲项携带 css，故跳过路径超限的大纲项。结构路径从 body 开始，保留浏览器自动插入的 tbody，跳过宽表格包裹器。
 

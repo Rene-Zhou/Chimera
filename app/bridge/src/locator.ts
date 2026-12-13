@@ -151,6 +151,12 @@ export function resolve(locator: PageLocator, highlight: boolean): Resolution | 
   }
   const css = cssTarget(locator.css);
   if (quote?.exact) {
+    // 当前位置由 position() 从块首截取。结构和原文都吻合即可恢复块内偏移，
+    // 不必为一次后退遍历整个文档。带前文的检索引用仍走完整匹配。
+    if (!highlight && css && progress !== undefined && !quote.prefix &&
+        (css.textContent ?? "").trim().startsWith(quote.exact + (quote.suffix ?? ""))) {
+      return { by: "quote", target: css, align: () => align(css, progress) };
+    }
     const index = textIndex();
     const run = (offset: number) => index.runs[index.runAt(offset)].node;
     const span = bestQuote(

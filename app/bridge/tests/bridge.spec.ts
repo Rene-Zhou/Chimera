@@ -15,6 +15,7 @@ declare global {
     port: MessagePort;
     received: ContentToHost[];
     duplicate: ContentToHost[];
+    firstHandshake: string;
   }
 }
 
@@ -47,6 +48,7 @@ async function book(page: Page, body: string, file = "page.htm", script = "") {
     iframe.onload = () => {
       const peer = iframe.contentWindow!;
       const hello = { chimera: "hello", v: 1, session: crypto.randomUUID() };
+      window.firstHandshake = hello.session;
       peer.postMessage({ ...hello, session: "short" }, "*", [new MessageChannel().port2]);
       peer.postMessage(hello, "*");
       for (const messages of [window.received, window.duplicate]) {
@@ -303,8 +305,8 @@ test("选区及清除、按键白名单、水平滚动结束与 pagehide", async
     window.dispatchEvent(new Event("pagehide"));
   });
   expect(await receive(page, "key")).toMatchObject({ key: "f", ctrl: true });
-  expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: false });
-  expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: true });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: false, wheel: true });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: 70, end: true, wheel: true });
   expect((await receive(page, "position")).locator.path).toBe("/page.htm");
 });
 
@@ -551,8 +553,8 @@ test("横滑先交给起点祖先与整页，边缘才上报历史手势", async
     wheel(span, -30);
     wheel(span, -40);
   });
-  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: false });
-  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: true });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: false, wheel: true });
+  expect(await receive(page, "swipe")).toEqual({ deltaX: -70, end: true, wheel: true });
 });
 
 test("触摸起点在可横滚的容器中时，手势滚到边缘也不翻页", async ({ page }) => {
@@ -576,4 +578,45 @@ test("触摸起点在可横滚的容器中时，手势滚到边缘也不翻页",
   });
   expect(await receive(page, "swipe")).toEqual({ deltaX: 120, end: false });
   expect(await receive(page, "swipe")).toEqual({ deltaX: 120, end: true });
+});
+
+test("首轮白底映射全部写完才报告 themeApplied", async ({ page }) => {
+  const { frame } = await book(page, '<!doctype html><head></head><body>' + '<p style="background:white">example</p>'.repeat(3000));
+  await send(page, { type: "theme", payload: { css: "", remap } });
+  expect(await receive(page, "themeApplied")).toEqual({ requestId: 0, large: true });
+  expect(await frame.locator("p").last().evaluate((p) => getComputedStyle(p).backgroundColor)).toBe("rgb(17, 34, 51)");
+});
+
+test("恢复只接受前一次握手编号并且立即废弃旧端口", async ({ page }) => {
+  await book(page, "<!doctype html><head></head><body>example");
+  const messages = await page.evaluate(async () => {
+    const peer = document.querySelector("iframe")!.contentWindow!;
+    const next = crypto.randomUUID();
+    const events: string[] = [];
+    const reconnect = (resumeOf: string, session: string, name: string) => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = e => {
+        if (e.data.type === "ready" || e.data.type === "themeApplied") events.push(name + "/" + e.data.type);
+      };
+      peer.postMessage({ chimera: "hello", v: 1, session, resumeOf }, "*", [channel.port2]);
+      return channel.port1;
+    };
+    reconnect(crypto.randomUUID(), crypto.randomUUID(), "wrong");
+    const fresh = reconnect(window.firstHandshake, next, "fresh");
+    reconnect(window.firstHandshake, crypto.randomUUID(), "replay");
+    const change = { type: "theme", payload: { css: "", remap: null, requestId: 7 } };
+    fresh.postMessage(change);
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("no fresh port")), 3000);
+      fresh.addEventListener("message", e => {
+        if (e.data.type !== "themeApplied") return;
+        clearTimeout(timeout);
+        resolve();
+      });
+    });
+    window.port.postMessage(change);
+    await new Promise(resolve => setTimeout(resolve, 80));
+    return { events, stale: window.received.some((m) => m.type === "themeApplied") };
+  });
+  expect(messages).toEqual({ events: ["fresh/ready", "fresh/themeApplied"], stale: false });
 });
