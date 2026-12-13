@@ -138,7 +138,7 @@ export type ContentToHost =
    */
   | { type: "ready"; payload: { path: string; query?: string | null; title: string; headings: Heading[] } }
   /** 当前主题的初次 DOM 配色已完成。仅作显示时机提示，不能授予任何权限。 */
-  | { type: "themeApplied"; payload: { large: boolean } }
+  | { type: "themeApplied"; payload: { requestId: number; large: boolean } }
   /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
   | { type: "navigate"; payload: { href: string; newTab: boolean } }
   /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
@@ -171,6 +171,7 @@ export type HostToContent =
   /** 页内查找。query 为空字符串表示清除高亮。 */
   | { type: "find"; payload: { requestId: number; query: string; direction: "next" | "prev" } }
   /**
+   * 主界面在发送时分配 requestId，themeApplied 回传对应编号。未指定时回传 0。
    * 应用主题与排版。`css` 是完整 CSS 文本，替换上一次注入的主题（含 `--chimera-*` 变量、
    * 命中与闪烁样式）。`remap` 非 null 时 bridge 做颜色重映射（DESIGN §3.6 第 2 层）：把接近白色的
    * 背景映射为 `paper`、接近黑色的文字映射为 `ink`，`dark` 为 true 时其余有色背景按亮度压暗并保留色相，
@@ -179,7 +180,7 @@ export type HostToContent =
    * `html{padding-bottom:var(--chimera-end-space)}`（手机页末空白），bridge 计算 `scroll.atEnd` 时无需特殊处理。
    * `remap` 为 null 的精确条件由主界面的 `remapForPage()` 决定：“书的原样”，或浅色方案且纸色与白色 ΔE_ok < 0.01。
    */
-  | { type: "theme"; payload: { css: string; remap: ContentRemap | null } }
+  | { type: "theme"; payload: { css: string; remap: ContentRemap | null; requestId?: number } }
   /** 请求立即上报一次 position（例如切换标签前）。 */
   | { type: "requestPosition"; payload: Record<string, never> };
 
