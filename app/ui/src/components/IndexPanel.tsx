@@ -7,7 +7,7 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Search, X } from "lucide-react";
 import { buildIndex, type TreeModel } from "../lib/sitemap";
-import { fileName } from "../lib/paths";
+import { entryPath, fileName } from "../lib/paths";
 import { tocNodeFor } from "../reader/tocSync";
 import { loadIndex, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
@@ -56,7 +56,7 @@ export function IndexPanel({ book }: { book: string }) {
     return out;
   }, [entries, q, open]);
   // 当前页按条目身份判断：路径完全一致，不折叠大小写。
-  const curKey = tab?.bookId === book && tab.path ? tab.path : null;
+  const curKey = tab?.bookId === book && tab.path ? entryPath(tab.path) : null;
 
   return (
     <>

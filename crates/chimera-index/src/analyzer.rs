@@ -185,13 +185,18 @@ pub(super) fn original_ranges(text: &str, by_char: bool, ranges: &mut [Range<usi
         }
     });
     // 分解形式的重音随基字符一起高亮（例如 e + U+0301）。
+    let mut extended = std::collections::HashMap::new();
     for range in ranges {
-        if let Some(rest) = text.get(range.end..) {
-            range.end += rest
-                .chars()
-                .take_while(|&c| is_combining_mark(c))
-                .map(char::len_utf8)
-                .sum::<usize>();
+        if let Some(rest) = text
+            .get(range.end..)
+            .filter(|rest| rest.chars().next().is_some_and(is_combining_mark))
+        {
+            range.end += *extended.entry(range.end).or_insert_with(|| {
+                rest.chars()
+                    .take_while(|&c| is_combining_mark(c))
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+            });
         }
     }
 }

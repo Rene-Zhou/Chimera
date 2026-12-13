@@ -5,20 +5,27 @@
  * 触发：激活标签的书、路径、锚点或就绪状态变化，目录加载完成，以及开关从关到开。
  * 当前项按条目身份判断：路径与目录项完全一致（不折叠大小写），有锚点时优先取同锚点的目录项。
  */
+import { entryPath } from "../lib/paths";
 import type { TreeModel } from "../lib/sitemap";
 import { tocModel, useBooks } from "../state/books";
 import { useSettings } from "../state/settings";
 import { activeTab, useTabs } from "../state/tabs";
 import { revealTocNode, setTocCurrent } from "../state/toc";
 
-/** 目录中与页面对应的节点：路径精确一致；有锚点时优先同锚点的项，否则取该页的第一项。 */
+/**
+ * 目录中与页面对应的节点：按条目身份判断——目录项路径（条目原文）与页面路径完全一致，不折叠大小写。
+ * 页面路径是 Locator 写法（`%23` / `%25` 转义），先还原为条目路径（{@link entryPath}）。
+ * 有锚点时优先同锚点的项，否则取该页的第一项。
+ */
 export function tocNodeFor(model: TreeModel, path: string, fragment: string | null): number | null {
-  const first = model.byExactPath.get(path);
+  const entry = entryPath(path);
+  const first = model.byExactPath.get(entry) ?? model.byExactPath.get(path);
   if (first === undefined) return null;
+  const target = model.nodes[first]!.path;
   if (fragment) {
     for (let i = first; i < model.nodes.length; i += 1) {
       const n = model.nodes[i]!;
-      if (n.path === path && n.fragment === fragment) return i;
+      if (n.path === target && n.fragment === fragment) return i;
     }
   }
   return first;

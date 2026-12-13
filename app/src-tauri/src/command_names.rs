@@ -29,6 +29,7 @@ macro_rules! production_commands {
             prepare_external_link,
             open_external_link,
             resolve_open_book,
+            resolve_page_target,
             take_open_requests
             $(, $extra)*
         )

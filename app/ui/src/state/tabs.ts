@@ -12,7 +12,7 @@ import type { BookId, SessionId } from "../ipc/client";
 export type ScrollState = Extract<ContentToHost, { type: "scroll" }>["payload"];
 
 export interface PendingReveal {
-  /** 目标页的规范路径；ready 的页面与它不同时丢弃。 */
+  /** Rust 返回的目标路径。ready 上报另一条目时丢弃。 */
   path: string;
   locator: PageLocator;
   highlight: boolean;
@@ -27,20 +27,15 @@ export interface Tab {
   kind: "home" | "page";
   session: SessionId;
   bookId: BookId;
-  /** 最近一次由主界面发起的跨文档导航地址（Rust 生成，含会话凭证，只写入本标签的 iframe）。 */
   url: string | null;
   /**
-   * 书页确实停在主界面最近一次导航的文档上（ready 的路径与导航目标的规范路径一致）。
-   * 书页自己导航后为 false，此时不走同文档快捷路径。
+   * 当前文档去掉锚点后的 Rust 规范地址。只有确认书页确实停在这个地址时才有值；
+   * 书页自己导航（ready 的路径对不上）时为 null，此时不走同文档快捷路径。
    */
-  docConfirmed: boolean;
-  /** 主界面发起的导航尚未收到 ready。 */
-  loadPending: boolean;
+  docUrl: string | null;
   nav: number;
-  /** 当前页的规范路径（导航时为 Rust 解析出的条目路径，ready 之后为书页上报的路径）。 */
+  /** 规范化后的当前页路径（ready 之后才可靠）。 */
   path: string | null;
-  /** 当前文档的查询参数（不含 `?`）；与 path 一起构成文档身份。书页自己导航后未知（null）。 */
-  query: string | null;
   fragment: string | null;
   title: string;
   ready: boolean;
@@ -73,11 +68,9 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
   return {
     id: newTabId(),
     url: null,
-    docConfirmed: false,
-    loadPending: false,
+    docUrl: null,
     nav: 0,
     path: null,
-    query: null,
     fragment: null,
     ready: false,
     headings: [],

@@ -3,8 +3,8 @@ export function pagePath(path: string, scriptPath: string) {
   const root = scriptPath.replace(/\/_chimera\/bridge\.js$/, "");
   const relative = path.startsWith(root + "/") ? path.slice(root.length) : path;
   try {
-    // Locator v1 不允许 path 中出现字面 #。
-    return decodeURIComponent(relative).replaceAll("#", "%23");
+    // Locator v1 不允许字面 #。只转义会与该表示发生冲突的百分号序列。
+    return decodeURIComponent(relative).replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
   } catch {
     return relative;
   }

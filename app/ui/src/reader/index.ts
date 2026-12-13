@@ -37,12 +37,9 @@ export function goHistory(tabId: string, direction: -1 | 1): boolean {
   const entry = historyFor(tab.id, tab.session).go(direction);
   if (!entry) return false;
   notifyReaderChanged();
-  void openPage(tab.id, {
-    path: entry.path,
-    fragment: entry.fragment,
-    reveal: entry.locator ? { locator: entry.locator, highlight: false } : null,
-    replace: true,
-  });
+  // 历史项的路径是 Locator 写法：总是带上 reveal（没有离开时的位置就按锚点或页首）。
+  const locator = entry.locator ?? { path: entry.path, ...(entry.fragment ? { fragment: entry.fragment } : { progress: 0 }) };
+  void openPage(tab.id, { path: entry.path, fragment: entry.fragment, reveal: { locator, highlight: false }, replace: true });
   return true;
 }
 

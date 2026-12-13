@@ -151,7 +151,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 |---|---|
 | G0 之前 | 评审 PRD；整理搜索评测集（查询加预期页面）；指定 C 层目录 |
 | WP2.1 | 评审设计原型 |
-| G2 之前 | 决定 Windows 代码签名；确定各平台最低版本 |
+| G2 之前 | 决定 Windows 代码签名；确定各平台最低版本；Apple Developer ID 与公证；WebView2 引导方式（当前 `downloadBootstrapper`）；beta 渠道命名（当前 `chimera@beta`）；配置签名与 tap 所需 secrets（见 [`RELEASE_V2.md`](RELEASE_V2.md)）；批准首次三平台打包演练 |
 | 第 4 阶段之前 | 安装 Xcode、JDK、Android SDK；决定是否申请 Apple 开发者账号 |
 | 每个关卡 | 实际使用并验收 |
 

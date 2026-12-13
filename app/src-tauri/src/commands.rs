@@ -14,7 +14,8 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 use crate::book::{
-    Book, BookInfo, Node, hash_book, local_file, page_url, validate_file_path, validate_locator,
+    Book, BookInfo, Node, hash_book, local_file, locator_path, page_url, validate_file_path,
+    validate_locator,
 };
 use crate::open_requests::OpenRequest;
 use crate::protocol::{Session, Sessions, random_token, valid_token};
@@ -73,6 +74,7 @@ const MAX_BOOKMARK_NOTE: usize = 2000;
 const MAX_TOC_NODES: usize = 100_000;
 const MAX_ALINK_KEYWORDS: usize = 32;
 const MAX_ALINK_KEYWORD: usize = 256;
+const MAX_ALINK_KEYWORDS_LENGTH: usize = 1024;
 const MAX_ALINK_PAGES: usize = 100;
 
 #[derive(Deserialize)]
@@ -166,7 +168,10 @@ fn activate(
             session: session.token.clone(),
             content_base: session.base.clone(),
             url,
-            locator,
+            locator: locator.map(|locator| Locator {
+                path: locator_path(&path).into_owned(),
+                ..locator
+            }),
         })
     })();
     if opened.is_err() {
@@ -334,7 +339,31 @@ fn validate_alink_keywords(keywords: &[String]) -> ApiResult<()> {
     {
         return Err(ApiError::InvalidInput);
     }
+    // 与主界面校验分号分隔的关键词原文使用同一 UTF-16 长度预算。
+    let length = keywords
+        .iter()
+        .map(|word| word.encode_utf16().count())
+        .sum::<usize>();
+    if length + keywords.len() - 1 > MAX_ALINK_KEYWORDS_LENGTH {
+        return Err(ApiError::InvalidInput);
+    }
     Ok(())
+}
+
+/// 仅由主界面解析已经授权的同书页面地址。
+#[tauri::command]
+pub(crate) fn resolve_page_target(
+    state: State<'_, AppState>,
+    session: String,
+    href: String,
+) -> ApiResult<crate::protocol::PageTarget> {
+    let generation = state.sessions.generation()?;
+    let session = state.sessions.get(&session)?;
+    state
+        .sessions
+        .while_current(generation, Some(&session), || {
+            session.resolve_page_target(&href)
+        })
 }
 
 #[tauri::command]
@@ -1088,6 +1117,13 @@ mod tests {
         let actual = json!({
             "opened": opened,
             "forked": forked,
+            "page_target": crate::protocol::PageTarget {
+                path: "/A.htm".into(),
+                query: Some("mode=one+two".into()),
+                fragment: Some("part".into()),
+                url: "chm://localhost/sample/A.htm?mode=one+two#part".into(),
+                exists: true,
+            },
             "bookmarks": bookmarks,
             "toc_expansion": [0u32, 29],
             "alink": alink,
@@ -1131,12 +1167,17 @@ mod tests {
             Err(ApiError::InvalidInput)
         );
         assert!(validate_alink_keywords(&["甲".repeat(256)]).is_ok());
+        assert!(
+            validate_alink_keywords(&[format!("{}a", "🎲".repeat(255)), "🎲".repeat(256)]).is_ok()
+        );
         for keywords in [
             vec![],
             vec![" ".into()],
             vec!["a\0".into()],
             vec!["甲".repeat(257)],
             vec!["甲".into(); 33],
+            vec!["甲".repeat(256); 4],
+            vec!["🎲".repeat(256); 2],
         ] {
             assert_eq!(
                 validate_alink_keywords(&keywords),

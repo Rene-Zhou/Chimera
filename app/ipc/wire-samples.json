@@ -33,6 +33,13 @@
     "url": "chm://localhost/fork/index.htm",
     "locator": null
   },
+  "page_target": {
+    "path": "/A.htm",
+    "query": "mode=one+two",
+    "fragment": "part",
+    "url": "chm://localhost/sample/A.htm?mode=one+two#part",
+    "exists": true
+  },
   "bookmarks": [
     {
       "id": 4,

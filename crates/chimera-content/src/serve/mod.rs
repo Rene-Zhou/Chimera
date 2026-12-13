@@ -155,17 +155,18 @@ impl ContentService {
     ) -> ContentResponse {
         // 查询参数由页面脚本读取，不参与 CHM 条目查找。
         let _ = query;
-        let path = resolve_other_book_path(raw_path, self.opts.path_encoding);
-        let entry = path
-            .as_deref()
-            .filter(|path| !reserved(path))
-            .and_then(|p| self.entry(p));
-        let Some(entry) = entry.filter(|e| !e.is_dir() && !reserved(&e.path)) else {
-            let display = path.as_deref().unwrap_or(if raw_path.len() <= MAX_LINK {
-                raw_path
-            } else {
-                "…"
-            });
+        let resolved = self.resolve_request_path(raw_path);
+        let Some((_, Some(entry))) = &resolved else {
+            let display = resolved.as_ref().map_or_else(
+                || {
+                    if raw_path.len() <= MAX_LINK {
+                        raw_path
+                    } else {
+                        "…"
+                    }
+                },
+                |(path, _)| path.as_str(),
+            );
             return self.response(
                 404,
                 HTML,
@@ -178,6 +179,19 @@ impl ContentService {
         };
         self.read(entry, range)
             .unwrap_or_else(|| self.response(500, "text/plain; charset=utf-8", b"500".to_vec()))
+    }
+
+    /// 解析内容会话前缀之后的 URL 路径。无效或保留路径返回 `None`。
+    /// 其余返回规范化请求路径与实际条目，存在时按精确路径优先匹配。
+    pub fn resolve_request_path(&self, raw_path: &str) -> Option<(String, Option<&Entry>)> {
+        let path = resolve_other_book_path(raw_path, self.opts.path_encoding)?;
+        if reserved(&path) {
+            return None;
+        }
+        let entry = self
+            .entry(&path)
+            .filter(|e| !e.is_dir() && !reserved(&e.path));
+        Some((path, entry))
     }
 
     fn entry(&self, path: &str) -> Option<&Entry> {

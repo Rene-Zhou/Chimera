@@ -1,0 +1,249 @@
+use std::collections::BTreeMap;
+use std::ops::Range;
+
+use chimera_chm::{ContainerRead, Section};
+use tauri::http::{Request, StatusCode};
+
+use super::*;
+use crate::protocol::Sessions;
+
+struct Streams {
+    entries: Vec<Entry>,
+    data: Vec<Vec<u8>>,
+}
+
+impl ContainerRead for Streams {
+    fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    fn entry(&self, path: &str) -> Option<&Entry> {
+        self.entries
+            .binary_search_by_key(&path, |entry| entry.path.as_str())
+            .ok()
+            .map(|index| &self.entries[index])
+    }
+
+    fn header_lcid(&self) -> u32 {
+        0x0409
+    }
+
+    fn read(&self, entry: &Entry) -> chimera_chm::Result<Vec<u8>> {
+        self.read_range(entry, 0..entry.length)
+    }
+
+    fn read_range(&self, entry: &Entry, range: Range<u64>) -> chimera_chm::Result<Vec<u8>> {
+        let end = range.end.min(entry.length);
+        let start = range.start.min(end);
+        Ok(self.data[entry.offset as usize][start as usize..end as usize].to_vec())
+    }
+}
+
+fn book_with_streams(streams: BTreeMap<&str, Vec<u8>>) -> Book {
+    let mut container = Streams {
+        entries: Vec::new(),
+        data: Vec::new(),
+    };
+    for (path, bytes) in streams {
+        container.entries.push(Entry {
+            path: path.into(),
+            raw_path: path.as_bytes().into(),
+            section: Section::Uncompressed,
+            offset: container.data.len() as u64,
+            length: bytes.len() as u64,
+        });
+        container.data.push(bytes);
+    }
+    let mut book = Book::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/chm-built/chmcmd/basic-utf8.chm"),
+    )
+    .unwrap();
+    book.paths = PathIndex::build(&container);
+    book.chm = Chm::from_container(Arc::new(container));
+    book
+}
+
+#[test]
+fn alink_counts_only_distinct_openable_pages_towards_the_limit() {
+    let paths = std::iter::repeat_n("missing.htm".to_owned(), 105)
+        .chain([
+            "_cHiMeRa/hidden.htm".into(),
+            "asset.png".into(),
+            format!("index.htm#{}", "x".repeat(1025)),
+            "ms-its:other.chm::/index.htm".into(),
+            "index.htm#part0".into(), // 大小写不同的路径仍指向同一页。
+        ])
+        .chain((0..101).map(|i| format!("INDEX.HTM#part{i}")))
+        .collect::<Vec<_>>();
+
+    let mut topics = Vec::new();
+    let mut urls = Vec::new();
+    let mut strings = Vec::new();
+    let mut record = vec![b'a', 0, 0, 0];
+    record.extend([0; 12]);
+    record.extend((paths.len() as u32).to_le_bytes());
+    for (i, path) in paths.iter().enumerate() {
+        record.extend((i as u32).to_le_bytes());
+        for value in [0, u32::MAX, urls.len() as u32, 0] {
+            topics.extend(value.to_le_bytes());
+        }
+        urls.extend([0; 8]);
+        urls.extend((strings.len() as u32).to_le_bytes());
+        strings.extend([0; 8]);
+        strings.extend(path.bytes());
+        strings.push(0);
+    }
+    record.extend([0; 8]);
+    let mut tree = vec![0; 76 + 2048];
+    tree[..2].copy_from_slice(b";)");
+    tree[4..6].copy_from_slice(&2048u16.to_le_bytes());
+    tree[6..9].copy_from_slice(b"X44");
+    for offset in [38, 44, 56] {
+        tree[offset] = 1;
+    }
+    let spare = u16::try_from(2048 - 12 - record.len()).unwrap();
+    tree[76..78].copy_from_slice(&spare.to_le_bytes());
+    tree[78..80].copy_from_slice(&1u16.to_le_bytes());
+    tree[88..88 + record.len()].copy_from_slice(&record);
+    let streams = BTreeMap::from([
+        ("/$WWAssociativeLinks/BTree", tree),
+        ("/#TOPICS", topics),
+        ("/#URLTBL", urls),
+        ("/#URLSTR", strings),
+        ("/_cHiMeRa/hidden.htm", b"reserved".to_vec()),
+        ("/asset.png", b"image".to_vec()),
+        ("/index.htm", b"<p>page</p>".to_vec()),
+    ]);
+    let book = book_with_streams(streams);
+    let pages = book.alink_pages(&["a"], 100).unwrap().unwrap();
+    assert_eq!(pages.len(), 100);
+    for (i, page) in pages.iter().enumerate() {
+        assert_eq!(page.path, "/index.htm");
+        assert_eq!(page.fragment, Some(format!("part{i}")));
+        assert!(page_url("", &page.path, page.fragment.as_deref()).is_ok());
+    }
+}
+
+#[test]
+fn resolve_page_target_and_protocol_use_the_same_paths() {
+    for mapped in [false, true] {
+        let mut book = book_with_streams(BTreeMap::from([
+            ("/A.htm", b"<p>Uppercase</p>".to_vec()),
+            ("/a.htm", b"<p>Lowercase</p>".to_vec()),
+            ("/a.htm?x", b"<p>Question in filename</p>".to_vec()),
+            ("/100%.htm", b"<p>Percent</p>".to_vec()),
+            ("/hash#.htm", b"<p>Hash</p>".to_vec()),
+            ("/hash%23.htm", b"<p>Literal escape</p>".to_vec()),
+            ("/plus+semi;.htm", b"<p>Plus and semicolon</p>".to_vec()),
+            ("/乗.htm", b"<p>GBK</p>".to_vec()),
+            ("/_chimera/private.htm", b"<p>Reserved</p>".to_vec()),
+        ]));
+        book.path_encoding = encoding_for_lcid(0x0804);
+        let sessions = Sessions::new(mapped);
+        let generation = sessions.generation().unwrap();
+        let other = sessions
+            .open(crate::tests::sample("basic-utf8.chm"), generation, None)
+            .unwrap();
+        let session = sessions.open(Arc::new(book), generation, None).unwrap();
+        for (wire, actual) in [
+            ("/hash%23.htm", "/hash#.htm"),
+            ("/hash%2523.htm", "/hash%23.htm"),
+        ] {
+            let locator = Locator::page(session.book.id.clone(), wire);
+            assert_eq!(session.book.locator_page(&locator).unwrap().0, actual);
+        }
+        let serve = |url: &str| {
+            let request = Request::builder()
+                .uri(url.split('#').next().unwrap())
+                .body(Vec::new())
+                .unwrap();
+            sessions.serve(crate::MAIN, &request, false)
+        };
+        for (raw, path, canonical, expected) in [
+            (
+                "%81%5C.htm#%81%5C",
+                "/乗.htm",
+                "%E4%B9%97.htm#%E4%B9%97",
+                "GBK",
+            ),
+            ("100%25.htm", "/100%.htm", "100%25.htm", "Percent"),
+            ("hash%23.htm", "/hash%23.htm", "hash%23.htm", "Hash"),
+            (
+                "hash%2523.htm",
+                "/hash%2523.htm",
+                "hash%2523.htm",
+                "Literal escape",
+            ),
+            ("dir/%2e%2e/A.htm", "/A.htm", "A.htm", "Uppercase"),
+            ("dir/../a.htm", "/a.htm", "a.htm", "Lowercase"),
+            ("a.HTM", "/A.htm", "A.htm", "Uppercase"),
+            (
+                "plus+semi;.htm",
+                "/plus+semi;.htm",
+                "plus%2Bsemi%3B.htm",
+                "Plus and semicolon",
+            ),
+            (
+                "a.htm%3Fx?y+z;a?b",
+                "/a.htm?x",
+                "a.htm%3Fx?y+z;a?b",
+                "Question in filename",
+            ),
+            ("a.htm?x", "/a.htm", "a.htm?x", "Lowercase"),
+        ] {
+            let href = format!("{}{raw}", session.base);
+            let target = session.resolve_page_target(&href).unwrap();
+            assert!(target.exists);
+            assert_eq!(target.path, path);
+            assert_eq!(target.url, format!("{}{canonical}", session.base));
+            assert_eq!(
+                target.query.as_deref(),
+                raw.split('#')
+                    .next()
+                    .unwrap()
+                    .split_once('?')
+                    .map(|(_, q)| q)
+            );
+            assert_eq!(
+                target.fragment.as_deref(),
+                raw.contains('#').then_some("乗")
+            );
+            for url in [&href, &target.url] {
+                let response = serve(url);
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(String::from_utf8_lossy(response.body()).contains(expected));
+            }
+        }
+        let missing = session
+            .resolve_page_target(&format!("{}dir/../missing.htm?", session.base))
+            .unwrap();
+        assert!(!missing.exists);
+        assert_eq!(missing.path, "/missing.htm");
+        assert_eq!(missing.query.as_deref(), Some(""));
+        assert_eq!(serve(&missing.url).status(), StatusCode::NOT_FOUND);
+        for relative in [
+            "../a.htm",
+            "_chimera/bridge.js",
+            "dir/%2E%2E/%5fCHIMERA/private.htm",
+        ] {
+            let href = format!("{}{relative}", session.base);
+            assert!(matches!(
+                session.resolve_page_target(&href),
+                Err(ApiError::InvalidInput)
+            ));
+        }
+        assert!(matches!(
+            session.resolve_page_target(&format!("{}a.htm", other.base)),
+            Err(ApiError::InvalidInput),
+        ));
+        assert!(matches!(
+            session.resolve_page_target(&format!(
+                "{}a.htm?q={}",
+                session.base,
+                "a".repeat(MAX_LINK)
+            )),
+            Err(ApiError::InvalidInput),
+        ));
+    }
+}

@@ -307,7 +307,7 @@ function mockIpc(data: {
       const sess = sessions.get(a.session as string) ?? fail("session_closed");
       const { book, base } = sess as { book: Book; base: string };
       const href = a.href as string;
-      if (!href.startsWith(base)) fail("forbidden");
+      if (!href.startsWith(base)) fail("invalid_input");
       const rest = href.slice(base.length);
       const hash = rest.indexOf("#");
       const beforeHash = hash < 0 ? rest : rest.slice(0, hash);
@@ -321,10 +321,12 @@ function mockIpc(data: {
       }
       if (decoded.includes("\\") || /\/\.\.?(\/|$)/.test(decoded) || /^\/_chimera\//i.test(decoded)) fail("invalid_input");
       const canonical = book.pages.find((p) => p === decoded) ?? book.pages.find((p) => p.toLowerCase() === decoded.toLowerCase()) ?? null;
-      const path = canonical ?? decoded;
+      const entry = canonical ?? decoded;
+      // Locator 写法：字面 # 写作 %23，字面 %23 / %25 写作 %2523 / %2525（与 Rust 一致）。
+      const path = entry.replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
       const query = q < 0 ? null : beforeHash.slice(q + 1);
       const fragment = hash < 0 ? null : decodeURIComponent(rest.slice(hash + 1));
-      const url = base + path.slice(1).split("/").map(encodeURIComponent).join("/") + (query !== null ? "?" + query : "") + (fragment !== null ? "#" + encodeURIComponent(fragment) : "");
+      const url = base + entry.slice(1).split("/").map(encodeURIComponent).join("/") + (query !== null ? "?" + query : "") + (fragment !== null ? "#" + encodeURIComponent(fragment) : "");
       return { path, query, fragment, url, exists: canonical !== null };
     },
     bookmarks_list: (a) => bookmarks.filter((b) => b.locator.book === a.book),

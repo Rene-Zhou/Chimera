@@ -48,19 +48,19 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       const path = message.payload.path;
       const node = model ? tocNodeFor(model, path, null) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
-      const confirmed = confirmDocument(tab, path);
-      const pending = confirmed ? tab.pendingReveal : null;
+      const docUrl = confirmDocument(tab, path);
+      // 待定的 reveal 只用于导航目标那一页（路径按条目身份精确比较）。
+      const pending = tab.pendingReveal;
       // 每次 ready 都是一次新的文档加载（含同路径重载、只改查询参数、书页自己导航）：
       // 上一个文档的位置、选区与滚动状态一律清空，位置去重记录失效。
       forgetRecordedPosition(tab.id);
       useTabs.getState().update(tab.id, {
         ready: true,
-        loadPending: false,
         path,
         title,
-        docConfirmed: confirmed,
-        // 书页自己导航后查询参数未知，也不再沿用导航目标的锚点。
-        ...(confirmed ? {} : { query: null, fragment: null }),
+        docUrl,
+        // 书页自己导航后不再沿用导航目标的锚点。
+        ...(docUrl ? {} : { fragment: null }),
         headings: message.payload.headings,
         error: null,
         pendingReveal: null,
@@ -82,7 +82,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       switch (decision.kind) {
         case "page":
           if (newTab && (!isActive(tab) || !takeSensitive(tab.id, now))) return;
-          void openPage(tab.id, { path: decision.legacy?.path ?? "", fragment: decision.legacy?.fragment ?? null, href: decision.url, legacy: decision.legacy, newTab, binding });
+          void openPage(tab.id, { href: decision.href, newTab, binding });
           return;
         case "open-book":
           if ((newTab && !isActive(tab)) || !takeSensitive(tab.id, now) || crossBookBusy) return;

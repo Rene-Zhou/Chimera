@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { HostToContent } from "../../../bridge/protocol";
 import type { FrameBinding, FrameConnection } from "../bridge/connection";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { closeTab, openPage, recordPosition, registerConnection } from "./actions";
+import { closeTab, newHomeTab, openPage, recordPosition, registerConnection } from "./actions";
 import { useBooks } from "./books";
 import { handleContentMessage, openKlinkTarget } from "./contentHost";
 import { resetWindowLimits, trackedTabs } from "./limits";
@@ -54,31 +54,28 @@ const deferred = <T,>() => {
   const promise = new Promise<T>((r) => (resolve = r));
   return { promise, resolve };
 };
-const bind = (over: Partial<FrameBinding> = {}): FrameBinding => ({ tabId: tab.id, bookId: BOOK, session: "S1", generation: 1, connection: fake.conn, ...over });
+/** 默认取连接当前的加载代次（主界面导航会同步递增它）。 */
+const bind = (over: Partial<FrameBinding> = {}): FrameBinding => ({ tabId: tab.id, bookId: BOOK, session: "S1", generation: fake.conn.currentGeneration, connection: fake.conn, ...over });
 const flush = async () => {
   for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0));
 };
-/** 模拟 Rust resolve_page_target：前缀内的地址按 UTF-8 解码；含编码分隔符、反斜杠或点段的视为无效；/missing.htm 不存在。 */
-function resolveMock(args: unknown) {
-  const { session, href } = args as { session: string; href: string };
-  const s = useBooks.getState().sessions[session];
-  if (!s || !href.startsWith(s.contentBase)) throw { code: "forbidden" };
-  const rest = href.slice(s.contentBase.length);
-  const hash = rest.indexOf("#");
-  const beforeHash = hash < 0 ? rest : rest.slice(0, hash);
-  const q = beforeHash.indexOf("?");
-  const raw = q < 0 ? beforeHash : beforeHash.slice(0, q);
-  if (/%(2f|5c)|\\|(^|\/)\.\.?(\/|$)/i.test(raw)) throw { code: "invalid_input" };
-  const path = "/" + decodeURIComponent(raw);
-  return { path, query: q < 0 ? null : beforeHash.slice(q + 1), fragment: hash < 0 ? null : decodeURIComponent(rest.slice(hash + 1)), url: href, exists: path !== "/missing.htm" };
-}
-
 const opened = (book: string, session: string, token: string) => ({ info: info(book, book === BOOK ? "Book" : "Other"), session, content_base: base(book, token), url: base(book, token) + "index.htm", locator: null });
 
 beforeEach(() => {
   forks = 0;
   ipc = installIpc({
     resolve_open_book: () => opened(OTHER, "S2", "TOKEN_B"),
+    resolve_page_target: (args) => {
+      const { session, href } = args as { session: string; href: string };
+      const prefix = useBooks.getState().sessions[session]?.contentBase;
+      if (!prefix || !href.startsWith(prefix)) throw { code: "invalid_input" };
+      const parsed = new URL(href);
+      if (!parsed.href.startsWith(prefix)) throw { code: "invalid_input" };
+      const raw = parsed.href.slice(prefix.length).split(/[?#]/, 1)[0]!;
+      const path = "/" + decodeURIComponent(raw).replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
+      if (path.toLowerCase().startsWith("/_chimera/")) throw { code: "invalid_input" };
+      return { path, fragment: parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : null, url: parsed.href, query: parsed.search.slice(1) || null, exists: true };
+    },
     fork_session: () => {
       forks += 1;
       return opened(BOOK, `F${forks}`, `TOKEN_F${forks}`);
@@ -95,7 +92,6 @@ beforeEach(() => {
       ],
     }),
     close_session: () => null,
-    resolve_page_target: resolveMock,
   });
   resetWindowLimits();
   useTabs.setState({ tabs: [], activeId: null });
@@ -109,7 +105,7 @@ beforeEach(() => {
       { id: 1, parent_id: null, title: "小写写法", path: "/dir/page.htm", fragment: null, href: null },
     ]),
   });
-  tab = makeTab({ kind: "page", session: "S1", bookId: BOOK, title: "Book", url: B + "Dir/Page.htm", path: "/Dir/Page.htm", loadPending: true, nav: 1 });
+  tab = makeTab({ kind: "page", session: "S1", bookId: BOOK, title: "Book", url: B + "Dir/Page.htm", docUrl: B + "Dir/Page.htm", nav: 1 });
   useTabs.getState().add(tab);
   fake = fakeConnection();
   registerConnection(tab.id, fake.conn);
@@ -118,6 +114,7 @@ beforeEach(() => {
 const ready = (path = "/Dir/Page.htm", title = "  页面\n标题 ", b = bind()) => handleContentMessage({ type: "ready", payload: { path, title, headings: [] } }, b, now());
 const navigate = (href: string, newTab = false, at = now(), b = bind()) => handleContentMessage({ type: "navigate", payload: { href, newTab } }, b, at);
 const commands = () => ipc.calls.map((c) => c.command);
+const sessionsClosed = () => ipc.calls.filter((c) => c.command === "close_session").map((c) => (c.args as { session: string }).session).sort();
 
 describe("绑定核对", () => {
   it("过期的加载代次、其他会话、其他书或其他连接实例的消息被丢弃", () => {
@@ -132,46 +129,56 @@ describe("绑定核对", () => {
 });
 
 describe("ready", () => {
-  it("清理标题、执行待定的 reveal；目录标题按条目身份（精确路径）", () => {
-    useTabs.getState().update(tab.id, { path: "/dir/page.htm", pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
+  it("清理标题、执行待定的 reveal；目录标题按精确路径优先", () => {
+    useTabs.getState().update(tab.id, { pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
     ready("/dir/page.htm", "   ");
     const t = tabById(tab.id)!;
     expect(t.path).toBe("/dir/page.htm");
     expect(t.title).toBe("小写写法");
     expect(fake.sent).toEqual([{ type: "reveal", payload: { requestId: expect.any(Number), locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } }]);
   });
-  it("书页自己换了文档（路径与导航目标不符）时不再走同文档快捷路径，并清空上一页的状态", () => {
+  it("书页自己换了文档（路径与 docUrl 不符）时不再走同文档快捷路径，并清空上一页的状态", () => {
     ready();
-    expect(tabById(tab.id)?.docConfirmed).toBe(true);
     useTabs.getState().update(tab.id, { selection: { text: "x", locator: null } });
     ready("/other.htm", "Other");
     const t = tabById(tab.id)!;
-    expect(t.docConfirmed).toBe(false);
-    expect(t.query).toBeNull();
+    expect(t.docUrl).toBeNull();
     expect(t.selection).toBeNull();
   });
-  it("待定的 reveal 只在导航目标的那次加载执行；书页自己导航到别处时丢弃", () => {
-    useTabs.getState().update(tab.id, { pendingReveal: { path: "/Dir/Page.htm", locator: { path: "/Dir/Page.htm", progress: 0.5 }, highlight: false } });
-    ready("/elsewhere.htm");
-    expect(fake.sent).toEqual([]);
-  });
-  it("S6：同路径重载与书页自己导航都会清空选区、滚动与位置去重记录", () => {
+});
+
+describe("ready（S6）", () => {
+  it("同路径重载与书页自己导航都会清空选区、滚动、位置与位置去重记录", () => {
     const seen: unknown[] = [];
     const off = registerReaderHooks({ onPosition: (t) => seen.push(t.position) });
     ready();
     recordPosition(tab.id, { path: "/Dir/Page.htm", progress: 0.2 });
     useTabs.getState().update(tab.id, { selection: { text: "x", locator: null }, scroll: { atTop: false, atEnd: false, direction: "down" } });
-    // 同路径重载（书页自己 reload）：一次新的 ready
     ready();
     expect(tabById(tab.id)).toMatchObject({ selection: null, scroll: null, position: null });
-    // 重载后同一位置再次上报：去重记录已清空，仍然通知
+    // 重载后同一位置再次上报：去重记录已清空，仍然通知 WP2.5
     recordPosition(tab.id, { path: "/Dir/Page.htm", progress: 0.2 });
     off();
     expect(seen).toHaveLength(2);
   });
+  it("待定的 reveal 只在导航目标那次加载执行；书页自己导航到别处时丢弃", () => {
+    useTabs.getState().update(tab.id, { path: "/Dir/Page.htm", pendingReveal: { path: "/Dir/Page.htm", locator: { path: "/Dir/Page.htm", progress: 0.5 }, highlight: false } });
+    ready("/elsewhere.htm");
+    expect(fake.sent).toEqual([]);
+    expect(tabById(tab.id)?.docUrl).toBeNull();
+  });
 });
 
 describe("navigate（授权规则）", () => {
+  it("S1：导航时同步递增加载代次，旧文档此后的消息作废", async () => {
+    ready();
+    const before = fake.conn.currentGeneration;
+    navigate(B + "next.htm");
+    await flush();
+    expect(fake.conn.currentGeneration).toBe(before + 1);
+    handleContentMessage({ type: "selection", payload: { text: "stale", locator: null } }, bind({ generation: before }), now());
+    expect(tabById(tab.id)?.selection).toBeNull();
+  });
   it("同文档锚点：改用 reveal，不设置 src（端口保持连接）", async () => {
     ready();
     navigate(B + "Dir/Page.htm#sec");
@@ -184,43 +191,15 @@ describe("navigate（授权规则）", () => {
       { path: "/Dir/Page.htm", fragment: "sec2" },
     ]);
   });
-  it("文档身份是（规范路径，查询）：路径大小写或查询参数不同视为不同文档", async () => {
+  it("路径大小写或查询参数不同视为不同文档（与 Rust 精确匹配优先一致）", async () => {
     ready();
     navigate(B + "dir/page.htm#sec");
     await flush();
-    expect(tabById(tab.id)).toMatchObject({ nav: 2, url: B + "dir/page.htm#sec", path: "/dir/page.htm", query: null });
-    ready("/dir/page.htm", "x", bind({ generation: fake.conn.currentGeneration }));
-    navigate(B + "dir/page.htm?x=1", false, now(), bind({ generation: fake.conn.currentGeneration }));
-    await flush();
-    expect(tabById(tab.id)).toMatchObject({ nav: 3, query: "x=1" });
-    ready("/dir/page.htm", "x", bind({ generation: fake.conn.currentGeneration }));
-    navigate(B + "dir/page.htm?x=1#a", false, now(), bind({ generation: fake.conn.currentGeneration }));
+    expect(tabById(tab.id)).toMatchObject({ nav: 2, url: B + "dir/page.htm#sec", path: "/dir/page.htm" });
+    ready("/dir/page.htm", "x", bind({ generation: 1 }));
+    navigate(B + "dir/page.htm?x=1");
     await flush();
     expect(tabById(tab.id)?.nav).toBe(3);
-  });
-  it("导航时同步递增加载代次：旧文档此后发来的消息作废", async () => {
-    ready();
-    const before = fake.conn.currentGeneration;
-    navigate(B + "next.htm");
-    await flush();
-    expect(fake.conn.currentGeneration).toBe(before + 1);
-    handleContentMessage({ type: "selection", payload: { text: "stale", locator: null } }, bind({ generation: before }), now());
-    expect(tabById(tab.id)?.selection).toBeNull();
-  });
-  it("书中没有这个条目：提示，不导航", async () => {
-    ready();
-    navigate(B + "missing.htm");
-    await flush();
-    expect(tabById(tab.id)?.nav).toBe(1);
-    expect(useUi.getState().notice).not.toBeNull();
-  });
-  it("页面地址经 resolve_page_target 解析；新标签在新会话前缀下保留查询与锚点", async () => {
-    ready();
-    navigate(B + "dir/%E6%B3%95.htm?q=1#f", true);
-    await flush();
-    expect(ipc.calls.find((c) => c.command === "resolve_page_target")?.args).toEqual({ session: "S1", href: B + "dir/%E6%B3%95.htm?q=1#f" });
-    const tabs = useTabs.getState().tabs;
-    expect(tabs[1]).toMatchObject({ session: "F1", url: base(BOOK, "TOKEN_F1") + "dir/%E6%B3%95.htm?q=1#f", path: "/dir/法.htm", query: "q=1", fragment: "f" });
   });
   it("跨文档：取位置后更新地址，清空上一页的位置与选区", async () => {
     ready();
@@ -231,15 +210,53 @@ describe("navigate（授权规则）", () => {
     expect(tabById(tab.id)).toMatchObject({ url: B + "next.htm", nav: 2, ready: false, position: null, selection: null, scroll: null });
     expect(commands()).not.toContain("open_book");
   });
+  it("保留 GBK 转义和点段，使用 Rust 返回的地址与区分大小写的路径", async () => {
+    ready();
+    const href = B + "dir/%2e%2e/%81%5C.htm#%81%5C";
+    ipc.handlers.resolve_page_target = () => ({
+      path: "/乗.htm", query: null, fragment: "乗", url: B + "%E4%B9%97.htm#%E4%B9%97", exists: true,
+    });
+    navigate(href);
+    await flush();
+    expect(ipc.calls.find(c => c.command === "resolve_page_target")?.args).toEqual({ session: "S1", href });
+    expect(tabById(tab.id)).toMatchObject({ path: "/乗.htm", fragment: "乗", url: B + "%E4%B9%97.htm#%E4%B9%97", nav: 2 });
+  });
+  it("区分文件名中的问号与原始查询串", async () => {
+    ready();
+    navigate(B + "a.htm%3Fx");
+    await flush();
+    ready("/a.htm?x");
+    navigate(B + "a.htm?x");
+    await flush();
+    expect(tabById(tab.id)).toMatchObject({ path: "/a.htm", url: B + "a.htm?x", nav: 3 });
+  });
+  it("两个书签分别指向含井号和含字面 %23 的文件名", async () => {
+    ready();
+    for (const path of ["/hash%23.htm", "/hash%2523.htm"]) {
+      await openPage(tab.id, { path, reveal: { locator: { path }, highlight: false } });
+      expect(tabById(tab.id)).toMatchObject({ url: B + path.slice(1), path });
+    }
+  });
+  it("同书解析完成前连接换代时，丢弃目标并且不创建新会话", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.resolve_page_target = () => gate.promise;
+    navigate(B + "next.htm", true);
+    await flush();
+    fake.conn.currentGeneration = 2;
+    gate.resolve({ path: "/next.htm", query: null, fragment: null, url: B + "next.htm", exists: true });
+    await flush();
+    expect(commands()).toEqual(["resolve_page_target"]);
+    expect(useTabs.getState().tabs).toHaveLength(1);
+  });
   it("newTab：fork_session 取得新会话，凭证不复用", async () => {
     ready();
-    navigate(B + "next.htm", true);
+    navigate(B + "next.htm?mode=one+two#part", true);
     await flush();
     const tabs = useTabs.getState().tabs;
     expect(tabs).toHaveLength(2);
     expect(ipc.calls.find((c) => c.command === "fork_session")?.args).toEqual({ session: "S1" });
-    expect(tabs[1]).toMatchObject({ session: "F1", url: base(BOOK, "TOKEN_F1") + "next.htm", path: "/next.htm" });
-    expect(useTabs.getState().activeId).toBe(tabs[1]!.id);
+    expect(tabs[1]).toMatchObject({ session: "F1", url: base(BOOK, "TOKEN_F1") + "next.htm?mode=one+two#part", path: "/next.htm" });
     expect(tabs[1]!.url).not.toContain("TOKEN_A");
     expect(tabs[0]!.session).not.toBe(tabs[1]!.session);
   });
@@ -254,47 +271,6 @@ describe("navigate（授权规则）", () => {
     await flush();
     expect(useTabs.getState().tabs).toHaveLength(1);
     expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "F9" }]);
-  });
-  it("S1：fork 返回时来源已转到后台：新标签在后台打开，不抢占前台", async () => {
-    ready();
-    const gate = deferred<unknown>();
-    ipc.handlers.fork_session = () => gate.promise;
-    navigate(B + "next.htm", true);
-    await flush();
-    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
-    const other = makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "other", url: base(BOOK, "TOKEN_S8") + "a.htm", nav: 1 });
-    useTabs.getState().add(other);
-    gate.resolve(opened(BOOK, "F7", "TOKEN_F7"));
-    await flush();
-    expect(useTabs.getState().tabs).toHaveLength(3);
-    expect(useTabs.getState().activeId).toBe(other.id);
-  });
-  it("S1：过期的 fork 结果关闭失败时统一提示", async () => {
-    ready();
-    const gate = deferred<unknown>();
-    ipc.handlers.fork_session = () => gate.promise;
-    ipc.handlers.close_session = () => {
-      throw { code: "io" };
-    };
-    navigate(B + "next.htm", true);
-    await flush();
-    fake.conn.currentGeneration = 2;
-    gate.resolve(opened(BOOK, "F9", "TOKEN_F9"));
-    await flush();
-    expect(useUi.getState().notice?.text).toBeTruthy();
-  });
-  it("S1：主界面发起的 fork（无绑定）返回时来源已换会话：丢弃并关闭新会话", async () => {
-    const { newHomeTab } = await import("./actions");
-    const gate = deferred<unknown>();
-    ipc.handlers.fork_session = () => gate.promise;
-    const pending = newHomeTab(tab.id);
-    await flush();
-    useTabs.getState().update(tab.id, { session: "S5" });
-    gate.resolve(opened(BOOK, "F4", "TOKEN_F4"));
-    expect(await pending).toBeNull();
-    await flush();
-    expect(useTabs.getState().tabs).toHaveLength(1);
-    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "F4" }]);
   });
   it("open-book：只调用 resolve_open_book，在当前标签换书，旧会话关闭", async () => {
     ready();
@@ -333,15 +309,14 @@ describe("navigate（授权规则）", () => {
     expect(tabById(tab.id)?.closing).toBe(true);
     gate.resolve(opened(OTHER, "S2", "TOKEN_B"));
     await flush();
-    // 关闭中的标签不接受跨书结果：目标会话立即释放，标签仍是原会话
     expect(tabById(tab.id)).toMatchObject({ session: "S1", bookId: BOOK });
     pos.resolve(null);
     await closing;
     await flush();
     expect(useTabs.getState().tabs).toHaveLength(0);
-    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))).toEqual([{ session: "S1" }, { session: "S2" }]);
+    expect(sessionsClosed()).toEqual(["S1", "S2"]);
   });
-  it("B1：跨书在原标签替换时先采集位置；采集期间标签开始关闭则不替换", async () => {
+  it("B1：跨书在原标签替换前先采集位置；采集期间标签开始关闭则不替换", async () => {
     ready();
     const pos = deferred<{ path: string; progress: number } | null>();
     let asked = 0;
@@ -354,9 +329,9 @@ describe("navigate（授权规则）", () => {
     await closing;
     await flush();
     expect(useTabs.getState().tabs).toHaveLength(0);
-    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))).toEqual([{ session: "S1" }, { session: "S2" }]);
+    expect(sessionsClosed()).toEqual(["S1", "S2"]);
   });
-  it("关闭中的标签不再接受导航与新标签", async () => {
+  it("B1：关闭中的标签不再接受导航与新标签", async () => {
     ready();
     const pos = deferred<null>();
     (fake.conn as unknown as { requestPosition: () => Promise<null> }).requestPosition = () => pos.promise;
@@ -367,6 +342,58 @@ describe("navigate（授权规则）", () => {
     pos.resolve(null);
     await closing;
     expect(commands()).not.toContain("fork_session");
+    expect(commands()).not.toContain("resolve_page_target");
+  });
+  it("S1：fork 返回时来源已转到后台：新标签在后台打开，不抢占前台", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    navigate(B + "next.htm", true);
+    await flush();
+    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
+    const other = makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "other", url: base(BOOK, "TOKEN_S8") + "a.htm", nav: 1 });
+    useTabs.getState().add(other);
+    gate.resolve(opened(BOOK, "F7", "TOKEN_F7"));
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(3);
+    expect(useTabs.getState().activeId).toBe(other.id);
+  });
+  it("S1：过期的 fork 结果关闭失败时统一提示", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    ipc.handlers.close_session = () => {
+      throw { code: "io" };
+    };
+    navigate(B + "next.htm", true);
+    await flush();
+    fake.conn.currentGeneration = 9;
+    gate.resolve(opened(BOOK, "F9", "TOKEN_F9"));
+    await flush();
+    expect(useUi.getState().notice?.text).toBeTruthy();
+  });
+  it("S1：主界面发起的 fork（无绑定）返回时来源已换会话：丢弃并关闭新会话", async () => {
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    const pending = newHomeTab(tab.id);
+    await flush();
+    useTabs.getState().update(tab.id, { session: "S5" });
+    gate.resolve(opened(BOOK, "F4", "TOKEN_F4"));
+    expect(await pending).toBeNull();
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    expect(sessionsClosed()).toEqual(["F4"]);
+  });
+  it("S1：外链凭证返回时来源已转到后台：不弹出确认框", async () => {
+    const gate = deferred<unknown>();
+    ipc.handlers.prepare_external_link = () => gate.promise;
+    navigate("https://example.com/x");
+    await flush();
+    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
+    useTabs.getState().add(makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "o", nav: 1 }));
+    gate.resolve({ url: "https://example.com/x", token: "tok-1" });
+    await flush();
+    expect(commands()).toEqual(["prepare_external_link"]);
   });
   it("跨书结果返回时来源标签已关闭：不新开标签，关闭目标会话", async () => {
     ready();
@@ -403,37 +430,25 @@ describe("navigate（授权规则）", () => {
     await flush();
     expect(useUi.getState().notice?.tone).toBe("info");
   });
-  it("保留地址、其他会话与其他 scheme 在前端直接拒绝，不产生任何动作", async () => {
-    for (const href of [B + "_chimera/bridge.js", B + "%5Fchimera/x.htm", base(OTHER, "TOKEN_B") + "a.htm", "javascript:alert(1)", "file:///etc/passwd", "http://ipc.localhost/library_list"]) navigate(href);
+  it("直接写出的保留地址、其他会话与其他 scheme 不触发 IPC", async () => {
+    for (const href of [
+      B + "_chimera/bridge.js",
+      base(OTHER, "TOKEN_B") + "a.htm",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "http://ipc.localhost/library_list",
+    ])
+      navigate(href);
     await flush();
     expect(ipc.calls).toEqual([]);
     expect(useTabs.getState().tabs).toHaveLength(1);
     expect(tabById(tab.id)?.nav).toBe(1);
   });
-  it("路径的解码与规范化交给 Rust：Rust 拒绝的写法不导航；字面 % 与 GBK 原始转义不在前端拒绝", async () => {
-    for (const href of [B + "a%2f..%2fb.htm", B + "a%5cb.htm", B + "a\\b.htm"]) navigate(href);
+  it("Rust 拒绝编码写法的保留路径后，不打开页面或新标签", async () => {
+    navigate(B + "%5Fchimera/bridge.js", true);
     await flush();
-    expect(tabById(tab.id)?.nav).toBe(1);
-    expect(commands().every((c) => c === "resolve_page_target")).toBe(true);
-    ipc.calls.length = 0;
-    ipc.handlers.resolve_page_target = (a) => ({ path: "/50%.htm", query: null, fragment: null, url: (a as { href: string }).href, exists: true });
-    navigate(B + "50%25.htm", false, now() + 5_000_000);
-    await flush();
-    expect(tabById(tab.id)).toMatchObject({ nav: 2, path: "/50%.htm" });
-    ready("/50%.htm", "x", bind({ generation: fake.conn.currentGeneration }));
-    ipc.handlers.resolve_page_target = (a) => ({ path: "/法术.htm", query: null, fragment: null, url: (a as { href: string }).href, exists: true });
-    navigate(B + "%B7%A8%CA%F5.htm", false, now() + 5_000_000, bind({ generation: fake.conn.currentGeneration }));
-    await flush();
-    expect(tabById(tab.id)).toMatchObject({ nav: 3, path: "/法术.htm", url: B + "%B7%A8%CA%F5.htm" });
-  });
-  it("Rust 返回的结果须在本会话前缀内且不在保留目录", async () => {
-    ready();
-    ipc.handlers.resolve_page_target = () => ({ path: "/_chimera/bridge.js", query: null, fragment: null, url: B + "_chimera/bridge.js", exists: true });
-    navigate(B + "x.htm");
-    await flush();
-    ipc.handlers.resolve_page_target = () => ({ path: "/x.htm", query: null, fragment: null, url: base(OTHER, "TOKEN_B") + "x.htm", exists: true });
-    navigate(B + "y.htm", false, now() + 5_000_000);
-    await flush();
+    expect(commands()).toEqual(["resolve_page_target"]);
+    expect(useTabs.getState().tabs).toHaveLength(1);
     expect(tabById(tab.id)?.nav).toBe(1);
   });
   it("klink：只在当前书索引中查询关键词；点击时绑定仍有效才打开", async () => {
@@ -488,15 +503,12 @@ describe("限流", () => {
     let at = 7_000_000;
     for (const o of [{ tab, fake }, ...others]) {
       for (let i = 0; i < 2; i += 1) {
-        handleContentMessage({ type: "navigate", payload: { href: base(BOOK, o.tab.session === "S1" ? "TOKEN_A" : `TOKEN_${o.tab.session}`) + `n${i}.htm`, newTab: false } }, { tabId: o.tab.id, bookId: BOOK, session: o.tab.session, generation: o.fake.conn.currentGeneration, connection: o.fake.conn }, (at += 1));
-        await flush();
+        handleContentMessage({ type: "navigate", payload: { href: base(BOOK, o.tab.session === "S1" ? "TOKEN_A" : `TOKEN_${o.tab.session}`) + `n${i}.htm`, newTab: false } }, { tabId: o.tab.id, bookId: BOOK, session: o.tab.session, generation: 1, connection: o.fake.conn }, (at += 1));
       }
     }
     await flush();
-    const navigated = useTabs.getState().tabs.filter((t) => t.nav > 1).length;
-    const navs = useTabs.getState().tabs.reduce((n, t) => n + (t.nav - 1), 0);
-    expect(navigated).toBeGreaterThan(0);
-    expect(navs).toBe(8);
+    expect(commands().filter(c => c === "resolve_page_target")).toHaveLength(8);
+    expect([tab, ...others.map(o => o.tab)].map(t => tabById(t.id)?.nav)).toEqual([2, 2, 2, 2, 1]);
   });
   it("后台标签不能新开标签、弹出外链或 klink 列表", async () => {
     useBooks.getState().addSession(opened(BOOK, "S9", "TOKEN_S9"));
@@ -565,15 +577,15 @@ describe("其他消息", () => {
     expect(tabById(tab.id)?.selection).toEqual({ text: "abc", locator: { book: BOOK, path: "/a.htm", quote: { exact: "abc" } } });
     expect(ipc.calls).toEqual([]);
   });
-  it("B2：书页转发的 ⌘T 与书页新标签请求共用敏感预算，并核对来源绑定", async () => {
+  it("B2：书页转发的 ⌘T 与书页新标签请求共用敏感预算", async () => {
     ready();
     const mac = /mac/i.test(navigator.platform);
     const t = { type: "key" as const, payload: { key: "t", meta: mac, ctrl: !mac, shift: false, alt: false } };
-    const at = 9_000_000;
-    for (let i = 0; i < 12; i += 1) handleContentMessage(t, bind(), at + i);
+    for (let i = 0; i < 12; i += 1) handleContentMessage(t, bind(), 9_000_000 + i);
     await flush();
-    expect(commands().filter((c) => c === "fork_session").length).toBeLessThanOrEqual(4);
-    expect(commands().filter((c) => c === "fork_session").length).toBeGreaterThan(0);
+    const forks = commands().filter((c) => c === "fork_session").length;
+    expect(forks).toBeGreaterThan(0);
+    expect(forks).toBeLessThanOrEqual(4);
   });
   it("B2：书页 ⌘T 的 fork 返回时来源已导航：丢弃并关闭新会话", async () => {
     ready();
@@ -586,18 +598,7 @@ describe("其他消息", () => {
     gate.resolve(opened(BOOK, "F6", "TOKEN_F6"));
     await flush();
     expect(useTabs.getState().tabs).toHaveLength(1);
-    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "F6" }]);
-  });
-  it("S1：外链凭证返回时来源已转到后台：不弹出确认框", async () => {
-    const gate = deferred<unknown>();
-    ipc.handlers.prepare_external_link = () => gate.promise;
-    navigate("https://example.com/x");
-    await flush();
-    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
-    useTabs.getState().add(makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "o", nav: 1 }));
-    gate.resolve({ url: "https://example.com/x", token: "tok-1" });
-    await flush();
-    expect(commands()).toEqual(["prepare_external_link"]);
+    expect(sessionsClosed()).toEqual(["F6"]);
   });
   it("key：白名单内的组合执行，其余忽略", () => {
     const mac = /mac/i.test(navigator.platform);

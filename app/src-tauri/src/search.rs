@@ -1,6 +1,7 @@
 //! 后台检索任务。每个进程至多并行构建一个索引，进度可由主界面轮询。
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,13 +16,14 @@ use chimera_index::{
 use chimera_locator::BookId;
 use serde::{Deserialize, Serialize};
 
-use crate::book::{Book, is_page};
+use crate::book::{Book, is_page, locator_path, validate_locator};
 use crate::protocol::{Session, Sessions, random_token};
 use crate::{ApiError, ApiResult, SCHEMA_VERSION};
 
 const MAX_LIMIT: usize = 200;
 const MAX_HTML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOBS: usize = 8;
+const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
 const RESULT_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Deserialize)]
@@ -77,6 +79,16 @@ impl BookHits {
             .hits
             .into_iter()
             .map(|mut hit| {
+                if let std::borrow::Cow::Owned(path) = locator_path(&hit.locator.path) {
+                    hit.locator.path.clone_from(&path);
+                    for item in &mut hit.matches {
+                        item.locator.path.clone_from(&path);
+                    }
+                }
+                hit
+            })
+            .filter(|hit| validate_locator(&hit.locator).is_ok())
+            .map(|mut hit| {
                 utf16_highlights(&mut hit.snippet)?;
                 let mut matches = std::mem::take(&mut hit.matches);
                 for item in &mut matches {
@@ -94,6 +106,48 @@ impl BookHits {
             total_pages: result.total_pages,
             hits,
         })
+    }
+}
+
+struct JsonSize(usize);
+
+impl Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct ReportBudget(usize);
+
+impl ReportBudget {
+    fn take(&mut self, value: &impl Serialize) -> ApiResult<bool> {
+        let mut size = JsonSize(1); // 预留数组分隔符。
+        serde_json::to_writer(&mut size, value).map_err(|_| ApiError::Internal)?;
+        let Some(remaining) = self.0.checked_sub(size.0) else {
+            return Ok(false);
+        };
+        self.0 = remaining;
+        Ok(true)
+    }
+
+    fn push_group(&mut self, report: &mut SearchReport, mut group: BookHits) -> ApiResult<bool> {
+        let hits = std::mem::take(&mut group.hits);
+        if !self.take(&group)? {
+            return Ok(false);
+        }
+        for hit in hits {
+            if !self.take(&hit)? {
+                break;
+            }
+            group.hits.push(hit);
+        }
+        report.groups.push(group);
+        Ok(true)
     }
 }
 
@@ -346,6 +400,7 @@ fn run_search(
         groups: Vec::new(),
         unavailable_books: Vec::new(),
     };
+    let mut budget = ReportBudget(MAX_REPORT_BYTES - 128); // 报告、状态与空数组的外层字段。
 
     check_cancelled(cancelled)?;
     match target {
@@ -363,7 +418,7 @@ fn run_search(
                     ..progress
                 });
             })?;
-            report.groups.push(BookHits::new(&book.id, result)?);
+            budget.push_group(&mut report, BookHits::new(&book.id, result)?)?;
         }
         Target::Library(books) => {
             for saved in books {
@@ -383,8 +438,15 @@ fn run_search(
                     _ => Err(ApiError::NotFound),
                 };
                 match result {
-                    Ok(group) => report.groups.push(group),
+                    Ok(group) => {
+                        if !budget.push_group(&mut report, group)? {
+                            break;
+                        }
+                    }
                     Err(ApiError::NotFound | ApiError::Book | ApiError::Io | ApiError::Search) => {
+                        if !budget.take(&saved.id)? {
+                            break;
+                        }
                         report.unavailable_books.push(saved.id.clone());
                     }
                     Err(error) => return Err(error),
@@ -576,6 +638,29 @@ pub(crate) fn wire_sample(book: &BookId) -> [Status; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_budget_keeps_counts_and_ranked_prefix() {
+        let book = BookId::from_content(b"budget");
+        let mut report = SearchReport {
+            schema_version: SCHEMA_VERSION,
+            groups: Vec::new(),
+            unavailable_books: Vec::new(),
+        };
+        let [_, Status::Finished { result }, ..] = wire_sample(&book) else {
+            panic!("missing search report");
+        };
+        let mut group = result.groups[0].clone();
+        let mut tail = group.hits[0].clone();
+        tail.summary.title = "很长".repeat(1_024);
+        group.hits.push(tail);
+        let limit = serde_json::to_vec(&*result).unwrap().len() + 128;
+        let mut budget = ReportBudget(limit - 128);
+        assert!(budget.push_group(&mut report, group).unwrap());
+        assert_eq!(report.groups[0].total_pages, result.groups[0].total_pages);
+        assert_eq!(report.groups[0].hits.len(), 1);
+        assert!(serde_json::to_vec(&report).unwrap().len() <= limit);
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -615,6 +700,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(index.book(), &book.id);
+    }
+
+    #[test]
+    fn search_results_only_return_valid_ipc_locators() {
+        use crate::book::validate_locator;
+
+        let cache = tempfile::tempdir().unwrap();
+        let book = BookId::from_content(b"bounded-search");
+        let text = format!("🎲a{marks}a{marks}a", marks = "\u{301}".repeat(5_000));
+        let pages: Vec<_> = [
+            "/index.htm".to_owned(),
+            "/_CHIMERA/hidden.htm".to_owned(),
+            format!("/{}.htm", "甲".repeat(2_000)),
+        ]
+        .into_iter()
+        .map(|path| PageInput {
+            path,
+            text: text.clone(),
+            ..Default::default()
+        })
+        .collect();
+        let index = BookIndex::create(
+            &cache.path().join("index"),
+            book.clone(),
+            pages.into_iter().map(Ok),
+            3,
+            &|_, _| {},
+        )
+        .unwrap();
+        let results = index
+            .search(&SearchQuery {
+                text: "aa".into(),
+                mode: MatchMode::ExactPhrase,
+                scope: Scope::Book,
+                limit: 3,
+            })
+            .unwrap();
+        let group = BookHits::new(&book, results).unwrap();
+        assert_eq!(group.total_pages, 3);
+        assert_eq!(group.hits.len(), 1);
+        let hit = &group.hits[0];
+        assert_eq!(hit.summary.path, "/index.htm");
+        validate_locator(&hit.summary.locator).unwrap();
+        assert_eq!(hit.matches.len(), 2);
+        for occurrence in &hit.matches {
+            validate_locator(&occurrence.locator).unwrap();
+            let (start, end) = occurrence.snippet.highlights[0];
+            let highlight = String::from_utf16(
+                &occurrence.snippet.text.encode_utf16().collect::<Vec<_>>()[start..end],
+            )
+            .unwrap();
+            assert!(highlight.starts_with("a\u{301}"));
+        }
     }
 
     #[test]
