@@ -146,7 +146,10 @@ test("横滑：越过阈值才翻页，边缘箭头给出反馈；没有历史�
   const h = await setup(page);
   await openToc(page, "Signal Station", "Beacon");
   await expect(h.frame().locator("h1")).toHaveText("Beacon");
-  const box = (await page.locator('iframe[data-testid="content-frame"]:not([hidden])').boundingBox())!;
+  // h1 出现时新页可能仍在阅读区旁完成配色，等实际可交互再读取屏幕坐标。
+  const current = page.locator('iframe[data-testid="content-frame"]:not([hidden])');
+  await expect(current).toHaveCSS("opacity", "1");
+  const box = (await current.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   // 前进方向没有历史：没有反馈
   for (let i = 0; i < 3; i += 1) await page.mouse.wheel(60, 0);
@@ -700,4 +703,85 @@ test("目录和关键词导航保留重复参数、空查询与锚点，回退�
   await expect(page.getByRole("tab")).toHaveCount(2);
   await expect.poll(address).toBe("?#second");
   await expect(h.frame().locator("#second")).toBeInViewport();
+});
+
+for (const navigation of ["按钮", "快捷键", "触控板"] as const) {
+  test(`浏览第二个标签后切回第一个，${navigation}前进后退后首次滚动无需单击`, async ({ page }) => {
+    // 同时覆盖重新加载、复杂文档复用和同一会话中未显示的备用帧。
+    await page.addInitScript(() => {
+      if (window !== window.top && location.pathname.endsWith("/many.htm")) {
+        document.addEventListener("DOMContentLoaded", () => document.body.insertAdjacentHTML("beforeend", "<p>row</p>".repeat(600)));
+      }
+    });
+    const h = await setup(page);
+    const current = page.locator('iframe[data-testid="content-frame"]:not([hidden])');
+    const ready = async (title: string) => {
+      await expect(h.frame().locator("h1")).toHaveText(title);
+      await expect(current).toHaveCSS("opacity", "1");
+    };
+    const hoverPage = async () => {
+      const bounds = (await current.boundingBox())!;
+      await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+    };
+    const scrollOnce = async () => {
+      const before = await scrollY(h);
+      await page.mouse.wheel(0, 320);
+      await expect.poll(() => scrollY(h)).toBeGreaterThan(before + 100);
+    };
+    await openToc(page, "Tests", "Links");
+    await ready("Links");
+    await openToc(page, "Tests", "Many shutters");
+    await ready("Many shutters");
+    await openToc(page, "Tests", "Links", [MOD]);
+    await ready("Links");
+    await h.frame().locator("h1").click();
+    await hoverPage();
+    await scrollOnce();
+    await page.getByRole("tab", { name: "Many shutters" }).click();
+    await ready("Many shutters");
+    await hoverPage();
+    for (const back of [true, false]) {
+      // 两次横滑是独立手势，第二次在上一轮反馈结束后发出。纵向滚动不等手势结束。
+      if (!back && navigation === "触控板") await expect(page.getByTestId("swipe-indicator")).toHaveCount(0);
+      if (navigation === "触控板") await page.mouse.wheel(back ? -220 : 220, 0);
+      else if (navigation === "快捷键") await page.keyboard.press(MOD + (back ? "+BracketLeft" : "+BracketRight"));
+      else await (back ? backButton(page) : forwardButton(page)).click();
+      await ready(back ? "Links" : "Many shutters");
+      if (navigation === "按钮") await hoverPage();
+      await scrollOnce();
+      await expect(current).toBeFocused();
+      const beforeKey = await scrollY(h);
+      await page.keyboard.press("PageDown");
+      await expect.poll(() => scrollY(h)).toBeGreaterThan(beforeKey + 150);
+    }
+    expect(h.served.filter((r) => r.path === "/many.htm")).toHaveLength(1);
+  });
+}
+
+test("后退不抢走正在使用的筛选框焦点", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Tests", "Links");
+  await expect(h.frame().locator("h1")).toHaveText("Links");
+  const input = page.getByPlaceholder(/筛选目录/);
+  await input.focus();
+  await page.keyboard.press(MOD + "+BracketLeft");
+  await expect(h.frame().locator("h1")).toHaveText("Signal Station");
+  await expect(page.locator("iframe[data-testid=content-frame]")).toHaveCSS("opacity", "1");
+  await expect(input).toBeFocused();
+});
+
+test("正文和内嵌滚动容器与外壳共用同一尺寸的滚动条", async ({ page }) => {
+  const h = await setup(page, { settings: { "appearance.mode": "dark", "reading.pageScheme": "black" } });
+  await expect(page.locator("iframe[data-testid=content-frame]")).toHaveCSS("opacity", "1");
+  const metrics = (element: Element) => {
+    const bar = getComputedStyle(element, "::-webkit-scrollbar");
+    const thumb = getComputedStyle(element, "::-webkit-scrollbar-thumb");
+    return [bar.width, bar.height, thumb.borderRadius, thumb.borderWidth];
+  };
+  const expected = ["9px", "9px", "8px", "2px"];
+  await expect.poll(() => h.frame().locator("html").evaluate(metrics)).toEqual(expected);
+  await expect.poll(() => h.frame().locator("body").evaluate(metrics)).toEqual(expected);
+  expect(await page.locator(".tabs-scroll").evaluate(metrics)).toEqual(expected);
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  expect(await page.locator(".dbody").evaluate(metrics)).toEqual(expected);
 });

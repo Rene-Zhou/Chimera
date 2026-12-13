@@ -146,3 +146,12 @@ describe("buildThemePayload", () => {
     expect(buildThemePayload(settings({ pageScheme: "original" }), nordDark).remap).toBeNull();
   });
 });
+
+it("跟随、单独配色和原样书页均使用外壳的细滚动条", () => {
+  for (const pageScheme of ["follow", "black", "original"] as const) {
+    const css = buildContentThemeCss(settings({ pageScheme, refineTypography: false }), nordDark);
+    expect(css).toContain("::-webkit-scrollbar { width: 9px; height: 9px; }");
+    expect(css).toContain("::-webkit-scrollbar-thumb:hover");
+    expect(css).toContain("scrollbar-width: thin");
+  }
+});

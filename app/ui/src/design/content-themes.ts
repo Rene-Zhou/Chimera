@@ -8,6 +8,7 @@
  * 注入的变量统一用 `--chimera-` 前缀，避免与书自身的 CSS 冲突。
  */
 
+import scrollbars from "../styles/scrollbars.css?raw";
 import type { ContentRemap } from "../../../bridge/protocol";
 import {
   readingSchemes,
@@ -118,11 +119,11 @@ export function buildContentThemeCss(
   options: ContentThemeOptions = {},
 ): string {
   const p = resolvePageColors(settings.pageScheme, ctx);
-  const lines: string[] = [];
+  const lines: string[] = [scrollbars];
 
   if (p) {
     lines.push(
-      `:root{color-scheme:${p.mode};--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
+      `:root{color-scheme:${p.mode};--chimera-scroll-ink:var(--chimera-ink);--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
         `--chimera-ink-muted:${p.inkMuted};--chimera-link:${p.link};--chimera-rule:${p.hairline};` +
         `--chimera-selection:${p.selection};--chimera-mark:${p.hit};` +
         `--chimera-mark-current:${p.hitCurrent};--chimera-flash:${p.flash};` +

@@ -4,7 +4,7 @@ export default defineConfig({
   oxc: { jsx: { runtime: "automatic" } },
   test: {
     include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
-    // tokens.test.ts 以 `?raw` 读取 tokens.css 校验与 schemes.ts 一致；默认配置会把 CSS 导入替换为空串。
-    css: { include: [/tokens\.css/] },
+    // 令牌校验和书页滚动条都用 `?raw` 读取 CSS，默认配置会把 CSS 导入替换为空串。
+    css: { include: [/(?:tokens|scrollbars)\.css/] },
   },
 });

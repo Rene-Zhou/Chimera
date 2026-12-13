@@ -32,6 +32,7 @@ function send(message: ContentToHost) {
 function begin() {
   if (!port || ready || document.readyState === "loading") return;
   ready = true;
+  armFirstWheel();
   // location.search 无法区分无查询与空查询。只报告查询部分，不发送含会话凭证的完整地址。
   const doc = location.href.split("#", 1)[0]!;
   const q = doc.indexOf("?");
@@ -126,7 +127,12 @@ function release() {
   anchor = undefined;
   disconnectResize.call(observer);
 }
-for (const name of ["wheel", "touchstart", "pointerdown", "keydown"]) {
+// WebKit 的异步滚动区域可能比 iframe 切换晚一帧更新。仅第一下滚轮与主线程同步，
+// 让定位跟随先释放；不取消默认滚动，之后的惯性滚动继续使用被动监听。
+function armFirstWheel() {
+  listen("wheel", release, { capture: true, once: true, passive: false });
+}
+for (const name of ["touchstart", "pointerdown", "keydown"]) {
   listen(name, release, { capture: true, passive: true });
 }
 listen("load", realign, true);
@@ -209,6 +215,7 @@ function handle(message: HostToContent) {
       current = -1;
       if (result) {
         anchor = result.align;
+        armFirstWheel();
         anchor();
         observeResize.call(observer, document.body ?? document.documentElement);
         if (highlight && result.target) flash(result.target);

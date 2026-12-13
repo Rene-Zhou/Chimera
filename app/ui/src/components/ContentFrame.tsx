@@ -80,6 +80,16 @@ function PageFrame({ slot, tab, active, lang, current, visible, show, discard, r
   const ref = useRef<HTMLIFrameElement>(null);
   const previous = useRef<string | undefined>(undefined);
   const { id, bookId, session, nav, url } = tab;
+
+  // 跨文档、复用旧页和同页锚点都在可交互后恢复翻页键。不要从输入框、目录或弹窗抢焦点。
+  useLayoutEffect(() => {
+    if (!active || !current || !visible || !tab.historyNavigation || tab.closing) return;
+    const focused = document.activeElement;
+    if (focused !== document.body && !focused?.matches('.tab[aria-selected="true"], [data-history-button]')) return;
+    if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+    ref.current?.focus({ preventScroll: true });
+  }, [active, current, visible, nav, tab.historyNavigation, tab.fragment, tab.closing]);
+
   useLayoutEffect(() => {
     const iframe = ref.current;
     if (!iframe || !url) return;
@@ -169,6 +179,7 @@ function PageFrame({ slot, tab, active, lang, current, visible, show, discard, r
       title={tab.title}
       lang={lang}
       hidden={!active}
+      data-staged={!visible || undefined}
       inert={!current || !visible}
       style={{ opacity: visible ? 1 : 0, pointerEvents: current && visible ? "auto" : "none" }}
       aria-hidden={!current || !visible}

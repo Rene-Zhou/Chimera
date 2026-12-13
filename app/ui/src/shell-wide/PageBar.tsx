@@ -56,10 +56,10 @@ export function PageBar({ tab }: { tab: Tab }) {
 
   return (
     <div className="pagebar">
-      <button className="ibtn" aria-label={t("pagebar.back")} data-tip={tip(t("pagebar.back"), "history.back")} disabled={!historyReady || !hooksCanGo(tab, -1)} onClick={() => runShortcut("history.back")}>
+      <button className="ibtn" data-history-button aria-label={t("pagebar.back")} data-tip={tip(t("pagebar.back"), "history.back")} disabled={!historyReady || !hooksCanGo(tab, -1)} onClick={() => runShortcut("history.back")}>
         <Icon icon={ArrowLeft} />
       </button>
-      <button className="ibtn" aria-label={t("pagebar.forward")} data-tip={tip(t("pagebar.forward"), "history.forward")} disabled={!historyReady || !hooksCanGo(tab, 1)} onClick={() => runShortcut("history.forward")}>
+      <button className="ibtn" data-history-button aria-label={t("pagebar.forward")} data-tip={tip(t("pagebar.forward"), "history.forward")} disabled={!historyReady || !hooksCanGo(tab, 1)} onClick={() => runShortcut("history.forward")}>
         <Icon icon={ArrowRight} />
       </button>
       <nav className="crumbs" aria-label={t("pagebar.crumbs")}>

@@ -370,7 +370,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path }, highlight);
     else revealInTab(tab.id, { path, progress: 0 }, false);
     lastRecorded.delete(tab.id);
-    useTabs.getState().update(tab.id, { fragment, position: null });
+    useTabs.getState().update(tab.id, { fragment, position: null, historyNavigation: Boolean(target.historyDirection) });
     return tabById(tab.id);
   }
   lastRecorded.delete(tab.id);
