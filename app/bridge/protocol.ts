@@ -23,7 +23,8 @@
  *    IPC 授权值互相独立。
  * 2. bridge.js 作为 <head> 中第一个脚本，在页面任何脚本之前注册**捕获阶段**的 message 监听器；
  *    只接受第一条 `event.source === window.parent` 且结构正确的 hello，取出端口后调用
- *    `stopImmediatePropagation()`，之后忽略所有 hello。
+ *    `stopImmediatePropagation()`，之后忽略普通 hello。仅当主界面重新激活同一文档、携带上一次握手 ID 时，
+ *    允许以新端口和新的随机 ID 重连。旧端口在离页时已由主界面关闭。
  * 3. 此后双方**只通过这个 MessagePort 通信**；主界面忽略 window 上的所有 message 事件。
  * 4. 主界面把会话绑定到（iframe 元素、加载代次、Rust 登记的 BookId 与会话凭证）；iframe 导航、重新加载或被移除后，
  *    旧端口立即关闭，等待新的握手。握手 session 值不出现在 URL 中，页面原有的 #anchor 不受影响。
@@ -123,6 +124,8 @@ export interface Hello {
   chimera: "hello";
   v: typeof BRIDGE_PROTOCOL_VERSION;
   session: string;
+  /** 仅同一文档恢复时设置。不得使用书籍会话凭证。 */
+  resumeOf?: string;
 }
 
 // ───────────────────────── 内容 → 主界面（经 MessagePort）─────────────────────────
@@ -135,7 +138,7 @@ export type ContentToHost =
    */
   | { type: "ready"; payload: { path: string; query?: string | null; title: string; headings: Heading[] } }
   /** 当前主题的初次 DOM 配色已完成。仅作显示时机提示，不能授予任何权限。 */
-  | { type: "themeApplied"; payload: Record<string, never> }
+  | { type: "themeApplied"; payload: { large: boolean } }
   /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
   | { type: "navigate"; payload: { href: string; newTab: boolean } }
   /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
@@ -189,6 +192,7 @@ export function isHello(data: unknown): data is Hello {
     h.v === BRIDGE_PROTOCOL_VERSION &&
     typeof h.session === "string" &&
     h.session.length >= 16 &&
-    h.session.length <= 128
+    h.session.length <= 128 &&
+    (h.resumeOf === undefined || (typeof h.resumeOf === "string" && h.resumeOf.length >= 16 && h.resumeOf.length <= 128))
   );
 }
