@@ -78,7 +78,7 @@ v1 Cask 与 v2 Cask 都安装到应用目录。应用以同一 macOS 用户权�
 cargo test -p chimera-store --test store v1_import_uses_swift_formats_and_can_be_repeated
 ```
 
-WP2.5 首次启动引导合入后，在独立 macOS 测试账号或虚拟机验收默认路径与 Cask 替换。可先用 v1 打开下例复制出的 A 层样本，添加书签、翻页和调整设置，退出后升级稳定 Cask。也可在测试账号从仓库根目录用以下命令准备小型模拟数据，由当前用户将其临时放到测试账号默认路径。
+在独立 macOS 测试账号或虚拟机验收默认路径与 Cask 替换。可先用 v1 打开下例复制出的 A 层样本，添加书签、翻页和调整设置，退出后升级稳定 Cask。也可在测试账号从仓库根目录用以下命令准备小型模拟数据，由当前用户将其临时放到测试账号默认路径。
 
 ```sh
 scratch="$(mktemp -d)"
@@ -93,4 +93,9 @@ test ! -e "$HOME/Library/Application Support/Chimera" &&
   cp -R "$legacy" "$HOME/Library/Application Support/Chimera"
 ```
 
-以该账号启动 v2 并在引导中确认导入。确认设置和书库出现，使用 v1 实际生成数据时还应核对书签与页级阅读位置。新 SQLite 数据应写入 v2 目录，v1 JSON 保留。未合入 WP2.5 时先用自动测试验证存储导入，首次启动验收留到集成后完成。
+以该账号启动 v2 并在引导中确认导入。检查以下结果。
+
+- 模拟数据应显示英文界面、深色外观、正文 19 px。已有的 v2 偏好优先。
+- 用 v1 实际生成数据时还应核对书签、页级阅读位置和首次打开书后的目录展开状态。
+- 修改 v2 字号，收起目录分支，保留一个已收藏页面。在设置中再次导入。确认字号和展开状态保持不变，页面工具栏仍显示“移除书签”，书签数量没有增加。
+- 新 SQLite 数据写入 v2 目录，v1 JSON 保留。调试包的状态目录为 `~/Library/Application Support/io.github.rene.chimera.debug/`。
