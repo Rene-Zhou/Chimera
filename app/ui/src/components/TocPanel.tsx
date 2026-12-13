@@ -7,7 +7,8 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, ChevronsDownUp, LocateFixed, Search, X } from "lucide-react";
 import { density } from "../design";
-import { filterRows, nodeForPath, visibleRows, ancestors, type TreeModel } from "../lib/sitemap";
+import { filterRows, visibleRows, ancestors, type TreeModel } from "../lib/sitemap";
+import { tocNodeFor } from "../reader/tocSync";
 import { openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { closeOverlay } from "./panelUtil";
@@ -56,7 +57,7 @@ export function useCurrentNode(book: string, model: TreeModel | null): number | 
   return useMemo(() => {
     if (explicit !== undefined) return explicit;
     if (!model || !tab || tab.bookId !== book || tab.kind !== "page" || !tab.path) return null;
-    return nodeForPath(model, tab.path, tab.fragment);
+    return tocNodeFor(model, tab.path, tab.fragment);
   }, [explicit, model, tab, book]);
 }
 

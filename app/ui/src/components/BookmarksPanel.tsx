@@ -3,23 +3,23 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { formatShortcut } from "../lib/platform";
-import { nodeForPath, ancestors } from "../lib/sitemap";
+import { ancestors } from "../lib/sitemap";
+import { tocNodeFor } from "../reader/tocSync";
 import { relativeTime } from "../lib/time";
 import { addBookmark } from "../state/bookmarkActions";
-import { bookmarkForPath, useBookmarks } from "../state/bookmarks";
+import { bookmarkForPage, useBookmarks } from "../state/bookmarks";
 import { useBooks } from "../state/books";
 import { openLocator } from "../state/openHit";
-import { useSettings } from "../state/settings";
+import { NOTE_MAX } from "../state/settings";
 import { shortcutFor } from "../state/shortcuts";
 import { useTabs } from "../state/tabs";
-import { toast } from "../state/ui";
+import { notify, toast } from "../state/ui";
 import { Icon } from "./Icon";
 
 export function BookmarksPanel({ book }: { book: string }) {
   const { t, i18n } = useTranslation();
   const list = useBookmarks((s) => s.byBook[book]);
   const status = useBookmarks((s) => s.status[book]);
-  const notes = useSettings((s) => s.bookmarkNotes);
   const toc = useBooks((s) => s.data[book]?.toc);
   const model = toc?.status === "ready" ? toc.value : null;
   const tab = useTabs((s) => s.tabs.find((x) => x.id === s.activeId));
@@ -33,7 +33,7 @@ export function BookmarksPanel({ book }: { book: string }) {
 
   const sorted = [...(list ?? [])].sort((a, b) => b.created_at - a.created_at);
   // 加号只添加：当前页已有书签或列表尚未加载完成时禁用。
-  const canAdd = tab?.kind === "page" && Boolean(tab.path) && tab.bookId === book && status === "ready" && !bookmarkForPath(list, tab.path);
+  const canAdd = tab?.kind === "page" && Boolean(tab.path) && tab.bookId === book && status === "ready" && !bookmarkForPage(list, book, tab.path);
 
   return (
     <>
@@ -48,10 +48,10 @@ export function BookmarksPanel({ book }: { book: string }) {
         {status === "ready" && sorted.length === 0 && <p className="note">{t("bookmarks.empty", { key: key ? formatShortcut(key) : "" })}</p>}
         <ul role="list" style={{ listStyle: "none", margin: 0, padding: "0 0 12px" }}>
           {sorted.map((b) => {
-            const node = model ? nodeForPath(model, b.locator.path, b.locator.fragment) : null;
+            const node = model ? tocNodeFor(model, b.locator.path, b.locator.fragment ?? null) : null;
             const section = model && node !== null ? ancestors(model, node).map((i) => model.nodes[i]!.title).join(" › ") : "";
-            const note = notes[String(b.id)];
-            const current = tab?.bookId === book && tab.path?.toLowerCase() === b.locator.path.toLowerCase();
+            const note = b.note;
+            const current = tab?.bookId === book && tab.path === b.locator.path;
             return (
               <li key={b.id} className="bm" aria-current={current}>
                 <button className="t" title={b.title} onClick={(e) => void openLocator(b.locator, { newTab: e.metaKey || e.ctrlKey, highlight: false })}>
@@ -85,14 +85,15 @@ export function BookmarksPanel({ book }: { book: string }) {
                     <input
                       autoFocus
                       value={draft}
-                      maxLength={500}
+                      maxLength={NOTE_MAX}
                       placeholder={t("bookmarks.notePlaceholder")}
                       aria-label={t("bookmarks.editNote")}
                       onChange={(e) => setDraft(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                          useBookmarks.getState().setNote(b.id, draft);
+                          const id = b.id;
                           setEditing(null);
+                          void useBookmarks.getState().setNote(id, book, draft).then((ok) => !ok && notify(t("bookmarks.noteFailed")));
                         } else if (e.key === "Escape") {
                           setEditing(null);
                           e.stopPropagation();

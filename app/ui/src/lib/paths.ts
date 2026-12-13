@@ -55,11 +55,11 @@ export function isReservedPath(path: string): boolean {
 }
 
 /** 为用户选择的条目生成交给 Rust 解析的会话地址。 */
-export function pageUrl(contentBase: string, path: string, fragment?: string | null): string | null {
+export function pageUrl(contentBase: string, path: string, fragment?: string | null, query?: string | null): string | null {
   if (!isSafeBookPath(path) || isReservedPath(path)) return null;
   if (fragment && [...fragment].length > MAX_FRAGMENT_CHARS) return null;
   const encodedPath = encodeBookPath(path);
-  const relative = encodedPath + (fragment ? "#" + encodeComponent(fragment) : "");
+  const relative = encodedPath + (query != null ? "?" + query : "") + (fragment ? "#" + encodeComponent(fragment) : "");
   if (encoder.encode(relative).length > MAX_LINK_BYTES) return null;
   return contentBase + relative;
 }
@@ -67,14 +67,6 @@ export function pageUrl(contentBase: string, path: string, fragment?: string | n
 /** 文档标识保留 Rust 生成的路径和查询串，只去掉锚点。 */
 export function documentUrl(url: string): string {
   return url.split("#", 1)[0]!;
-}
-
-/**
- * 大小写不敏感比较用的键（近似 Rust `PathIndex` 的 Unicode 简单大小写折叠）。
- * 查找时应先精确匹配，再用它做大小写不敏感匹配。
- */
-export function pathKey(path: string): string {
-  return path.toLowerCase();
 }
 
 /** 路径的文件名部分，用作标题兜底。 */

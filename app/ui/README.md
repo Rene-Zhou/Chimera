@@ -12,9 +12,8 @@ pnpm --filter @chimera/ui typecheck
 
 先 `pnpm --filter @chimera/bridge exec playwright install chromium webkit`（与 bridge 共用同一版本的浏览器）。
 
-**在应用中运行**：WP2.2b 合入前，Rust 外壳只在 `tauri://localhost` 下安装 IPC，`tauri.conf.json` 里的 devUrl
-（Vite 开发服务器）还拿不到后端。开发运行请用 `pnpm --filter @chimera/ui build && cargo run -p chimera-app`。
-WP2.2b 会让调试构建只接受与 devUrl 完全一致的 origin，之后可以用 `cargo tauri dev`。
+**在应用中运行**：`pnpm --filter @chimera/ui build && cargo run -p chimera-app`；调试构建也可以用 `cargo tauri dev`
+（只接受与 devUrl 完全一致的 origin）。屏幕锁定时的开发走查见 `src/dev/walkthrough.ts`（`VITE_CHIMERA_WALKTHROUGH=1`）。
 
 ## 目录
 
@@ -22,7 +21,8 @@ WP2.2b 会让调试构建只接受与 devUrl 完全一致的 origin，之后可�
 |---|---|
 | `src/design/` | WP2.1b 设计令牌与配色方案（本包不修改） |
 | `src/bridge/` | 主界面一侧的 bridge 协议：`connection.ts` 握手与端口绑定，`validate.ts` 消息结构校验，`navigation.ts` 授权规则 1–6（纯函数），`keys.ts` 组合键白名单，`rateLimit.ts` 限流 |
-| `src/state/` | Zustand 状态与动作：`tabs`、`books`（内容会话与目录/索引缓存）、`layout`、`settings`、`search`、`bookmarks`、`library`、`toc`、`ui`；`actions.ts` 打开书与导航，`contentHost.ts` 处理内容消息（授权规则落地处），`readerHooks.ts` 给 WP2.5 的接入点 |
+| `src/state/` | Zustand 状态与动作：`tabs`、`books`（内容会话与目录/索引缓存）、`layout`、`settings`、`search`、`bookmarks`、`library`、`toc`、`ui`；`actions.ts` 打开书与导航，`contentHost.ts` 处理内容消息（授权规则落地处），`readerHooks.ts` 阅读功能的接入点（另有 `resolveOpenLocator`：打开书时恢复位置） |
+| `src/reader/` | 阅读功能（WP2.5），见下文“阅读功能” |
 | `src/components/`、`src/shell-wide/` | 共用组件与宽屏外壳（手机外壳在第 4 阶段加入 `src/shell-phone/`） |
 | `src/i18n/` | 中文与英文文案（键按位置命名；`i18n.test.ts` 检查两种语言键一致、源码用到的键都存在） |
 | `src/dev/walkthrough.ts` | 开发走查：仅在构建时设置 `VITE_CHIMERA_WALKTHROUGH=1` 才打包，在真实应用中自动点击并把结果写入设置键 `dev.walkthrough` |
@@ -32,15 +32,49 @@ WP2.2b 会让调试构建只接受与 devUrl 完全一致的 origin，之后可�
 
 - 每个标签独占一个内容会话：新标签（目录 ⌘/Ctrl+点击、书页请求的新标签、新建书籍首页、命令面板 ⌘↵）经
   `fork_session` 取得同一本书的新会话，凭证不在标签之间复用；标签关闭或换书时关闭它自己的会话（`closeSession`，
-  失败时提示）。`fork_session` 由 WP2.2b 实现，合入前在真实应用中新开同书标签会失败并提示。
+  失败时提示）。
 - 异步动作（跨书、新标签 fork、外链凭证、klink 查询与选择）完成时用 `bindingCurrent()` 重新核对来源绑定
   （标签、会话、BookId、加载代次、连接实例），过期结果丢弃并关闭为它创建的会话。
 - 限流：每个标签各自的预算加窗口级共享预算（`state/limits.ts`）；后台标签不能新开标签、弹出外链或 klink 列表。
-- 同文档判断：`documentKey()` 比较去掉锚点后的地址（路径解码后区分大小写，含查询参数）；目录与书签按
-  精确路径优先、再大小写不敏感匹配，与 Rust `PathIndex::lookup` 一致。无法安全规范化的路径
-  （反斜杠、`%2f`/`%5c`、点段、空段、字面 `%`）一律拒绝。
+- Rust 的 `resolve_page_target` 处理书内链接、路径编码与保留地址。界面按去掉锚点的规范地址判断同一文档，
+  保留查询串，精确区分条目大小写。只改锚点时复用现有端口并发送 `reveal`。
 
-## 给 WP2.5 的接口
+## 阅读功能（WP2.5，`src/reader/`）
+
+`installReader()`（App 挂载时）经 `registerReaderHooks()` 接入外壳；`startReader(raw)` 在读取设置后、处理系统打开请求前运行。
+
+| 文件 | 内容 |
+|---|---|
+| `history.ts` | 每标签历史（F8）按路径、查询串与锚点区分，导航确认后才移动指针。每项保存离开时的 Locator，换书时清空 |
+| `swipe.ts`、`SwipeIndicator.tsx` | bridge `swipe`：负值后退、正值前进，累计 140px 越过阈值，松手翻页；该方向无历史时不反馈 |
+| `zoom.ts` | ⌘+/⌘-/⌘0 调整正文字号（50–200%）。主界面保存全局 `reading.zoom`，书页转发的按键只改变当前会话的倍率，换书或重启后失效 |
+| `theme.ts` | `buildThemePayload()` + 缩放 → bridge `theme`：每次 `ready` 与设置、方案、明暗、系统明暗变化时下发；`.doc` 上的 `--ch-page-*`、`--ch-frame-paper`（iframe 底色跟随书页，“书的原样”为白纸） |
+| `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮；`autoReveal` 时展开祖先（不写回存储） |
+| `positions.ts` | F11 仅将前台标签的有效位置写入书级记录，每秒最多一次，pagehide 与关标签时立即写。后台标签保留各自快照 |
+| `restore.ts` | 设置 `session.tabs`：文件、BookId、首页或书页与 Locator（不含凭证）；重启后逐个 `open_book` 恢复并激活原标签 |
+| `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。同会话换页后重新查找，切换标签或换书立即撤销查询和待发请求 |
+| `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
+| `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |
+| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）引导 `import_v1`；设置“通用”可再次打开 |
+
+v1 导入保留原设置键。`state/v1Settings.ts` 在缺少 v2 对应偏好时读取外观、界面语言、字号、行高和缩放。
+字体按衬线与无衬线归类，行宽按原字号换算到最接近的档位。首次打开导入的书时，Rust 将目录索引路径换算成先序序号。
+
+契约接入：目录展开 `toc_expansion_get/set`（`state/toc.ts`，C8 自动展开不写回）；书签备注 `bookmark_update`（`state/bookmarks.ts`，
+列表区分加载失败与为空）；ALink `alink_lookup`，`available: false` 或失败时退回关键词索引（`contentHost.showKlink`）；
+搜索每页列出前三处命中，其余可展开，超出 20 处时提示（`SearchPanel`）。
+
+## 会话与导航的安全约束（WP2.4 复核后）
+
+- 关闭中的标签（`Tab.closing`）不再接受导航、fork 与跨书结果；关闭完成时按标签此刻持有的会话释放。
+- 书页转发的 ⌘T 与书页新标签请求共用敏感预算并带来源绑定；书页发起的请求返回时来源已在后台，新标签在后台打开，
+  外链不弹确认框；过期的 fork、跨书结果经 `closeSession` 释放，失败统一提示。
+- 主界面决定跨文档导航时同步 `FrameConnection.invalidate()`（递增加载代次），不等设置 src。
+- 每次 `ready` 清空选区、滚动、位置与位置去重记录；跨书在原标签替换前先采集位置。
+- 搜索结果保存完整上下文（书、会话、查询、范围、章节），激活标签不一致时在状态层清除（`watchSearchContext`）。
+- 书签按 `(BookId, 路径)` 精确匹配，操作固定来源（标签、会话、书、路径、导航代次），每个异步边界后复核。
+
+## 外壳留给阅读功能的接口（WP2.4）
 
 - `registerReaderHooks()`（`state/readerHooks.ts`）：`onReady`（下发 theme、C8、F11）、`onPosition`、`beforeNavigate`（历史）、
   `onSwipe`、`onFindResult`、`onRevealResult`、`onShortcut`（历史、查找、缩放）、`canGo`；状态变化后调 `notifyReaderChanged()` 刷新工具栏按钮。
@@ -52,8 +86,4 @@ WP2.2b 会让调试构建只接受与 devUrl 完全一致的 origin，之后可�
   一次 `onPosition(tab)`，`tab.position` 即完整 Locator。来源包括书页上报的 `position`、跨文档导航前与关闭标签前
   有时限（150ms）的 `requestPosition`。WP2.5 在 `onPosition` 里节流写入 `position_set`，并在关闭标签时得到最后一次位置。
   切换文档时 `position`/`selection`/`scroll` 会清空。
-- **搜索逐处命中**：现契约每页一段摘要和一个定位，结果项是 `SearchPanel` 中的 `HitButton`。WP2.2b 补充每处命中的
-  定位后，在 `groupHits()` 的每页下展开前三处（DESIGN §4.5），点击仍走 `openLocator(locator, { highlight: true })`。
-  页数用 `total_pages`，被截断时显示提示（`summarize()`）。
-- **ALink**：WP2.2b 的 `alink_lookup` 合入前，ALink 与 KLink 一样在关键词索引中查询（`contentHost.showKlink`），
-  合入后在那里改为调用新命令；列表的来源绑定与点击时的复核保持不变。
+- 搜索逐处命中、ALink：已接入，见上文“阅读功能”。

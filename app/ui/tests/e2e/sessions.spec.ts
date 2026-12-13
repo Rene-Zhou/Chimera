@@ -128,6 +128,22 @@ test("中屏浮层：Esc 关闭并把焦点还给活动栏按钮", async ({ page
   await expect(button).toBeFocused();
 });
 
+test("中屏鼠标打开索引：Esc 先清空筛选，再关闭浮层并恢复按钮焦点", async ({ page }) => {
+  await page.setViewportSize({ width: 760, height: 700 });
+  await setup(page);
+  const button = page.getByRole("button", { name: "索引", exact: true });
+  await button.click();
+  const panel = page.getByTestId("left-panel");
+  const input = panel.getByRole("textbox");
+  await input.fill("Beacon");
+  await expect(panel.getByRole("listitem").getByRole("button", { name: "Beacon" })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(input).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(button).toBeFocused();
+});
+
 test("书签面板的加号只添加：当前页已有书签时禁用", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Signal Station", "Beacon");

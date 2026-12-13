@@ -88,7 +88,15 @@ export function rightVisible(s: LayoutState): boolean {
 /** 打开浮层前的焦点，关闭浮层时归还（DESIGN §6：弹出层关闭后焦点回到触发按钮）。 */
 let returnFocus: HTMLElement | null = null;
 
-function rememberFocus() {
+/**
+ * 记住关闭浮层时要还焦点的元素。WebKit 中鼠标点击按钮不会让按钮获得焦点（activeElement 仍是 body），
+ * 所以由鼠标触发时调用方直接传入触发元素。
+ */
+function rememberFocus(trigger?: HTMLElement | null) {
+  if (trigger && trigger.isConnected) {
+    returnFocus = trigger;
+    return;
+  }
   const el = typeof document !== "undefined" ? document.activeElement : null;
   returnFocus = el instanceof HTMLElement && el !== document.body ? el : null;
 }
@@ -104,7 +112,7 @@ export function closeOverlayPanel() {
 }
 
 /** 点击活动栏：未激活项切换视图并展开；已激活项折叠（与 VS Code / Zed 一致）。 */
-export function toggleLeft(view?: LeftView) {
+export function toggleLeft(view?: LeftView, trigger?: HTMLElement | null) {
   const s = useLayout.getState();
   const d = docking(s);
   const visible = leftVisible(s);
@@ -112,32 +120,32 @@ export function toggleLeft(view?: LeftView) {
     if (view && (view !== s.leftView || !visible)) s.patch({ leftView: view, leftOpen: true, focus: false });
     else s.patch({ leftOpen: !s.leftOpen, focus: false });
   } else if (view && (view !== s.leftView || !visible)) {
-    if (!s.overlay) rememberFocus();
+    if (!s.overlay) rememberFocus(trigger);
     s.patch({ leftView: view, overlay: "left", focus: false });
   } else if (s.overlay === "left") closeOverlayPanel();
   else {
-    if (!s.overlay) rememberFocus();
+    if (!s.overlay) rememberFocus(trigger);
     s.patch({ overlay: "left", focus: false });
   }
 }
 
 /** 确保左栏显示指定视图（快捷键、命令面板“搜索全书”等）。 */
-export function showLeft(view: LeftView) {
+export function showLeft(view: LeftView, trigger?: HTMLElement | null) {
   const s = useLayout.getState();
   if (leftVisible(s) && s.leftView === view) return;
   if (docking(s).leftDock) s.patch({ leftView: view, leftOpen: true, focus: false });
   else {
-    if (!s.overlay) rememberFocus();
+    if (!s.overlay) rememberFocus(trigger);
     s.patch({ leftView: view, overlay: "left", focus: false });
   }
 }
 
-export function toggleRight() {
+export function toggleRight(trigger?: HTMLElement | null) {
   const s = useLayout.getState();
   if (docking(s).rightDock) s.patch({ rightOpen: !s.rightOpen, focus: false });
   else if (s.overlay === "right") closeOverlayPanel();
   else {
-    if (!s.overlay) rememberFocus();
+    if (!s.overlay) rememberFocus(trigger);
     s.patch({ overlay: "right", focus: false });
   }
 }

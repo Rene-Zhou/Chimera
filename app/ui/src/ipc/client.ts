@@ -4,13 +4,16 @@
  */
 export { invokeCommand } from "../../../ipc/commands";
 export type {
+  AlinkResult,
   BookId,
   BookInfo,
   Bookmark,
+  BookmarkPatch,
   BookSearchHits,
   CommandError,
   CommandErrorCode,
   ExternalConfirmation,
+  ImportReport,
   JsonObject,
   Json,
   Library,
@@ -20,6 +23,7 @@ export type {
   PageTarget,
   SearchHit,
   SearchInput,
+  SearchMatch,
   SearchJobId,
   SearchProgress,
   SearchReport,

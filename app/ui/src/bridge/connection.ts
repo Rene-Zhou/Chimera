@@ -125,6 +125,16 @@ export class FrameConnection {
     });
   }
 
+  /**
+   * 主界面决定跨文档导航时（更新标签状态的同时）立即调用：关闭旧端口并递增加载代次，
+   * 旧文档此后发来的消息与以旧代次为绑定的异步结果都失效，不必等到设置 src。
+   */
+  invalidate() {
+    if (this.closed) return;
+    this.closePort();
+    this.generation += 1;
+  }
+
   /** 跨文档导航：立即关闭旧端口，再设置 src；新文档 load 后重新握手。 */
   navigate(url: string) {
     if (this.closed) return;

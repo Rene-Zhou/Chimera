@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { SitemapNode } from "../../../ipc/commands";
 import { documentUrl, encodeBookPath, entryPath, isSafeBookPath, MAX_LINK_BYTES, pageUrl } from "./paths";
 import { formatShortcut, matchShortcut } from "./platform";
-import { ancestors, buildIndex, buildTree, canonicalPath, chapterOf, filterRows, nodeForPath, sectionPath, visibleRows } from "./sitemap";
+import { ancestors, buildIndex, buildTree, chapterOf, filterRows, nodeForPath, sectionPath, visibleRows } from "./sitemap";
 
 const node = (id: number, parent: number | null, title: string, path: string | null = null, fragment: string | null = null): SitemapNode => ({ id, parent_id: parent, title, path, fragment, href: null });
 
@@ -53,19 +53,16 @@ describe("sitemap", () => {
     expect(visibleRows(m, new Set([1, 2]))).toEqual([0, 1, 2, 3, 4, 5]);
     expect(visibleRows(m, new Set([2]))).toEqual([0, 1, 5]);
   });
-  it("路径查找精确匹配优先，再大小写不敏感", () => {
+  it("只按实际条目路径匹配，保留大小写", () => {
     const twin = buildTree([node(0, null, "A", "/Page.htm"), node(1, null, "a", "/page.htm")]);
     expect(nodeForPath(twin, "/page.htm")).toBe(1);
     expect(nodeForPath(twin, "/Page.htm")).toBe(0);
-    expect(nodeForPath(twin, "/PAGE.htm")).toBe(0);
-    expect(canonicalPath(twin, "/page.htm")).toBe("/page.htm");
+    expect(nodeForPath(twin, "/PAGE.htm")).toBeNull();
   });
-  it("路径查找大小写不敏感，锚点优先", () => {
-    expect(nodeForPath(m, "/CH1/ROLE.HTM")).toBe(2);
+  it("同一条目优先匹配锚点", () => {
+    expect(nodeForPath(m, "/CH1/ROLE.HTM")).toBeNull();
     expect(nodeForPath(m, "/ch1/role.htm", "attr")).toBe(3);
     expect(nodeForPath(m, "/none.htm")).toBeNull();
-    expect(canonicalPath(m, "/CH1/role.HTM")).toBe("/Ch1/Role.htm");
-    expect(canonicalPath(m, "/missing.htm")).toBe("/missing.htm");
   });
   it("祖先、章节路径与当前章", () => {
     expect(ancestors(m, 3)).toEqual([1, 2]);

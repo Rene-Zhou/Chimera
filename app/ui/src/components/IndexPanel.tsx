@@ -6,8 +6,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Search, X } from "lucide-react";
-import { buildIndex, nodeForPath, type TreeModel } from "../lib/sitemap";
-import { fileName, pathKey } from "../lib/paths";
+import { buildIndex, type TreeModel } from "../lib/sitemap";
+import { entryPath, fileName } from "../lib/paths";
+import { nodeForPath } from "../lib/sitemap";
 import { loadIndex, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { activeTab, useTabs } from "../state/tabs";
@@ -54,7 +55,8 @@ export function IndexPanel({ book }: { book: string }) {
     });
     return out;
   }, [entries, q, open]);
-  const curKey = tab?.bookId === book && tab.path ? pathKey(tab.path) : null;
+  // 当前页按条目身份判断：路径完全一致，不折叠大小写。
+  const curKey = tab?.bookId === book && tab.path ? entryPath(tab.path) : null;
 
   return (
     <>
@@ -71,6 +73,13 @@ export function IndexPanel({ book }: { book: string }) {
           placeholder={t("index.filterPlaceholder", { count: entries.length })}
           autoComplete="off"
           spellCheck={false}
+          onKeyDown={(e) => {
+            // Esc 先清空筛选（与目录、搜索的筛选框一致），空时交给外壳（关闭浮层等）。
+            if (e.key === "Escape" && filter) {
+              setFilter("");
+              e.stopPropagation();
+            }
+          }}
         />
         {filter && (
           <button className="ibtn" aria-label={t("common.clear")} onClick={() => setFilter("")}>
@@ -161,7 +170,7 @@ function IndexList({
     closeOverlay();
   };
   const move = (e: React.KeyboardEvent<HTMLElement>, delta: number) => {
-    const list = [...(ref.current?.querySelectorAll<HTMLElement>(".kw") ?? [])];
+    const list = [...(ref.current?.querySelectorAll<HTMLElement>("button.kw") ?? [])];
     const i = list.indexOf(e.currentTarget);
     list[i + delta]?.focus();
   };
@@ -182,19 +191,19 @@ function IndexList({
           if (row.kind === "target") {
             const n = model.nodes[row.node]!;
             return (
-              <button key={`t${row.node}`} className="kw" role="listitem" style={style} aria-current={curKey !== null && n.path !== null && pathKey(n.path) === curKey} onClick={(e) => openNode(row.node, e.metaKey || e.ctrlKey)} onKeyDown={keyDown}>
-                <span className="t">{targetTitle(row.node)}</span>
-              </button>
+              <div key={`t${row.node}`} role="listitem" className="kw-li" style={style}>
+                <button className="kw" aria-current={curKey !== null && n.path === curKey} onClick={(e) => openNode(row.node, e.metaKey || e.ctrlKey)} onKeyDown={keyDown}>
+                  <span className="t">{targetTitle(row.node)}</span>
+                </button>
+              </div>
             );
           }
           const multi = entry.targets.length > 1;
-          const current = curKey !== null && entry.targets.some((id) => pathKey(model.nodes[id]!.path ?? "") === curKey);
+          const current = curKey !== null && entry.targets.some((id) => model.nodes[id]!.path === curKey);
           return (
+            <div key={`k${entry.id}`} role="listitem" className="kw-li" style={style}>
             <button
-              key={`k${entry.id}`}
               className="kw"
-              role="listitem"
-              style={style}
               aria-current={current}
               aria-expanded={multi ? expandedEntries.has(row.entry) : undefined}
               disabled={entry.targets.length === 0}
@@ -206,6 +215,7 @@ function IndexList({
               </span>
               <span className="m">{multi ? t("index.targets", { count: entry.targets.length }) : entry.targets[0] !== undefined ? targetTitle(entry.targets[0]) : ""}</span>
             </button>
+            </div>
           );
         })}
       </div>

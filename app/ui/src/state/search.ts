@@ -1,10 +1,27 @@
 /**
  * 全文搜索（F5、S-4、S-5、C10）：调用 `search_start`，轮询 `search_status`，新的查询会取消旧任务。
+ *
+ * 结果与发起时的完整上下文（书、会话、查询、范围、章节、精确模式）一起保存。失效判断在状态层：
+ * 激活标签的书或会话与书内结果的上下文不一致时清除结果（{@link watchSearchContext}），不依赖面板组件的生命周期。
  */
 import { create } from "zustand";
 import { errorCode, invokeCommand, type SearchInput, type SearchProgress, type SearchReport } from "../ipc/client";
+import { chapterOf } from "../lib/sitemap";
+import { tocModel } from "./books";
+import { useTocUi } from "./toc";
+import { activeTab, useTabs } from "./tabs";
 
 export type SearchScope = "book" | "chapter" | "library";
+
+export interface SearchContext {
+  query: string;
+  scope: SearchScope;
+  exact: boolean;
+  /** 书内范围的书与会话（书库范围时为发起标签的，可能为 null）。 */
+  book: string | null;
+  session: string | null;
+  chapterNode: number | null;
+}
 
 interface SearchState {
   query: string;
@@ -14,11 +31,13 @@ interface SearchState {
   progress: SearchProgress | null;
   report: SearchReport | null;
   error: string | null;
-  /** 发起时的范围与书，用于结果说明。 */
-  ran: { query: string; scope: SearchScope; book: string | null } | null;
+  /** 发起时的完整上下文：结果说明与失效判断。 */
+  ran: SearchContext | null;
   collapsed: ReadonlySet<string>;
   selected: string | null;
   recent: string[];
+  /** 检索完成过的书（索引已建立），状态栏显示“索引已就绪”。 */
+  indexed: string[];
   set(p: Partial<Pick<SearchState, "query" | "scope" | "exact" | "collapsed" | "selected">>): void;
 }
 
@@ -34,6 +53,7 @@ export const useSearch = create<SearchState>((set) => ({
   collapsed: new Set(),
   selected: null,
   recent: [],
+  indexed: [],
   set(p) {
     set(p);
   },
@@ -51,7 +71,10 @@ export function clearResults() {
   useSearch.setState({ status: "idle", report: null, progress: null, error: null, selected: null, ran: null });
 }
 
-/** 结果概况：命中处数、展示的页数、实际页数（`total_pages`）与是否被截断。 */
+/**
+ * 结果概况：命中处数、展示的页数、实际页数（`total_pages`）与是否被截断。
+ * 截断时 `matches` 只统计已展示的页面（界面上写明“已展示的 n 页中”）。
+ */
 export function summarize(report: SearchReport) {
   let matches = 0;
   let shown = 0;
@@ -81,18 +104,63 @@ export function searchInput(
   if (!q) return null;
   if (scope === "library") return { scope: ctx.session ? { type: "library", session: ctx.session } : { type: "library" }, query: q, exact, limit: SEARCH_LIMIT };
   if (!ctx.session) return null;
-  if (scope === "chapter" && ctx.chapterNode !== null) {
+  if (scope === "chapter") {
+    if (ctx.chapterNode === null) return null;
     return { scope: { type: "session", session: ctx.session, toc_node: ctx.chapterNode }, query: q, exact, limit: SEARCH_LIMIT };
   }
   return { scope: { type: "session", session: ctx.session }, query: q, exact, limit: SEARCH_LIMIT };
 }
 
+/** 由输入与发起时的书得到完整上下文。 */
+export function contextOf(input: SearchInput, book: string | null): SearchContext {
+  const sc = input.scope;
+  return {
+    query: input.query,
+    scope: sc.type === "library" ? "library" : sc.toc_node !== undefined ? "chapter" : "book",
+    exact: input.exact,
+    book,
+    session: sc.session ?? null,
+    chapterNode: sc.type === "session" ? (sc.toc_node ?? null) : null,
+  };
+}
+
+/** 书内结果是否仍属于激活标签（书与会话都一致）；书库范围的结果与标签无关。 */
+export function resultsValidFor(ran: SearchContext | null, tab: { bookId: string; session: string } | null): boolean {
+  if (!ran) return true;
+  if (ran.scope === "library") return true;
+  return tab !== null && ran.book === tab.bookId && ran.session === tab.session;
+}
+
+/** 面板卸载后仍核对查询条件、标签与当前章。清空的同时取消任务，迟到的响应不能再写回。 */
+export function watchSearchContext(): () => void {
+  function check() {
+    const { ran, status, query, exact, scope } = useSearch.getState();
+    if (!ran || status === "idle") return;
+    if (!resultsValidFor(ran, activeTab()) || ran.query !== query.trim() || ran.scope !== scope || ran.exact !== exact) {
+      clearResults();
+      return;
+    }
+    if (ran.scope === "chapter" && ran.book) {
+      const model = tocModel(ran.book);
+      const node = useTocUi.getState().current[ran.book];
+      if (!model || node == null || chapterOf(model, node) !== ran.chapterNode) clearResults();
+    }
+  }
+  const offTabs = useTabs.subscribe(check);
+  const offToc = useTocUi.subscribe((s, prev) => {
+    if (s.current !== prev.current) check();
+  });
+  const offSearch = useSearch.subscribe((s, prev) => {
+    if (s.query !== prev.query || s.exact !== prev.exact || s.scope !== prev.scope) check();
+  });
+  return () => { offTabs(); offToc(); offSearch(); };
+}
+
 export async function runSearch(input: SearchInput, book: string | null) {
   cancelSearch();
   const token = current.token;
-  const { scope } = useSearch.getState();
   // 新查询运行期间不显示旧结果（旧结果可能来自另一本书或另一个标签的会话）。
-  useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: { query: input.query, scope, book } });
+  useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: contextOf(input, book) });
   try {
     const job = await invokeCommand("search_start", { request: input });
     if (current.token !== token) {
@@ -111,7 +179,10 @@ export async function runSearch(input: SearchInput, book: string | null) {
       current.job = null;
       if (status.state === "finished") {
         const recent = [input.query, ...useSearch.getState().recent.filter((q) => q !== input.query)].slice(0, 8);
-        useSearch.setState({ status: "done", report: status.result, progress: null, recent });
+        const indexed = new Set(useSearch.getState().indexed);
+        for (const g of status.result.groups) indexed.add(g.book);
+        if (book && !status.result.unavailable_books.includes(book)) indexed.add(book);
+        useSearch.setState({ status: "done", report: status.result, progress: null, recent, indexed: [...indexed].slice(-64) });
       } else if (status.state === "failed") useSearch.setState({ status: "error", error: status.error.code, progress: null });
       else useSearch.setState({ status: "idle", progress: null });
       return;

@@ -5,7 +5,10 @@
  *   （内容消息只能走 contentHost.ts 中按授权规则映射的动作）。
  * - 每个标签独占一个内容会话：新标签（包括书页请求的新标签）经 `fork_session` 取得同一本书的新会话，
  *   持有者凭证不在标签之间复用；标签关闭或换书时关闭它自己的会话。
- * - 异步动作完成时用 {@link bindingCurrent} 重新核对来源绑定，过期结果丢弃，并释放为它创建的会话。
+ * - 异步动作完成时用 {@link bindingCurrent} 重新核对来源绑定，过期结果丢弃，并经 {@link closeSession}
+ *   释放为它创建的会话（失败时统一提示）。
+ * - 关闭中的标签（`closing`）不再接受导航、新标签与跨书结果；关闭完成时按标签当时实际持有的会话释放。
+ * - 书页发起的请求返回时来源已转到后台：新标签在后台打开，不抢占前台，也不弹出窗口。
  */
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
@@ -13,7 +16,7 @@ import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../
 import { documentUrl, entryPath, fileName, pageUrl } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
-import { callHooks } from "./readerHooks";
+import { callHooks, hooksOpenLocator } from "./readerHooks";
 import { makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
 import { useLibrary } from "./library";
@@ -55,7 +58,7 @@ export function revealInTab(tabId: string, locator: PageLocator, highlight: bool
  */
 export function bindingCurrent(binding: FrameBinding): Tab | null {
   const tab = tabById(binding.tabId);
-  if (!tab || tab.kind !== "page" || tab.session !== binding.session || tab.bookId !== binding.bookId) return null;
+  if (!tab || tab.closing || tab.kind !== "page" || tab.session !== binding.session || tab.bookId !== binding.bookId) return null;
   const conn = connections.get(tab.id);
   if (!conn || conn !== binding.connection || conn.isClosed || conn.currentGeneration !== binding.generation) return null;
   return tab;
@@ -67,7 +70,15 @@ export function sessionOf(tab: Tab | null): OpenSession | null {
   return tab ? (useBooks.getState().sessions[tab.session] ?? null) : null;
 }
 
-/** 关闭一个会话（Rust 同时取消它的检索任务）。失败时提示，不静默忽略；不记录会话值。 */
+/** 标签是否为当前激活标签。 */
+export function isActiveTab(tabId: string): boolean {
+  return useTabs.getState().activeId === tabId;
+}
+
+/**
+ * 关闭一个会话（Rust 同时取消它的检索任务）。失败时提示，不静默忽略；不记录会话值。
+ * 过期的 fork、跨书结果（从未交给任何标签的会话）也经这里释放，失败时同样提示。
+ */
 export async function closeSession(session: string): Promise<void> {
   useBooks.getState().removeSession(session);
   try {
@@ -130,11 +141,24 @@ function pageTabFor(s: OpenSession, opts: { url?: string; path?: string | null; 
   });
 }
 
-/** 打开一本书（用户操作或系统打开请求）。在新标签中显示默认页或深链接位置。 */
+/**
+ * 打开一本书（用户操作或系统打开请求）。在新标签中显示深链接位置；未指定位置时恢复上次的阅读位置（F11），
+ * 没有保存的位置时显示默认页。保存的位置失效（页面已不存在）时退回默认页。
+ */
 export async function openBookFile(path: string, locator?: Locator | null): Promise<boolean> {
   try {
-    const opened = await invokeCommand("open_book", locator ? { path, locator } : { path });
-    adoptOpened(opened, { newTab: true });
+    let opened: OpenedBook;
+    let highlight = true;
+    const saved = locator ? null : await hooksOpenLocator(path);
+    if (saved) {
+      highlight = false;
+      try {
+        opened = await invokeCommand("open_book", { path, locator: saved });
+      } catch {
+        opened = await invokeCommand("open_book", { path });
+      }
+    } else opened = await invokeCommand("open_book", locator ? { path, locator } : { path });
+    adoptOpened(opened, { newTab: true, highlight });
     void useLibrary.getState().refresh();
     return true;
   } catch (e) {
@@ -144,17 +168,29 @@ export async function openBookFile(path: string, locator?: Locator | null): Prom
 }
 
 /** 登记新会话并在新标签中显示，或替换指定标签（换书：旧会话随即关闭）。 */
-export function adoptOpened(opened: OpenedBook, opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null }): Tab {
+export function adoptOpened(
+  opened: OpenedBook,
+  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean },
+): Tab {
   const s = useBooks.getState().addSession(opened);
   const locator = opened.locator;
-  const tab = pageTabFor(s, locator ? { path: locator.path, reveal: { locator: stripBook(locator), highlight: true } } : {});
+  const tab = opts.home
+    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title })
+    : pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
   const tabs = useTabs.getState();
   if (!opts.newTab && opts.replace) {
     // 同一标签换书：新会话 → ContentFrame 以新的 key 换一个 iframe 元素（不同书不共享浏览上下文）。
-    const old = opts.replace;
-    const replaced = { ...tab, id: old.id };
-    tabs.update(old.id, replaced);
-    if (old.session !== s.session) void closeSession(old.session);
+    // 按标签当时实际持有的会话释放旧会话；标签已在关闭时不替换，释放新会话。
+    const current = tabById(opts.replace.id);
+    if (!current || current.closing) {
+      void closeSession(s.session);
+      return opts.replace;
+    }
+    const replaced = { ...tab, id: current.id };
+    lastRecorded.delete(current.id);
+    connections.get(current.id)?.invalidate();
+    tabs.update(current.id, replaced);
+    if (current.session !== s.session) void closeSession(current.session);
     void loadToc(replaced);
     return replaced;
   }
@@ -178,13 +214,16 @@ export function openLibraryBook(book: LibraryBook) {
 
 /**
  * 为同一本书新开标签：`fork_session` 取得独立的新会话（新凭证、新内容前缀），在新会话下生成地址。
- * `binding` 给出时（书页发起的请求），返回后重新核对，来源已过期就丢弃结果并关闭新会话。
+ * 返回后重新核对来源：书页发起的请求核对完整绑定（`binding`），主界面发起的核对标签、会话与 BookId；
+ * 来源过期（含正在关闭）就丢弃结果并经 {@link closeSession} 释放新会话。书页发起的请求返回时来源已不在前台，
+ * 新标签在后台打开。
  */
 export async function forkTab(
   source: Tab,
   target: { kind: "home" } | { kind: "page"; path: string; fragment: string | null; url?: string; reveal?: { locator: PageLocator; highlight: boolean } | null },
   opts: { binding?: FrameBinding; activate?: boolean } = {},
 ): Promise<Tab | null> {
+  if (source.closing) return null;
   const origin = sessionOf(source);
   if (!origin) return null;
   const resolved = target.kind === "page" && !target.url ? await resolveTarget(origin, target) : null;
@@ -198,8 +237,9 @@ export async function forkTab(
     return null;
   }
   const sourceNow = opts.binding ? bindingCurrent(opts.binding) : tabById(source.id);
-  if (!sourceNow || sourceNow.session !== source.session || opened.info.book !== source.bookId) {
-    void invokeCommand("close_session", { session: opened.session }).catch(() => {});
+  if (!sourceNow || sourceNow.closing || sourceNow.session !== source.session || sourceNow.bookId !== source.bookId || opened.info.book !== source.bookId) {
+    // 从未交给任何标签的会话：直接关闭，失败时统一提示。
+    void closeSession(opened.session);
     return null;
   }
   const s = useBooks.getState().addSession(opened);
@@ -214,7 +254,8 @@ export async function forkTab(
     const rebased = s.contentBase + url!.slice(origin.contentBase.length);
     tab = pageTabFor(s, { url: rebased, path, fragment, reveal });
   }
-  useTabs.getState().add(tab, { after: source.id, activate: opts.activate !== false });
+  const background = opts.binding !== undefined && !isActiveTab(sourceNow.id);
+  useTabs.getState().add(tab, { after: sourceNow.id, activate: opts.activate !== false && !background });
   return tab;
 }
 
@@ -228,7 +269,7 @@ const lastRecorded = new Map<string, string>();
  */
 export function recordPosition(tabId: string, locator: PageLocator) {
   const tab = tabById(tabId);
-  if (!tab) return;
+  if (!tab?.ready || tab.kind !== "page" || tab.path !== locator.path) return;
   const full: Locator = { ...locator, book: tab.bookId };
   const key = JSON.stringify(full);
   if (lastRecorded.get(tabId) === key) return;
@@ -242,13 +283,18 @@ export function recordPosition(tabId: string, locator: PageLocator) {
 async function capturePosition(tab: Tab, timeoutMs = 150) {
   const conn = connections.get(tab.id);
   if (!conn?.isReady) return;
+  const generation = conn.currentGeneration;
   const position = await conn.requestPosition(timeoutMs);
-  if (position) recordPosition(tab.id, position);
+  const current = tabById(tab.id);
+  if (position && current?.session === tab.session && current.nav === tab.nav &&
+      connections.get(tab.id) === conn && conn.currentGeneration === generation && !conn.isClosed) {
+    recordPosition(tab.id, position);
+  }
 }
 
 // ───────────── 标签内导航 ─────────────
 
-type PageAddress = { path: string; fragment?: string | null } | { href: string };
+type PageAddress = { path: string; fragment?: string | null; query?: string | null } | { href: string };
 
 export type OpenTarget = PageAddress & {
   /** 打开后定位（C10 搜索命中、书签、引用）。 */
@@ -256,11 +302,13 @@ export type OpenTarget = PageAddress & {
   newTab?: boolean;
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
   binding?: FrameBinding;
+  /** 历史前进后退自身发起的导航：不新增历史项。 */
+  historyDirection?: -1 | 1;
 };
 
 async function resolveTarget(session: OpenSession, target: OpenTarget) {
   const href = "href" in target ? target.href : pageUrl(
-    session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment,
+    session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment, target.query,
   );
   if (!href) {
     notify(i18n.t("errors.linkTooLong"));
@@ -270,7 +318,7 @@ async function resolveTarget(session: OpenSession, target: OpenTarget) {
     const result = await invokeCommand("resolve_page_target", { session: session.session, href });
     // 旧版 CLI 定位可能直接使用文件名中的百分号。
     if (!result.exists && "path" in target && target.reveal && target.path.includes("%")) {
-      const legacy = pageUrl(session.contentBase, target.path, target.fragment);
+      const legacy = pageUrl(session.contentBase, target.path, target.fragment, target.query);
       if (legacy && legacy !== href) {
         const fallback = await invokeCommand("resolve_page_target", { session: session.session, href: legacy });
         if (fallback.exists) return fallback;
@@ -288,11 +336,12 @@ async function resolveTarget(session: OpenSession, target: OpenTarget) {
  * - 新标签：`fork_session` 取得新会话。
  * - 同一文档（去掉锚点后的规范地址与当前文档完全相同，路径区分大小写、包含查询参数）且书页已就绪：
  *   **不设置 src**（只改锚点的导航不触发 load，端口会断开），改用 bridge `reveal` 定位。
- * - 跨文档：先有时限地取回当前位置，再关闭旧端口、设置 src；清空该页专属的位置、选区与滚动状态。
+ * - 跨文档：先有时限地取回当前位置，再同步递增加载代次、关闭旧端口、设置 src；清空该页专属的位置、选区与滚动状态。
+ * - 关闭中的标签不再导航；异步步骤之后都重新核对（会话、导航代次、书页绑定、是否在关闭）。
  */
 export async function openPage(tabId: string, target: OpenTarget): Promise<Tab | null> {
   const tab = tabById(tabId);
-  if (!tab) return null;
+  if (!tab || tab.closing) return null;
   const s = sessionOf(tab);
   if (!s) return null;
   const resolved = await resolveTarget(s, target);
@@ -300,7 +349,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   const { path, fragment, url } = resolved;
   const navigationCurrent = () => {
     const current = tabById(tab.id);
-    return current?.session === tab.session && current.nav === tab.nav &&
+    return current?.session === tab.session && current.nav === tab.nav && current.fragment === tab.fragment && !current.closing &&
       (!target.binding || bindingCurrent(target.binding) !== null);
   };
   if (!navigationCurrent()) return null;
@@ -309,18 +358,22 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   }
   const locator: PageLocator = target.reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
   const highlight = target.reveal?.highlight ?? false;
-  callHooks("beforeNavigate", tab, { path, fragment });
+  // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
+  await capturePosition(tab);
+  if (!navigationCurrent()) return null;
+  callHooks("beforeNavigate", tab, { path, fragment, query: resolved.query, ...(target.historyDirection && { historyDirection: target.historyDirection }) });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {
     if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path }, highlight);
     else revealInTab(tab.id, { path, progress: 0 }, false);
-    useTabs.getState().update(tab.id, { fragment });
+    lastRecorded.delete(tab.id);
+    useTabs.getState().update(tab.id, { fragment, position: null });
     return tabById(tab.id);
   }
-  await capturePosition(tab);
-  if (!navigationCurrent()) return null;
   lastRecorded.delete(tab.id);
+  // 同步递增加载代次：旧文档此后的消息与以旧代次为绑定的异步结果立即失效（不等 ContentFrame 设置 src）。
+  connections.get(tab.id)?.invalidate();
   useTabs.getState().update(tab.id, (t) => ({
     kind: "page",
     url,
@@ -346,26 +399,35 @@ export function openInActive(target: OpenTarget) {
   return Promise.resolve(null);
 }
 
-/** 新建标签：书籍首页（DESIGN §10 决定 11），与来源标签同一本书但会话独立。 */
-export function newHomeTab(fromTabId?: string | null): Promise<Tab | null> {
+/**
+ * 新建标签：书籍首页（DESIGN §10 决定 11），与来源标签同一本书但会话独立。
+ * 书页转发的快捷键（`binding`）由 contentHost 先扣减敏感预算，fork 返回时核对来源绑定。
+ */
+export function newHomeTab(fromTabId?: string | null, binding?: FrameBinding): Promise<Tab | null> {
   const { tabs, activeId } = useTabs.getState();
-  const source = tabs.find((t) => t.id === (fromTabId ?? activeId)) ?? tabs[tabs.length - 1];
-  if (!source) return Promise.resolve(null);
-  return forkTab(source, { kind: "home" });
+  const live = tabs.filter((t) => !t.closing);
+  const source = binding ? tabById(binding.tabId) : (live.find((t) => t.id === (fromTabId ?? activeId)) ?? live[live.length - 1]);
+  if (!source || source.closing) return Promise.resolve(null);
+  return forkTab(source, { kind: "home" }, binding ? { binding } : {});
 }
 
-/** 关闭标签：有时限地取回位置，再关闭端口与它自己的会话，清理限流状态。 */
+/**
+ * 关闭标签：先标记为关闭中（此后不再接受导航、新标签与跨书结果），有时限地取回位置，
+ * 再移除标签、关闭端口，并按标签**此刻实际持有**的会话释放（等待期间不会再被替换）。
+ */
 export async function closeTab(id: string): Promise<void> {
   const tab = tabById(id);
-  if (!tab) return;
+  if (!tab || tab.closing) return;
+  useTabs.getState().update(id, { closing: true });
   await capturePosition(tab);
-  if (!tabById(id)) return;
+  const final = tabById(id);
+  if (!final) return;
   useTabs.getState().remove(id);
   const conn = connections.get(id);
   if (conn) unregisterConnection(id, conn);
   lastRecorded.delete(id);
   forgetTab(id);
-  void closeSession(tab.session);
+  void closeSession(final.session);
 }
 
 export function switchToIndex(i: number) {
@@ -378,7 +440,9 @@ export function switchToIndex(i: number) {
 export function openDefaultPage(tabId: string) {
   const tab = tabById(tabId);
   const s = tab && sessionOf(tab);
-  if (!tab || !s) return;
+  if (!tab || !s || tab.closing) return;
+  connections.get(tab.id)?.invalidate();
+  lastRecorded.delete(tab.id);
   useTabs.getState().update(tab.id, (t) => ({
     kind: "page",
     url: s.url,
@@ -405,6 +469,16 @@ export function confirmDocument(tab: Tab, readyPath: string): string | null {
   return samePath ? tab.docUrl : null;
 }
 
+/** 书页自己导航（不经主界面）或同路径重载：该标签的位置去重记录失效。 */
+export function forgetRecordedPosition(tabId: string) {
+  lastRecorded.delete(tabId);
+}
+
+/** 跨书在原标签替换前有时限地采集位置（导出给 contentHost）。 */
+export function capturePositionOf(tab: Tab, timeoutMs = 150) {
+  return capturePosition(tab, timeoutMs);
+}
+
 // ───────────── 外链 ─────────────
 
 let externalBusy = false;
@@ -419,10 +493,17 @@ export async function openExternal(session: string, url: string, binding?: Frame
   externalBusy = true;
   try {
     const confirmation = await invokeCommand("prepare_external_link", { session, url });
-    if (binding && !bindingCurrent(binding)) return;
+    // 请求发起后来源已过期或转到后台：不弹出确认框。
+    if (binding) {
+      const tab = bindingCurrent(binding);
+      if (!tab || !isActiveTab(tab.id)) return;
+    }
     const result = await invokeCommand("open_external_link", { token: confirmation.token });
+    // 返回时来源已过期：不再给出提示。
+    if (binding && !bindingCurrent(binding)) return;
     if (!result.opened) notify(i18n.t("external.notOpened"), "info");
   } catch (e) {
+    if (binding && !bindingCurrent(binding)) return;
     notify(i18n.t(`external.error.${errorCode(e)}`, { defaultValue: i18n.t("external.error.default") }));
   } finally {
     externalBusy = false;

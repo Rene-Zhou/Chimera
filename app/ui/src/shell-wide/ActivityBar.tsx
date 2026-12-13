@@ -30,8 +30,8 @@ export function ActivityBar() {
         aria-label={name}
         data-tip={key ? `${name} ${formatShortcut(key)}` : name}
         data-tip-pos="right"
-        onClick={() => {
-          toggleLeft(v.id);
+        onClick={(e) => {
+          toggleLeft(v.id, e.currentTarget);
           if (v.id === "search" && leftVisible(useLayout.getState())) requestFocus("search");
         }}
       >

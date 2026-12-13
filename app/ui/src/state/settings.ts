@@ -4,8 +4,12 @@
  * 顶层键（DESIGN §3.5.1 的四项加上外壳自己的偏好）：
  * `appearance.mode`、`appearance.scheme`、`appearance.customSchemes`、`reading.pageScheme`、
  * `reading.defaults`（字体、字号、行高、行宽、优化排版；WP2.5 读取后经 `buildThemePayload()` 下发书页）、
- * `ui.language`、`toc.autoReveal`（C8 开关）、`layout.panels`、`bookmarks.notes`、`toc.expanded`。
+ * `ui.language`、`toc.autoReveal`（C8 开关）、`layout.panels`、`reading.zoom`（书页缩放百分比）、
+ * `session.tabs`（重启后恢复的标签，见 reader/restore.ts）、`onboarding.v1Import`（v1 导入引导的结果）。
  * 读取时逐项校验，非法值回退默认值（设置库也可能含 v1 导入或旧版本写入的键）。
+ *
+ * WP2.4 曾用 `bookmarks.notes`、`toc.expanded` 暂存书签备注与目录展开状态；WP2.2b 契约提供了
+ * `bookmark_update` 与 `toc_expansion_get/set` 之后，这两个键只在启动时由 reader/migrate.ts 迁移并清空。
  */
 import { create } from "zustand";
 import {
@@ -28,7 +32,10 @@ import {
   type SchemeSeeds,
   type UiTheme,
 } from "../design";
+import type { Locator } from "../../../bridge/protocol";
 import { invokeCommand, type Json, type JsonObject } from "../ipc/client";
+import { clampZoom, ZOOM_DEFAULT } from "../reader/zoom";
+import { v1Display } from "./v1Settings";
 import { layoutLimits, type LeftView } from "./layout";
 
 export type Language = "system" | "zh-CN" | "en";
@@ -51,9 +58,29 @@ export interface Settings {
   language: Language;
   autoReveal: boolean;
   panels: PanelPrefs;
-  bookmarkNotes: Record<string, string>;
-  tocExpanded: Record<string, number[]>;
+  /** 书页缩放（百分比，50–200）。 */
+  zoom: number;
+  /** 上次关闭时打开的标签（重启后恢复）；null 表示没有记录。 */
+  sessionTabs: SavedTabs | null;
+  /** v1 导入引导：`done` 已导入，`dismissed` 用户选择暂不导入，null 未询问。 */
+  v1Import: "done" | "dismissed" | null;
 }
+
+/** 重启后恢复的标签：书文件路径、BookId 与阅读位置（不含任何会话凭证）。 */
+export interface SavedTab {
+  file: string;
+  book: string;
+  kind: "home" | "page";
+  locator: Locator | null;
+}
+
+export interface SavedTabs {
+  tabs: SavedTab[];
+  active: number;
+}
+
+/** 恢复的标签数上限。 */
+export const MAX_SAVED_TABS = 24;
 
 export const SETTING_KEYS = {
   mode: "appearance.mode",
@@ -64,8 +91,9 @@ export const SETTING_KEYS = {
   language: "ui.language",
   autoReveal: "toc.autoReveal",
   panels: "layout.panels",
-  bookmarkNotes: "bookmarks.notes",
-  tocExpanded: "toc.expanded",
+  zoom: "reading.zoom",
+  sessionTabs: "session.tabs",
+  v1Import: "onboarding.v1Import",
 } as const satisfies Record<keyof Settings, string>;
 
 const { pageScheme: _omit, ...readingDefaults } = defaultReadingSettings;
@@ -79,13 +107,15 @@ export const defaultSettings: Settings = {
   language: "system",
   autoReveal: true,
   panels: { leftOpen: true, leftWidth: 288, leftView: "toc", rightOpen: false, rightWidth: 360 },
-  bookmarkNotes: {},
-  tocExpanded: {},
+  zoom: ZOOM_DEFAULT,
+  sessionTabs: null,
+  v1Import: null,
 };
 
-/** 记住展开状态的书数与每本书的节点数上限（设置库不宜过大）。 */
-export const TOC_EXPANDED_LIMITS = { books: 24, nodes: 4000 } as const;
-export const NOTE_MAX = 500;
+/** 旧设置键（WP2.4），只用于迁移。 */
+export const LEGACY_KEYS = { bookmarkNotes: "bookmarks.notes", tocExpanded: "toc.expanded" } as const;
+/** 书签备注上限（契约：至多 2000 个 Unicode 字符）。 */
+export const NOTE_MAX = 2000;
 /** 自定义配色方案的数量上限（读取与保存一致）。 */
 export const MAX_CUSTOM_SCHEMES = 32;
 
@@ -152,7 +182,8 @@ function parsePanels(v: unknown): PanelPrefs {
 export function parseSettings(raw: JsonObject): Settings {
   const s = { ...defaultSettings };
   const k = SETTING_KEYS;
-  const mode = raw[k.mode];
+  const legacy = v1Display(raw);
+  const mode = raw[k.mode] ?? legacy.mode;
   if (mode === "system" || mode === "light" || mode === "dark") s.mode = mode;
   const customs = raw[k.customSchemes];
   if (Array.isArray(customs)) {
@@ -167,27 +198,47 @@ export function parseSettings(raw: JsonObject): Settings {
   if (typeof scheme === "string" && (scheme in presetSchemes || s.customSchemes.some((c) => c.id === scheme))) s.scheme = scheme;
   const page = raw[k.pageScheme];
   if (page === "follow" || page === "original" || readingSchemeIds.includes(page as never)) s.pageScheme = page as PageSchemeChoice;
-  s.reading = parseReading(raw[k.reading]);
-  const lang = raw[k.language];
+  s.reading = parseReading(raw[k.reading] ?? legacy.reading);
+  const lang = raw[k.language] ?? legacy.language;
   if (lang === "system" || lang === "zh-CN" || lang === "en") s.language = lang;
   if (typeof raw[k.autoReveal] === "boolean") s.autoReveal = raw[k.autoReveal] as boolean;
   s.panels = parsePanels(raw[k.panels]);
-  const notes = raw[k.bookmarkNotes];
-  if (isObj(notes)) {
-    s.bookmarkNotes = Object.fromEntries(
-      Object.entries(notes).filter(([id, n]) => /^\d{1,15}$/.test(id) && typeof n === "string" && n.length <= NOTE_MAX),
-    ) as Record<string, string>;
-  }
-  const expanded = raw[k.tocExpanded];
-  if (isObj(expanded)) {
-    s.tocExpanded = Object.fromEntries(
-      Object.entries(expanded)
-        .filter(([book, ids]) => /^[0-9a-f]{64}$/.test(book) && Array.isArray(ids))
-        .slice(-TOC_EXPANDED_LIMITS.books)
-        .map(([book, ids]) => [book, (ids as unknown[]).filter((i): i is number => Number.isInteger(i) && (i as number) >= 0).slice(0, TOC_EXPANDED_LIMITS.nodes)]),
-    );
-  }
+  s.zoom = clampZoom(raw[k.zoom] ?? legacy.zoom);
+  s.sessionTabs = parseSavedTabs(raw[k.sessionTabs]);
+  const v1 = raw[k.v1Import];
+  if (v1 === "done" || v1 === "dismissed") s.v1Import = v1;
   return s;
+}
+
+const BOOK_ID = /^[0-9a-f]{64}$/;
+
+/** 结构校验 Locator（只用于从设置恢复；打开时 Rust 还会再校验一次）。 */
+export function parseLocator(v: unknown, book?: string): Locator | null {
+  if (!isObj(v) || typeof v.book !== "string" || !BOOK_ID.test(v.book) || (book !== undefined && v.book !== book)) return null;
+  if (typeof v.path !== "string" || !v.path.startsWith("/") || v.path.length > 1024) return null;
+  const out: Locator = { book: v.book, path: v.path };
+  if (typeof v.fragment === "string" && v.fragment.length <= 1024) out.fragment = v.fragment;
+  if (typeof v.css === "string" && v.css.length <= 1024) out.css = v.css;
+  if (typeof v.progress === "number" && v.progress >= 0 && v.progress <= 1) out.progress = v.progress;
+  const q = v.quote;
+  if (isObj(q) && typeof q.exact === "string" && q.exact.length > 0 && q.exact.length <= 16384) {
+    out.quote = { exact: q.exact };
+    if (typeof q.prefix === "string" && q.prefix.length <= 1024) out.quote.prefix = q.prefix;
+    if (typeof q.suffix === "string" && q.suffix.length <= 1024) out.quote.suffix = q.suffix;
+  }
+  return out;
+}
+
+function parseSavedTabs(v: unknown): SavedTabs | null {
+  if (!isObj(v) || !Array.isArray(v.tabs)) return null;
+  const tabs: SavedTab[] = [];
+  for (const t of v.tabs.slice(0, MAX_SAVED_TABS)) {
+    if (!isObj(t) || typeof t.file !== "string" || !t.file || t.file.length > 4096 || typeof t.book !== "string" || !BOOK_ID.test(t.book)) continue;
+    const kind = t.kind === "home" ? "home" : "page";
+    tabs.push({ file: t.file, book: t.book, kind, locator: kind === "page" ? parseLocator(t.locator, t.book) : null });
+  }
+  const active = typeof v.active === "number" && Number.isInteger(v.active) ? clamp(v.active, 0, Math.max(0, tabs.length - 1)) : 0;
+  return { tabs, active };
 }
 
 /** 编辑中的自定义方案（DESIGN §3.5.6：编辑器打开期间整个应用就是预览，取消时还原）。 */
@@ -212,6 +263,11 @@ interface SettingsState extends Settings {
 
 const pending = new Map<string, Json>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 写入任意键（迁移时清空旧键用）。 */
+export function persistRaw(key: string, value: Json) {
+  persist(key, value);
+}
 
 /** 立即写入尚未保存的设置（窗口关闭、测试中等待落盘时使用）。 */
 export async function flushSettings(): Promise<void> {

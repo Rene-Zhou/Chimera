@@ -41,10 +41,14 @@ export interface Tab {
   ready: boolean;
   headings: Heading[];
   position: Locator | null;
+  /** 内容页快捷键仅调整本次会话，不写入用户偏好或标签快照。 */
+  sessionZoom: number | null;
   selection: { text: string; locator: Locator | null } | null;
   scroll: ScrollState | null;
   pendingReveal: PendingReveal | null;
   error: TabError | null;
+  /** 正在关闭（等待位置采集）：不再接受导航、新标签与跨书结果。 */
+  closing: boolean;
 }
 
 interface TabsState {
@@ -73,10 +77,12 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
     ready: false,
     headings: [],
     position: null,
+    sessionZoom: null,
     selection: null,
     scroll: null,
     pendingReveal: null,
     error: null,
+    closing: false,
     ...p,
   };
 }

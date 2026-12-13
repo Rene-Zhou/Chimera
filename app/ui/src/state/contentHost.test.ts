@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { HostToContent } from "../../../bridge/protocol";
 import type { FrameBinding, FrameConnection } from "../bridge/connection";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { closeTab, openPage, recordPosition, registerConnection } from "./actions";
+import { closeTab, newHomeTab, openPage, recordPosition, registerConnection } from "./actions";
 import { useBooks } from "./books";
 import { handleContentMessage, openKlinkTarget } from "./contentHost";
 import { resetWindowLimits, trackedTabs } from "./limits";
@@ -33,6 +33,9 @@ function fakeConnection(generation = 1): Fake {
     send: (m: HostToContent) => (sent.push(m), true),
     requestPosition: async () => null,
     navigate: (url: string) => navigated.push(url),
+    invalidate: () => {
+      conn.currentGeneration += 1;
+    },
     close: () => {
       conn.isClosed = true;
     },
@@ -51,7 +54,8 @@ const deferred = <T,>() => {
   const promise = new Promise<T>((r) => (resolve = r));
   return { promise, resolve };
 };
-const bind = (over: Partial<FrameBinding> = {}): FrameBinding => ({ tabId: tab.id, bookId: BOOK, session: "S1", generation: 1, connection: fake.conn, ...over });
+/** 默认取连接当前的加载代次（主界面导航会同步递增它）。 */
+const bind = (over: Partial<FrameBinding> = {}): FrameBinding => ({ tabId: tab.id, bookId: BOOK, session: "S1", generation: fake.conn.currentGeneration, connection: fake.conn, ...over });
 const flush = async () => {
   for (let i = 0; i < 5; i += 1) await new Promise((r) => setTimeout(r, 0));
 };
@@ -110,6 +114,7 @@ beforeEach(() => {
 const ready = (path = "/Dir/Page.htm", title = "  页面\n标题 ", b = bind()) => handleContentMessage({ type: "ready", payload: { path, title, headings: [] } }, b, now());
 const navigate = (href: string, newTab = false, at = now(), b = bind()) => handleContentMessage({ type: "navigate", payload: { href, newTab } }, b, at);
 const commands = () => ipc.calls.map((c) => c.command);
+const sessionsClosed = () => ipc.calls.filter((c) => c.command === "close_session").map((c) => (c.args as { session: string }).session).sort();
 
 describe("绑定核对", () => {
   it("过期的加载代次、其他会话、其他书或其他连接实例的消息被丢弃", () => {
@@ -142,7 +147,38 @@ describe("ready", () => {
   });
 });
 
+describe("ready（S6）", () => {
+  it("同路径重载与书页自己导航都会清空选区、滚动、位置与位置去重记录", () => {
+    const seen: unknown[] = [];
+    const off = registerReaderHooks({ onPosition: (t) => seen.push(t.position) });
+    ready();
+    recordPosition(tab.id, { path: "/Dir/Page.htm", progress: 0.2 });
+    useTabs.getState().update(tab.id, { selection: { text: "x", locator: null }, scroll: { atTop: false, atEnd: false, direction: "down" } });
+    ready();
+    expect(tabById(tab.id)).toMatchObject({ selection: null, scroll: null, position: null });
+    // 重载后同一位置再次上报：去重记录已清空，仍然通知 WP2.5
+    recordPosition(tab.id, { path: "/Dir/Page.htm", progress: 0.2 });
+    off();
+    expect(seen).toHaveLength(2);
+  });
+  it("待定的 reveal 只在导航目标那次加载执行；书页自己导航到别处时丢弃", () => {
+    useTabs.getState().update(tab.id, { path: "/Dir/Page.htm", pendingReveal: { path: "/Dir/Page.htm", locator: { path: "/Dir/Page.htm", progress: 0.5 }, highlight: false } });
+    ready("/elsewhere.htm");
+    expect(fake.sent).toEqual([]);
+    expect(tabById(tab.id)?.docUrl).toBeNull();
+  });
+});
+
 describe("navigate（授权规则）", () => {
+  it("S1：导航时同步递增加载代次，旧文档此后的消息作废", async () => {
+    ready();
+    const before = fake.conn.currentGeneration;
+    navigate(B + "next.htm");
+    await flush();
+    expect(fake.conn.currentGeneration).toBe(before + 1);
+    handleContentMessage({ type: "selection", payload: { text: "stale", locator: null } }, bind({ generation: before }), now());
+    expect(tabById(tab.id)?.selection).toBeNull();
+  });
   it("同文档锚点：改用 reveal，不设置 src（端口保持连接）", async () => {
     ready();
     navigate(B + "Dir/Page.htm#sec");
@@ -259,6 +295,105 @@ describe("navigate（授权规则）", () => {
     expect(tabById(tab.id)).toMatchObject({ session: "S1", bookId: BOOK, path: "/next.htm" });
     expect(useTabs.getState().tabs).toHaveLength(1);
     expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "S2" }]);
+  });
+  it("B1：关闭标签等待位置采集期间跨书结果返回：不替换，两个会话都被释放", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.resolve_open_book = () => gate.promise;
+    const pos = deferred<null>();
+    (fake.conn as unknown as { requestPosition: () => Promise<null> }).requestPosition = () => pos.promise;
+    navigate(B + "_chimera/open-book?file=other.chm&path=%2Findex.htm");
+    await flush();
+    const closing = closeTab(tab.id);
+    await flush();
+    expect(tabById(tab.id)?.closing).toBe(true);
+    gate.resolve(opened(OTHER, "S2", "TOKEN_B"));
+    await flush();
+    expect(tabById(tab.id)).toMatchObject({ session: "S1", bookId: BOOK });
+    pos.resolve(null);
+    await closing;
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(0);
+    expect(sessionsClosed()).toEqual(["S1", "S2"]);
+  });
+  it("B1：跨书在原标签替换前先采集位置；采集期间标签开始关闭则不替换", async () => {
+    ready();
+    const pos = deferred<{ path: string; progress: number } | null>();
+    let asked = 0;
+    (fake.conn as unknown as { requestPosition: () => Promise<unknown> }).requestPosition = () => (asked += 1, pos.promise);
+    navigate(B + "_chimera/open-book?file=other.chm&path=%2Findex.htm");
+    await flush();
+    expect(asked).toBe(1);
+    const closing = closeTab(tab.id);
+    pos.resolve({ path: "/Dir/Page.htm", progress: 0.4 });
+    await closing;
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(0);
+    expect(sessionsClosed()).toEqual(["S1", "S2"]);
+  });
+  it("B1：关闭中的标签不再接受导航与新标签", async () => {
+    ready();
+    const pos = deferred<null>();
+    (fake.conn as unknown as { requestPosition: () => Promise<null> }).requestPosition = () => pos.promise;
+    const closing = closeTab(tab.id);
+    await flush();
+    expect(await openPage(tab.id, { path: "/next.htm" })).toBeNull();
+    expect(await openPage(tab.id, { path: "/next.htm", newTab: true })).toBeNull();
+    pos.resolve(null);
+    await closing;
+    expect(commands()).not.toContain("fork_session");
+    expect(commands()).not.toContain("resolve_page_target");
+  });
+  it("S1：fork 返回时来源已转到后台：新标签在后台打开，不抢占前台", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    navigate(B + "next.htm", true);
+    await flush();
+    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
+    const other = makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "other", url: base(BOOK, "TOKEN_S8") + "a.htm", nav: 1 });
+    useTabs.getState().add(other);
+    gate.resolve(opened(BOOK, "F7", "TOKEN_F7"));
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(3);
+    expect(useTabs.getState().activeId).toBe(other.id);
+  });
+  it("S1：过期的 fork 结果关闭失败时统一提示", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    ipc.handlers.close_session = () => {
+      throw { code: "io" };
+    };
+    navigate(B + "next.htm", true);
+    await flush();
+    fake.conn.currentGeneration = 9;
+    gate.resolve(opened(BOOK, "F9", "TOKEN_F9"));
+    await flush();
+    expect(useUi.getState().notice?.text).toBeTruthy();
+  });
+  it("S1：主界面发起的 fork（无绑定）返回时来源已换会话：丢弃并关闭新会话", async () => {
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    const pending = newHomeTab(tab.id);
+    await flush();
+    useTabs.getState().update(tab.id, { session: "S5" });
+    gate.resolve(opened(BOOK, "F4", "TOKEN_F4"));
+    expect(await pending).toBeNull();
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    expect(sessionsClosed()).toEqual(["F4"]);
+  });
+  it("S1：外链凭证返回时来源已转到后台：不弹出确认框", async () => {
+    const gate = deferred<unknown>();
+    ipc.handlers.prepare_external_link = () => gate.promise;
+    navigate("https://example.com/x");
+    await flush();
+    useBooks.getState().addSession(opened(BOOK, "S8", "TOKEN_S8"));
+    useTabs.getState().add(makeTab({ kind: "page", session: "S8", bookId: BOOK, title: "o", nav: 1 }));
+    gate.resolve({ url: "https://example.com/x", token: "tok-1" });
+    await flush();
+    expect(commands()).toEqual(["prepare_external_link"]);
   });
   it("跨书结果返回时来源标签已关闭：不新开标签，关闭目标会话", async () => {
     ready();
@@ -428,9 +563,34 @@ describe("会话关闭", () => {
 });
 
 describe("其他消息", () => {
+  it("书页转发的缩放只影响来源会话，不改变全局偏好或另一标签", async () => {
+    const { useSettings, flushSettings } = await import("./settings");
+    const { watchTheme } = await import("../reader/theme");
+    const another = makeTab({ kind: "page", session: "S2", bookId: OTHER, title: "B", ready: true });
+    const peer = fakeConnection();
+    registerConnection(another.id, peer.conn);
+    useTabs.getState().add(another, { activate: false });
+    ready();
+    const off = watchTheme();
+    const mac = /mac/i.test(navigator.platform);
+    try {
+      handleContentMessage({ type: "key", payload: { key: "=", meta: mac, ctrl: !mac, shift: false, alt: false } }, bind(), now());
+      expect(tabById(tab.id)?.sessionZoom).toBe(110);
+      expect(fake.sent.at(-1)?.type).toBe("theme");
+      expect(peer.sent).toEqual([]);
+      expect(useSettings.getState().zoom).toBe(100);
+      await flushSettings();
+      expect(commands()).not.toContain("settings_merge");
+    } finally {
+      off();
+    }
+  });
   it("position：补全 book，相同位置不重复调用 onPosition", () => {
     const seen: unknown[] = [];
     const off = registerReaderHooks({ onPosition: (t) => seen.push(t.position) });
+    recordPosition(tab.id, { path: "/early.htm" });
+    ready("/a.htm");
+    recordPosition(tab.id, { path: "/A.htm" });
     handleContentMessage({ type: "position", payload: { locator: { path: "/a.htm", progress: 0.3 } } }, bind(), now());
     handleContentMessage({ type: "position", payload: { locator: { path: "/a.htm", progress: 0.3 } } }, bind(), now());
     recordPosition(tab.id, { path: "/a.htm", progress: 0.3 });
@@ -441,6 +601,29 @@ describe("其他消息", () => {
     handleContentMessage({ type: "selection", payload: { text: "abc", locator: { path: "/a.htm", quote: { exact: "abc" } } } }, bind(), now());
     expect(tabById(tab.id)?.selection).toEqual({ text: "abc", locator: { book: BOOK, path: "/a.htm", quote: { exact: "abc" } } });
     expect(ipc.calls).toEqual([]);
+  });
+  it("B2：书页转发的 ⌘T 与书页新标签请求共用敏感预算", async () => {
+    ready();
+    const mac = /mac/i.test(navigator.platform);
+    const t = { type: "key" as const, payload: { key: "t", meta: mac, ctrl: !mac, shift: false, alt: false } };
+    for (let i = 0; i < 12; i += 1) handleContentMessage(t, bind(), 9_000_000 + i);
+    await flush();
+    const forks = commands().filter((c) => c === "fork_session").length;
+    expect(forks).toBeGreaterThan(0);
+    expect(forks).toBeLessThanOrEqual(4);
+  });
+  it("B2：书页 ⌘T 的 fork 返回时来源已导航：丢弃并关闭新会话", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.fork_session = () => gate.promise;
+    const mac = /mac/i.test(navigator.platform);
+    handleContentMessage({ type: "key", payload: { key: "t", meta: mac, ctrl: !mac, shift: false, alt: false } }, bind(), now());
+    await flush();
+    fake.conn.currentGeneration = 3;
+    gate.resolve(opened(BOOK, "F6", "TOKEN_F6"));
+    await flush();
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    expect(sessionsClosed()).toEqual(["F6"]);
   });
   it("key：白名单内的组合执行，其余忽略", () => {
     const mac = /mac/i.test(navigator.platform);

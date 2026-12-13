@@ -9,6 +9,9 @@ import { useBooks } from "../state/books";
 import { setFocus, useLayout } from "../state/layout";
 import { useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
+import { FindBar } from "../reader/FindBar";
+import { SwipeIndicator } from "../reader/SwipeIndicator";
+import { usePageVars } from "../reader/theme";
 import { PageBar } from "./PageBar";
 import { TabBar } from "./TabBar";
 
@@ -20,6 +23,7 @@ export function DocumentArea() {
   const focus = useLayout((s) => s.focus);
   const notice = useUi((s) => s.notice);
   const active = tabs.find((x) => x.id === activeId) ?? null;
+  const pageVars = usePageVars();
 
   return (
     <section className="center" aria-label={t("doc.label")}>
@@ -33,15 +37,17 @@ export function DocumentArea() {
       )}
       <TabBar />
       {active && <PageBar tab={active} />}
-      <div className="doc">
+      {active?.kind === "page" && <FindBar tab={active} />}
+      <div className="doc" style={pageVars}>
         {tabs
           .filter((x) => x.kind === "page")
           .map((x) => (
             <ContentFrame key={`${x.id}:${x.session}`} tab={x} active={x.id === activeId} lang={langForLcid(sessions[x.session]?.info.lcid)} />
           ))}
+        {active?.kind === "page" && <SwipeIndicator tabId={active.id} />}
         {active?.kind === "home" && (
           <div className="sys-scroll">
-            <BookHome tab={active} />
+            <BookHome key={active.session} tab={active} />
           </div>
         )}
         {!active && (
