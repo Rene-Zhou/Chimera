@@ -9,7 +9,7 @@
 import type { ContentShortcut } from "../bridge/keys";
 import { documentQuery } from "../lib/paths";
 import type { JsonObject } from "../ipc/client";
-import { openPage } from "../state/actions";
+import { openPage, sendToTab } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
 import { useLibrary } from "../state/library";
 import { watchSearchContext } from "../state/search";
@@ -81,6 +81,8 @@ export function installReader(): () => void {
       sendTheme(tab.id);
       historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, documentQuery(tab.docUrl));
       onFindPageReady(tab);
+      // 短页可能始终没有滚动事件。定位和排版消息之后采集初始位置，避免继续阅读退回上一页。
+      sendToTab(tab.id, { type: "requestPosition", payload: {} });
       notifyReaderChanged();
     },
     onPosition(tab) {

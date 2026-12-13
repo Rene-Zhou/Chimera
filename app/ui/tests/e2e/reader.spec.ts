@@ -213,6 +213,16 @@ test("目录同步：书页内链接跳页后目录展开并高亮当前页；�
   await expect(station).toHaveAttribute("aria-expanded", "false");
 });
 
+test("短页无需滚动也能更新书库的继续阅读位置", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Signal Station", "Beacon");
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect.poll(async () => {
+    const call = (await h.ipc()).filter((item) => item.command === "position_set").at(-1);
+    return (call?.args as { locator: { path: string } } | undefined)?.locator.path;
+  }).toBe("/beacon.htm");
+});
+
 test("位置恢复：重启后恢复标签与段落；关闭再从书库打开回到同一段", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Tests", "Many shutters");
