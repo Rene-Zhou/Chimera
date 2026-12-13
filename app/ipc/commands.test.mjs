@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { bestQuote } from "../bridge/src/search.ts";
 import { invokeCommand } from "./commands.ts";
 import { wire } from "./contract.test.ts";
 
@@ -14,9 +15,19 @@ test("production TypeScript types agree with Rust serialization and CLI field na
   const search = json("../../crates/chimera-cli/schema/search.schema.json");
   const hit = wire.search[1].result.groups[0].hits[0];
   assert.deepEqual(Object.keys(wire.opened.info).sort(), [...info.required].sort());
-  assert.deepEqual(Object.keys(hit).sort(), [...search.$defs.hit.required].sort());
+  const { matches, matches_total, ...summary } = hit;
+  assert.deepEqual(Object.keys(summary).sort(), [...search.$defs.hit.required].sort());
   assert.deepEqual(Object.keys(hit.snippet).sort(), [...search.$defs.snippet.required].sort());
   assert.equal(hit.snippet.text.slice(...hit.snippet.highlights[0]), "word");
+  assert.equal(matches_total, 2);
+  for (const { snippet } of matches) {
+    assert.equal(snippet.text.slice(...snippet.highlights[0]), "word");
+  }
+  const page = "中😀word甲🦀word";
+  assert.deepEqual(matches.map(({ locator }) => bestQuote(page, locator.quote)), [
+    { start: 3, end: 7 },
+    { start: 10, end: 14 },
+  ]);
 });
 
 test("invokeCommand normalizes Tauri ACL, argument and transport failures", async () => {

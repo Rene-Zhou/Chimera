@@ -16,12 +16,22 @@ const hit = {
   section_path: ["Chapter"],
   snippet: { text: "中😀word", highlights: [[3, 7]] },
   locator,
-  match_count: 1,
+  match_count: 2,
+  matches: [
+    {
+      snippet: { text: "中😀word", highlights: [[3, 7]] },
+      locator: { ...locator, quote: { exact: "word", prefix: "中😀", suffix: "甲🦀word" } },
+    },
+    {
+      snippet: { text: "甲🦀word", highlights: [[3, 7]] },
+      locator: { ...locator, quote: { exact: "word", prefix: "中😀word甲🦀" } },
+    },
+  ],
+  matches_total: 2,
   score: 2.5,
 } satisfies SearchHit;
 
-export const wire = {
-  opened: {
+const opened = {
     info: {
       schema_version: 1,
       book,
@@ -37,7 +47,25 @@ export const wire = {
     content_base: "chm://localhost/sample/",
     url: "chm://localhost/sample/index.htm",
     locator: null,
-  } satisfies Commands["open_book"]["result"],
+} satisfies Commands["open_book"]["result"];
+
+export const wire = {
+  opened,
+  forked: {
+    ...opened,
+    session: "sample-fork",
+    content_base: "chm://localhost/fork/",
+    url: "chm://localhost/fork/index.htm",
+  } satisfies Commands["fork_session"]["result"],
+  bookmarks: [
+    { id: 4, locator, title: "Sample", created_at: 1, note: "记下" },
+    { id: 5, locator, title: "Plain", created_at: 2 },
+  ] satisfies Commands["bookmarks_list"]["result"],
+  toc_expansion: [0, 29] satisfies Commands["toc_expansion_get"]["result"],
+  alink: [
+    { available: true, pages: [{ title: "Sample", path: "/index.htm", fragment: "part" }] },
+    { available: false, pages: [] },
+  ] satisfies Commands["alink_lookup"]["result"][],
   search: [
     { state: "running", progress: { books_done: 0, books_total: 2, pages_done: 1, pages_total: 3 } },
     {
@@ -62,3 +90,11 @@ export const wire = {
     error: { code: "invalid_input" },
   } satisfies Commands["take_open_requests"]["result"][number],
 };
+
+export const args = {
+  bookmark_update: { id: 4, patch: { note: null } },
+  toc_expansion_get: { book },
+  toc_expansion_set: { book, ids: [0, 29] },
+  alink_lookup: { book, keywords: ["reading-room"] },
+  fork_session: { session: "sample-session" },
+} satisfies { [K in "bookmark_update" | "toc_expansion_get" | "toc_expansion_set" | "alink_lookup" | "fork_session"]: Commands[K]["args"] };

@@ -187,10 +187,25 @@ pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn is_shell_url(url: &Url) -> bool {
+fn dev_shell_origin(dev_url: Option<&Url>) -> Option<String> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../tauri.conf.json")).ok()?;
+    let configured = Url::parse(config["build"]["devUrl"].as_str()?).ok()?;
+    let origin = configured.origin();
+    (dev_url?.origin() == origin).then(|| origin.ascii_serialization())
+}
+
+fn is_shell_url(url: &Url, dev_origin: Option<&str>) -> bool {
     let candidate = url.as_str().split(['?', '#']).next();
-    candidate
-        .is_some_and(|value| matches!(value.strip_prefix(APP_ORIGIN), Some("/" | "/index.html")))
+    candidate.is_some_and(|value| {
+        [Some(APP_ORIGIN), dev_origin]
+            .into_iter()
+            .flatten()
+            .any(|origin| matches!(value.strip_prefix(origin), Some("/" | "/index.html")))
+    })
 }
 
 fn ipc_authorized(label: &str, headers: &HeaderMap, secret: &str) -> bool {
@@ -202,10 +217,12 @@ fn ipc_authorized(label: &str, headers: &HeaderMap, secret: &str) -> bool {
         && values.next().is_none()
 }
 
-fn initialization_script(secret: &str, smoke: bool) -> String {
+fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) -> String {
+    let dev = serde_json::to_string(&dev_origin).expect("serialize development origin");
     format!(
         r#"(() => {{
-            if (window !== window.top || location.protocol + "//" + location.host !== "{APP_ORIGIN}"
+            const origin = location.protocol + "//" + location.host;
+            if (window !== window.top || (origin !== "{APP_ORIGIN}" && origin !== {dev})
                 || !["/", "/index.html"].includes(location.pathname)) return;
             Object.defineProperty(window, "chimeraInvoke", {{
                 value: (command, args = {{}}) => window.__TAURI_INTERNALS__.invoke(
@@ -236,11 +253,20 @@ pub fn run() -> anyhow::Result<()> {
 }
 
 fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
-    let sessions = Arc::new(Sessions::default());
+    let mut context = tauri::generate_context!();
+    let dev_origin = if tauri::is_dev() && smoke.is_none() {
+        dev_shell_origin(context.config().build.dev_url.as_ref())
+    } else {
+        None
+    };
+    if dev_origin.is_none() {
+        context.config_mut().build.dev_url = None;
+    }
+    let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
     let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
     let secret = random_token()?;
-    let script = initialization_script(&secret, smoke.is_some());
+    let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
 
     macro_rules! handler {
         ($($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
@@ -338,7 +364,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .initialization_script(&script)
                     .on_navigation(move |url| {
                         // WebView2 只将顶层导航交给这个回调。WebKit 不传目标 frame。
-                        let allowed = is_shell_url(url)
+                        let allowed = is_shell_url(url, dev_origin.as_deref())
                             || (!cfg!(windows)
                                 && navigation_sessions.allows_navigation(url.as_str()));
                         if let Some(smoke) = &navigation_audit {
@@ -385,7 +411,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 }
             })
         })
-        .build(tauri::generate_context!())?;
+        .build(context)?;
 
     let events = move |app: &AppHandle, event: RunEvent| match event {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]

@@ -10,7 +10,8 @@ use super::analyzer::{Normalized, is_cjk, original_ranges};
 use super::ranking;
 use super::storage::{Fields, corrupt, facet};
 use super::{
-    BookIndex, IndexError, MatchMode, Scope, SearchHit, SearchQuery, SearchResults, Snippet,
+    BookIndex, IndexError, MAX_PAGE_MATCHES, MatchMode, Scope, SearchHit, SearchMatch, SearchQuery,
+    SearchResults, Snippet,
 };
 
 #[derive(Clone, Copy)]
@@ -45,6 +46,15 @@ impl<'a> Body<'a> {
 
     // 原文校验、计数与高亮共用相同的词界。精确短语允许单词内部的子串。
     fn occurrences(self, term: &'a str, exact: bool) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.find(term, exact, false)
+    }
+
+    fn find(
+        self,
+        term: &'a str,
+        exact: bool,
+        overlaps: bool,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
         let latin = |c: char| c.is_alphanumeric() && !is_cjk(c);
         let left = !exact && term.starts_with(latin);
         let right = !exact && term.ends_with(latin);
@@ -59,7 +69,7 @@ impl<'a> Body<'a> {
                     cursor = i + 1;
                     continue;
                 }
-                cursor = end;
+                cursor = if overlaps { i + 1 } else { end };
                 if !(left && self.text[..i].ends_with(latin)
                     || right && self.text[end..].starts_with(latin))
                 {
@@ -435,6 +445,22 @@ impl Request {
         });
         (count, ranges)
     }
+
+    fn page_matches(&self, body: Body<'_>) -> (u32, Vec<Range<usize>>) {
+        let mut count = 0u32;
+        let mut ranges = Vec::new();
+        for term in self.terms() {
+            for (i, range) in body.find(term, self.exact, true).enumerate() {
+                count = count.saturating_add(1);
+                if i < MAX_PAGE_MATCHES {
+                    ranges.push(range);
+                }
+            }
+        }
+        ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        ranges.truncate(MAX_PAGE_MATCHES);
+        (count, ranges)
+    }
 }
 
 fn value(doc: &TantivyDocument, field: Field) -> Result<&str, IndexError> {
@@ -452,6 +478,53 @@ fn after(s: &str, start: usize, n: usize) -> usize {
         .char_indices()
         .nth(n)
         .map_or(s.len(), |p| start + p.0)
+}
+
+fn quote(s: &str, focus: &Range<usize>, context: usize) -> Result<TextQuote, IndexError> {
+    let exact = s
+        .get(focus.clone())
+        .ok_or_else(|| corrupt("原文偏移无效"))?;
+    Ok(TextQuote {
+        prefix: s[before(s, focus.start, context)..focus.start].into(),
+        exact: exact.into(),
+        suffix: s[focus.end..after(s, focus.end, context)].into(),
+    })
+}
+
+fn page_matches(
+    original: &str,
+    locator: &Locator,
+    ranges: Vec<Range<usize>>,
+    chars: usize,
+) -> Result<Vec<SearchMatch>, IndexError> {
+    let mut cursor = 0;
+    let mut offset = 0;
+    ranges
+        .into_iter()
+        .map(|range| {
+            offset += original
+                .get(cursor..range.start)
+                .ok_or_else(|| corrupt("原文偏移无效"))?
+                .chars()
+                .count();
+            cursor = range.start;
+            let item = Locator {
+                // bridge 在去除空白后比较至多 128 个 UTF-16 单元的上下文。
+                quote: Some(quote(original, &range, 128)?),
+                progress: Some(offset as f32 / chars as f32),
+                ..locator.clone()
+            };
+            let start = before(original, range.start, 24);
+            let end = after(original, range.end, 36);
+            Ok(SearchMatch {
+                snippet: Snippet {
+                    text: original[start..end].into(),
+                    highlights: vec![(range.start - start, range.end - start)],
+                },
+                locator: item,
+            })
+        })
+        .collect()
 }
 
 fn hit(
@@ -480,22 +553,22 @@ fn hit(
         (body, original == body.text && body.interior.is_empty())
     };
     let (match_count, mut ranges) = request.locations(body);
+    let (matches_total, detailed_ranges) = request.page_matches(body);
+    let legacy_len = ranges.len();
+    ranges.extend(detailed_ranges);
     if !aligned {
         original_ranges(original, stable, &mut ranges);
+    }
+    let detailed_ranges = ranges.split_off(legacy_len);
+    if !aligned {
         ranges.dedup();
     }
     let focus = ranges.first().ok_or_else(|| corrupt("找不到命中位置"))?;
-    let exact = original
-        .get(focus.clone())
-        .ok_or_else(|| corrupt("原文偏移无效"))?;
+    let chars = original.chars().count();
     let mut locator = Locator::page(index.book.clone(), &path);
-    locator.quote = Some(TextQuote {
-        prefix: original[before(original, focus.start, 32)..focus.start].into(),
-        exact: exact.into(),
-        suffix: original[focus.end..after(original, focus.end, 32)].into(),
-    });
-    locator.progress =
-        Some(original[..focus.start].chars().count() as f32 / original.chars().count() as f32);
+    let matches = page_matches(original, &locator, detailed_ranges, chars)?;
+    locator.quote = Some(quote(original, focus, 32)?);
+    locator.progress = Some(original[..focus.start].chars().count() as f32 / chars as f32);
     locator.validate().map_err(corrupt)?;
     let start = before(original, focus.start, 40);
     let end = after(original, focus.end, 72);
@@ -518,6 +591,8 @@ fn hit(
         snippet,
         locator,
         match_count,
+        matches,
+        matches_total,
         score,
     })
 }

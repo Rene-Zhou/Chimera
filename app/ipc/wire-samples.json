@@ -16,6 +16,70 @@
     "url": "chm://localhost/sample/index.htm",
     "locator": null
   },
+  "forked": {
+    "info": {
+      "schema_version": 1,
+      "book": "0000000000000000000000000000000000000000000000000000000000000000",
+      "file": "sample.chm",
+      "title": "Sample",
+      "default_topic": null,
+      "lcid": null,
+      "entry_count": 4,
+      "keyword_count": 2,
+      "encoding": "UTF-8"
+    },
+    "session": "sample-fork",
+    "content_base": "chm://localhost/fork/",
+    "url": "chm://localhost/fork/index.htm",
+    "locator": null
+  },
+  "bookmarks": [
+    {
+      "id": 4,
+      "locator": {
+        "book": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "/index.htm",
+        "quote": {
+          "exact": "word"
+        }
+      },
+      "title": "Sample",
+      "created_at": 1,
+      "note": "记下"
+    },
+    {
+      "id": 5,
+      "locator": {
+        "book": "0000000000000000000000000000000000000000000000000000000000000000",
+        "path": "/index.htm",
+        "quote": {
+          "exact": "word"
+        }
+      },
+      "title": "Plain",
+      "created_at": 2
+    }
+  ],
+  "toc_expansion": [
+    0,
+    29
+  ],
+  "alink": [
+    {
+      "available": true,
+      "pages": [
+        {
+          "title": "Sample",
+          "path": "/index.htm",
+          "fragment": "part"
+        }
+      ]
+    },
+    {
+      "available": false,
+      "pages": []
+    }
+  ],
   "search": [
     {
       "state": "running",
@@ -58,8 +122,50 @@
                     "exact": "word"
                   }
                 },
-                "match_count": 1,
-                "score": 2.5
+                "match_count": 2,
+                "score": 2.5,
+                "matches": [
+                  {
+                    "snippet": {
+                      "text": "中😀word",
+                      "highlights": [
+                        [
+                          3,
+                          7
+                        ]
+                      ]
+                    },
+                    "locator": {
+                      "book": "0000000000000000000000000000000000000000000000000000000000000000",
+                      "path": "/index.htm",
+                      "quote": {
+                        "exact": "word",
+                        "prefix": "中😀",
+                        "suffix": "甲🦀word"
+                      }
+                    }
+                  },
+                  {
+                    "snippet": {
+                      "text": "甲🦀word",
+                      "highlights": [
+                        [
+                          3,
+                          7
+                        ]
+                      ]
+                    },
+                    "locator": {
+                      "book": "0000000000000000000000000000000000000000000000000000000000000000",
+                      "path": "/index.htm",
+                      "quote": {
+                        "prefix": "中😀word甲🦀",
+                        "exact": "word"
+                      }
+                    }
+                  }
+                ],
+                "matches_total": 2
               }
             ]
           }

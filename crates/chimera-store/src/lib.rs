@@ -24,6 +24,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (2, include_str!("migrations/002_v1_import.sql")),
     (3, include_str!("migrations/003_library_visibility.sql")),
     (4, include_str!("migrations/004_visible_recents.sql")),
+    (5, include_str!("migrations/005_bookmark_notes.sql")),
 ];
 
 /// 书库中的一本书。
@@ -54,6 +55,9 @@ pub struct Bookmark {
     pub locator: Locator,
     /// 标题。
     pub title: String,
+    /// 用户添加的备注。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// 创建时间（Unix 秒）。
     pub created_at: i64,
 }
@@ -237,11 +241,16 @@ impl Store {
     /// 某本书的书签，按创建时间排序。
     pub fn bookmarks(&self, book: &BookId) -> Result<Vec<Bookmark>> {
         self.read(|connection| {
+            let note = if check_supported_version(connection)? >= 5 {
+                "note"
+            } else {
+                "NULL"
+            };
             let mut statement = connection
-                .prepare(
-                    "SELECT id, locator, title, created_at FROM bookmarks
-                 WHERE book_id = ?1 ORDER BY created_at, id",
-                )
+                .prepare(&format!(
+                    "SELECT id, locator, title, created_at, {note} FROM bookmarks
+                 WHERE book_id = ?1 ORDER BY created_at, id"
+                ))
                 .map_err(database_error)?;
             let mut rows = statement.query([book.as_str()]).map_err(database_error)?;
             let mut bookmarks = Vec::new();
@@ -252,6 +261,7 @@ impl Store {
                     locator: decode_locator(&locator, book)?,
                     title: row.get(2).map_err(database_error)?,
                     created_at: row.get(3).map_err(database_error)?,
+                    note: row.get(4).map_err(database_error)?,
                 });
             }
             Ok(bookmarks)
@@ -260,6 +270,16 @@ impl Store {
 
     /// 添加书签，返回 ID。
     pub fn add_bookmark(&self, locator: &Locator, title: &str) -> Result<i64> {
+        self.add_bookmark_with_note(locator, title, None)
+    }
+
+    /// 添加带有可选备注的书签，返回 ID。
+    pub fn add_bookmark_with_note(
+        &self,
+        locator: &Locator,
+        title: &str,
+        note: Option<&str>,
+    ) -> Result<i64> {
         self.write(|tx| {
             let json = encode_locator(locator)?;
             insert_bookmark(
@@ -267,8 +287,28 @@ impl Store {
                 &locator.book,
                 &json,
                 title,
+                note,
                 unix_seconds(SystemTime::now()),
             )
+        })
+    }
+
+    /// 原子更新标题和备注。省略字段时保留原值，`Some(None)` 清空备注。返回书签是否存在。
+    pub fn update_bookmark(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        note: Option<Option<&str>>,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE bookmarks SET title = COALESCE(?2, title),
+                 note = CASE WHEN ?3 THEN ?4 ELSE note END WHERE id = ?1",
+                    params![id, title, note.is_some(), note.flatten()],
+                )
+                .map_err(database_error)?;
+            Ok(changed != 0)
         })
     }
 
@@ -512,11 +552,12 @@ fn insert_bookmark(
     book: &BookId,
     locator: &str,
     title: &str,
+    note: Option<&str>,
     created_at: i64,
 ) -> Result<i64> {
     tx.execute(
-        "INSERT INTO bookmarks (book_id, locator, title, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![book.as_str(), locator, title, created_at],
+        "INSERT INTO bookmarks (book_id, locator, title, note, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![book.as_str(), locator, title, note, created_at],
     )
     .map_err(database_error)?;
     Ok(tx.last_insert_rowid())

@@ -11,7 +11,7 @@ use tauri::http::{Method, Request, Response, StatusCode, Uri, header};
 use crate::smoke::Smoke;
 use crate::{APP_ORIGIN, ApiError, ApiResult, CONTENT_ENABLED, MAIN, MAX_LINK, book::Book};
 
-const MAX_SESSIONS: usize = 64;
+pub(crate) const MAX_SESSIONS: usize = 64;
 const WORKERS: usize = 2;
 const QUEUE_CAPACITY: usize = 64;
 const HTTP_MAPPING: bool = cfg!(any(windows, target_os = "android"));
@@ -22,7 +22,7 @@ pub(crate) fn random_token() -> ApiResult<String> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn valid_token(value: &str) -> bool {
+pub(crate) fn valid_token(value: &str) -> bool {
     value.len() == 43
         && value
             .bytes()
@@ -83,6 +83,7 @@ struct Registry {
 pub(crate) struct Sessions {
     registry: RwLock<Registry>,
     mapped: bool,
+    dev_origin: Option<String>,
 }
 
 impl Default for Sessions {
@@ -96,6 +97,14 @@ impl Sessions {
         Self {
             registry: RwLock::default(),
             mapped,
+            dev_origin: None,
+        }
+    }
+
+    pub fn with_dev_origin(dev_origin: Option<String>) -> Self {
+        Self {
+            dev_origin,
+            ..Self::default()
         }
     }
 
@@ -126,7 +135,7 @@ impl Sessions {
                 path_encoding: book.path_encoding,
                 origin_base: base.clone(),
                 inject_theme: false,
-                frame_ancestors: frame_ancestors(&base),
+                frame_ancestors: frame_ancestors(&base, self.dev_origin.as_deref()),
             },
         );
         let session = Arc::new(Session {
@@ -167,6 +176,15 @@ impl Sessions {
             .get(token)
             .cloned()
             .ok_or(ApiError::SessionClosed)
+    }
+
+    pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
+        let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
+        Ok(registry
+            .records
+            .values()
+            .find(|session| &session.book.id == id)
+            .map(|session| session.book.clone()))
     }
 
     pub fn close(&self, token: &str) -> ApiResult<()> {
@@ -242,6 +260,7 @@ impl Sessions {
             respond(
                 content,
                 &session.base,
+                self.dev_origin.as_deref(),
                 request.method() == Method::HEAD,
                 smoke.then_some(path),
             )
@@ -335,23 +354,26 @@ fn bridge(smoke: bool) -> ContentResponse {
     }
 }
 
-fn frame_ancestors(base: &str) -> Vec<String> {
+fn frame_ancestors(base: &str, dev_origin: Option<&str>) -> Vec<String> {
     let authority = base
         .trim_end_matches('/')
         .split('/')
         .take(3)
         .collect::<Vec<_>>()
         .join("/");
-    vec![APP_ORIGIN.into(), authority]
+    let mut ancestors = vec![APP_ORIGIN.into(), authority];
+    ancestors.extend(dev_origin.map(str::to_owned));
+    ancestors
 }
 
 fn respond(
     content: ContentResponse,
     base: &str,
+    dev_origin: Option<&str>,
     head: bool,
     probe: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let policy = csp(&frame_ancestors(base)).replacen("'self'", base, 1);
+    let policy = csp(&frame_ancestors(base, dev_origin)).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
         // Chromium 不允许通过 frame-ancestors 匹配不透明的书页祖先。
         // 同书嵌入由父页 frame-src 和协议会话约束，所有响应仍使用 sandbox。
@@ -673,7 +695,7 @@ mod tests {
                 path_encoding: original.book.path_encoding,
                 origin_base: original.base.clone(),
                 inject_theme: false,
-                frame_ancestors: frame_ancestors(&original.base),
+                frame_ancestors: frame_ancestors(&original.base, None),
             },
         );
         let session = Arc::new(Session {
