@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
+import { documentQuery, entryPath } from "../lib/paths";
 import { formatShortcut } from "../lib/platform";
 import { ancestors } from "../lib/sitemap";
 import { openPage } from "../state/actions";
@@ -119,7 +120,7 @@ export function PageBar({ tab }: { tab: Tab }) {
               <Icon icon={Copy} />
               {t("pagebar.copyLink")}
             </Menu.Item>
-            <Menu.Item className="mi" disabled={!isPage || !tab.path} onSelect={() => tab.path && void openPage(tab.id, { path: tab.path, fragment: tab.fragment, newTab: true })}>
+            <Menu.Item className="mi" disabled={!isPage || !tab.path} onSelect={() => tab.path && void openPage(tab.id, { path: entryPath(tab.path), query: documentQuery(tab.docUrl), fragment: tab.fragment, newTab: true })}>
               <Icon icon={Plus} />
               {t("pagebar.openNewTab")}
             </Menu.Item>

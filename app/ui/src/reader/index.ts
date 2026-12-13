@@ -7,6 +7,7 @@
  * - 启动：旧设置迁移（migrate.ts）、v1 导入引导（v1Import.ts）。
  */
 import type { ContentShortcut } from "../bridge/keys";
+import { documentQuery } from "../lib/paths";
 import type { JsonObject } from "../ipc/client";
 import { openPage } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
@@ -74,9 +75,7 @@ export function installReader(): () => void {
   const offHooks = registerReaderHooks({
     onReady(tab, payload) {
       sendTheme(tab.id);
-      const doc = tab.docUrl ?? "";
-      const q = doc.indexOf("?");
-      historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, q < 0 ? null : doc.slice(q + 1));
+      historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, documentQuery(tab.docUrl));
       onFindPageReady(tab);
       notifyReaderChanged();
     },

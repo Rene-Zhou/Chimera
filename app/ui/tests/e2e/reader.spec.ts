@@ -64,6 +64,11 @@ test("历史：同路径不同查询的页面分别入栈，前进时保留查�
   await forwardButton(page).click();
   await expect.poll(source).toBe("?view=2&source=a%23b");
   await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
+  await page.getByRole("button", { name: "更多", exact: true }).click();
+  await page.getByRole("menuitem", { name: "在新标签中打开" }).click();
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await expect.poll(source).toBe("?view=2&source=a%23b");
+  await expect.poll(() => scrollY(h)).toBeGreaterThan(3000);
 });
 
 test("历史：每个标签独立；书页获得焦点时 ⌘[ 经 bridge 转发", async ({ page }) => {
