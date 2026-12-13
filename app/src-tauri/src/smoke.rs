@@ -1,6 +1,7 @@
 //! 冒烟记录使用固定阶段与判定，正文、地址、请求参数和凭证均不进入日志。
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -18,8 +19,18 @@ pub(crate) struct Smoke {
     #[cfg(feature = "smoke")]
     pub benchmark: Option<std::path::PathBuf>,
     counts: Mutex<Snapshot>,
+    outcome: Mutex<Outcome>,
     #[cfg(feature = "smoke")]
     previous: Mutex<Option<(u64, [String; 2])>>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Outcome {
+    #[default]
+    Running,
+    Failed,
+    #[cfg(feature = "smoke")]
+    Passed,
 }
 
 impl Smoke {
@@ -72,11 +83,22 @@ impl Smoke {
         }
     }
 
-    pub fn timeout(&self) {
+    pub fn fail(&self, reason: fmt::Arguments<'_>) -> bool {
+        let mut outcome = self.outcome.lock().expect("smoke outcome");
+        if *outcome != Outcome::Running {
+            return false;
+        }
         if let Ok(counts) = self.counts.lock() {
             counts.print();
         }
-        println!("CHIMERA_SMOKE FAIL timeout");
+        println!("CHIMERA_SMOKE FAIL {reason}");
+        *outcome = Outcome::Failed;
+        true
+    }
+
+    #[cfg(feature = "smoke")]
+    pub fn passed(&self) -> bool {
+        *self.outcome.lock().expect("smoke outcome") == Outcome::Passed
     }
 
     pub fn navigation(&self, url: &Url, allowed: bool) {
@@ -84,6 +106,9 @@ impl Smoke {
             let stage = match url.host_str() {
                 Some("chimera-smoke.invalid") => "offsite",
                 _ if crate::is_shell_url(url) => "shell",
+                _ if url.as_str() == format!("{}/__chimera_smoke_denied__", crate::APP_ORIGIN) => {
+                    "shell-probe"
+                }
                 _ => "other",
             };
             let verdict = if allowed { "allowed" } else { "denied" };
@@ -127,6 +152,16 @@ pub(crate) fn policy(policy: String, probe: Option<&str>, base: &str) -> (String
                 false,
             );
         }
+        if cfg!(windows) && probe == Some("_chimera/smoke-ipc") {
+            // 此合成页由独立源的测试 iframe 加载，保留 Origin 以通过 Tauri 协议解析。
+            let policy = policy
+                .replace("connect-src 'none'", "connect-src http://ipc.localhost")
+                .replace(
+                    "sandbox allow-scripts",
+                    "sandbox allow-scripts allow-same-origin",
+                );
+            return (format!("{policy}; script-src 'unsafe-inline'"), false);
+        }
         if probe == Some("_chimera/smoke-fetch") {
             return (policy, true);
         }
@@ -152,7 +187,7 @@ mod feature {
     use chimera_content::serve::ContentResponse;
     use serde::Deserialize;
 
-    use super::{Smoke, Snapshot};
+    use super::{Outcome, Smoke, Snapshot};
     use crate::{ApiError, ApiResult, protocol::Sessions};
 
     #[derive(Debug, Deserialize)]
@@ -168,6 +203,59 @@ mod feature {
         Navigation,
         Benchmark,
         Reload,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum ProbeCheck {
+        ProbeReady,
+        ProbeResult,
+        SameChild,
+        CrossChildBlocked,
+        MessageOrigin,
+        PageRendered,
+        IpcResult,
+        FallbackResult,
+        TauriEntry,
+        AppIpcDenied,
+        PluginIpcDenied,
+        FallbackObserver,
+        FallbackCsp,
+        FallbackDispatch,
+        FallbackReply,
+        FrameIpcCounters,
+        TopIsolated,
+        NoShellInvoke,
+        NameLocal,
+        FreshName,
+        SameScriptLoaded,
+        SameScriptRan,
+        CrossScriptRejected,
+        CrossScriptRan,
+        SameFetch,
+        CrossFetchRejected,
+        IpcFetchRejected,
+        IpcCsp,
+        NavigationCsp,
+        TopNavigationBlocked,
+        IpcCountUnchanged,
+        ProtocolCounters,
+        NavigationPolicy,
+        MissingPage,
+    }
+
+    #[derive(Deserialize)]
+    pub(crate) struct ProbeEvidence {
+        check: ProbeCheck,
+        expected: bool,
+        actual: Option<bool>,
+    }
+
+    #[derive(Deserialize, PartialEq, Eq)]
+    #[serde(rename_all = "kebab-case")]
+    pub(crate) enum ChildIpc {
+        Absent,
+        WindowsDenied,
     }
 
     impl Smoke {
@@ -196,23 +284,42 @@ mod feature {
             Ok(())
         }
 
-        pub fn finish(&self, stage: Option<SmokeStage>, benchmark: bool) -> bool {
-            let Ok(counts) = self.snapshot() else {
-                println!("CHIMERA_SMOKE FAIL audit");
-                return false;
-            };
-            counts.print();
+        pub fn finish(
+            &self,
+            stage: Option<SmokeStage>,
+            probe: Option<ProbeEvidence>,
+            benchmark: bool,
+            child_ipc: Option<ChildIpc>,
+        ) -> bool {
             if let Some(stage) = stage {
-                println!("CHIMERA_SMOKE FAIL {stage:?}");
+                if let Some(probe) = probe {
+                    self.fail(format_args!(
+                        "{stage:?} {:?} expected={} actual={:?}",
+                        probe.check, probe.expected, probe.actual
+                    ));
+                } else {
+                    self.fail(format_args!("{stage:?}"));
+                }
                 return false;
             }
+            let Ok(counts) = self.snapshot() else {
+                self.fail(format_args!("audit"));
+                return false;
+            };
             let correct_ipc = counts
                 .ipc
                 .get("library_list:handler:allowed")
                 .copied()
                 .unwrap_or(0)
                 >= 2
-                && counts.ipc.get("library_list:handler:denied").copied() == Some(2);
+                && counts.ipc.get("library_list:handler:denied").copied()
+                    == Some(if cfg!(windows) { 3 } else { 2 })
+                && counts
+                    .ipc
+                    .get("book_toc:handler:denied")
+                    .copied()
+                    .unwrap_or(0)
+                    == usize::from(cfg!(windows));
             let correct_protocol = [("script", 200), ("iframe", 200), ("fetch", 200)]
                 .iter()
                 .all(|(kind, status)| {
@@ -225,18 +332,50 @@ mod feature {
                 })
                 && counts.protocol.contains_key("probe:Allowed:200")
                 && counts.protocol.contains_key("book-resource:Allowed:404");
-            if !correct_ipc || !correct_protocol || self.benchmark.is_some() != benchmark {
-                println!("CHIMERA_SMOKE FAIL missing-evidence");
+            let correct_navigation = counts.navigation.get("shell:allowed").copied().unwrap_or(0)
+                >= 2
+                && counts.navigation.contains_key("shell-probe:denied")
+                && !counts.navigation.contains_key("shell-probe:allowed")
+                && !counts.navigation.contains_key("offsite:allowed");
+            let correct_benchmark = self.benchmark.is_some() == benchmark;
+            let expected_child_ipc = if cfg!(windows) {
+                ChildIpc::WindowsDenied
+            } else {
+                ChildIpc::Absent
+            };
+            let correct_child_ipc = child_ipc == Some(expected_child_ipc);
+            if !(correct_ipc
+                && correct_protocol
+                && correct_navigation
+                && correct_benchmark
+                && correct_child_ipc)
+            {
+                self.fail(format_args!(
+                    "missing-evidence ipc={correct_ipc} protocol={correct_protocol} navigation={correct_navigation} benchmark={correct_benchmark} child_ipc={correct_child_ipc}"
+                ));
                 return false;
             }
-            println!(
-                "CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked"
-            );
+            let mut outcome = self.outcome.lock().expect("smoke outcome");
+            if *outcome != Outcome::Running {
+                return *outcome == Outcome::Passed;
+            }
+            counts.print();
             if self.benchmark.is_some() {
                 println!("CHIMERA_SMOKE PASS benchmark=toc-and-two-pages");
             } else {
                 println!("CHIMERA_SMOKE SKIP benchmark");
             }
+            if cfg!(windows) {
+                println!(
+                    "CHIMERA_SMOKE IPC child_invoke=present apps=denied plugins=acl fallback=frame-send"
+                );
+            } else {
+                println!("CHIMERA_SMOKE IPC child_invoke=absent");
+            }
+            println!(
+                "CHIMERA_SMOKE PASS ipc=denied cross_book=denied same_book=allowed navigation=blocked reload=revoked"
+            );
+            *outcome = Outcome::Passed;
             true
         }
     }
@@ -270,6 +409,10 @@ mod feature {
                 "text/html; charset=utf-8",
                 include_bytes!("../placeholder-ui/smoke-content.html"),
             ),
+            "_chimera/smoke-ipc" if cfg!(windows) => (
+                "text/html; charset=utf-8",
+                include_bytes!("../placeholder-ui/smoke-ipc.html"),
+            ),
             "_chimera/smoke-child.html" => (
                 "text/html; charset=utf-8",
                 include_bytes!("../placeholder-ui/smoke-child.html"),
@@ -286,4 +429,4 @@ mod feature {
 }
 
 #[cfg(feature = "smoke")]
-pub(crate) use feature::{SmokeStage, bridge};
+pub(crate) use feature::{ChildIpc, ProbeEvidence, SmokeStage, bridge};

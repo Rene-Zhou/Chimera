@@ -4,6 +4,8 @@ const toc = document.querySelector("#toc");
 const status = document.querySelector("#status");
 let current;
 let queue = Promise.resolve();
+const maxPageBytes = 16 * 1024;
+const maxFragmentChars = 1024;
 
 export function contentFrame() {
   const frame = document.createElement("iframe");
@@ -13,12 +15,19 @@ export function contentFrame() {
   return frame;
 }
 
-function encodePath(path) {
-  return path.replace(/^\/+/, "").split("/").map(encodeURIComponent).join("/");
+function encodeComponent(value) {
+  return encodeURIComponent(value).replace(/[!'()*]/g, char =>
+    "%" + char.charCodeAt(0).toString(16).toUpperCase()
+  );
 }
 
 export function pageUrl(book, path, fragment) {
-  return book.content_base + encodePath(path) + (fragment ? "#" + encodeURIComponent(fragment) : "");
+  if (!path.startsWith("/") || path.length > maxPageBytes
+      || path.split("/", 2)[1].toLowerCase() === "_chimera"
+      || (fragment != null && Array.from(fragment).length > maxFragmentChars)) return null;
+  const encoded = path.replace(/^\/+/, "").split("/").map(encodeComponent).join("/")
+    + (fragment == null ? "" : "#" + encodeComponent(fragment));
+  return encoded.length <= maxPageBytes ? book.content_base + encoded : null;
 }
 
 export function populateToc(book, nodes, open) {
@@ -29,10 +38,11 @@ export function populateToc(book, nodes, open) {
     const parent = children.get(node.parent_id);
     if (!parent) continue;
     const row = document.createElement("li");
-    if (node.path) {
+    const href = node.path ? pageUrl(book, node.path, node.fragment) : null;
+    if (href) {
       const link = document.createElement("a");
       link.textContent = node.title;
-      link.href = pageUrl(book, node.path, node.fragment);
+      link.href = href;
       link.addEventListener("click", event => {
         event.preventDefault();
         open(link.href);
@@ -68,7 +78,9 @@ function readerTab(book, frame) {
     port = undefined;
   }
   function load(href) {
-    disconnect();
+    if (href === frame.src) return;
+    // 同一文档的 fragment 跳转不会触发 load，继续使用现有端口。
+    if (href.split("#", 1)[0] !== frame.src.split("#", 1)[0]) disconnect();
     frame.src = href;
   }
   const tab = { book, disconnect, load };
@@ -105,21 +117,26 @@ async function followLink(tab, href) {
     return;
   }
   if (target.href.startsWith(base)) {
-    const relative = target.href.slice(base.length).split(/[?#]/, 1)[0];
-    if (decodeURIComponent(relative).split("/")[0].toLowerCase() !== "_chimera") tab.load(target.href);
+    const encoded = target.href.slice(base.length);
+    const relative = encoded.split(/[?#]/, 1)[0];
+    if (encoded.length <= maxPageBytes
+        && decodeURIComponent(relative).split("/")[0].toLowerCase() !== "_chimera") tab.load(target.href);
     return;
   }
   if (["http:", "https:", "mailto:"].includes(target.protocol)
       && target.host !== "chm.localhost" && target.host !== "ipc.localhost"
       && target.host !== "tauri.localhost") {
-    const confirmation = await invoke("prepare_external_link", { url: target.href });
-    if (current === tab && window.confirm("在系统中打开此地址？\n" + confirmation.url)) {
+    const confirmation = await invoke("prepare_external_link", {
+      session: tab.book.session,
+      url: target.href,
+    });
+    if (current === tab) {
       await invoke("open_external_link", { token: confirmation.token });
     }
   }
 }
 
-async function showOpenedBook(book) {
+export async function showOpenedBook(book) {
   const frame = contentFrame();
   const previous = current;
   const tab = readerTab(book, frame);
