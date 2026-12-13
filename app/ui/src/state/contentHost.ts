@@ -115,7 +115,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
           return;
         case "external":
           if (!lim.sensitive.take(now)) return;
-          void openExternal(decision.url);
+          void openExternal(tab.session, decision.url);
           return;
         case "reject":
           return;

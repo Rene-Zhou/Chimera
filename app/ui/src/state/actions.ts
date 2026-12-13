@@ -277,16 +277,16 @@ export function openDefaultPage(tabId: string) {
 let externalBusy = false;
 
 /**
- * 外链：`prepare_external_link` 取得规范化地址与一次性凭证，`open_external_link` 由 Rust 弹出原生确认对话框
- * 并返回是否打开。主界面不自己确认，也不使用 window.confirm。同一时间只处理一个外链请求。
+ * 外链：`prepare_external_link`（绑定来源标签的会话）取得规范化地址与一次性凭证，`open_external_link`
+ * 由 Rust 弹出原生确认对话框并返回 `{ opened }`。主界面不自己确认，也不使用 window.confirm。同一时间只处理一个外链请求。
  */
-export async function openExternal(url: string): Promise<void> {
+export async function openExternal(session: string, url: string): Promise<void> {
   if (externalBusy) return;
   externalBusy = true;
   try {
-    const confirmation = await invokeCommand("prepare_external_link", { url });
-    const opened: unknown = await invokeCommand("open_external_link", { token: confirmation.token });
-    if (opened === false) notify(i18n.t("external.notOpened"), "info");
+    const confirmation = await invokeCommand("prepare_external_link", { session, url });
+    const result = await invokeCommand("open_external_link", { token: confirmation.token });
+    if (!result.opened) notify(i18n.t("external.notOpened"), "info");
   } catch (e) {
     notify(i18n.t(`external.error.${errorCode(e)}`, { defaultValue: i18n.t("external.error.default") }));
   } finally {

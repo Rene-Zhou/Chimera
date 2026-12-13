@@ -157,7 +157,10 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
     const i = indexOf.get(id);
     if (i === undefined) return;
     virtualizer.scrollToIndex(i, { align: "auto" });
-    requestAnimationFrame(() => scrollRef.current?.querySelector<HTMLElement>(`[data-node="${id}"]`)?.focus());
+    // 相邻行通常已渲染：立即聚焦，保证紧接着的 Enter 作用在新行上；否则等虚拟列表渲染后再聚焦。
+    const el = scrollRef.current?.querySelector<HTMLElement>(`[data-node="${id}"]`);
+    if (el) el.focus();
+    else requestAnimationFrame(() => scrollRef.current?.querySelector<HTMLElement>(`[data-node="${id}"]`)?.focus());
   };
 
   const open = (id: number, newTab: boolean) => {

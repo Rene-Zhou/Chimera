@@ -58,13 +58,16 @@ export function setTocCurrent(book: string, node: number | null) {
   useTocUi.setState((s) => ({ current: { ...s.current, [book]: node } }));
 }
 
-/** 展开节点的全部祖先并滚动到它（不抢滚动：block nearest）。用于“定位当前页”与 C8。 */
-export function revealTocNode(book: string, node: number) {
+/**
+ * 展开节点的全部祖先并滚动到它（不抢滚动：block nearest）。用于“定位当前页”与 C8。
+ * `expand` 为 true 时同时展开节点自身（例如书籍首页点没有页面的章节）。
+ */
+export function revealTocNode(book: string, node: number, expand = false) {
   const model = tocModel(book);
   if (!model || !model.nodes[node]) return;
   const ids = new Set(expandedFor(book));
   let changed = false;
-  for (const a of ancestors(model, node)) {
+  for (const a of expand && model.childCount[node] ? [...ancestors(model, node), node] : ancestors(model, node)) {
     if (!ids.has(a)) {
       ids.add(a);
       changed = true;

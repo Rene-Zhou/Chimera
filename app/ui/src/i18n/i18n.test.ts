@@ -1,5 +1,3 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { en } from "./en";
 import { zhCN } from "./zh-CN";
@@ -9,13 +7,8 @@ function keys(obj: object, prefix = ""): string[] {
 }
 const strip = (k: string) => k.replace(/_(one|other)$/, "");
 
-function sources(dir: string): string[] {
-  return readdirSync(dir).flatMap((name) => {
-    const p = join(dir, name);
-    if (statSync(p).isDirectory()) return sources(p);
-    return /\.tsx?$/.test(name) && !/\.test\.tsx?$/.test(name) ? [p] : [];
-  });
-}
+/** 源码文本（Vite 的 import.meta.glob，以 ?raw 读入）。 */
+const sources = import.meta.glob<string>(["../**/*.ts", "../**/*.tsx", "!../**/*.test.ts", "!../**/*.test.tsx"], { query: "?raw", import: "default", eager: true });
 
 describe("i18n", () => {
   const zh = new Set(keys(zhCN).map(strip));
@@ -25,9 +18,9 @@ describe("i18n", () => {
     expect([...enKeys].filter((k) => !zh.has(k))).toEqual([]);
   });
   it("源码中静态使用的键都存在", () => {
+    expect(Object.keys(sources).length).toBeGreaterThan(40);
     const missing: string[] = [];
-    for (const file of sources(join(__dirname, ".."))) {
-      const text = readFileSync(file, "utf8");
+    for (const [file, text] of Object.entries(sources)) {
       for (const m of text.matchAll(/\bt\("([a-zA-Z0-9_.]+)"/g)) if (!zh.has(m[1]!)) missing.push(`${file}: ${m[1]}`);
     }
     expect(missing).toEqual([]);

@@ -22,8 +22,8 @@ export function createRateLimiter(capacity: number, perSecond: number): RateLimi
 export const RATE = {
   /** navigate：允许短时连点，之后每秒 2 次。防止页面脚本刷出大量标签或确认框。 */
   navigate: { capacity: 4, perSecond: 2 },
-  /** 在新标签打开、外链、跨书：更严格。 */
-  sensitive: { capacity: 2, perSecond: 0.5 },
+  /** 在新标签打开、外链、跨书、klink：更严格（仍允许用户正常连续点击几个链接）。 */
+  sensitive: { capacity: 4, perSecond: 1 },
   /** position / selection / scroll：bridge 节流 ≥ 400ms 且边沿触发，这里留足余量。 */
   state: { capacity: 20, perSecond: 10 },
 } as const;

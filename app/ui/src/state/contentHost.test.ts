@@ -46,7 +46,7 @@ beforeEach(() => {
   ipc = installIpc({
     resolve_open_book: () => ({ info: info(OTHER, "Other"), session: "S2", content_base: `chm://localhost/${OTHER}/TOKEN_B/`, url: `chm://localhost/${OTHER}/TOKEN_B/index.htm`, locator: null }),
     prepare_external_link: (a) => ({ url: (a as { url: string }).url, token: "tok-1" }),
-    open_external_link: () => true,
+    open_external_link: () => ({ opened: true }),
     book_toc: () => ({ schema_version: 1, book: OTHER, nodes: [] }),
     book_index: () => ({
       schema_version: 1,
@@ -154,10 +154,11 @@ describe("navigate（授权规则）", () => {
     await flush();
     await flush();
     expect(ipc.calls.map((c) => c.command)).toEqual(["prepare_external_link", "open_external_link"]);
+    expect(ipc.calls[0]!.args).toEqual({ session: "S1", url: "https://example.com/x" });
     expect(ipc.calls[1]!.args).toEqual({ token: "tok-1" });
   });
   it("外链未打开时给出非阻断提示", async () => {
-    ipc.handlers.open_external_link = () => false;
+    ipc.handlers.open_external_link = () => ({ opened: false });
     navigate("https://example.com/x");
     await flush();
     await flush();
@@ -181,10 +182,10 @@ describe("navigate（授权规则）", () => {
     ready();
     for (let i = 0; i < 20; i += 1) navigate(B + `p${i}.htm`, true, 5_000_000 + i);
     await flush();
-    expect(useTabs.getState().tabs.length).toBeLessThanOrEqual(3);
+    expect(useTabs.getState().tabs.length).toBeLessThanOrEqual(5);
     for (let i = 0; i < 20; i += 1) navigate("https://example.com/" + i, false, 6_000_000 + i);
     await flush();
-    expect(ipc.calls.filter((c) => c.command === "prepare_external_link").length).toBeLessThanOrEqual(2);
+    expect(ipc.calls.filter((c) => c.command === "prepare_external_link").length).toBeLessThanOrEqual(1);
   });
 });
 

@@ -95,7 +95,7 @@ export function BookHome({ tab }: { tab: Tab }) {
                     if (node.path) void openPage(tab.id, { path: node.path, fragment: node.fragment, newTab: e.metaKey || e.ctrlKey });
                     else {
                       showLeft("toc");
-                      revealTocNode(tab.bookId, id);
+                      revealTocNode(tab.bookId, id, true);
                     }
                   }}
                 >
