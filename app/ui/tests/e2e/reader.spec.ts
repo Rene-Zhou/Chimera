@@ -76,6 +76,26 @@ test("历史：同路径不同查询的页面分别入栈，前进时保留查�
   await expect(second).toBeInViewport();
 });
 
+test("重启后用新会话恢复原始查询串与页内位置", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Tests", "Links");
+  await h.frame().locator("#query").click();
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  const frameUrl = () => page.frames().find((f) => f.url().includes("/links.htm"))?.url();
+  const before = frameUrl()!;
+  const query = "?view=2&source=a%23b";
+  expect(new URL(before).search).toBe(query);
+  await expect.poll(() => page.evaluate(() => {
+    const settings = JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}");
+    return settings["session.tabs"]?.tabs[0];
+  })).toMatchObject({ query: query.slice(1), locator: { path: "/links.htm", progress: expect.any(Number) } });
+  expect(await page.evaluate(() => sessionStorage.getItem("mock-settings"))).not.toContain("TOKEN");
+  await page.reload();
+  await expect.poll(() => frameUrl() && new URL(frameUrl()!).search).toBe(query);
+  expect(new URL(frameUrl()!).pathname).not.toBe(new URL(before).pathname);
+  await expect(h.frame().locator("#second")).toBeInViewport();
+});
+
 test("历史：每个标签独立；书页获得焦点时 ⌘[ 经 bridge 转发", async ({ page }) => {
   const h = await setup(page);
   await openToc(page, "Signal Station", "Beacon");
@@ -461,7 +481,8 @@ test("v1 导入引导：暂不导入后可在设置中再次打开；没有 v1 �
   await dialog.getByRole("button", { name: "暂不导入" }).click();
   await expect(dialog).toHaveCount(0);
   expect((await h.ipc()).some((c) => c.command === "import_v1")).toBe(false);
-  await page.keyboard.press(`${MOD}+Comma`);
+  // pretendMac 固定了浏览器平台，Linux runner 上也应使用 macOS 快捷键。
+  await page.keyboard.press("Meta+Comma");
   await page.getByRole("button", { name: "导入…" }).click();
   await expect(dialog).toBeVisible();
   await dialog.getByRole("button", { name: "导入", exact: true }).click();

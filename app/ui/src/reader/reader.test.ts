@@ -332,11 +332,27 @@ describe("阅读位置（F11）", () => {
 });
 
 describe("标签恢复（F11）", () => {
+  it("区分空查询与无查询，保留原始转义，过滤片段、超长和非字符串参数", () => {
+    const queries = ["", "x=%23&x=+&k=?", "x=#bad", "bad\n", "a".repeat(16384), 42];
+    const tabs = queries.map((query) => ({ kind: "page", file: "/a.chm", book: BOOK, locator: { book: BOOK, path: "/x.htm" }, query }));
+    const saved = parseSettings({ "session.tabs": { tabs, active: 0 } }).sessionTabs!;
+    expect(saved.tabs.map((t) => t.query)).toEqual(["", "x=%23&x=+&k=?", undefined, undefined, undefined, undefined]);
+  });
+  it("快照保留空查询，拒绝把会话凭证作为查询参数保存", () => {
+    const base = "chm://localhost/" + BOOK + "/TOKEN/";
+    const tab = makeTab({ kind: "page", session: "TOKEN", bookId: BOOK, title: "x", path: "/p.htm", docUrl: base + "p.htm?" });
+    useTabs.getState().add(tab);
+    expect(snapshotTabs().tabs[0]?.query).toBe("");
+    for (const value of ["TOKEN", "%54OKEN"]) {
+      useTabs.getState().update(tab.id, { docUrl: base + "p.htm?id=" + value });
+      expect(snapshotTabs().tabs[0]).not.toHaveProperty("query");
+    }
+  });
   it("文件已替换，Rust 拒绝旧位置时用同一路径打开新书，不沿用旧书的位置", async () => {
     const file = "/b/a.chm";
     const book = "b".repeat(64);
     const locator = { book: BOOK, path: "/old.htm" };
-    useSettings.setState({ sessionTabs: { active: 0, tabs: [{ file, book: BOOK, kind: "page", locator }] } });
+    useSettings.setState({ sessionTabs: { active: 0, tabs: [{ file, book: BOOK, kind: "page", locator, query: "old=1" }] } });
     const ipc = installIpc({
       open_book: (args) => {
         if ((args as { locator?: unknown }).locator) throw { code: "not_found" };
@@ -347,7 +363,7 @@ describe("标签恢复（F11）", () => {
     });
     expect(await restoreTabs()).toBe(1);
     expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([{ path: file, locator }, { path: file }]);
-    expect(useTabs.getState().tabs[0]).toMatchObject({ bookId: book, pendingReveal: null });
+    expect(useTabs.getState().tabs[0]).toMatchObject({ bookId: book, pendingReveal: null, url: "chm://localhost/new/new.htm" });
   });
   beforeEach(() => {
     useTabs.setState({ tabs: [], activeId: null });

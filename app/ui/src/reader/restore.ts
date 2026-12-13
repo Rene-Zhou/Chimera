@@ -2,7 +2,7 @@
  * 标签页恢复（F11“启动复书”，v1 重开应用时回到上次的书）：打开的标签（书文件、BookId、书籍首页或书页
  * 及其阅读位置）记入设置 `session.tabs`，重启后按顺序重新打开并激活原来的标签。
  *
- * - 只保存文件路径、BookId 与 Locator，不保存任何会话凭证或内容地址；
+ * - 保存文件路径、BookId、Locator 和独立的查询串，不保存会话凭证或内容地址；
  * - 每个标签各自 `open_book` 取得独立会话（与新建标签相同的隔离规则）；文件已移动或校验失败的标签跳过，
  *   结束时提示一次；文件内容变了（BookId 不同）时只打开书，不恢复旧位置；
  * - 恢复期间不保存，避免把部分结果写回；用户关闭全部标签后保存空列表，下次启动不再恢复。
@@ -10,6 +10,7 @@
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
 import { errorCode, invokeCommand } from "../ipc/client";
+import { documentQuery, entryPath, pageUrl } from "../lib/paths";
 import { adoptOpened } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
@@ -41,7 +42,14 @@ export function snapshotTabs(): SavedTabs {
       const pos = tab.position;
       locator = pos && pos.book === tab.bookId && pos.path === tab.path ? pos : { book: tab.bookId, path: tab.path, ...(tab.fragment ? { fragment: tab.fragment } : {}) };
     }
-    out.push({ file, book: tab.bookId, kind: tab.kind, locator });
+    const saved: SavedTab = { file, book: tab.bookId, kind: tab.kind, locator };
+    const query = documentQuery(tab.docUrl);
+    if (locator && query !== null) {
+      // 书页可能把自己的凭证放入参数。仅在检查时还原转义，保留原始查询串的编码与顺序。
+      const decoded = query.replace(/%([0-9a-f]{2})/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+      if (!decoded.includes(tab.session)) saved.query = query;
+    }
+    out.push(saved);
   }
   return { tabs: out, active };
 }
@@ -100,6 +108,11 @@ export async function restoreTabs(): Promise<number> {
       if (opened.info.book !== entry.book && opened.locator) {
         // 不会发生（Rust 校验 locator.book），防御性处理：内容变了就不用旧位置。
         opened = { ...opened, locator: null };
+      }
+      // 只在 Rust 校验并返回原书的定位时恢复查询，回退到默认页时丢弃旧参数。
+      if (opened.locator && entry.query !== undefined) {
+        const url = pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, entry.query);
+        if (url) opened = { ...opened, url };
       }
       const tab = adoptOpened(opened, { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: entry.kind === "home" });
       restored += 1;

@@ -51,7 +51,7 @@ pnpm --filter @chimera/ui typecheck
 | `theme.ts` | `buildThemePayload()` + 缩放 → bridge `theme`：每次 `ready` 与设置、方案、明暗、系统明暗变化时下发；`.doc` 上的 `--ch-page-*`、`--ch-frame-paper`（iframe 底色跟随书页，“书的原样”为白纸） |
 | `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮；`autoReveal` 时展开祖先（不写回存储） |
 | `positions.ts` | F11 仅将前台标签的有效位置写入书级记录，每秒最多一次，pagehide 与关标签时立即写。后台标签保留各自快照 |
-| `restore.ts` | 设置 `session.tabs`：文件、BookId、首页或书页与 Locator（不含凭证）；重启后逐个 `open_book` 恢复并激活原标签 |
+| `restore.ts` | `session.tabs` 保存文件、BookId、标签类型、Locator 和原始查询串。重启后以 `open_book` 返回的新会话恢复页面，保留空查询与原始转义。失效位置回退到默认页时不带旧查询 |
 | `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。同会话换页后重新查找，切换标签或换书立即撤销查询和待发请求 |
 | `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
 | `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |

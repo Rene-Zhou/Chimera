@@ -36,6 +36,7 @@ import type { Locator } from "../../../bridge/protocol";
 import { invokeCommand, type Json, type JsonObject } from "../ipc/client";
 import { clampZoom, ZOOM_DEFAULT } from "../reader/zoom";
 import { v1Display } from "./v1Settings";
+import { MAX_LINK_BYTES } from "../lib/paths";
 import { layoutLimits, type LeftView } from "./layout";
 
 export type Language = "system" | "zh-CN" | "en";
@@ -72,6 +73,8 @@ export interface SavedTab {
   book: string;
   kind: "home" | "page";
   locator: Locator | null;
+  /** 原始查询串，不含问号。空字符串表示末尾的问号，缺省表示无查询。 */
+  query?: string;
 }
 
 export interface SavedTabs {
@@ -235,7 +238,14 @@ function parseSavedTabs(v: unknown): SavedTabs | null {
   for (const t of v.tabs.slice(0, MAX_SAVED_TABS)) {
     if (!isObj(t) || typeof t.file !== "string" || !t.file || t.file.length > 4096 || typeof t.book !== "string" || !BOOK_ID.test(t.book)) continue;
     const kind = t.kind === "home" ? "home" : "page";
-    tabs.push({ file: t.file, book: t.book, kind, locator: kind === "page" ? parseLocator(t.locator, t.book) : null });
+    const locator = kind === "page" ? parseLocator(t.locator, t.book) : null;
+    const tab: SavedTab = { file: t.file, book: t.book, kind, locator };
+    const query = t.query;
+    // 只接受已编码的查询串，拒绝控制字符及会改变锚点边界的裸井号。
+    if (locator && typeof query === "string" && query.length < MAX_LINK_BYTES && /^[!-~]*$/.test(query) && !query.includes("#")) {
+      tab.query = query;
+    }
+    tabs.push(tab);
   }
   const active = typeof v.active === "number" && Number.isInteger(v.active) ? clamp(v.active, 0, Math.max(0, tabs.length - 1)) : 0;
   return { tabs, active };
