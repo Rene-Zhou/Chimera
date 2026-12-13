@@ -63,6 +63,8 @@ export interface SitemapNode {
   parent_id: number | null;
   title: string;
   path: string | null;
+  /** 不含问号的原始查询串。空字符串表示保留末尾的问号。 */
+  query?: string | null;
   fragment: string | null;
   /** 书页数据。渲染前须依照 bridge 授权规则解析。 */
   href: string | null;
@@ -161,7 +163,7 @@ export interface AlinkResult {
   /** 缺少受支持的关联链接数据时为 false，前端可回退到关键词索引。 */
   available: boolean;
   /** 同一本书中的目标页，至多 100 项。 */
-  pages: { title: string; path: string; fragment: string | null }[];
+  pages: { title: string; path: string; query?: string | null; fragment: string | null }[];
 }
 
 export interface PageTarget {
