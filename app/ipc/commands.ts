@@ -146,6 +146,8 @@ export type SearchStatus =
 export interface Bookmark {
   id: number;
   locator: Locator;
+  /** 原始文档查询，不含问号。省略表示无查询，空字符串表示末尾有问号。 */
+  query?: string;
   title: string;
   /** 至多 2000 个 Unicode 字符，未设置时省略。 */
   note?: string;
@@ -225,7 +227,7 @@ export interface Commands {
   search_cancel: { args: { job: SearchJobId }; result: null };
   bookmarks_list: { args: { book: BookId }; result: Bookmark[] };
   /** 仅由主界面的用户操作触发。标题至多 1024 个 Unicode 字符，备注至多 2000 个。 */
-  bookmark_add: { args: { locator: Locator; title: string; note?: string }; result: number };
+  bookmark_add: { args: { locator: Locator; title: string; note?: string; query?: string }; result: number };
   /** 仅由主界面的书签编辑操作触发，至少提供一个字段。 */
   bookmark_update: { args: { id: number; patch: BookmarkPatch }; result: null };
   /** 仅由主界面的用户操作触发。 */
