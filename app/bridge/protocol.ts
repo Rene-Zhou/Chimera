@@ -134,6 +134,8 @@ export type ContentToHost =
    * 只用于区分当前会话内的文档，不授予导航权限。
    */
   | { type: "ready"; payload: { path: string; query?: string | null; title: string; headings: Heading[] } }
+  /** 当前主题的初次 DOM 配色已完成。仅作显示时机提示，不能授予任何权限。 */
+  | { type: "themeApplied"; payload: Record<string, never> }
   /** 请求导航（拦截到的点击，含 ⌘/Ctrl+点击、中键）。href 为改写后的绝对地址。按授权规则处理。 */
   | { type: "navigate"; payload: { href: string; newTab: boolean } }
   /** 阅读位置变化（滚动节流 ≥ 400ms，以及 pagehide 时的最后一次）。 */
@@ -149,8 +151,8 @@ export type ContentToHost =
   | { type: "findResult"; payload: { requestId: number; index: number; total: number } }
   /** iframe 获得焦点时的键盘组合键（主界面只处理白名单内的）。 */
   | { type: "key"; payload: { key: string; meta: boolean; ctrl: boolean; shift: boolean; alt: boolean } }
-  /** 水平滑动手势（历史前进/后退；deltaX 为累计像素，end 表示手势结束）。 */
-  | { type: "swipe"; payload: { deltaX: number; end: boolean } }
+  /** 水平滑动手势（历史前进/后退；deltaX 为累计像素。wheel 达到阈值即可切页，触摸手势等 end）。 */
+  | { type: "swipe"; payload: { deltaX: number; end: boolean; wheel?: true } }
   /**
    * 滚动状态（边沿触发：任一字段变化时发送，`ready` 之后立即发一次）。供手机页末导航和沉浸模式使用。
    * `atTop`：滚动位置 ≤ 8px；`atEnd`：剩余可滚动距离 ≤ 8px 或页面不可滚动（主题注入的页末空白计入可滚动距离）；
