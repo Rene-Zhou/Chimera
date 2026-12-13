@@ -107,8 +107,9 @@ test("重启后用新会话恢复原始查询串与页内位置", async ({ page 
   await openToc(page, "Tests", "Links");
   await h.frame().locator("#query").click();
   await expect(h.frame().locator("#second")).toBeInViewport();
-  const frameUrl = () => page.frames().find((f) => f.url().includes("/links.htm"))?.url();
-  const before = frameUrl()!;
+  // 双缓冲切换期间同一路径的旧页可能还在，精确读取当前书页的地址。
+  const frameUrl = () => h.frame().locator("body").evaluate(() => location.href);
+  const before = await frameUrl();
   const query = "?view=2&source=a%23b";
   expect(new URL(before).search).toBe(query);
   await expect.poll(() => page.evaluate(() => {
@@ -117,8 +118,10 @@ test("重启后用新会话恢复原始查询串与页内位置", async ({ page 
   })).toMatchObject({ query: query.slice(1), locator: { path: "/links.htm", progress: expect.any(Number) } });
   expect(await page.evaluate(() => sessionStorage.getItem("mock-settings"))).not.toContain("TOKEN");
   await page.reload();
-  await expect.poll(() => frameUrl() && new URL(frameUrl()!).search).toBe(query);
-  expect(new URL(frameUrl()!).pathname).not.toBe(new URL(before).pathname);
+  await expect(h.frame().locator("#second")).toBeVisible();
+  const after = new URL(await frameUrl());
+  expect(after.search).toBe(query);
+  expect(after.pathname).not.toBe(new URL(before).pathname);
   await expect(h.frame().locator("#second")).toBeInViewport();
 });
 
@@ -557,4 +560,114 @@ test("慢页后退时保留不可交互的旧页，前进可中断尚未完成�
     release();
   }
   await expect(page.locator(".doc iframe")).toHaveCount(1);
+});
+
+test("深色大表格等待首轮配色再显示，历史往返复用原文档且旧端口失效", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (!location.pathname.endsWith("/colors.htm")) return;
+    const post = MessagePort.prototype.postMessage;
+    let hold = true;
+    MessagePort.prototype.postMessage = function (message, ...args: unknown[]) {
+      if (hold && message.type === "themeApplied") {
+        post.call(this, { type: "themeApplied", payload: { large: true, requestId: message.payload.requestId + 1 } });
+        Object.assign(window, { releaseColors: () => {
+          hold = false;
+          post.call(this, message);
+        } });
+        return;
+      }
+      Reflect.apply(post, this, [message, ...args]);
+    };
+    document.addEventListener("DOMContentLoaded", () => {
+      document.querySelector("table")!.insertAdjacentHTML("beforeend", '<tr><td bgcolor="white">cell</td></tr>'.repeat(1200));
+    });
+  });
+  const h = await setup(page, { settings: { "appearance.mode": "dark", "reading.pageScheme": "black", "reading.zoom": 140 } });
+  const current = page.locator('iframe[data-testid="content-frame"]');
+  await expect(current).toHaveCSS("opacity", "1");
+  await openToc(page, "Tests", "Colors");
+  await expect(h.frame().locator("h1")).toHaveText("Colors");
+  const table = page.frames().find((f) => f.url().endsWith("/colors.htm"))!;
+  await table.waitForFunction(() => "releaseColors" in window);
+  // 即便 position 和旧的 350ms 超时均已到达，也不能揭开新页。
+  await page.waitForTimeout(400);
+  await expect(current).toHaveCSS("opacity", "0");
+  await expect(page.locator(".doc iframe:not([data-testid])")).toHaveCSS("opacity", "1");
+  await table.evaluate(() => (window as unknown as { releaseColors(): void }).releaseColors());
+  await expect(current).toHaveCSS("opacity", "1");
+  await expect(table.locator("td").last()).toHaveCSS("background-color", "rgb(0, 0, 0)");
+  await table.evaluate(() => window.scrollTo(0, 1000));
+  await openToc(page, "Signal Station", "Beacon");
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect(current).toHaveCSS("opacity", "1");
+  await expect(page.locator(".doc iframe:not([data-testid])")).toHaveAttribute("inert", "");
+  const count = () => h.served.filter((x) => x.path === "/colors.htm").length;
+  const requests = async () => (await h.ipc()).filter((x) => x.command === "resolve_page_target").length;
+  const before = await requests();
+  await table.evaluate(() => {
+    const link = document.createElement("a");
+    link.href = "index.htm";
+    document.body.append(link);
+    link.click();
+  });
+  await backButton(page).click();
+  await expect(h.frame().locator("h1")).toHaveText("Colors");
+  await expect(current).toHaveCSS("opacity", "1");
+  expect(await requests()).toBe(before + 1);
+  expect(count()).toBe(1);
+  expect(await table.evaluate(() => window.scrollY)).toBeGreaterThan(900);
+  await forwardButton(page).click();
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect(current).toHaveCSS("opacity", "1");
+  await table.evaluate(() => location.reload());
+  await expect(page.locator(".doc iframe")).toHaveCount(1);
+});
+
+test("横滑达到阈值后不等待惯性结束，下一页收到残余滚轮也不再后退", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Signal Station", "Beacon");
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await openToc(page, "Signal Station", "Logbook");
+  await expect(h.frame().locator("h1")).toHaveText("Logbook");
+  const current = page.locator('iframe[data-testid="content-frame"]');
+  await expect(current).toHaveCSS("opacity", "1");
+  // 连续产生滚轮事件。若仍等 150ms 静止计时器，这个手势将一直无法触发。
+  await h.frame().locator("body").evaluate(() => {
+    setInterval(() => document.body.dispatchEvent(new WheelEvent("wheel", { deltaX: -50, bubbles: true })), 16);
+  });
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await h.frame().locator("body").evaluate(() => {
+    for (let i = 0; i < 8; i++) document.body.dispatchEvent(new WheelEvent("wheel", { deltaX: -45, bubbles: true }));
+  });
+  await page.waitForTimeout(350);
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+});
+
+test("带锚点的大页重连超时后使用新 iframe 加载，保留定位和通信", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (!location.pathname.endsWith("/links.htm") || !location.search) return;
+    window.addEventListener("message", (e) => {
+      if (e.data?.resumeOf) e.stopImmediatePropagation();
+    }, true);
+    document.addEventListener("DOMContentLoaded", () => {
+      document.body.insertAdjacentHTML("beforeend", "<span>item</span>".repeat(600));
+    });
+  });
+  const h = await setup(page);
+  const current = page.locator('iframe[data-testid="content-frame"]');
+  await openToc(page, "Tests", "Links");
+  await h.frame().locator("#query").click();
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  await expect(current).toHaveCSS("opacity", "1");
+  const original = page.frames().find((f) => f.url().includes("/links.htm?"))!;
+  await openToc(page, "Signal Station", "Beacon");
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect(current).toHaveCSS("opacity", "1");
+  expect(original.isDetached()).toBe(false);
+  await backButton(page).click();
+  await expect.poll(() => original.isDetached()).toBe(true);
+  await expect(current).toHaveCSS("opacity", "1");
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  await h.frame().locator("#beacon").click();
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
 });

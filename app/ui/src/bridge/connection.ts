@@ -4,6 +4,7 @@
  * - 每次 iframe 的 `load` 后：加载代次 +1，关闭旧端口，新建 MessageChannel，把 port2 以 `"*"` 发给
  *   **刚触发 load 的那次加载**的 `contentWindow`（sandbox 不透明 origin 无法指定目标；主界面 CSP 以
  *   `frame-src` 把 iframe 限定为内容 origin）。hello 的 `session` 是新的随机值，与地址凭证、IPC 授权值无关。
+ * - 前台历史恢复只向未重载的同一 iframe 发送携带旧握手编号的全新 hello，不沿用旧端口。
  * - 端口绑定到（iframe 元素、加载代次、BookId、会话凭证）。每条消息先经 {@link parseContentMessage}
  *   结构校验，再连同绑定交给处理函数；处理函数仍须按授权规则逐条判断。
  * - 主界面发起的跨文档导航：先关闭旧端口再设置 `src`（调用方负责在此之前用 `requestPosition` 取回位置，
@@ -43,6 +44,13 @@ export class FrameConnection {
   private generation = 0;
   private closed = false;
   private readyGeneration = -1;
+  private themeId = 0;
+  private appliedId = -1;
+
+  /** 最新发送的主题是否在本次握手中完成。 */
+  get themeReady(): boolean {
+    return this.isReady && this.appliedId === this.themeId;
+  }
   private positionWaiters: ((locator: PageLocator | null) => void)[] = [];
   private readonly onLoad = () => this.handshake();
 
@@ -68,7 +76,19 @@ export class FrameConnection {
     return this.closed;
   }
 
-  private handshake() {
+  private handshakeKey: string | undefined;
+
+  /** 只标识当前文档的握手，不包含内容凭证。 */
+  get resumeKey() {
+    return this.handshakeKey;
+  }
+
+  /** 仅用于从未离开 DOM、也未重新加载的同一 iframe。 */
+  resume(previous: string) {
+    this.handshake(previous);
+  }
+
+  private handshake(previous?: string) {
     if (this.closed) return;
     this.generation += 1;
     this.closePort();
@@ -82,11 +102,16 @@ export class FrameConnection {
       const message = parseContentMessage(event.data);
       if (!message) return;
       if (message.type === "ready") this.readyGeneration = generation;
+      if (message.type === "themeApplied") {
+        if (!this.isReady || !this.themeId || message.payload.requestId !== this.themeId) return;
+        this.appliedId = this.themeId;
+      }
       if (message.type === "position") this.resolvePosition(message.payload.locator);
       this.handler(message, { ...this.binding, generation, connection: this });
     };
     this.port = port;
-    peer.postMessage({ chimera: "hello", v: BRIDGE_PROTOCOL_VERSION, session: handshakeId() }, "*", [channel.port2]);
+    this.handshakeKey = handshakeId();
+    peer.postMessage({ chimera: "hello", v: BRIDGE_PROTOCOL_VERSION, session: this.handshakeKey, ...(previous && { resumeOf: previous }) }, "*", [channel.port2]);
   }
 
   private closePort() {
@@ -94,6 +119,8 @@ export class FrameConnection {
     this.port?.close();
     this.port = null;
     this.readyGeneration = -1;
+    this.themeId = 0;
+    this.appliedId = -1;
   }
 
   private resolvePosition(locator: PageLocator | null) {
@@ -105,7 +132,10 @@ export class FrameConnection {
   /** 经端口发给本次加载的书页；未就绪时丢弃并返回 false。 */
   send(message: HostToContent): boolean {
     if (!this.isReady || !this.port) return false;
-    this.port.postMessage(message);
+    if (message.type === "theme") {
+      this.themeId = requestId();
+      this.port.postMessage({ type: "theme", payload: { ...message.payload, requestId: this.themeId } });
+    } else this.port.postMessage(message);
     return true;
   }
 

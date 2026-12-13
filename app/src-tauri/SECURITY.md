@@ -4,7 +4,7 @@
 
 内容地址前缀为 `chm://localhost/<BookId>/<会话凭证>/`，Windows 在 WebView 中使用 `http://chm.localhost/<BookId>/<会话凭证>/`。每次打开都生成独立的 256 位随机凭证。BookId 可以公开。地址凭证是持有者凭证，书页能从自己的 URL 读取它。主界面只将前缀用于对应标签，禁止通过消息、DOM、其他标签、外链、持久化或日志传播。协议层以 WebView 标签、BookId、凭证和当前登记校验请求归属，不使用 Referer、Origin 或自定义请求头作授权依据。
 
-主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及由 Rust 原生对话框确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。Rust 原生对话框显示规范化后的 URL。凭证绑定窗口加载代次和来源会话，两分钟内仅能提交一次。仅在用户明确选择打开且窗口和会话仍有效时调用系统 opener。
+主界面创建 `sandbox="allow-scripts"` 的 iframe，并设置 `referrerpolicy="no-referrer"`。每次 iframe 加载后，主界面用 `targetOrigin = "*"` 将新的 MessagePort 和独立的随机握手 ID 交给本次加载的 `contentWindow`。导航、关闭或替换 iframe 时释放旧端口。前台标签保留的上一份复杂文档没有活动端口。仅在同会话且地址一致的历史导航中允许它通过上次握手 ID 接受新端口，重新生成握手 ID。重载后旧文档失效，备用页超时则新建 iframe。握手 ID 仅用于防止串用，不能替代协议层的访问控制。握手消息不含地址凭证和 IPC 授权值。接收端把每条 bridge 消息当作不可信输入，只允许当前前缀内的导航、经过 `resolve_open_book` 的跨书跳转，以及由 Rust 原生对话框确认的外链。不同书使用不同 iframe，避免同一浏览上下文的 `window.name` 跨书继承。Rust 原生对话框显示规范化后的 URL。凭证绑定窗口加载代次和来源会话，两分钟内仅能提交一次。仅在用户明确选择打开且窗口和会话仍有效时调用系统 opener。
 
 主界面处理已授权的同书 `navigate`（`newTab`）时，用 `fork_session` 取得独立会话再创建标签。Rust 在登记新凭证时复核来源会话和窗口代次。两份凭证分别计入 64 个会话的上限，分别撤销，并且都只授权各自登记的书。
 

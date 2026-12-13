@@ -34,6 +34,8 @@ export interface Tab {
    */
   docUrl: string | null;
   nav: number;
+  /** 只有本标签的前进和后退允许复用上一份复杂文档。 */
+  historyNavigation?: boolean;
   /** 规范化后的当前页路径（ready 之后才可靠）。 */
   path: string | null;
   fragment: string | null;

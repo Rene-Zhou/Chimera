@@ -99,6 +99,8 @@ export function parseContentMessage(data: unknown): ContentToHost | null {
   if (!isObj(data) || typeof data.type !== "string" || !isObj(data.payload)) return null;
   const p = data.payload;
   switch (data.type) {
+    case "themeApplied":
+      return int(p.requestId, 2 ** 31 - 1) && bool(p.large) ? { type: "themeApplied", payload: { requestId: p.requestId, large: p.large } } : null;
     case "ready": {
       if (!isBookPath(p.path) || !str(p.title, LIMITS.title) || !Array.isArray(p.headings)) return null;
       const query = p.query;
@@ -139,7 +141,8 @@ export function parseContentMessage(data: unknown): ContentToHost | null {
       return { type: "key", payload: { key: p.key, meta: p.meta, ctrl: p.ctrl, shift: p.shift, alt: p.alt } };
     case "swipe":
       if (typeof p.deltaX !== "number" || !Number.isFinite(p.deltaX) || Math.abs(p.deltaX) > LIMITS.swipe || !bool(p.end)) return null;
-      return { type: "swipe", payload: { deltaX: p.deltaX, end: p.end } };
+      if (p.wheel !== undefined && p.wheel !== true) return null;
+      return { type: "swipe", payload: { deltaX: p.deltaX, end: p.end, ...(p.wheel && { wheel: true }) } };
     case "scroll": {
       const d = p.direction;
       if (!bool(p.atTop) || !bool(p.atEnd) || (d !== "up" && d !== "down" && d !== null)) return null;

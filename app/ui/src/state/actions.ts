@@ -381,6 +381,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     url,
     docUrl: doc,
     nav: t.nav + 1,
+    historyNavigation: Boolean(target.historyDirection),
     ready: false,
     path,
     fragment,
