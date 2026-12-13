@@ -75,7 +75,7 @@ export function CommandPalette() {
           icon: FileText,
           title: n.title,
           meta: ancestors(model, i).map((a) => model.nodes[a]!.title).join(" › "),
-          run: (newTab) => void openPage(active.id, { path: n.path!, fragment: n.fragment, newTab }),
+          run: (newTab) => void openPage(active.id, { path: n.path!, query: n.query ?? null, fragment: n.fragment, newTab }),
         });
       }
       if (pages.length) out.push([t("palette.pages"), pages]);

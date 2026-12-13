@@ -671,3 +671,33 @@ test("带锚点的大页重连超时后使用新 iframe 加载，保留定位和
   await h.frame().locator("#beacon").click();
   await expect(h.frame().locator("h1")).toHaveText("Beacon");
 });
+
+test("目录和关键词导航保留重复参数、空查询与锚点，回退时同步对应节点", async ({ page }) => {
+  const path = "/links.htm";
+  const query = "view=2&src=a%23b&src=c+d";
+  const toc = [
+    { title: "Plain", path, fragment: "second" },
+    { title: "Variant", path, query, fragment: "second" },
+    { title: "Empty query", path, query: "", fragment: "second" },
+  ];
+  const h = await setup(page, { metadata: { toc, index: [toc[1]!, toc[2]!] } });
+  const row = (name: string) => page.getByRole("treeitem", { name, exact: true });
+  const address = async () => h.frame().locator("body").evaluate(() => location.href.split("links.htm")[1]);
+  await row("Variant").click();
+  await expect(row("Variant")).toHaveAttribute("aria-selected", "true");
+  await expect.poll(address).toBe("?" + query + "#second");
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  await row("Empty query").click();
+  await expect(row("Empty query")).toHaveAttribute("aria-selected", "true");
+  await expect.poll(address).toBe("?#second");
+  await backButton(page).click();
+  await expect(row("Variant")).toHaveAttribute("aria-selected", "true");
+  await expect.poll(address).toBe("?" + query + "#second");
+  await page.getByRole("button", { name: "关键词", exact: true }).click();
+  const keywords = page.getByRole("list", { name: "关键词" });
+  await expect(keywords.getByRole("button", { name: "Variant" })).toHaveAttribute("aria-current", "true");
+  await keywords.getByRole("button", { name: "Empty query" }).click({ modifiers: [MOD] });
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await expect.poll(address).toBe("?#second");
+  await expect(h.frame().locator("#second")).toBeInViewport();
+});

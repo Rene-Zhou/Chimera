@@ -7,8 +7,8 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Search, X } from "lucide-react";
 import { buildIndex, type TreeModel } from "../lib/sitemap";
-import { entryPath, fileName } from "../lib/paths";
-import { nodeForPath } from "../lib/sitemap";
+import { documentQuery, entryPath, fileName } from "../lib/paths";
+import { documentKey, nodeForPath } from "../lib/sitemap";
 import { loadIndex, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { activeTab, useTabs } from "../state/tabs";
@@ -56,7 +56,7 @@ export function IndexPanel({ book }: { book: string }) {
     return out;
   }, [entries, q, open]);
   // 当前页按条目身份判断：路径完全一致，不折叠大小写。
-  const curKey = tab?.bookId === book && tab.path ? entryPath(tab.path) : null;
+  const curKey = tab?.bookId === book && tab.path ? documentKey(entryPath(tab.path), documentQuery(tab.docUrl)) : null;
 
   return (
     <>
@@ -156,17 +156,21 @@ function IndexList({
   const rowH = useRowHeight();
   const { ref, initial } = useScrollMemory(`index:${book}`);
   const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => ref.current, estimateSize: () => rowH, overscan: 10, initialOffset: initial });
+  const isCurrent = (id: number) => {
+    const node = model.nodes[id]!;
+    return node.path !== null && documentKey(node.path, node.query) === curKey;
+  };
   const targetTitle = (node: number) => {
     const n = model.nodes[node]!;
     if (!n.path) return "";
-    const id = toc ? nodeForPath(toc, n.path, n.fragment) : null;
+    const id = toc ? nodeForPath(toc, n.path, n.fragment, n.query) : null;
     return id !== null && toc ? toc.nodes[id]!.title : fileName(n.path);
   };
   const openNode = (node: number, newTab: boolean) => {
     const n = model.nodes[node]!;
     const tab = activeTab();
     if (!n.path || !tab) return;
-    void openPage(tab.id, { path: n.path, fragment: n.fragment, newTab });
+    void openPage(tab.id, { path: n.path, query: n.query ?? null, fragment: n.fragment, newTab });
     closeOverlay();
   };
   const move = (e: React.KeyboardEvent<HTMLElement>, delta: number) => {
@@ -189,17 +193,16 @@ function IndexList({
             e.preventDefault();
           };
           if (row.kind === "target") {
-            const n = model.nodes[row.node]!;
             return (
               <div key={`t${row.node}`} role="listitem" className="kw-li" style={style}>
-                <button className="kw" aria-current={curKey !== null && n.path === curKey} onClick={(e) => openNode(row.node, e.metaKey || e.ctrlKey)} onKeyDown={keyDown}>
+                <button className="kw" aria-current={isCurrent(row.node)} onClick={(e) => openNode(row.node, e.metaKey || e.ctrlKey)} onKeyDown={keyDown}>
                   <span className="t">{targetTitle(row.node)}</span>
                 </button>
               </div>
             );
           }
           const multi = entry.targets.length > 1;
-          const current = curKey !== null && entry.targets.some((id) => model.nodes[id]!.path === curKey);
+          const current = entry.targets.some(isCurrent);
           return (
             <div key={`k${entry.id}`} role="listitem" className="kw-li" style={style}>
             <button

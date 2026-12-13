@@ -30,7 +30,7 @@ export function KlinkDialog() {
                 <div className="menu" style={{ padding: 0, maxHeight: 320 }}>
                   {klink.targets.map((x) => (
                     <button
-                      key={x.path + "#" + (x.fragment ?? "")}
+                      key={JSON.stringify([x.path, x.query ?? null, x.fragment])}
                       className="mi"
                       style={{ height: 32 }}
                       onClick={() => openKlinkTarget(x)}

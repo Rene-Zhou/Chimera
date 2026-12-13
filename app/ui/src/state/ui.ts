@@ -11,7 +11,7 @@ export interface KlinkChoice {
   type: "alink" | "klink";
   keywords: string[];
   /** 匹配到的目标：标题与书内路径。 */
-  targets: { title: string; path: string; fragment: string | null }[];
+  targets: { title: string; path: string; query?: string | null; fragment: string | null }[];
 }
 
 /** 非阻断提示（错误、外链未打开等）。提示条只用于已完成的操作（DESIGN §4.18）。 */

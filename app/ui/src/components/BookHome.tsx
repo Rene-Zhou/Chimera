@@ -94,7 +94,7 @@ export function BookHome({ tab }: { tab: Tab }) {
                 <button
                   key={id}
                   onClick={(e) => {
-                    if (node.path) void openPage(tab.id, { path: node.path, fragment: node.fragment, newTab: e.metaKey || e.ctrlKey });
+                    if (node.path) void openPage(tab.id, { path: node.path, query: node.query ?? null, fragment: node.fragment, newTab: e.metaKey || e.ctrlKey });
                     else {
                       showLeft("toc");
                       revealTocNode(tab.bookId, id, true);

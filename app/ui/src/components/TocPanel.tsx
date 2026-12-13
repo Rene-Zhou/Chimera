@@ -7,6 +7,7 @@ import { useTranslation } from "react-i18next";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { ChevronRight, ChevronsDownUp, LocateFixed, Search, X } from "lucide-react";
 import { density } from "../design";
+import { documentQuery } from "../lib/paths";
 import { filterRows, visibleRows, ancestors, type TreeModel } from "../lib/sitemap";
 import { tocNodeFor } from "../reader/tocSync";
 import { openPage } from "../state/actions";
@@ -58,7 +59,7 @@ export function useCurrentNode(book: string, model: TreeModel | null): number | 
   return useMemo(() => {
     if (explicit !== undefined) return explicit;
     if (!model || !tab || tab.bookId !== book || tab.kind !== "page" || !tab.path) return null;
-    return tocNodeFor(model, tab.path, tab.fragment);
+    return tocNodeFor(model, tab.path, tab.fragment, documentQuery(tab.docUrl));
   }, [explicit, model, tab, book]);
 }
 
@@ -174,7 +175,7 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
       if (model.childCount[id]) setExpanded(id, !expanded.has(id));
       return;
     }
-    void openPage(tabId, { path: node.path, fragment: node.fragment, newTab });
+    void openPage(tabId, { path: node.path, query: node.query ?? null, fragment: node.fragment, newTab });
     closeOverlay();
   };
 
@@ -287,7 +288,7 @@ function TocTree({ book, model, filter }: { book: string; model: TreeModel; filt
                 open(id, e.metaKey || e.ctrlKey);
               }}
               onAuxClick={(e) => {
-                if (e.button === 1 && node.path && tabId) void openPage(tabId, { path: node.path, fragment: node.fragment, newTab: true });
+                if (e.button === 1 && node.path && tabId) void openPage(tabId, { path: node.path, query: node.query ?? null, fragment: node.fragment, newTab: true });
               }}
             >
               <span

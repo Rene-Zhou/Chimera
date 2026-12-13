@@ -12,7 +12,9 @@ export interface TreeModel {
   readonly childCount: Int32Array;
   /** 路径原文 → 第一个指向它的节点。 */
   readonly byExactPath: ReadonlyMap<string, number>;
-  /** 同页锚点 → 节点；仅有锚点的路径才创建子表。 */
+  /** 按条目和查询区分文档，空查询与无查询互不覆盖。 */
+  readonly byDocument: ReadonlyMap<string, number>;
+  /** 同页锚点 → 节点；仅有锚点的文档才创建子表。 */
   readonly byFragment: ReadonlyMap<string, ReadonlyMap<string, number>>;
   /** 顶层节点。 */
   readonly roots: readonly number[];
@@ -26,6 +28,7 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
   const depth = new Int32Array(n);
   const end = new Int32Array(n);
   const childCount = new Int32Array(n);
+  const byDocument = new Map<string, number>();
   const byFragment = new Map<string, Map<string, number>>();
   const byExactPath = new Map<string, number>();
   const roots: number[] = [];
@@ -40,10 +43,12 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
     }
     if (node.path) {
       if (!byExactPath.has(node.path)) byExactPath.set(node.path, i);
+      const key = documentKey(node.path, node.query);
+      if (!byDocument.has(key)) byDocument.set(key, i);
       if (node.fragment) {
-        const fragments = byFragment.get(node.path) ?? new Map<string, number>();
+        const fragments = byFragment.get(key) ?? new Map<string, number>();
         if (!fragments.has(node.fragment)) fragments.set(node.fragment, i);
-        byFragment.set(node.path, fragments);
+        byFragment.set(key, fragments);
       }
     }
   }
@@ -53,7 +58,7 @@ export function buildTree(nodes: readonly SitemapNode[]): TreeModel {
     const parent = valid ? nodes[i]!.parent_id : null;
     if (parent !== null && end[i]! > end[parent]!) end[parent] = end[i]!;
   }
-  return { nodes, depth, end, childCount, byExactPath, byFragment, roots };
+  return { nodes, depth, end, childCount, byExactPath, byDocument, byFragment, roots };
 }
 
 /** 节点的祖先（自根向下，不含自身）。 */
@@ -67,9 +72,16 @@ export function ancestors(model: TreeModel, id: number): number[] {
   return out;
 }
 
-/** 输入为实际条目名。按原文匹配，同一页有多个目录节点时优先取同锚点。 */
-export function nodeForPath(model: TreeModel, path: string, fragment?: string | null): number | null {
-  return (fragment ? model.byFragment.get(path)?.get(fragment) : undefined) ?? model.byExactPath.get(path) ?? null;
+/** 路径本身可以含问号，用二元组区分查询和文件名。 */
+export function documentKey(path: string, query?: string | null): string {
+  return JSON.stringify([path, query ?? null]);
+}
+
+/** 按实际条目和查询匹配，优先同锚点。书中没有对应查询时退回通用目录项。 */
+export function nodeForPath(model: TreeModel, path: string, fragment?: string | null, query?: string | null): number | null {
+  const key = documentKey(path, query);
+  const doc = model.byDocument.has(key) ? key : documentKey(path);
+  return (fragment ? model.byFragment.get(doc)?.get(fragment) : undefined) ?? model.byDocument.get(doc) ?? model.byExactPath.get(path) ?? null;
 }
 
 /** 当前展开状态下可见的行（先序）。 */

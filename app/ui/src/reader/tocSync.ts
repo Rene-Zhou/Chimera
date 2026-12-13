@@ -5,7 +5,7 @@
  * 触发：激活标签的书、路径、锚点或就绪状态变化，目录加载完成，以及开关从关到开。
  * 当前项按条目身份判断：路径与目录项完全一致（不折叠大小写），有锚点时优先取同锚点的目录项。
  */
-import { entryPath } from "../lib/paths";
+import { documentQuery, entryPath } from "../lib/paths";
 import { nodeForPath, type TreeModel } from "../lib/sitemap";
 import { tocModel, useBooks } from "../state/books";
 import { useSettings } from "../state/settings";
@@ -17,8 +17,8 @@ import { revealTocNode, setTocCurrent } from "../state/toc";
  * 页面路径是 Locator 写法（`%23` / `%25` 转义），先还原为条目路径（{@link entryPath}）。
  * 有锚点时优先同锚点的项，否则取该页的第一项。
  */
-export function tocNodeFor(model: TreeModel, path: string, fragment: string | null): number | null {
-  return nodeForPath(model, entryPath(path), fragment);
+export function tocNodeFor(model: TreeModel, path: string, fragment: string | null, query?: string | null): number | null {
+  return nodeForPath(model, entryPath(path), fragment, query);
 }
 
 /** 位置落在具体标题上时，使用 ready 的标题锚点。不同标签的 nth-of-type 无法比较先后，不能凭序号猜测。 */
@@ -46,10 +46,11 @@ export function syncToc(force = false) {
   if (!model) return;
   const auto = useSettings.getState().autoReveal;
   const fragment = currentFragment(tab);
-  const key = [tab.id, tab.bookId, tab.path, fragment ?? "", auto].join("\u0000");
+  const query = documentQuery(tab.docUrl);
+  const key = JSON.stringify([tab.id, tab.bookId, tab.path, query, fragment, auto]);
   if (!force && key === lastKey) return;
   lastKey = key;
-  const node = tocNodeFor(model, tab.path, fragment);
+  const node = tocNodeFor(model, tab.path, fragment, query);
   setTocCurrent(tab.bookId, node);
   if (node !== null && auto) revealTocNode(tab.bookId, node, false, false);
 }

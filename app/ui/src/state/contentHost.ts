@@ -14,7 +14,7 @@ import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
 import { errorCode, invokeCommand } from "../ipc/client";
 import { isMac } from "../lib/platform";
-import { fileName } from "../lib/paths";
+import { documentQuery, fileName } from "../lib/paths";
 import { tocNodeFor } from "../reader/tocSync";
 import { sendTheme } from "../reader/theme";
 import { stepZoom, ZOOM_DEFAULT } from "../reader/zoom";
@@ -49,9 +49,9 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "ready": {
       const model = tocModel(tab.bookId);
       const path = message.payload.path;
-      const node = model ? tocNodeFor(model, path, null) : null;
-      const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
       const docUrl = confirmDocument(tab, path, message.payload.query);
+      const node = model ? tocNodeFor(model, path, null, documentQuery(docUrl)) : null;
+      const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
       // 脚本可能在握手前改了查询串。旧文档的锚点和待定定位都不属于新版本。
       const sameDocument = docUrl !== null && docUrl === tab.docUrl;
       const pending = sameDocument ? tab.pendingReveal : null;
@@ -214,15 +214,15 @@ async function showKlink(tab: Tab, type: "alink" | "klink", keywords: string[], 
   useUi.getState().set({ klink: { binding, type, keywords, targets } });
 }
 
-/** 候选项去重：按条目身份（路径原文与锚点）判断，不折叠大小写。 */
-function dedupeTargets(pages: readonly { title: string; path: string; fragment: string | null }[]): KlinkChoice["targets"] {
+/** 候选项去重：按条目身份（路径原文、查询串与锚点）判断，不折叠大小写。 */
+function dedupeTargets(pages: Readonly<KlinkChoice["targets"]>): KlinkChoice["targets"] {
   const seen = new Set<string>();
   const out: KlinkChoice["targets"] = [];
   for (const p of pages) {
-    const key = JSON.stringify([p.path, p.fragment ?? ""]);
+    const key = JSON.stringify([p.path, p.query ?? null, p.fragment ?? ""]);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ title: p.title, path: p.path, fragment: p.fragment });
+    out.push(p);
     if (out.length >= 200) break;
   }
   return out;
@@ -233,19 +233,19 @@ function indexTargets(book: string, keywords: string[]): KlinkChoice["targets"] 
   const index = bookData(book).index;
   if (index.status !== "ready") return [];
   const wanted = new Set(keywords.map((k) => k.trim().toLowerCase()));
-  const pages: { title: string; path: string; fragment: string | null }[] = [];
+  const pages: KlinkChoice["targets"] = [];
   for (const node of index.value.nodes) {
-    if (node.path && wanted.has(node.title.trim().toLowerCase())) pages.push({ title: node.title, path: node.path, fragment: node.fragment });
+    if (node.path && wanted.has(node.title.trim().toLowerCase())) pages.push({ title: node.title, path: node.path, ...(node.query != null && { query: node.query }), fragment: node.fragment });
   }
   return dedupeTargets(pages);
 }
 
 /** 用户在 klink 列表中选择候选项：绑定仍有效才在来源标签打开。 */
-export function openKlinkTarget(target: { path: string; fragment: string | null }) {
+export function openKlinkTarget(target: { path: string; query?: string | null; fragment: string | null }) {
   const klink = useUi.getState().klink;
   useUi.getState().set({ klink: null });
   if (!klink || !bindingCurrent(klink.binding)) return;
-  void openPage(klink.binding.tabId, { path: target.path, fragment: target.fragment, binding: klink.binding });
+  void openPage(klink.binding.tabId, { path: target.path, query: target.query ?? null, fragment: target.fragment, binding: klink.binding });
 }
 
 export { closeSession };

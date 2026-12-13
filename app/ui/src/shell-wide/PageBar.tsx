@@ -48,7 +48,7 @@ export function PageBar({ tab }: { tab: Tab }) {
   }, [tab.bookId, bookmarkStatus]);
   useReaderSignal((s) => s.version);
   const isPage = tab.kind === "page";
-  const node = model && tab.path ? tocNodeFor(model, tab.path, currentFragment(tab)) : null;
+  const node = model && tab.path ? tocNodeFor(model, tab.path, currentFragment(tab), documentQuery(tab.docUrl)) : null;
   const chain = model && node !== null ? [...ancestors(model, node), node] : [];
   const marked = isPage && Boolean(bookmarkForPage(bookmarks, tab.bookId, tab.path));
   const historyReady = hasHook("canGo");
@@ -76,7 +76,7 @@ export function PageBar({ tab }: { tab: Tab }) {
                   <button
                     title={n.title}
                     onClick={() => {
-                      if (n.path && id !== node) void openPage(tab.id, { path: n.path, fragment: n.fragment });
+                      if (n.path && id !== node) void openPage(tab.id, { path: n.path, query: n.query ?? null, fragment: n.fragment });
                       else {
                         showLeft("toc");
                         revealTocNode(tab.bookId, id);

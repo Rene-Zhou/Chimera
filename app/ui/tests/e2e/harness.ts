@@ -13,7 +13,7 @@ const FIXTURES = join(here, "../../../../fixtures/chm-src");
 const BRIDGE = join(here, "../../../bridge/dist/_chimera/bridge.js");
 export const ORIGIN = "https://chm.test/";
 
-interface Node { image_number?: number; title: string; path: string | null; fragment?: string | null; children?: Node[] }
+interface Node { query?: string; image_number?: number; title: string; path: string | null; fragment?: string | null; children?: Node[] }
 interface BookDef { key: string; id: string; file: string; title: string; dir: string; defaultPage: string; toc: Node[]; index: Node[]; extra: Record<string, string> }
 
 const SIGNAL = "1".repeat(64);
@@ -139,11 +139,11 @@ export const BOOKS: BookDef[] = [
 ];
 
 function flatten(nodes: Node[]) {
-  const out: { image_number: number | null; id: number; parent_id: number | null; title: string; path: string | null; fragment: string | null; href: null }[] = [];
+  const out: { query: string | null; image_number: number | null; id: number; parent_id: number | null; title: string; path: string | null; fragment: string | null; href: null }[] = [];
   const walk = (list: Node[], parent: number | null) => {
     for (const n of list) {
       const id = out.length;
-      out.push({ id, image_number: n.image_number ?? null, parent_id: parent, title: n.title, path: n.path, fragment: n.fragment ?? null, href: null });
+      out.push({ id, query: n.query ?? null, image_number: n.image_number ?? null, parent_id: parent, title: n.title, path: n.path, fragment: n.fragment ?? null, href: null });
       if (n.children) walk(n.children, id);
     }
   };
@@ -435,6 +435,8 @@ export interface SetupOptions {
   emptyLibrary?: boolean;
   /** v1 导入的模拟结果。 */
   v1?: "ok" | "missing";
+  /** 覆盖首本样本的目录与关键词。 */
+  metadata?: Pick<BookDef, "toc" | "index">;
   /** 预置的设置（模拟上次运行留下的设置）。 */
   settings?: Record<string, unknown>;
 }
@@ -495,8 +497,8 @@ export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harnes
       file: b.file,
       title: b.title,
       defaultPage: b.defaultPage,
-      toc: flatten(b.toc),
-      index: flatten(b.index),
+      toc: flatten(b === BOOKS[0] && opts.metadata ? opts.metadata.toc : b.toc),
+      index: flatten(b === BOOKS[0] && opts.metadata ? opts.metadata.index : b.index),
       pages: [...new Set([...readdirSync(join(FIXTURES, b.dir)).map((f) => "/" + f), ...Object.keys(b.extra)])],
     })),
     pick: BOOKS[0]!.file,
