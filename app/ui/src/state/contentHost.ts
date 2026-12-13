@@ -147,7 +147,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       return;
     }
     case "swipe":
-      if (!lim.state.take(now)) return;
+      if (!lim.swipe.take(now)) return;
       callHooks("onSwipe", tab, message.payload);
       return;
     case "findResult":

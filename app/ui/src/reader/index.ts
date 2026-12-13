@@ -20,7 +20,7 @@ import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition } from "./positions";
 import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
-import { updateSwipe } from "./swipe";
+import { updateSwipe, wheelSwipe } from "./swipe";
 import { sendTheme, watchTheme } from "./theme";
 import { watchTocSync } from "./tocSync";
 import { maybePromptV1Import } from "./v1Import";
@@ -76,8 +76,10 @@ function runShortcut(action: ContentShortcut, tab: Tab | null): boolean {
 
 /** 注册阅读钩子与订阅，返回注销函数（App 挂载时调用一次）。 */
 export function installReader(): () => void {
+  const wheel = wheelSwipe();
   const offHooks = registerReaderHooks({
     onReady(tab, payload, revealSent) {
+      wheel.ready(tab.id, tab.session, performance.now());
       sendTheme(tab.id);
       historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, documentQuery(tab.docUrl));
       if (revealSent) pauseFind(tab);
@@ -104,7 +106,10 @@ export function installReader(): () => void {
     },
     onSwipe(tab, payload) {
       if (useTabs.getState().activeId !== tab.id) return;
-      const dir = updateSwipe(tab.id, payload.deltaX, payload.end, (d) => canGo(tab, d));
+      const allowed = (d: -1 | 1) => canGo(tab, d);
+      const dir = payload.wheel
+        ? wheel(tab.id, tab.session, payload.deltaX, payload.end, allowed, performance.now())
+        : updateSwipe(tab.id, payload.deltaX, payload.end, allowed);
       if (dir) goHistory(tab.id, dir);
     },
     onFindResult,

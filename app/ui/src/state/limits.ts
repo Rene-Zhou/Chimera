@@ -8,6 +8,7 @@ export interface TabLimits {
   navigate: RateLimiter;
   sensitive: RateLimiter;
   state: RateLimiter;
+  swipe: RateLimiter;
 }
 
 /** 窗口级共享预算：任何标签的 navigate 与敏感动作（新标签、外链、跨书、klink）都要同时通过它。 */
@@ -29,6 +30,8 @@ export function limitsFor(tabId: string): TabLimits {
     l = {
       navigate: createRateLimiter(RATE.navigate.capacity, RATE.navigate.perSecond),
       sensitive: createRateLimiter(RATE.sensitive.capacity, RATE.sensitive.perSecond),
+      // 横滑按帧上报，不能耗尽位置、选区和快捷键的共享预算。
+      swipe: createRateLimiter(24, 120),
       state: createRateLimiter(RATE.state.capacity, RATE.state.perSecond),
     };
     perTab.set(tabId, l);

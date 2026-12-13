@@ -14,7 +14,7 @@ import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
 import { restoreTabs, snapshotTabs } from "./restore";
-import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe } from "./swipe";
+import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
 import { currentFragment, tocNodeFor } from "./tocSync";
 import { closeV1Import, maybePromptV1Import, runV1Import, useV1Import } from "./v1Import";
@@ -91,7 +91,23 @@ describe("横滑（F8）", () => {
     expect(swipeProgress(SWIPE_THRESHOLD / 2)).toBeGreaterThan(0);
     expect(swipeProgress(SWIPE_THRESHOLD / 2)).toBeLessThan(1);
   });
-  it("越过阈值且该方向有历史时，松手才翻页；没有历史时不反馈", () => {
+  it("滚轮达到阈值立即翻页，惯性跨文档继续上报也不重复触发", () => {
+    vi.useFakeTimers();
+    const wheel = wheelSwipe();
+    const step = (dx: number, end: boolean, ms: number) => wheel("t1", "a", dx, end, () => true, ms);
+    expect(step(-80, false, 0)).toBeNull();
+    expect(step(-145, false, 20)).toBe(-1);
+    for (let ms = 40; ms < 1450; ms += 16) expect(step(-200, false, ms)).toBeNull();
+    expect(step(-500, true, 1580)).toBeNull();
+    expect(step(170, false, 1650)).toBe(1);
+    expect(wheel("t1", "b", 170, false, () => true, 1660)).toBe(1);
+    wheel.ready("t1", "b", 2150);
+    expect(wheel("t1", "b", 170, false, () => true, 2170)).toBeNull();
+    expect(wheel("t1", "b", 170, true, () => true, 2480)).toBeNull();
+    expect(wheel("t1", "b", 170, false, () => true, 2520)).toBe(1);
+    vi.runAllTimers();
+  });
+  it("触摸越过阈值且该方向有历史时，松手才翻页；没有历史时不反馈", () => {
     vi.useFakeTimers();
     expect(updateSwipe("t1", -60, false, () => true)).toBeNull();
     expect(useSwipe.getState()).toMatchObject({ tabId: "t1", direction: -1 });
