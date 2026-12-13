@@ -163,6 +163,14 @@ fn activate(
     let opened = (|| {
         let url = page_url(&session.base, &path, fragment.as_deref())?;
         state.save_book(saved)?;
+        // 返回会话后界面会并行读取目录和展开状态，因此先完成旧节点 ID 的换算。
+        state.store.migrate_v1_toc(&info.book, |paths| {
+            let toc = session.book.toc().ok()?;
+            Some(legacy_expansion(
+                toc.nodes.iter().map(|n| n.parent_id),
+                paths,
+            ))
+        })?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -480,6 +488,32 @@ pub(crate) async fn toc_expansion_set(
     validate_expansion(&ids)?;
     let store = state.store.clone();
     blocking(move || Ok(store.set_toc_expansion(&book, &ids)?)).await
+}
+
+// v1 的 "1.3.0" 是从根开始的各级兄弟序号。按先序建子节点表，避免为深树拼接所有路径。
+fn legacy_expansion(parents: impl IntoIterator<Item = Option<u32>>, paths: &[String]) -> Vec<u32> {
+    let mut children = HashMap::<Option<u32>, Vec<u32>>::new();
+    for (id, parent) in parents.into_iter().take(MAX_TOC_NODES).enumerate() {
+        children.entry(parent).or_default().push(id as u32);
+    }
+    let mut ids: Vec<_> = paths
+        .iter()
+        .filter_map(|path| {
+            let mut parent = None;
+            for part in path.split('.') {
+                if !part.bytes().all(|b| b.is_ascii_digit())
+                    || (part.len() > 1 && part.starts_with('0'))
+                {
+                    return None;
+                }
+                parent = Some(*children.get(&parent)?.get(part.parse::<usize>().ok()?)?);
+            }
+            parent.filter(|id| children.contains_key(&Some(*id)))
+        })
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 fn validate_expansion(ids: &[u32]) -> ApiResult<()> {
@@ -906,6 +940,30 @@ mod smoke_commands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_expansion_maps_sibling_paths_to_preorder_parents() {
+        // 根 0 的子项 0.1 有一个子项。根 1 是叶子，根 2 的序号为 5。
+        let parents = [None, Some(0), Some(0), Some(2), None, None, Some(5)];
+        let paths = [
+            "2",
+            "0.1",
+            "0.1",
+            "0",
+            "0.0",
+            "1",
+            "0.1.0",
+            "7",
+            "0..1",
+            "0.01",
+            "+2",
+            "999999999999999999999",
+        ];
+        assert_eq!(
+            legacy_expansion(parents, &paths.map(str::to_owned)),
+            [0, 2, 5]
+        );
+    }
 
     #[test]
     fn cross_book_query_keeps_target_encoding_and_checks_the_session() {

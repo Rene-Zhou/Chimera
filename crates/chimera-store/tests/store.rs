@@ -501,7 +501,7 @@ fn v1_import_uses_swift_formats_and_can_be_repeated() {
             .any(|item| item.contains("missing.chm"))
     );
     assert!(
-        report
+        !report
             .skipped
             .iter()
             .any(|item| item.contains("TOCExpansion"))
@@ -537,8 +537,22 @@ fn v1_import_uses_swift_formats_and_can_be_repeated() {
         serde_json::from_str::<Vec<String>>(&legacy_nodes).unwrap(),
         ["0", "0.1", "2"]
     );
+    // 目录暂不可用时保留待转换数据，首次成功后即使用户收起全部也不能被重导入覆盖。
+    store.migrate_v1_toc(&id, |_| None).unwrap();
+    store
+        .migrate_v1_toc(&id, |nodes| {
+            assert_eq!(nodes, ["0", "0.1", "2"]);
+            Some(vec![0, 2, 5])
+        })
+        .unwrap();
+    assert_eq!(store.toc_expansion(&id).unwrap(), [0, 2, 5]);
+    store.set_toc_expansion(&id, &[]).unwrap();
 
     let retry = store.import_v1(&v1, &hash).unwrap();
+    store
+        .migrate_v1_toc(&id, |_| panic!("已有 v2 状态不应再加载目录"))
+        .unwrap();
+    assert!(store.toc_expansion(&id).unwrap().is_empty());
     assert_eq!(
         (
             retry.books,

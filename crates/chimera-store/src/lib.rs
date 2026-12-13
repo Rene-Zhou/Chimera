@@ -360,6 +360,37 @@ impl Store {
         })
     }
 
+    /// 首次打开导入的书时，将 v1 目录索引路径换算为先序序号。
+    /// 仅在缺少 v2 状态时调用转换函数，期间不持有数据库锁。返回 None 表示稍后重试。
+    pub fn migrate_v1_toc(
+        &self,
+        book: &BookId,
+        convert: impl FnOnce(&[String]) -> Option<Vec<u32>>,
+    ) -> Result<()> {
+        let paths: Option<Vec<String>> = self.read(|connection| {
+            read_json(
+                connection,
+                "SELECT node_ids FROM v1_toc_expansion WHERE book_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM toc_expansion WHERE book_id = ?1)",
+                [book.as_str()],
+            )
+        })?;
+        let Some(expanded) = paths.as_deref().and_then(convert) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(&expanded).map_err(format_error)?;
+        self.write(|tx| {
+            // 转换期间，其他标签可能已经保存了用户的新选择。
+            tx.execute(
+                "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
+                 ON CONFLICT (book_id) DO NOTHING",
+                params![book.as_str(), json],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
     /// 保存目录展开状态（整体替换）。
     pub fn set_toc_expansion(&self, book: &BookId, expanded: &[u32]) -> Result<()> {
         let json = serde_json::to_string(expanded).map_err(format_error)?;
