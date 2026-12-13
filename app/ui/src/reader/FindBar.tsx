@@ -7,18 +7,19 @@ import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp, TextSearch, X } from "lucide-react";
 import { Icon } from "../components/Icon";
 import type { Tab } from "../state/tabs";
-import { closeFind, findStep, setFindQuery, useFind } from "./find";
+import { closeFind, findStep, matchesFindSource, setFindQuery, useFind } from "./find";
 
 export function FindBar({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
   const s = useFind();
   const input = useRef<HTMLInputElement>(null);
+  const visible = s.open && matchesFindSource(s.source, tab);
   useEffect(() => {
-    if (!s.open || s.tabId !== tab.id) return;
+    if (!visible) return;
     input.current?.focus();
     input.current?.select();
-  }, [s.open, s.tabId, s.focusSeq, tab.id]);
-  if (!s.open || s.tabId !== tab.id) return null;
+  }, [visible, s.focusSeq]);
+  if (!visible) return null;
   const searching = s.pending !== null;
   const count = !s.query ? "" : searching && s.total === 0 ? "…" : s.total ? t("find.count", { index: s.index, total: s.total }) : t("find.none");
   return (

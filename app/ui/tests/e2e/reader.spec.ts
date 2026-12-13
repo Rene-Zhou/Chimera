@@ -275,6 +275,21 @@ test("页内查找：计数、上一个 / 下一个、Esc 关闭并清除高亮�
   await expect(h.frame().locator("mark[data-chimera-hit]")).toHaveCount(0);
 });
 
+test("原标签跨书后清空查找，重新打开时没有旧书查询", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Tests", "Links");
+  await page.keyboard.press(`${MOD}+KeyF`);
+  const input = page.getByPlaceholder("在本页中查找");
+  await input.fill("Beacon");
+  await expect(page.getByTestId("find-count")).toHaveText("1 / 1");
+  await h.frame().locator("#cross").click();
+  await expect(h.frame().locator("#after-image")).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveCount(1);
+  await expect(input).toHaveCount(0);
+  await page.keyboard.press(`${MOD}+KeyF`);
+  await expect(input).toHaveValue("");
+});
+
 test("搜索：每一处命中可单独点击定位（C10），其余处数有提示", async ({ page }) => {
   const h = await setup(page);
   await page.getByRole("button", { name: "搜索", exact: true }).click();

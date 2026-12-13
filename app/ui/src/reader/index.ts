@@ -14,7 +14,7 @@ import { useLibrary } from "../state/library";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
 import { tabById, useTabs, type Tab } from "../state/tabs";
-import { closeFind, findStep, onActiveTabChanged, onFindPageReady, onFindResult, openFind } from "./find";
+import { findStep, onFindPageReady, onFindResult, openFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition } from "./positions";
@@ -77,7 +77,7 @@ export function installReader(): () => void {
       const doc = tab.docUrl ?? "";
       const q = doc.indexOf("?");
       historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, q < 0 ? null : doc.slice(q + 1));
-      onFindPageReady(tab.id);
+      onFindPageReady(tab);
       notifyReaderChanged();
     },
     onPosition(tab) {
@@ -98,9 +98,7 @@ export function installReader(): () => void {
       const dir = updateSwipe(tab.id, payload.deltaX, payload.end, (d) => canGo(tab, d));
       if (dir) goHistory(tab.id, dir);
     },
-    onFindResult(tab, payload) {
-      onFindResult(tab.id, payload);
-    },
+    onFindResult,
     onShortcut: runShortcut,
     canGo,
     resolveOpenLocator: positionForFile,
@@ -109,13 +107,12 @@ export function installReader(): () => void {
   const offToc = watchTocSync();
   const offRestore = watchTabsForRestore();
   const offSearch = watchSearchContext();
+  const offFind = watchFindSource();
   const offTabs = useTabs.subscribe((s, prev) => {
-    if (s.activeId !== prev.activeId) onActiveTabChanged(s.activeId);
     if (s.tabs !== prev.tabs) {
       if (s.tabs.length < prev.tabs.length) {
         const live = new Set(s.tabs.map((t) => t.id));
         pruneHistories(live);
-        if (!live.has(prev.activeId ?? "")) closeFind();
         void flushPositions();
       }
       notifyReaderChanged();
@@ -131,6 +128,7 @@ export function installReader(): () => void {
     offTheme();
     offToc();
     offRestore();
+    offFind();
     offSearch();
     offTabs();
     window.removeEventListener("pagehide", onHide);

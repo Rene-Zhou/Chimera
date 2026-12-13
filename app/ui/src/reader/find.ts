@@ -1,111 +1,129 @@
 /**
- * 页内查找（F6，DESIGN §4.11）：查找条绑定到打开它的标签；经 bridge `find` 下发，`findResult` 回写计数。
- *
- * - 输入即查（短暂防抖），Enter 下一个、Shift+Enter 上一个，⌘G / ⌘⇧G 同样可用；
- * - Esc 或关闭按钮：关闭查找条并清除书页中的高亮（发送空查询）；
- * - 切换标签时关闭（清除原标签的高亮）；同一标签换页后，若查找条仍打开则在新页上重新查找。
- * - 只接受最近一次请求的结果（requestId），过期结果丢弃。
+ * 页内查找（F6）：查询只属于发起它的标签、会话与书。换书时即使复用了标签也要同步取消查找。
+ * 同一会话换页时保留查询，等新页面就绪再发。响应必须同时匹配来源与最近的请求号。
  */
 import { create } from "zustand";
 import { requestId } from "../bridge/connection";
 import { sendToTab } from "../state/actions";
-import { notifyReaderChanged } from "../state/readerHooks";
+import { notifyReaderChanged, type FindResult } from "../state/readerHooks";
+import { tabById, useTabs, type Tab } from "../state/tabs";
+
+interface FindSource {
+  tabId: string;
+  session: string;
+  bookId: string;
+}
 
 export interface FindState {
-  tabId: string | null;
+  source: FindSource | null;
   open: boolean;
   query: string;
-  /** 当前项（从 1 开始；0 表示无匹配或尚未查找）。 */
+  /** 当前项从 1 开始，0 表示无匹配或尚未查找。 */
   index: number;
   total: number;
-  /** 已发出、尚未返回的请求。 */
   pending: number | null;
-  /** 请求聚焦输入框（seq 变化即触发）。 */
+  /** 每次打开都请求聚焦并全选输入框。 */
   focusSeq: number;
 }
 
-export const useFind = create<FindState>(() => ({ tabId: null, open: false, query: "", index: 0, total: 0, pending: null, focusSeq: 0 }));
+const emptyResults = { index: 0, total: 0, pending: null };
+export const useFind = create<FindState>(() => ({ source: null, open: false, query: "", ...emptyResults, focusSeq: 0 }));
 
 let typingTimer: ReturnType<typeof setTimeout> | null = null;
 
 function cancelTyping() {
-  if (typingTimer) clearTimeout(typingTimer);
+  if (typingTimer !== null) clearTimeout(typingTimer);
   typingTimer = null;
 }
 
-/** 发出一次查找；书页未就绪时返回 false。 */
-function send(tabId: string, query: string, direction: "next" | "prev"): boolean {
-  const id = requestId();
-  if (!sendToTab(tabId, { type: "find", payload: { requestId: id, query, direction } })) return false;
-  if (query) useFind.setState({ pending: id });
-  return true;
+/** 标签重用时，旧书的查找条、计时器与响应均不可复用。 */
+export function matchesFindSource(source: FindSource | null, tab: Tab | null): boolean {
+  return !!source && !!tab && tab.kind === "page" && !tab.closing &&
+    source.tabId === tab.id && source.session === tab.session && source.bookId === tab.bookId;
 }
 
-/** 打开查找条（已打开时聚焦并全选输入框）。 */
+function send(source: FindSource, query: string, direction: "next" | "prev") {
+  const tab = tabById(source.tabId);
+  if (!tab?.ready || useFind.getState().source !== source || !matchesFindSource(source, tab)) return;
+  const id = requestId();
+  if (sendToTab(tab.id, { type: "find", payload: { requestId: id, query, direction } }) && query) {
+    useFind.setState({ pending: id });
+  }
+}
+
+/** 打开查找条；重复调用时只重新聚焦。 */
 export function openFind(tabId: string) {
-  const s = useFind.getState();
-  if (s.open && s.tabId !== tabId && s.tabId) closeFind();
-  const cur = useFind.getState();
-  useFind.setState({ tabId, open: true, focusSeq: cur.focusSeq + 1, ...(cur.tabId !== tabId && { query: "", index: 0, total: 0, pending: null }) });
+  const tab = tabById(tabId);
+  if (!tab || tab.kind !== "page" || tab.closing || useTabs.getState().activeId !== tabId) return;
+  const { source, focusSeq } = useFind.getState();
+  if (matchesFindSource(source, tab)) {
+    useFind.setState({ focusSeq: focusSeq + 1 });
+    return;
+  }
+  if (source) closeFind();
+  useFind.setState({ source: { tabId, session: tab.session, bookId: tab.bookId }, open: true, focusSeq: focusSeq + 1, query: "", ...emptyResults });
   notifyReaderChanged();
 }
 
-/** 关闭查找条并清除高亮。 */
+/** 只有原来的书页仍在时才发送空查询清除高亮。 */
 export function closeFind() {
   cancelTyping();
-  const s = useFind.getState();
-  if (s.tabId) sendToTab(s.tabId, { type: "find", payload: { requestId: requestId(), query: "", direction: "next" } });
-  useFind.setState({ open: false, tabId: null, query: "", index: 0, total: 0, pending: null });
+  const { source } = useFind.getState();
+  if (!source) return;
+  send(source, "", "next");
+  useFind.setState({ open: false, source: null, query: "", ...emptyResults });
   notifyReaderChanged();
 }
 
-/** 输入变化：短暂防抖后从第一处开始查找；清空输入时清除高亮。 */
+/** 输入变化立即使旧响应失效，短暂防抖后从第一处开始查找。 */
 export function setFindQuery(query: string, debounceMs = 120) {
-  const s = useFind.getState();
-  if (!s.open || !s.tabId) return;
-  const tabId = s.tabId;
-  useFind.setState({ query, index: 0, total: 0, pending: null });
+  const { source } = useFind.getState();
+  if (!source || !matchesFindSource(source, tabById(source.tabId))) return;
   cancelTyping();
+  useFind.setState({ query, ...emptyResults });
   const run = () => {
     typingTimer = null;
-    const now = useFind.getState();
-    if (!now.open || now.tabId !== tabId || now.query !== query) return;
-    send(tabId, query, "next");
+    if (useFind.getState().query === query) send(source, query, "next");
   };
   if (debounceMs <= 0 || !query) run();
   else typingTimer = setTimeout(run, debounceMs);
 }
 
-/** 下一个 / 上一个。查找条未打开时先打开。 */
+/** 下一个 / 上一个。未打开查找条时先打开。 */
 export function findStep(tabId: string, direction: "next" | "prev") {
-  const s = useFind.getState();
-  if (!s.open || s.tabId !== tabId) {
-    openFind(tabId);
-    return;
-  }
-  if (!s.query) return;
+  const { source, query } = useFind.getState();
+  if (!source || !matchesFindSource(source, tabById(tabId))) return openFind(tabId);
+  if (!query) return;
   cancelTyping();
-  send(tabId, s.query, direction);
+  send(source, query, direction);
 }
 
-/** bridge `findResult`。 */
-export function onFindResult(tabId: string, payload: { requestId: number; index: number; total: number }) {
-  const s = useFind.getState();
-  if (!s.open || s.tabId !== tabId || s.pending !== payload.requestId) return;
+/** 同时核对响应来源、当前标签绑定和请求号。 */
+export function onFindResult(tab: Tab, payload: FindResult) {
+  const { source, pending } = useFind.getState();
+  if (pending !== payload.requestId || !matchesFindSource(source, tab) || !matchesFindSource(source, tabById(tab.id))) return;
   useFind.setState({ index: payload.index, total: payload.total, pending: null });
 }
 
-/** 书页 ready：查找条仍打开且有查询时，在新页上重新查找。 */
-export function onFindPageReady(tabId: string) {
-  const s = useFind.getState();
-  if (!s.open || s.tabId !== tabId) return;
+/** 同一会话换页时，取消尚未触发的防抖，等页面就绪后只下发一次。 */
+export function onFindPageReady(tab: Tab) {
+  const { source, query } = useFind.getState();
+  if (!source || !matchesFindSource(source, tab) || !matchesFindSource(source, tabById(tab.id))) return;
   cancelTyping();
-  useFind.setState({ index: 0, total: 0, pending: null });
-  if (s.query) send(tabId, s.query, "next");
+  useFind.setState(emptyResults);
+  if (query) send(source, query, "next");
 }
 
-/** 激活标签变化：查找条只属于原标签，关闭它。 */
-export function onActiveTabChanged(activeId: string | null) {
-  const s = useFind.getState();
-  if (s.open && s.tabId !== activeId) closeFind();
+/** 同步观察标签归属，不等 React 更新 iframe 或新页面 ready。 */
+export function watchFindSource(): () => void {
+  return useTabs.subscribe(({ activeId }) => {
+    const { source } = useFind.getState();
+    if (!source) return;
+    const tab = tabById(source.tabId);
+    if (source.tabId !== activeId || !matchesFindSource(source, tab)) closeFind();
+    else if (!tab?.ready) {
+      cancelTyping();
+      useFind.setState(emptyResults);
+    }
+  });
 }

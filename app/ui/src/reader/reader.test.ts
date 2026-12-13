@@ -7,8 +7,8 @@ import { installIpc, type IpcMock } from "../test/ipc";
 import { registerConnection } from "../state/actions";
 import { useBooks } from "../state/books";
 import { defaultSettings, parseSettings, SETTING_KEYS, useSettings } from "../state/settings";
-import { makeTab, useTabs } from "../state/tabs";
-import { closeFind, findStep, onActiveTabChanged, onFindPageReady, onFindResult, openFind, setFindQuery, useFind } from "./find";
+import { makeTab, tabById, useTabs } from "../state/tabs";
+import { closeFind, findStep, onFindPageReady, onFindResult, openFind, setFindQuery, useFind, watchFindSource } from "./find";
 import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
@@ -189,10 +189,13 @@ describe("页内查找（F6）", () => {
   beforeEach(() => {
     sent = [];
     useTabs.setState({ tabs: [], activeId: null });
-    useFind.setState({ tabId: null, open: false, query: "", index: 0, total: 0, pending: null, focusSeq: 0 });
+    closeFind();
+    useTabs.getState().add(makeTab({ id: "t1", kind: "page", bookId: BOOK, session: "S1", title: "A", ready: true }));
+    useTabs.getState().add(makeTab({ id: "t2", kind: "page", bookId: BOOK, session: "S2", title: "B", ready: true }), { activate: false });
     const conn = { isReady: true, isClosed: false, send: (m: HostToContent) => (sent.push(m), true), close() {}, invalidate() {} } as unknown as FrameConnection;
     registerConnection("t1", conn);
     registerConnection("t2", { ...conn, send: () => true } as unknown as FrameConnection);
+    return watchFindSource();
   });
   const finds = () => sent.filter((m): m is Extract<HostToContent, { type: "find" }> => m.type === "find").map((m) => [m.payload.query, m.payload.direction]);
   it("输入即查，Enter/⌘G 下一个，只接受最近一次请求的结果", () => {
@@ -202,9 +205,9 @@ describe("页内查找（F6）", () => {
     findStep("t1", "prev");
     expect(finds()).toEqual([["brass", "next"], ["brass", "next"], ["brass", "prev"]]);
     const last = sent.at(-1) as Extract<HostToContent, { type: "find" }>;
-    onFindResult("t1", { requestId: last.payload.requestId - 1, index: 9, total: 9 });
+    onFindResult(tabById("t1")!, { requestId: last.payload.requestId - 1, index: 9, total: 9 });
     expect(useFind.getState().total).toBe(0);
-    onFindResult("t1", { requestId: last.payload.requestId, index: 2, total: 3 });
+    onFindResult(tabById("t1")!, { requestId: last.payload.requestId, index: 2, total: 3 });
     expect(useFind.getState()).toMatchObject({ index: 2, total: 3, pending: null });
   });
   it("防抖期间丢弃旧查询的响应；新页面就绪后只下发一次", () => {
@@ -214,28 +217,63 @@ describe("页内查找（F6）", () => {
       setFindQuery("old", 0);
       const requestId = useFind.getState().pending!;
       setFindQuery("new");
-      onFindResult("t1", { requestId, index: 1, total: 8 });
+      onFindResult(tabById("t1")!, { requestId, index: 1, total: 8 });
       expect(useFind.getState().total).toBe(0);
-      onFindPageReady("t1");
+      onFindPageReady(tabById("t1")!);
       vi.runAllTimers();
       expect(finds()).toEqual([["old", "next"], ["new", "next"]]);
     } finally {
       vi.useRealTimers();
     }
   });
+  it.each([0, 120])("原标签换书同步清空查找，新端口收不到旧查询（防抖 %dms）", (delay) => {
+    vi.useFakeTimers();
+    try {
+      const original = tabById("t1")!;
+      openFind("t1");
+      setFindQuery("private-query", delay);
+      const requestId = useFind.getState().pending;
+      expect(finds()).toHaveLength(delay ? 0 : 1);
+      useTabs.getState().update("t1", { session: "new", bookId: "b".repeat(64), ready: false });
+      expect(useFind.getState()).toMatchObject({ open: false, source: null, query: "", pending: null, index: 0, total: 0 });
+      expect(vi.getTimerCount()).toBe(0);
+      const received: HostToContent[] = [];
+      registerConnection("t1", { isReady: true, send: (m: HostToContent) => (received.push(m), true), close() {} } as unknown as FrameConnection);
+      useTabs.getState().update("t1", { ready: true });
+      onFindPageReady(tabById("t1")!);
+      vi.advanceTimersByTime(500);
+      expect(received).toEqual([]);
+      openFind("t1");
+      setFindQuery("new-query", 0);
+      const latest = useFind.getState().pending!;
+      onFindResult(original, { requestId: requestId ?? latest, index: 1, total: 3 });
+      onFindResult(original, { requestId: latest, index: 1, total: 7 });
+      onFindPageReady(original);
+      expect(useFind.getState()).toMatchObject({ query: "new-query", pending: latest, total: 0 });
+      expect(received).toMatchObject([{ type: "find", payload: { query: "new-query" } }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it.each([{ session: "S3" }, { bookId: "b".repeat(64) }])("会话或书标识单独变化也关闭查找 %j", (change) => {
+    openFind("t1");
+    setFindQuery("abc", 0);
+    useTabs.getState().update("t1", change);
+    expect(useFind.getState()).toMatchObject({ open: false, source: null, query: "", pending: null });
+  });
   it("关闭时发送空查询清除高亮；切换标签关闭原标签的查找", () => {
     openFind("t1");
     setFindQuery("x", 0);
-    onActiveTabChanged("t2");
+    useTabs.getState().activate("t2");
     expect(useFind.getState().open).toBe(false);
     expect(finds().at(-1)).toEqual(["", "next"]);
   });
   it("换页后在新页上重新查找；查找条未打开时 ⌘G 先打开", () => {
     findStep("t1", "next");
-    expect(useFind.getState()).toMatchObject({ open: true, tabId: "t1" });
+    expect(useFind.getState()).toMatchObject({ open: true, source: { tabId: "t1", bookId: BOOK, session: "S1" } });
     setFindQuery("y", 0);
     sent.length = 0;
-    onFindPageReady("t1");
+    onFindPageReady(tabById("t1")!);
     expect(finds()).toEqual([["y", "next"]]);
     closeFind();
   });
