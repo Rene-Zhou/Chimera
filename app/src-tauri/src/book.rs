@@ -281,7 +281,12 @@ impl Toc {
         for item in items {
             let id = self.nodes.len() as TocNodeId;
             let parent_id = trail.last().copied();
-            let href = item.local.as_ref().or(item.url.as_ref());
+            // 目录分组常带空 Local。将它当成相对链接会误打开 .hhc 文件本身。
+            let href = item
+                .local
+                .iter()
+                .chain(&item.url)
+                .find(|href| !href.trim().is_empty());
             let local =
                 href.and_then(|href| book.local(base, href).or_else(|| book.local("/", href)));
             trail.push(id);

@@ -126,6 +126,82 @@ fn alink_counts_only_distinct_openable_pages_towards_the_limit() {
 }
 
 #[test]
+fn benchmark_toc_keeps_groups_without_targets() {
+    let path = std::env::var_os("CHIMERA_BENCHMARK_CHM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("CHIMERA_CORPUS_C")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/corpus-c")
+                })
+                .join("DND.26.09.13.chm")
+        });
+    if !path.is_file() {
+        return;
+    }
+    let book = Book::open(&path).unwrap();
+    let toc = book.toc().unwrap();
+    let groups = toc
+        .nodes
+        .iter()
+        .filter_map(|n| n.parent_id)
+        .collect::<BTreeSet<_>>();
+    let labels = toc
+        .nodes
+        .iter()
+        .filter(|n| groups.contains(&n.id) && n.path.is_none())
+        .count();
+    let invalid = toc
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.path
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().ends_with(".hhc"))
+        })
+        .count();
+    eprintln!(
+        "benchmark toc={} groups_without_page={labels} hhc_targets={invalid}",
+        toc.nodes.len()
+    );
+    assert!(labels > 0);
+    assert_eq!(invalid, 0);
+}
+
+#[test]
+fn empty_sitemap_targets_do_not_navigate_to_the_contents_file() {
+    let book = book_with_streams(BTreeMap::from([
+        ("/contents.hhc", vec![]),
+        ("/index.htm", vec![]),
+    ]));
+    let mut sitemap = chimera_chm::sitemap::Sitemap {
+        source: Some("/contents.hhc".into()),
+        ..Default::default()
+    };
+    let page = SitemapItem {
+        local: Some("index.htm".into()),
+        ..Default::default()
+    };
+    sitemap.items.push(SitemapItem {
+        local: Some(String::new()),
+        children: vec![page],
+        ..Default::default()
+    });
+    sitemap.items.push(SitemapItem {
+        local: Some("  ".into()),
+        url: Some("index.htm#intro".into()),
+        ..Default::default()
+    });
+    let toc = book.sitemap(&sitemap);
+    assert!(toc.nodes[0].path.is_none() && toc.nodes[0].href.is_none());
+    assert_eq!(toc.nodes[1].parent_id, Some(0));
+    assert_eq!(toc.nodes[1].path.as_deref(), Some("/index.htm"));
+    assert_eq!(toc.nodes[2].fragment.as_deref(), Some("intro"));
+    assert!(!toc.by_path.contains_key("/contents.hhc"));
+}
+
+#[test]
 fn resolve_page_target_and_protocol_use_the_same_paths() {
     for mapped in [false, true] {
         let mut book = book_with_streams(BTreeMap::from([
