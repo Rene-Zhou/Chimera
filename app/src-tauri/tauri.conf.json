@@ -3,9 +3,10 @@
   "productName": "Chimera",
   "identifier": "io.github.rene.chimera.debug",
   "build": {
+    "beforeDevCommand": "pnpm --filter @chimera/bridge build && pnpm --filter @chimera/ui dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "pnpm --filter @chimera/bridge build",
-    "frontendDist": "placeholder-ui"
+    "beforeBuildCommand": "pnpm --filter @chimera/bridge build && pnpm --filter @chimera/ui build",
+    "frontendDist": "../ui/dist"
   },
   "app": {
     "windows": [

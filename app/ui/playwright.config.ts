@@ -1,0 +1,20 @@
+import { defineConfig } from "@playwright/test";
+
+// 前端测试：在浏览器中模拟 IPC（window.chimeraInvoke），书页用 A 层样本经真实 sandbox iframe 与 bridge 握手。
+export default defineConfig({
+  testDir: "tests/e2e",
+  testMatch: "**/*.spec.ts",
+  projects: [
+    { name: "chromium", use: { browserName: "chromium" } },
+    { name: "webkit", use: { browserName: "webkit" } },
+  ],
+  use: { viewport: { width: 1360, height: 820 }, baseURL: "http://127.0.0.1:4173", locale: "zh-CN" },
+  webServer: {
+    command: "pnpm exec vite preview --host 127.0.0.1",
+    url: "http://127.0.0.1:4173",
+    reuseExistingServer: !process.env.CI,
+    timeout: 30_000,
+  },
+  workers: 2,
+  reporter: "list",
+});

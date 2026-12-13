@@ -1,0 +1,143 @@
+/**
+ * 页面工具栏（DESIGN §4.10）：后退/前进（WP2.5 经 readerHooks 接入）、章节路径、页内查找（WP2.5）、
+ * 书签开关、阅读设置、更多菜单。
+ */
+import { useEffect } from "react";
+import { useTranslation } from "react-i18next";
+import * as Menu from "@radix-ui/react-dropdown-menu";
+import { ALargeSmall, ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
+import { formatShortcut } from "../lib/platform";
+import { nodeForPath, ancestors } from "../lib/sitemap";
+import { openPage } from "../state/actions";
+import { toggleBookmark } from "../state/bookmarkActions";
+import { bookmarkForPath, useBookmarks } from "../state/bookmarks";
+import { useBooks } from "../state/books";
+import { showLeft } from "../state/layout";
+import { hasHook, hooksCanGo, useReaderSignal } from "../state/readerHooks";
+import { runShortcut, shortcutFor, type ShellAction } from "../state/shortcuts";
+import type { Tab } from "../state/tabs";
+import { revealTocNode } from "../state/toc";
+import { toast, useUi } from "../state/ui";
+import { Icon } from "../components/Icon";
+
+function tip(label: string, action: ShellAction) {
+  const s = shortcutFor(action);
+  return s ? `${label} ${formatShortcut(s)}` : label;
+}
+
+/** 引用链接（与 CLI 相同的 `chimera://open?loc=<base64url(JSON)>`）。 */
+export function citationLink(locator: object): string {
+  const bytes = new TextEncoder().encode(JSON.stringify(locator));
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return "chimera://open?loc=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function PageBar({ tab }: { tab: Tab }) {
+  const { t } = useTranslation();
+  const toc = useBooks((s) => s.data[tab.bookId]?.toc);
+  const model = toc?.status === "ready" ? toc.value : null;
+  const bookmarks = useBookmarks((s) => s.byBook[tab.bookId]);
+  useEffect(() => {
+    void useBookmarks.getState().load(tab.bookId);
+  }, [tab.bookId]);
+  useReaderSignal((s) => s.version);
+  const isPage = tab.kind === "page";
+  const node = model && tab.path ? nodeForPath(model, tab.path, tab.fragment) : null;
+  const chain = model && node !== null ? [...ancestors(model, node), node] : [];
+  const marked = isPage && Boolean(bookmarkForPath(bookmarks, tab.path));
+  const historyReady = hasHook("canGo");
+  const findReady = hasHook("onShortcut");
+
+  return (
+    <div className="pagebar">
+      <button className="ibtn" aria-label={t("pagebar.back")} data-tip={tip(t("pagebar.back"), "history.back")} disabled={!historyReady || !hooksCanGo(tab, -1)} onClick={() => runShortcut("history.back")}>
+        <Icon icon={ArrowLeft} />
+      </button>
+      <button className="ibtn" aria-label={t("pagebar.forward")} data-tip={tip(t("pagebar.forward"), "history.forward")} disabled={!historyReady || !hooksCanGo(tab, 1)} onClick={() => runShortcut("history.forward")}>
+        <Icon icon={ArrowRight} />
+      </button>
+      <nav className="crumbs" aria-label={t("pagebar.crumbs")}>
+        {chain.length > 0 && model
+          ? chain.map((id, i) => {
+              const n = model.nodes[id]!;
+              return (
+                <span key={id} style={{ display: "contents" }}>
+                  {i > 0 && (
+                    <span className="sep">
+                      <Icon icon={ChevronRight} />
+                    </span>
+                  )}
+                  <button
+                    title={n.title}
+                    onClick={() => {
+                      if (n.path && id !== node) void openPage(tab.id, { path: n.path, fragment: n.fragment });
+                      else {
+                        showLeft("toc");
+                        revealTocNode(tab.bookId, id);
+                      }
+                    }}
+                  >
+                    {n.title}
+                  </button>
+                </span>
+              );
+            })
+          : <button>{tab.title}</button>}
+      </nav>
+      <button className="ibtn" aria-label={t("pagebar.find")} data-tip={tip(t("pagebar.find"), "find.open")} data-tip-pos="end" disabled={!isPage || !findReady} onClick={() => runShortcut("find.open")}>
+        <Icon icon={TextSearch} />
+      </button>
+      <button
+        className={`ibtn${marked ? " bm-active" : ""}`}
+        aria-pressed={marked}
+        aria-label={marked ? t("pagebar.removeBookmark") : t("pagebar.addBookmark")}
+        data-tip={tip(marked ? t("pagebar.removeBookmark") : t("pagebar.addBookmark"), "bookmark.toggle")}
+        data-tip-pos="end"
+        disabled={!isPage || !tab.path}
+        onClick={() => void toggleBookmark()}
+      >
+        <Icon icon={Bookmark} />
+      </button>
+      <button className="ibtn" aria-label={t("pagebar.reading")} data-tip={t("pagebar.reading")} data-tip-pos="end" onClick={() => useUi.getState().set({ settings: "appearance" })}>
+        <Icon icon={ALargeSmall} />
+      </button>
+      <Menu.Root>
+        <Menu.Trigger className="ibtn" aria-label={t("pagebar.more")}>
+          <Icon icon={Ellipsis} />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Content className="pop menu" align="end" sideOffset={6}>
+            <Menu.Item
+              className="mi"
+              disabled={!isPage || !tab.path}
+              onSelect={() => {
+                const locator = tab.position && tab.path && tab.position.path.toLowerCase() === tab.path.toLowerCase() ? tab.position : { book: tab.bookId, path: tab.path ?? "/" };
+                void navigator.clipboard?.writeText(citationLink(locator)).then(() => toast(t("pagebar.copied")), () => {});
+              }}
+            >
+              <Icon icon={Copy} />
+              {t("pagebar.copyLink")}
+            </Menu.Item>
+            <Menu.Item className="mi" disabled={!isPage || !tab.path} onSelect={() => tab.path && void openPage(tab.id, { path: tab.path, fragment: tab.fragment, newTab: true })}>
+              <Icon icon={Plus} />
+              {t("pagebar.openNewTab")}
+            </Menu.Item>
+            <Menu.Item
+              className="mi"
+              disabled={node === null}
+              onSelect={() => {
+                if (node === null) return;
+                showLeft("toc");
+                revealTocNode(tab.bookId, node);
+              }}
+            >
+              <Icon icon={LocateFixed} />
+              {t("pagebar.revealInToc")}
+            </Menu.Item>
+          </Menu.Content>
+        </Menu.Portal>
+      </Menu.Root>
+    </div>
+  );
+}

@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>Chimera</title>
+    <!-- 空样式：Tauri 为 HTML 中的 <style> 注入每次加载的 nonce 并写入 CSP style-src，main.tsx 读取它交给 get-nonce。 -->
+    <style id="ch-nonce"></style>
+    <script type="module" src="/src/main.tsx"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+  </body>
+</html>

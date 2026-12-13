@@ -1,0 +1,147 @@
+/**
+ * 开发用走查（不进入正式构建）：`VITE_CHIMERA_WALKTHROUGH=1 pnpm --filter @chimera/ui build` 后运行应用，
+ * 在真实 WebView 中依次点击目录、搜索命中、书签、标签、索引并切换配色方案，把结果显示在右下角面板。
+ * 只记录计数、路径是否一致与定位结果，不显示书的正文。日志同时写入设置键 `dev.walkthrough`
+ * （运行时请把 CHIMERA_STATE_DIR 指向临时目录）。
+ */
+import { invokeCommand } from "../ipc/client";
+import { registerReaderHooks } from "../state/readerHooks";
+import { useBooks } from "../state/books";
+import { useBookmarks } from "../state/bookmarks";
+import { showLeft } from "../state/layout";
+import { useSearch } from "../state/search";
+import { useSettings } from "../state/settings";
+import { useUi } from "../state/ui";
+import { activeTab, useTabs } from "../state/tabs";
+import { revealTocNode } from "../state/toc";
+
+const lines: string[] = [];
+let panel: HTMLPreElement | null = null;
+
+function log(line: string) {
+  lines.push(line);
+  if (!panel) {
+    panel = document.createElement("pre");
+    Object.assign(panel.style, { position: "fixed", right: "8px", bottom: "30px", zIndex: "99", maxWidth: "460px", maxHeight: "60vh", overflow: "auto", margin: "0", padding: "8px 10px", font: "11px/1.45 ui-monospace, monospace", background: "var(--ch-bg-elevated)", color: "var(--ch-fg)", border: "1px solid var(--ch-border-strong)", borderRadius: "8px", whiteSpace: "pre-wrap" });
+    panel.dataset.walkthrough = "1";
+    document.body.append(panel);
+  }
+  panel.textContent = lines.join("\n");
+  // 屏幕锁定时无法截图：同时写入设置库（仅开发走查，状态目录应指向临时目录）。
+  void invokeCommand("settings_merge", { patch: { "dev.walkthrough": [...lines] } }).catch(() => {});
+}
+
+/** 让出一次事件循环。窗口被遮挡（例如屏幕锁定）时 WebKit 会大幅节流定时器，这里用一次 IPC 往返代替 setTimeout。 */
+const tick = () => invokeCommand("library_list").then(() => undefined, () => undefined);
+
+async function until<T>(what: string, fn: () => T | null | undefined | false, ms = 20_000): Promise<T> {
+  const t0 = performance.now();
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (performance.now() - t0 > ms) throw new Error("timeout: " + what);
+    await tick();
+  }
+}
+
+async function sleep(ms: number) {
+  const t0 = performance.now();
+  while (performance.now() - t0 < ms) await tick();
+}
+const samePath = (a: string | null | undefined, b: string) => (a ?? "").toLowerCase() === b.toLowerCase();
+
+export async function runWalkthrough() {
+  const reveals: string[] = [];
+  const violations: string[] = [];
+  document.addEventListener("securitypolicyviolation", (e) => violations.push(`${e.effectiveDirective}:${e.blockedURI.split(":")[0]}`));
+  registerReaderHooks({ onRevealResult: (_tab, p) => reveals.push(`${p.found ? "found" : "missing"}/${p.resolvedBy}`) });
+  try {
+    const t0 = performance.now();
+    const tab0 = await until("first page ready", () => { const t = activeTab(); return t?.ready ? t : null; }, 60_000);
+    log(`1 打开书：标签就绪 ${Math.round(performance.now() - t0)}ms，标题非空=${tab0.title.length > 0}`);
+    const toc = await until("toc", () => { const d = useBooks.getState().data[tab0.bookId]?.toc; return d?.status === "ready" ? d.value : null; });
+    log(`2 目录：${toc.nodes.length} 项，顶层 ${toc.roots.length} 项`);
+    // 目录：选一个深层且有页面的节点，展开祖先后点击 DOM 行
+    const deep = toc.nodes.findIndex((n, i) => toc.depth[i]! >= 2 && n.path && !samePath(n.path, tab0.path ?? ""));
+    showLeft("toc");
+    revealTocNode(tab0.bookId, deep);
+    const row = await until("toc row", () => document.querySelector<HTMLElement>(`.row[data-node="${deep}"]`));
+    const r0 = performance.now();
+    row.click();
+    const target = toc.nodes[deep]!.path!;
+    await until("toc page", () => { const t = activeTab(); return t?.ready && samePath(t.path, target) ? t : null; });
+    log(`3 点击目录第 ${deep} 项（深度 ${toc.depth[deep]}）：页面已显示 ${Math.round(performance.now() - r0)}ms，高亮=${row.getAttribute("aria-selected")}`);
+    // 搜索：点击第一条命中
+    useSearch.getState().set({ query: "法术", scope: "book" });
+    showLeft("search");
+    const unsub = useSearch.subscribe((st, prev) => {
+      if (st.status !== prev.status || (st.progress && st.progress.pages_done !== prev.progress?.pages_done && st.progress.pages_done % 1000 < 50))
+        log(`  搜索状态 ${st.status}${st.progress ? ` ${st.progress.pages_done}/${st.progress.pages_total}` : ""}${st.error ? " " + st.error : ""}`);
+    });
+    await until("search finished", () => useSearch.getState().status === "done" || useSearch.getState().status === "error", 120_000);
+    unsub();
+    const report = useSearch.getState().report!;
+    const hits = report.groups.reduce((n, g) => n + g.hits.length, 0);
+    log(`4 搜索“法术”：${hits} 页命中，${document.querySelectorAll(".sgroup").length} 个章节分组`);
+    const hitButtons = [...document.querySelectorAll<HTMLButtonElement>("button.hit")];
+    const second = hitButtons[1] ?? hitButtons[0];
+    const before = reveals.length;
+    second?.click();
+    const hit = report.groups[0]!.hits[hitButtons.indexOf(second!)]!;
+    await until("hit page", () => { const t = activeTab(); return t?.ready && samePath(t.path, hit.path) ? t : null; });
+    await until("reveal result", () => reveals.length > before, 5000);
+    log(`5 点击第 ${hitButtons.indexOf(second!) + 1} 条命中：页面一致=true，reveal=${reveals[reveals.length - 1]}`);
+    await sleep(800);
+    // 书签：添加、列出、删除
+    const page = activeTab()!;
+    document.querySelector<HTMLButtonElement>('.pagebar button[aria-pressed]')!.click();
+    await until("bookmark", () => (useBookmarks.getState().byBook[page.bookId] ?? []).some((b) => samePath(b.locator.path, page.path!)));
+    const bm = useBookmarks.getState().byBook[page.bookId]!.find((b) => samePath(b.locator.path, page.path!))!;
+    log(`6 书签：已添加（Locator 含 ${Object.keys(bm.locator).join("/")}）`);
+    showLeft("bookmarks");
+    await until("bookmark row", () => document.querySelector("li.bm"));
+    await useBookmarks.getState().remove(bm.id, page.bookId);
+    log(`7 书签：已删除，剩余 ${(useBookmarks.getState().byBook[page.bookId] ?? []).length}`);
+    // 标签：⌘/Ctrl+点击目录在新标签打开、新建首页、切换、关闭
+    showLeft("toc");
+    const other = toc.roots.find((id) => toc.nodes[id]!.path && !samePath(toc.nodes[id]!.path, page.path!))!;
+    revealTocNode(page.bookId, other);
+    const row2 = await until("row2", () => document.querySelector<HTMLElement>(`.row[data-node="${other}"]`));
+    row2.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true, ctrlKey: true }));
+    await until("new tab", () => useTabs.getState().tabs.length === 2);
+    await until("new tab ready", () => useTabs.getState().tabs[1]?.ready);
+    document.querySelector<HTMLButtonElement>(".tab-add")!.click();
+    await until("home tab", () => document.querySelector(".home-head"));
+    log(`8 标签：${useTabs.getState().tabs.length} 个（新标签页=书籍首页 ${Boolean(document.querySelector(".home-head"))}）`);
+    await sleep(1200);
+    (document.querySelectorAll<HTMLElement>(".tab")[1])!.click();
+    await until("switch", () => useTabs.getState().activeId === useTabs.getState().tabs[1]!.id);
+    log(`9 切换到第 2 个标签：标题=${Boolean(activeTab()?.title)}`);
+    // 索引
+    showLeft("index");
+    const kw = await until("index rows", () => document.querySelector<HTMLButtonElement>("button.kw:not([disabled])"));
+    log(`10 索引：${document.querySelectorAll("button.kw").length} 行已渲染`);
+    kw.click();
+    await sleep(1500);
+    // 设置对话框与命令面板（Radix / cmdk 在生产 CSP 下）
+    useUi.getState().set({ settings: "appearance" });
+    await until("settings", () => document.querySelector('[data-testid="settings"]'));
+    const cards = document.querySelectorAll("[data-scheme-card]").length;
+    useUi.getState().set({ settings: null, palette: true });
+    await until("palette", () => document.querySelector("[cmdk-root]"));
+    const items = document.querySelectorAll("[cmdk-item]").length;
+    useUi.getState().set({ palette: false });
+    log(`10b 设置对话框：方案卡片 ${cards} 张；命令面板：${items} 项；CSP 违规 ${violations.length}${violations.length ? "（" + [...new Set(violations)].join("，") + "）" : ""}`);
+    // 配色方案
+    useSettings.getState().set("scheme", "github");
+    await sleep(300);
+    const chrome = getComputedStyle(document.documentElement).getPropertyValue("--ch-bg-chrome").trim();
+    log(`11 配色方案：data-scheme=${document.documentElement.dataset.scheme}，--ch-bg-chrome=${chrome}（GitHub 浅 #f6f8fa / 深 #010409）；主界面 CSP 违规 ${violations.length}${violations.length ? "（" + [...new Set(violations)].join("，") + "）" : ""}`);
+    await sleep(2500);
+    useSettings.getState().set("scheme", "nord");
+    showLeft("toc");
+    log("走查完成");
+  } catch (e) {
+    log("走查失败：" + String(e));
+  }
+}
