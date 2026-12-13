@@ -10,7 +10,7 @@
 
 [commands.ts](../ipc/commands.ts) 定义主界面的调用入口和数据类型，Rust 对应实现见 [commands.rs](src/commands.rs)。打开书返回与 CLI 共用字段的 `info` 元数据、会话和正文 URL。查询目录或关键词表返回按先序编号的节点，保留可选的 `image_number`。成功打开书后，后台线程按队列预建全文索引。同书检索复用构建进度，不同书的前台检索可独立运行。全文搜索支持书内、目录子树和书库范围，用 `search_status` 读取索引进度和按书分组的结果，用 `search_cancel` 取消后台任务。书库、书签、阅读位置、设置和 v1 导入沿用 SQLite 实现。移出书库会隐藏条目，并保留书签、阅读位置和目录展开状态。重新加入同一 BookId 后恢复。
 
-应用搜索每页返回至多 20 处匹配，包含原文摘要、UTF-16 高亮区间及带上下文的 Locator，`matches_total` 记录全页总数。书签备注可随添加写入，也可通过 `bookmark_update` 和标题一起编辑。目录展开状态由 `toc_expansion_get` 与 `toc_expansion_set` 保存。
+应用搜索每页返回至多 20 处匹配，包含原文摘要、UTF-16 高亮区间及带上下文的 Locator，`matches_total` 记录全页总数。数据库迁移 006 为书签增加可空的 `document_query` 列，保存原始查询并区分空串与无查询。写入前检查地址长度和活动会话凭证。书签备注可随添加写入，也可通过 `bookmark_update` 和标题一起编辑。目录展开状态由 `toc_expansion_get` 与 `toc_expansion_set` 保存。
 
 `alink_lookup` 按名称精确查询本书的 `$WWAssociativeLinks/BTree` X44 叶块。无可用数据时返回 `{ available: false, pages: [] }`，前端可回退到关键词索引。当前范围是本书的直接主题记录。独立 `#ALINKS`、See Also 跳转和合并书索引暂未解析。
 

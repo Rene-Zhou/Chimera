@@ -239,6 +239,7 @@ impl Import {
                         &bookmark.locator,
                         &bookmark.title,
                         None,
+                        None,
                         bookmark.created_at,
                     )?;
                     self.report.bookmarks += 1;

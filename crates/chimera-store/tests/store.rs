@@ -167,7 +167,53 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
+}
+
+#[test]
+fn v5_bookmarks_keep_notes_and_distinguish_empty_and_absent_queries() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("variants", None);
+    let locator = Locator::page(saved.id.clone(), "/links.htm");
+    {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store
+            .add_bookmark_with_note(&locator, "旧书签", Some("旧备注"))
+            .unwrap();
+    }
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
+        .unwrap();
+    let before = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(before[0].query, None);
+    assert_eq!(before[0].note.as_deref(), Some("旧备注"));
+    {
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.bookmarks(&saved.id).unwrap(), before);
+        store
+            .add_bookmark_target(&locator, "空查询", None, Some(""))
+            .unwrap();
+        let id = store
+            .add_bookmark_target(&locator, "查询", None, Some("view=2&v=a%23b&v=c+d"))
+            .unwrap();
+        store.update_bookmark(id, None, Some(Some("备注"))).unwrap();
+    }
+    let list = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0], before[0]);
+    assert_eq!(list[1].query.as_deref(), Some(""));
+    assert_eq!(list[2].query.as_deref(), Some("view=2&v=a%23b&v=c+d"));
+    assert_eq!(list[2].note.as_deref(), Some("备注"));
+    assert!(list.iter().all(|b| b.locator == locator));
 }
 
 #[test]
@@ -182,7 +228,7 @@ fn v4_bookmark_notes_upgrade_and_partial_updates() {
         store.add_bookmark(&locator, "旧标题").unwrap()
     };
     let sql = Connection::open(&db).unwrap();
-    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
+    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
         .unwrap();
     let before = Store::open_read_only(&db)
         .unwrap()
@@ -247,10 +293,12 @@ fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
         .unwrap();
     assert_eq!(original, ("旧书签".into(), "保留".into()));
 
-    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN note")
-        .unwrap();
+    sql.execute_batch(
+        "ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
+    )
+    .unwrap();
     let store = Store::open(&db).unwrap();
-    assert_eq!((version(), recents()), (5, 0));
+    assert_eq!((version(), recents()), (6, 0));
     let bookmarks = store.bookmarks(&saved.id).unwrap();
     assert_eq!(bookmarks.len(), 1);
     assert_eq!(bookmarks[0].title, "旧书签");
@@ -326,7 +374,7 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     drop(reader);
 
     let writer = Store::open(&db).unwrap();
-    assert_eq!(version(), 5);
+    assert_eq!(version(), 6);
     assert_eq!(writer.books().unwrap(), expected);
     writer.remove_from_library(&opened.id).unwrap();
     assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);

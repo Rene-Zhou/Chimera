@@ -426,11 +426,38 @@ pub(crate) async fn bookmark_add(
     locator: Locator,
     title: String,
     note: Option<String>,
+    query: Option<String>,
 ) -> ApiResult<i64> {
     validate_locator(&locator)?;
     validate_bookmark_fields(Some(&title), note.as_deref())?;
+    if let Some(query) = &query {
+        validate_bookmark_query(&state.sessions, &locator, query)?;
+    }
     let store = state.store.clone();
-    blocking(move || Ok(store.add_bookmark_with_note(&locator, &title, note.as_deref())?)).await
+    blocking(move || {
+        Ok(store.add_bookmark_target(&locator, &title, note.as_deref(), query.as_deref())?)
+    })
+    .await
+}
+
+fn validate_bookmark_query(
+    sessions: &crate::Sessions,
+    locator: &Locator,
+    query: &str,
+) -> ApiResult<()> {
+    if query.len() >= MAX_LINK
+        || query.bytes().any(|b| !b.is_ascii_graphic() || b == b'#')
+        || sessions.query_has_token(query)?
+    {
+        return Err(ApiError::InvalidInput);
+    }
+    crate::book::page_url_with_query(
+        "",
+        &crate::book::entry_path(&locator.path),
+        Some(query),
+        locator.fragment.as_deref(),
+    )?;
+    Ok(())
 }
 
 /// 仅由主界面在用户编辑书签时调用。
@@ -1029,6 +1056,30 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_queries_reject_credentials_fragments_and_overlong_urls() {
+        let sessions = crate::Sessions::new(false);
+        let source = sessions
+            .open(crate::tests::sample("basic-utf8.chm"), 0, None)
+            .unwrap();
+        let locator = Locator::page(source.book.id.clone(), "/index.htm");
+        let check = |query: &str| validate_bookmark_query(&sessions, &locator, query);
+        assert!(check("").is_ok());
+        assert!(check("view=2&source=a%23b&x=1&x=2").is_ok());
+        assert!(check("x=2#a").is_err());
+        assert!(check("x=\n").is_err());
+        assert!(check(&"x".repeat(MAX_LINK - 1)).is_err());
+        assert!(check(&format!("x={}", source.token)).is_err());
+        assert!(
+            check(&format!(
+                "x=%{:02X}{}",
+                source.token.as_bytes()[0],
+                &source.token[1..]
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn cross_book_query_keeps_target_encoding_and_checks_the_session() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chm-built/chmcmd");
         let first = Book::open(&dir.join("cross-book-a.chm")).unwrap();
@@ -1207,6 +1258,7 @@ mod tests {
                 id: 4,
                 locator: locator.clone(),
                 title: "Sample".into(),
+                query: None,
                 created_at: 1,
                 note: Some("记下".into()),
             },
@@ -1214,6 +1266,7 @@ mod tests {
                 id: 5,
                 locator,
                 title: "Plain".into(),
+                query: None,
                 created_at: 2,
                 note: None,
             },

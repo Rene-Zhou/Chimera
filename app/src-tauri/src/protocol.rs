@@ -270,6 +270,16 @@ impl Sessions {
             .ok_or(ApiError::SessionClosed)
     }
 
+    /// 查询中不得夹带任一活动内容会话的原始或百分号转义凭证。
+    pub fn query_has_token(&self, query: &str) -> ApiResult<bool> {
+        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
+        let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
+        Ok(registry
+            .records
+            .keys()
+            .any(|key| query.contains(key) || decoded.contains(key)))
+    }
+
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
         Ok(registry
