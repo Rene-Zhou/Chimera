@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Pencil, Plus, Trash2 } from "lucide-react";
+import { documentQuery } from "../lib/paths";
 import { formatShortcut } from "../lib/platform";
 import { ancestors } from "../lib/sitemap";
 import { tocNodeFor } from "../reader/tocSync";
@@ -33,7 +34,8 @@ export function BookmarksPanel({ book }: { book: string }) {
 
   const sorted = [...(list ?? [])].sort((a, b) => b.created_at - a.created_at);
   // 加号只添加：当前页已有书签或列表尚未加载完成时禁用。
-  const canAdd = tab?.kind === "page" && Boolean(tab.path) && tab.bookId === book && status === "ready" && !bookmarkForPage(list, book, tab.path);
+  const query = documentQuery(tab?.docUrl ?? null);
+  const canAdd = tab?.kind === "page" && tab.ready && !tab.closing && Boolean(tab.path && tab.docUrl) && tab.bookId === book && status === "ready" && !bookmarkForPage(list, book, tab.path, query);
 
   return (
     <>
@@ -48,13 +50,13 @@ export function BookmarksPanel({ book }: { book: string }) {
         {status === "ready" && sorted.length === 0 && <p className="note">{t("bookmarks.empty", { key: key ? formatShortcut(key) : "" })}</p>}
         <ul role="list" style={{ listStyle: "none", margin: 0, padding: "0 0 12px" }}>
           {sorted.map((b) => {
-            const node = model ? tocNodeFor(model, b.locator.path, b.locator.fragment ?? null) : null;
+            const node = model ? tocNodeFor(model, b.locator.path, b.locator.fragment ?? null, b.query) : null;
             const section = model && node !== null ? ancestors(model, node).map((i) => model.nodes[i]!.title).join(" › ") : "";
             const note = b.note;
-            const current = tab?.bookId === book && tab.path === b.locator.path;
+            const current = tab?.bookId === book && tab.docUrl !== null && tab.path === b.locator.path && query === (b.query ?? null);
             return (
               <li key={b.id} className="bm" aria-current={current}>
-                <button className="t" title={b.title} onClick={(e) => void openLocator(b.locator, { newTab: e.metaKey || e.ctrlKey, highlight: false })}>
+                <button className="t" title={b.title} onClick={(e) => void openLocator(b.locator, { query: b.query ?? null, newTab: e.metaKey || e.ctrlKey, highlight: false })}>
                   {b.title}
                 </button>
                 <div className="acts">

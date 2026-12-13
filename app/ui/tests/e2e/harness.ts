@@ -175,7 +175,7 @@ function mockIpc(data: {
   const store = <T,>(key: string, fallback: T): T => JSON.parse(sessionStorage.getItem(key) ?? "null") ?? fallback;
   const save = (key: string, value: unknown) => sessionStorage.setItem(key, JSON.stringify(value));
   const settings: Record<string, unknown> = store("mock-settings", {});
-  type Mark = { id: number; locator: { book: string; path: string }; title: string; note?: string; created_at: number };
+  type Mark = { id: number; query?: string; locator: { book: string; path: string }; title: string; note?: string; created_at: number };
   const bookmarks: Mark[] = store("mock-bookmarks", []);
   const positions: Record<string, unknown> = store("mock-positions", {});
   const expansion: Record<string, number[]> = store("mock-toc", {});
@@ -333,7 +333,7 @@ function mockIpc(data: {
     bookmarks_list: (a) => bookmarks.filter((b) => b.locator.book === a.book),
     bookmark_add: (a) => {
       const id = Math.max(99, ...bookmarks.map((b) => b.id)) + 1;
-      bookmarks.push({ id, locator: a.locator as { book: string; path: string }, title: a.title as string, created_at: Math.floor(Date.now() / 1000) });
+      bookmarks.push({ id, ...(typeof a.query === "string" && { query: a.query }), locator: a.locator as { book: string; path: string }, title: a.title as string, created_at: Math.floor(Date.now() / 1000) });
       save("mock-bookmarks", bookmarks);
       return id;
     },

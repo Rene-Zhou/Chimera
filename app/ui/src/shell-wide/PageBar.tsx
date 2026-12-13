@@ -50,7 +50,7 @@ export function PageBar({ tab }: { tab: Tab }) {
   const isPage = tab.kind === "page";
   const node = model && tab.path ? tocNodeFor(model, tab.path, currentFragment(tab), documentQuery(tab.docUrl)) : null;
   const chain = model && node !== null ? [...ancestors(model, node), node] : [];
-  const marked = isPage && Boolean(bookmarkForPage(bookmarks, tab.bookId, tab.path));
+  const marked = isPage && Boolean(tab.docUrl && bookmarkForPage(bookmarks, tab.bookId, tab.path, documentQuery(tab.docUrl)));
   const historyReady = hasHook("canGo");
   const findReady = hasHook("onShortcut");
 
@@ -99,7 +99,7 @@ export function PageBar({ tab }: { tab: Tab }) {
         aria-label={marked ? t("pagebar.removeBookmark") : t("pagebar.addBookmark")}
         data-tip={tip(marked ? t("pagebar.removeBookmark") : t("pagebar.addBookmark"), "bookmark.toggle")}
         data-tip-pos="end"
-        disabled={!isPage || !tab.ready || !tab.path || tab.closing || bookmarkStatus !== "ready"}
+        disabled={!isPage || !tab.ready || !tab.path || !tab.docUrl || tab.closing || bookmarkStatus !== "ready"}
         onClick={() => void (marked ? toggleBookmark() : addBookmark())}
       >
         <Icon icon={Bookmark} />

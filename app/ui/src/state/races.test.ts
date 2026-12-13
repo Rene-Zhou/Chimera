@@ -33,8 +33,8 @@ beforeEach(() => {
   useSearch.setState({ query: "x", scope: "book", exact: false });
   useUi.setState({ notice: null, toast: null });
   useTabs.setState({ tabs: [], activeId: null });
-  tabA = makeTab({ kind: "page", session: "SA", bookId: A, title: "A page", path: "/a.htm", ready: true, nav: 1 });
-  tabB = makeTab({ kind: "page", session: "SB", bookId: B, title: "B page", path: "/a.htm", ready: true, nav: 1 });
+  tabA = makeTab({ kind: "page", session: "SA", bookId: A, title: "A page", docUrl: "chm://localhost/A/SA/a.htm", path: "/a.htm", ready: true, nav: 1 });
+  tabB = makeTab({ kind: "page", session: "SB", bookId: B, title: "B page", docUrl: "chm://localhost/B/SB/a.htm", path: "/a.htm", ready: true, nav: 1 });
   useTabs.getState().add(tabA);
   useTabs.getState().add(tabB, { activate: false });
   const conn = { isReady: true, isClosed: false, send: () => true, requestPosition: async () => null, close() {}, invalidate() {} } as unknown as FrameConnection;
@@ -207,4 +207,23 @@ describe("S5：搜索上下文在状态层核对", () => {
     expect(resultsValidFor(ran, { bookId: A, session: "SX" })).toBe(false);
     expect(resultsValidFor(ran, null)).toBe(false);
   });
+});
+
+it("等待书签列表期间同路径查询变化，不删除原查询的书签", async () => {
+  useTabs.getState().update(tabA.id, { docUrl: "chm://localhost/A/SA/a.htm?view=2" });
+  const gate = deferred<unknown>();
+  ipc = installIpc({ bookmarks_list: () => gate.promise, bookmark_remove: () => null });
+  const pending = toggleBookmark();
+  await flush();
+  useTabs.getState().update(tabA.id, { docUrl: "chm://localhost/A/SA/a.htm?view=3" });
+  gate.resolve([{ id: 1, locator: { book: A, path: "/a.htm" }, title: "q", query: "view=2", created_at: 0 }]);
+  await pending;
+  expect(ipc.calls.map((c) => c.command)).toEqual(["bookmarks_list"]);
+});
+
+it("不把当前会话的转义凭证写入书签", async () => {
+  useTabs.getState().update(tabA.id, { docUrl: "chm://localhost/A/SA/a.htm?view=%53A" });
+  ipc = installIpc({ bookmarks_list: () => [], bookmark_add: () => 1 });
+  await addBookmark();
+  expect(ipc.calls).toHaveLength(0);
 });

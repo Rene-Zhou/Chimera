@@ -5,6 +5,7 @@
  * 切换标签不改变来源。原标签关闭、换页或加载代次变化时作废，不会把书签加到（或删掉）别处。
  * 书签列表加载失败时提示并停止，不当作“没有书签”。
  */
+import { documentQuery, isDocumentQuery, queryContainsSession } from "../lib/paths";
 import i18n from "../i18n";
 import { bookmarkForPage, useBookmarks } from "./bookmarks";
 import { connectionFor, recordPosition } from "./actions";
@@ -16,22 +17,25 @@ interface PageSource {
   session: string;
   bookId: string;
   path: string;
+  query: string | null;
   nav: number;
   connection: ReturnType<typeof connectionFor>;
   generation: number | undefined;
 }
 
 function sourceOf(tab: Tab | null): PageSource | null {
-  if (!tab || tab.closing || tab.kind !== "page" || !tab.ready || !tab.path) return null;
+  if (!tab || tab.closing || tab.kind !== "page" || !tab.ready || !tab.path || !tab.docUrl) return null;
+  const query = documentQuery(tab.docUrl);
+  if (query !== null && (!isDocumentQuery(query) || queryContainsSession(query, tab.session))) return null;
   const connection = connectionFor(tab.id);
-  return { tabId: tab.id, session: tab.session, bookId: tab.bookId, path: tab.path, nav: tab.nav,
+  return { tabId: tab.id, session: tab.session, bookId: tab.bookId, path: tab.path, query, nav: tab.nav,
     connection, generation: connection?.currentGeneration };
 }
 
 /** 来源仍然有效：同一标签、同一会话与书、仍停在同一页（没有新的跨文档导航）。 */
 function stillCurrent(src: PageSource): Tab | null {
   const tab = tabById(src.tabId);
-  if (!tab || tab.closing || !tab.ready || tab.kind !== "page" || tab.session !== src.session || tab.bookId !== src.bookId || tab.nav !== src.nav || tab.path !== src.path) return null;
+  if (!tab || tab.closing || !tab.ready || tab.kind !== "page" || tab.session !== src.session || tab.bookId !== src.bookId || tab.nav !== src.nav || tab.path !== src.path || !tab.docUrl || documentQuery(tab.docUrl) !== src.query) return null;
   const connection = connectionFor(tab.id);
   if (connection !== src.connection || connection?.isClosed || connection?.currentGeneration !== src.generation) return null;
   return tab;
@@ -41,7 +45,7 @@ function stillCurrent(src: PageSource): Tab | null {
 async function existing(src: PageSource) {
   const status = await useBookmarks.getState().load(src.bookId);
   if (status !== "ready") return "error" as const;
-  return bookmarkForPage(useBookmarks.getState().byBook[src.bookId], src.bookId, src.path);
+  return bookmarkForPage(useBookmarks.getState().byBook[src.bookId], src.bookId, src.path, src.query);
 }
 
 async function addFor(src: PageSource): Promise<void> {
@@ -54,7 +58,7 @@ async function addFor(src: PageSource): Promise<void> {
   if (!latest) return;
   const position = latest.position;
   const locator = position && position.book === src.bookId && position.path === src.path ? position : { book: src.bookId, path: src.path };
-  const id = await useBookmarks.getState().add(locator, latest.title || src.path);
+  const id = await useBookmarks.getState().add(locator, latest.title || src.path, src.query);
   if (!stillCurrent(src) || activeTab()?.id !== src.tabId) return;
   if (id !== null) toast(i18n.t("bookmarks.added"));
   else notify(i18n.t("bookmarks.addFailed"));

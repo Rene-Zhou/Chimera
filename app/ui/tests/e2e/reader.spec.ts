@@ -792,3 +792,49 @@ test("正文和内嵌滚动容器与外壳共用同一尺寸的滚动条", async
   await page.getByRole("button", { name: "设置", exact: true }).click();
   expect(await page.locator(".dbody").evaluate(metrics)).toEqual(expected);
 });
+
+test("同路径书签区分查询、空查询与无查询，重启后按原查询恢复并可在新标签打开", async ({ page }) => {
+  const path = "/links.htm";
+  const query = "view=2&source=a%23b&source=c+d";
+  // 模拟由查询参数决定内容的书页。用实际书页标题选择，避免依赖列表排序。
+  await page.addInitScript(() => {
+    if (location.pathname.endsWith("/links.htm")) document.addEventListener("DOMContentLoaded", () => {
+      document.title = location.search ? "Variant" : location.href.split("#")[0]!.endsWith("?") ? "Empty" : "Plain";
+    });
+  });
+  const h = await setup(page, { metadata: { toc: [
+    { path, title: "Variant", query, fragment: "second" },
+    { path, title: "Empty", query: "" },
+    { path, title: "Plain" },
+  ], index: [] } });
+  const currentQuery = () => h.frame().locator("body").evaluate(() => location.href.split("#")[0]!.split("links.htm")[1]);
+  const add = page.getByRole("button", { name: "添加书签", exact: true });
+  const remove = page.getByRole("button", { name: "移除书签", exact: true });
+  for (const title of ["Variant", "Empty", "Plain"]) {
+    await openToc(page, null, title);
+    await expect(page.getByRole("treeitem", { name: title, exact: true })).toHaveAttribute("aria-selected", "true");
+    if (title === "Variant") await expect(h.frame().locator("#second")).toBeInViewport();
+    await add.click();
+    await expect(remove).toBeEnabled();
+  }
+  const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-bookmarks")!));
+  expect(saved.map((b: {query?: string}) => b.query)).toEqual([query, "", undefined]);
+  expect(JSON.stringify(saved)).not.toContain("TOKEN");
+  expect((await h.ipc()).some((c) => c.command === "bookmark_remove")).toBe(false);
+  await page.reload();
+  await expect(h.frame().locator("h1")).toHaveText("Links");
+  await page.getByRole("button", { name: "书签", exact: true }).click();
+  const rows = page.locator("li.bm");
+  await expect(rows).toHaveCount(3);
+  await expect(page.locator('li.bm[aria-current="true"]')).toHaveCount(1);
+  await rows.getByRole("button", { name: "Variant", exact: true }).click();
+  await expect.poll(currentQuery).toBe("?" + query);
+  await expect(h.frame().locator("#second")).toBeInViewport();
+  await rows.getByRole("button", { name: "Empty", exact: true }).click({ modifiers: [MOD] });
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await expect.poll(currentQuery).toBe("?");
+  await remove.click();
+  await expect(rows).toHaveCount(2);
+  await expect(add).toBeEnabled();
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-bookmarks")!).map((b: {query?: string}) => b.query ?? null))).toEqual([query, null]);
+});

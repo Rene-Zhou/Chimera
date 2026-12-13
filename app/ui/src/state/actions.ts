@@ -13,7 +13,7 @@
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
-import { documentUrl, entryPath, fileName, pageUrl, queryContainsSession } from "../lib/paths";
+import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
@@ -145,7 +145,7 @@ function pageTabFor(s: OpenSession, opts: { url?: string; path?: string | null; 
  * 打开一本书（用户操作或系统打开请求）。在新标签中显示深链接位置；未指定位置时恢复上次的阅读位置（F11），
  * 没有保存的位置时显示默认页。保存的位置失效（页面已不存在）时退回默认页。
  */
-export async function openBookFile(path: string, locator?: Locator | null): Promise<boolean> {
+export async function openBookFile(path: string, locator?: Locator | null, query?: string | null): Promise<boolean> {
   try {
     let opened: OpenedBook;
     let highlight = true;
@@ -158,6 +158,17 @@ export async function openBookFile(path: string, locator?: Locator | null): Prom
         opened = await invokeCommand("open_book", { path });
       }
     } else opened = await invokeCommand("open_book", locator ? { path, locator } : { path });
+    if (query != null) {
+      const url = opened.locator && opened.info.book === locator?.book && opened.locator.book === locator.book &&
+        isDocumentQuery(query) && !queryContainsSession(query, opened.session) &&
+        pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, query);
+      if (!url) {
+        await closeSession(opened.session);
+        notify(i18n.t("errors.page.invalid_input"));
+        return false;
+      }
+      opened = { ...opened, url };
+    }
     adoptOpened(opened, { newTab: true, highlight });
     void useLibrary.getState().refresh();
     return true;

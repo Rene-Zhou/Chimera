@@ -5,6 +5,7 @@
  *
  * 列表状态区分“加载中”“加载失败”“已加载”：失败时不能当作“没有书签”（否则 ⌘D 会重复添加）。
  */
+import { isDocumentQuery } from "../lib/paths";
 import { create } from "zustand";
 import type { Locator } from "../../../bridge/protocol";
 import { invokeCommand, type Bookmark } from "../ipc/client";
@@ -17,7 +18,7 @@ interface BookmarksState {
   status: Record<string, BookmarkListStatus>;
   /** 加载（或强制重新加载）一本书的书签；返回加载后的状态。 */
   load(book: string, force?: boolean): Promise<BookmarkListStatus>;
-  add(locator: Locator, title: string): Promise<number | null>;
+  add(locator: Locator, title: string, query?: string | null): Promise<number | null>;
   remove(id: number, book: string): Promise<boolean>;
   /** 修改备注（空字符串清空）。成功时更新本地列表。 */
   setNote(id: number, book: string, note: string): Promise<boolean>;
@@ -41,7 +42,7 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
       try {
         const list = await invokeCommand("bookmarks_list", { book });
         // 只接受属于这本书的项（防御：列表由 Rust 按 BookId 过滤）。
-        const own = list.filter((b) => b.locator.book === book);
+        const own = list.filter((b) => b.locator.book === book && (b.query === undefined || isDocumentQuery(b.query)));
         if (inflight.get(book) !== run!) return "error" as const;
         set((s) => ({ byBook: { ...s.byBook, [book]: own }, status: { ...s.status, [book]: "ready" } }));
         return "ready" as const;
@@ -55,9 +56,9 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
     inflight.set(book, run);
     return run;
   },
-  async add(locator, title) {
+  async add(locator, title, query) {
     try {
-      const id = await invokeCommand("bookmark_add", { locator, title: [...title].slice(0, 1024).join("") });
+      const id = await invokeCommand("bookmark_add", { locator, ...(query != null && { query }), title: [...title].slice(0, 1024).join("") });
       await get().load(locator.book, true);
       return id;
     } catch {
@@ -99,10 +100,10 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
 }));
 
 /**
- * 当前页的书签：书签的 BookId 与路径都必须与当前页完全一致（路径是条目的规范写法，不折叠大小写；
+ * 当前页的书签：书签的 BookId、路径与查询串都必须与当前页完全一致（路径是条目的规范写法，不折叠大小写；
  * 删除等破坏性操作不能依据模糊匹配）。
  */
-export function bookmarkForPage(list: readonly Bookmark[] | undefined, book: string, path: string | null): Bookmark | null {
+export function bookmarkForPage(list: readonly Bookmark[] | undefined, book: string, path: string | null, query: string | null = null): Bookmark | null {
   if (!list || !path) return null;
-  return list.find((b) => b.locator.book === book && b.locator.path === path) ?? null;
+  return list.find((b) => b.locator.book === book && b.locator.path === path && (b.query ?? null) === query) ?? null;
 }
