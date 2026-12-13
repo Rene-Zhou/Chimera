@@ -24,7 +24,7 @@ export interface NavigationTarget {
 
 export interface ReaderHooks {
   /** 书页 ready 之后（已更新标签标题与路径）：下发 theme、目录同步（C8）、恢复位置（F11）。 */
-  onReady?(tab: Tab, payload: ReadyPayload): void;
+  onReady?(tab: Tab, payload: ReadyPayload, revealSent: boolean): void;
   /** 位置变化（已补全 book），F11 持久化。 */
   onPosition?(tab: Tab): void;
   /** 主界面发起导航之前（同文档锚点导航也会调用）：历史栈（F8）。 */

@@ -22,11 +22,13 @@ export interface FindState {
   index: number;
   total: number;
   pending: number | null;
+  /** 显式跳转优先，保留输入，等待用户再次查找。 */
+  paused: boolean;
   /** 每次打开都请求聚焦并全选输入框。 */
   focusSeq: number;
 }
 
-const emptyResults = { index: 0, total: 0, pending: null };
+const emptyResults = { index: 0, total: 0, pending: null, paused: false };
 export const useFind = create<FindState>(() => ({ source: null, open: false, query: "", ...emptyResults, focusSeq: 0 }));
 
 let typingTimer: ReturnType<typeof setTimeout> | null = null;
@@ -47,7 +49,7 @@ function send(source: FindSource, query: string, direction: "next" | "prev") {
   if (!tab?.ready || useFind.getState().source !== source || !matchesFindSource(source, tab)) return;
   const id = requestId();
   if (sendToTab(tab.id, { type: "find", payload: { requestId: id, query, direction } }) && query) {
-    useFind.setState({ pending: id });
+    useFind.setState({ pending: id, paused: false });
   }
 }
 
@@ -68,9 +70,9 @@ export function openFind(tabId: string) {
 /** 只有原来的书页仍在时才发送空查询清除高亮。 */
 export function closeFind() {
   cancelTyping();
-  const { source } = useFind.getState();
+  const { source, paused } = useFind.getState();
   if (!source) return;
-  send(source, "", "next");
+  if (!paused) send(source, "", "next");
   useFind.setState({ open: false, source: null, query: "", ...emptyResults });
   notifyReaderChanged();
 }
@@ -105,7 +107,15 @@ export function onFindResult(tab: Tab, payload: FindResult) {
   useFind.setState({ index: payload.index, total: payload.total, pending: null });
 }
 
-/** 同一会话换页时，取消尚未触发的防抖，等页面就绪后只下发一次。 */
+/** reveal 已接管滚动与高亮。保留查找词，撤销等待中的输入与旧结果。 */
+export function pauseFind(tab: Tab) {
+  const { source, query } = useFind.getState();
+  if (!matchesFindSource(source, tab)) return;
+  cancelTyping();
+  useFind.setState({ ...emptyResults, paused: Boolean(query) });
+}
+
+/** 同一会话普通换页时，取消尚未触发的防抖，等页面就绪后只下发一次。 */
 export function onFindPageReady(tab: Tab) {
   const { source, query } = useFind.getState();
   if (!source || !matchesFindSource(source, tab) || !matchesFindSource(source, tabById(tab.id))) return;

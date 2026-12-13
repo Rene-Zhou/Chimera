@@ -1,5 +1,5 @@
 /** 复核建议中的竞争条件：书签加载期间切书（S2）、搜索面板卸载后切书（S5）。 */
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FrameConnection } from "../bridge/connection";
 import { installIpc, type IpcMock } from "../test/ipc";
 import { connectionFor, registerConnection } from "./actions";
@@ -100,6 +100,51 @@ describe("S2：书签操作固定来源", () => {
     await toggleBookmark();
     expect(ipc.calls.map((c) => c.command)).not.toContain("bookmark_remove");
     expect(ipc.calls.find((c) => c.command === "bookmark_add")?.args).toMatchObject({ locator: { book: A, path: "/a.htm" } });
+  });
+});
+
+describe("搜索替换与取消", () => {
+  const input = { scope: { type: "session" as const, session: "SA" }, query: "x", exact: false, limit: 10 };
+  const finished = { state: "finished", result: { schema_version: 1, groups: [], unavailable_books: [] } };
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("取消后旧任务仍占用工作线程，最新查询等它退出再启动", async () => {
+    let busy = true;
+    ipc = installIpc({
+      search_start: (args) => {
+        if ((args as { request: typeof input }).request.query === "old") return "old-job";
+        if (busy) throw { code: "busy" };
+        return "new-job";
+      },
+      search_status: (args) => (args as { job: string }).job === "old-job" ? { state: "running", progress: {} } : finished,
+      search_cancel: () => null,
+    });
+    const old = runSearch({ ...input, query: "old" }, A);
+    await vi.advanceTimersByTimeAsync(0);
+    const next = runSearch(input, A);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(useSearch.getState()).toMatchObject({ status: "running", error: null, ran: { query: "x" } });
+    expect(ipc.calls.filter((c) => c.command === "search_cancel").map((c) => c.args)).toEqual([{ job: "old-job" }]);
+    busy = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    await Promise.all([old, next]);
+    expect(useSearch.getState()).toMatchObject({ status: "done", report: finished.result });
+    expect(ipc.calls.filter((c) => c.command === "search_status").map((c) => c.args)).toEqual([{ job: "old-job" }, { job: "new-job" }]);
+  });
+
+  it("等待期间查询失效则停止重试，其他错误直接显示", async () => {
+    ipc = installIpc({ search_start: () => { throw { code: "busy" }; } });
+    const pending = runSearch(input, A);
+    await vi.advanceTimersByTimeAsync(0);
+    clearResults();
+    await vi.advanceTimersByTimeAsync(1000);
+    await pending;
+    expect(ipc.calls).toHaveLength(1);
+    expect(useSearch.getState().status).toBe("idle");
+    ipc.handlers.search_start = () => { throw { code: "invalid_input" }; };
+    await runSearch(input, A);
+    expect(useSearch.getState()).toMatchObject({ status: "error", error: "invalid_input" });
   });
 });
 

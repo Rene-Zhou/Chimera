@@ -15,7 +15,7 @@ import { useLibrary } from "../state/library";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
 import { tabById, useTabs, type Tab } from "../state/tabs";
-import { findStep, onFindPageReady, onFindResult, openFind, watchFindSource } from "./find";
+import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition } from "./positions";
@@ -77,10 +77,11 @@ function runShortcut(action: ContentShortcut, tab: Tab | null): boolean {
 /** 注册阅读钩子与订阅，返回注销函数（App 挂载时调用一次）。 */
 export function installReader(): () => void {
   const offHooks = registerReaderHooks({
-    onReady(tab, payload) {
+    onReady(tab, payload, revealSent) {
       sendTheme(tab.id);
       historyFor(tab.id, tab.session).ready(payload.path, tab.fragment, documentQuery(tab.docUrl));
-      onFindPageReady(tab);
+      if (revealSent) pauseFind(tab);
+      else onFindPageReady(tab);
       // 短页可能始终没有滚动事件。定位和排版消息之后采集初始位置，避免继续阅读退回上一页。
       sendToTab(tab.id, { type: "requestPosition", payload: {} });
       notifyReaderChanged();
@@ -94,6 +95,8 @@ export function installReader(): () => void {
       if (useTabs.getState().activeId === tab.id) rememberPosition(pos);
     },
     beforeNavigate(tab, target) {
+      // 同文档跳转不触发 ready，也要取消尚未发送的查找，避免覆盖定位。
+      pauseFind(tab);
       const history = historyFor(tab.id, tab.session);
       if (target.historyDirection) history.go(target.historyDirection);
       else history.push(target.path, target.fragment, target.query);

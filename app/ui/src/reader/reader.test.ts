@@ -9,7 +9,7 @@ import { installReader } from "./index";
 import { useBooks } from "../state/books";
 import { defaultSettings, parseSettings, SETTING_KEYS, useSettings } from "../state/settings";
 import { makeTab, tabById, useTabs } from "../state/tabs";
-import { closeFind, findStep, onFindPageReady, onFindResult, openFind, setFindQuery, useFind, watchFindSource } from "./find";
+import { closeFind, findStep, onFindPageReady, onFindResult, openFind, pauseFind, setFindQuery, useFind, watchFindSource } from "./find";
 import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
@@ -223,6 +223,26 @@ describe("页内查找（F6）", () => {
       onFindPageReady(tabById("t1")!);
       vi.runAllTimers();
       expect(finds()).toEqual([["old", "next"], ["new", "next"]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("显式定位会撤销待发查找，旧响应和关闭查找都不影响新位置与高亮", () => {
+    vi.useFakeTimers();
+    try {
+      const tab = tabById("t1")!;
+      openFind(tab.id);
+      setFindQuery("first", 0);
+      const requestId = useFind.getState().pending!;
+      pauseFind(tab);
+      onFindResult(tab, { requestId, index: 2, total: 3 });
+      expect(useFind.getState()).toMatchObject({ paused: true, pending: null, total: 0 });
+      setFindQuery("second");
+      pauseFind(tab);
+      vi.advanceTimersByTime(500);
+      expect(useFind.getState()).toMatchObject({ paused: true, query: "second" });
+      closeFind();
+      expect(finds()).toEqual([["first", "next"]]);
     } finally {
       vi.useRealTimers();
     }

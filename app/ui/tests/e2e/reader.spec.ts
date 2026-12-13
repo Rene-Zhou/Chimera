@@ -335,6 +335,23 @@ test("原标签跨书后清空查找，重新打开时没有旧书查询", async
   await expect(input).toHaveValue("");
 });
 
+test("页内查找保留查询词，跨页搜索定位优先，主动查找时再滚动", async ({ page }) => {
+  const h = await setup(page);
+  await page.keyboard.press(`${MOD}+KeyF`);
+  const find = page.getByPlaceholder("在本页中查找");
+  await find.fill("brass shutter");
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await page.getByPlaceholder("搜索全书，可用简体搜繁体").fill("brass shutter");
+  await page.getByRole("button", { name: "Many shutters 第 3 处命中" }).click();
+  await expect(h.frame().locator("h1")).toHaveText("Many shutters");
+  await expect(h.frame().locator("p").nth(2)).toBeInViewport();
+  await expect(h.frame().locator("p").nth(2).locator("[data-chimera-flash]")).toHaveCount(1);
+  await expect(find).toHaveValue("brass shutter");
+  await find.press("Enter");
+  await expect(page.getByTestId("find-count")).toHaveText("1 / 3");
+  await expect(h.frame().locator("p").first()).toBeInViewport();
+});
+
 test("搜索：每一处命中可单独点击定位（C10），其余处数有提示", async ({ page }) => {
   const h = await setup(page);
   await page.getByRole("button", { name: "搜索", exact: true }).click();

@@ -71,9 +71,9 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
         selection: null,
         scroll: null,
       });
-      if (pending && pending.path === path) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
+      const revealed = pending?.path === path && revealInTab(tab.id, { ...pending.locator, path }, pending.highlight) !== null;
       const updated = tabById(tab.id);
-      if (updated) callHooks("onReady", updated, message.payload);
+      if (updated) callHooks("onReady", updated, message.payload, revealed);
       return;
     }
     case "navigate": {

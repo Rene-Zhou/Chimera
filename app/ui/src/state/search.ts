@@ -62,6 +62,7 @@ export const useSearch = create<SearchState>((set) => ({
 /** 每本书的结果上限（契约：≤ 200）。 */
 export const SEARCH_LIMIT = 200;
 const POLL_MS = 80;
+const MAX_RETRY_MS = 640;
 
 let current: { job: string | null; token: number } = { job: null, token: 0 };
 
@@ -156,19 +157,36 @@ export function watchSearchContext(): () => void {
   return () => { offTabs(); offToc(); offSearch(); };
 }
 
+/** 后端取消立即生效，但旧线程完成索引收尾前仍占用唯一的执行位。仅当前查询可以重试。 */
+async function startSearch(input: SearchInput, token: number) {
+  let delay = POLL_MS;
+  while (current.token === token) {
+    try {
+      return await invokeCommand("search_start", { request: input });
+    } catch (e) {
+      if (errorCode(e) !== "busy") throw e;
+      if (current.token !== token) return null;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, MAX_RETRY_MS);
+    }
+  }
+  return null;
+}
+
 export async function runSearch(input: SearchInput, book: string | null) {
   cancelSearch();
   const token = current.token;
   // 新查询运行期间不显示旧结果（旧结果可能来自另一本书或另一个标签的会话）。
   useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: contextOf(input, book) });
   try {
-    const job = await invokeCommand("search_start", { request: input });
+    const job = await startSearch(input, token);
+    if (job === null) return;
     if (current.token !== token) {
       invokeCommand("search_cancel", { job }).catch(() => {});
       return;
     }
     current.job = job;
-    for (;;) {
+    while (current.token === token) {
       const status = await invokeCommand("search_status", { job });
       if (current.token !== token) return;
       if (status.state === "running") {

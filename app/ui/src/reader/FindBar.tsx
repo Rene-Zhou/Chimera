@@ -21,7 +21,8 @@ export function FindBar({ tab }: { tab: Tab }) {
   }, [visible, s.focusSeq]);
   if (!visible) return null;
   const searching = s.pending !== null;
-  const count = !s.query ? "" : searching && s.total === 0 ? "…" : s.total ? t("find.count", { index: s.index, total: s.total }) : t("find.none");
+  const count = !s.query || s.paused ? "" : searching && s.total === 0 ? "…" : s.total ? t("find.count", { index: s.index, total: s.total }) : t("find.none");
+  const canStep = tab.ready && (s.paused || s.total > 0);
   return (
     <div className="findbar" role="search" aria-label={t("find.label")}>
       <label className="field">
@@ -50,10 +51,10 @@ export function FindBar({ tab }: { tab: Tab }) {
       <span className="cnt" aria-live="polite" data-testid="find-count">
         {count}
       </span>
-      <button className="ibtn" aria-label={t("find.prev")} disabled={!s.total} onClick={() => findStep(tab.id, "prev")}>
+      <button className="ibtn" aria-label={t("find.prev")} disabled={!canStep} onClick={() => findStep(tab.id, "prev")}>
         <Icon icon={ChevronUp} />
       </button>
-      <button className="ibtn" aria-label={t("find.next")} disabled={!s.total} onClick={() => findStep(tab.id, "next")}>
+      <button className="ibtn" aria-label={t("find.next")} disabled={!canStep} onClick={() => findStep(tab.id, "next")}>
         <Icon icon={ChevronDown} />
       </button>
       <span className="sp" />

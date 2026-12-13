@@ -52,7 +52,7 @@ pnpm --filter @chimera/ui typecheck
 | `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮；`autoReveal` 时展开祖先（不写回存储） |
 | `positions.ts` | F11 仅将前台标签的有效位置写入书级记录，每秒最多一次，pagehide 与关标签时立即写。后台标签保留各自快照 |
 | `restore.ts` | `session.tabs` 保存文件、BookId、标签类型、Locator 和原始查询串。重启后以 `open_book` 返回的新会话恢复页面，保留空查询与原始转义。失效位置回退到默认页时不带旧查询 |
-| `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。同会话换页后重新查找，切换标签或换书立即撤销查询和待发请求 |
+| `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。普通换页后重新查找。跳到书签、搜索命中、历史位置或锚点时保留查找词，等用户再次查找才滚动。切换标签或换书立即撤销查询和待发请求 |
 | `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
 | `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |
 | `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）先询问，确认后才调用 `import_v1`；设置“通用”可再次打开 |
