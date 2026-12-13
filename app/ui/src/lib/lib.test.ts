@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SitemapNode } from "../../../ipc/commands";
-import { decodeRelativePath, documentKey, encodeBookPath, isSafeBookPath, MAX_LINK_BYTES, pageUrl } from "./paths";
+import { documentUrl, encodeBookPath, entryPath, isSafeBookPath, MAX_LINK_BYTES, pageUrl } from "./paths";
 import { formatShortcut, matchShortcut } from "./platform";
 import { ancestors, buildIndex, buildTree, canonicalPath, chapterOf, filterRows, nodeForPath, sectionPath, visibleRows } from "./sitemap";
 
@@ -8,9 +8,12 @@ const node = (id: number, parent: number | null, title: string, path: string | n
 
 describe("paths", () => {
   const base = "chm://localhost/b/t/";
-  it("按 Rust 的 COMPONENT 编码集编码，保留 /，%23 还原为字面 # 的编码", () => {
+  it("按 Rust 的 COMPONENT 编码集编码，保留 /，区分字面百分号和井号", () => {
     expect(encodeBookPath("/目录/a b(1).htm")).toBe("%E7%9B%AE%E5%BD%95/a%20b%281%29.htm");
-    expect(encodeBookPath("/x%23y.htm")).toBe("x%23y.htm");
+    expect(encodeBookPath("/x%23y.htm")).toBe("x%2523y.htm");
+    expect(encodeBookPath("/x#y.htm")).toBe("x%23y.htm");
+    expect(pageUrl(base, "/100%.htm")).toBe(base + "100%25.htm");
+    expect(entryPath("/x%23y%2523z%2525.htm")).toBe("/x#y%23z%25.htm");
     expect(pageUrl(base, "/a.htm", "sec 1")).toBe(base + "a.htm#sec%201");
   });
   it("拒绝保留目录、超长路径与超长锚点", () => {
@@ -23,24 +26,15 @@ describe("paths", () => {
     expect(pageUrl(base, "/a.htm", "f".repeat(1025))).toBeNull();
     expect(pageUrl(base, "/a.htm", "f".repeat(1024))).not.toBeNull();
   });
-  it("无法安全规范化的路径一律拒绝（与 Rust 规范化不一致的写法）", () => {
-    for (const rel of ["a%2fb.htm", "a%2Fb.htm", "a%5cb.htm", "a\\b.htm", "a/%2e%2e/b.htm", "a/%2E/b.htm", "a//b.htm", "a/", "", "a%00b.htm", "a%2523b.htm"]) {
-      expect(decodeRelativePath(rel), rel).toBeNull();
-    }
-    for (const p of ["/a\\b.htm", "/a/../b.htm", "/./a.htm", "/a//b.htm", "/a%25b.htm", "/"]) expect(isSafeBookPath(p), p).toBe(false);
+  it("对主界面构造的条目地址检查路径结构", () => {
+    for (const p of ["/a\\b.htm", "/a/../b.htm", "/./a.htm", "/a//b.htm", "/"]) expect(isSafeBookPath(p), p).toBe(false);
     expect(pageUrl(base, "/a/../b.htm")).toBeNull();
-    expect(pageUrl(base, "/a%2fb.htm")).toBeNull();
+    expect(pageUrl(base, "/a%2fb.htm")).toBe(base + "a%252fb.htm");
   });
-  it("documentKey：路径解码后区分大小写，保留查询参数，去掉锚点", () => {
-    expect(documentKey(base + "a%20(1).htm#x", base)).toBe("/a (1).htm");
-    expect(documentKey(base + "a%20%281%29.htm", base)).toBe("/a (1).htm");
-    expect(documentKey(base + "A.htm", base)).not.toBe(documentKey(base + "a.htm", base));
-    expect(documentKey(base + "a.htm?x=1#y", base)).toBe("/a.htm?x=1");
-    expect(documentKey("chm://localhost/other/t/a.htm", base)).toBeNull();
-  });
-  it("decodeRelativePath 与 encodeBookPath 往返", () => {
-    for (const p of ["/a/b.htm", "/目录/法术.htm", "/x%23y.htm", "/a b.htm"]) expect(decodeRelativePath(encodeBookPath(p))).toBe(p);
-    expect(decodeRelativePath("%E0%A4")).toBeNull();
+  it("文档地址保留路径大小写和查询串，区分文件名中的问号", () => {
+    expect(documentUrl(base + "A.htm")).not.toBe(documentUrl(base + "a.htm"));
+    expect(documentUrl(base + "a.htm%3Fx")).not.toBe(documentUrl(base + "a.htm?x"));
+    expect(documentUrl(base + "a.htm?x=1#y")).toBe(base + "a.htm?x=1");
   });
 });
 

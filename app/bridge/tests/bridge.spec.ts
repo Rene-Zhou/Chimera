@@ -161,6 +161,40 @@ test("按上下文选择跨元素命中，并依次回退至 css、progress", as
   expect(await frame.locator("mark").count()).toBe(0);
 });
 
+test("相同的长引用按正文进度定位到各自段落", async ({ page }) => {
+  const context = "甲".repeat(128);
+  const paragraph = context + "乙" + context;
+  const lead = "🎲".repeat(80);
+  const tail = "尾".repeat(240);
+  const { frame } = await book(page, `<!doctype html><head></head><body>
+    <p>${lead}</p><p id="one">${paragraph}</p>
+    <p id="two">${paragraph}</p><p>${tail}</p>`);
+  // 与索引一致，按 Unicode 字符计数，段落间空白折叠成一个空格。
+  const length = Array.from([lead, paragraph, paragraph, tail].join(" ")).length;
+  for (const [id, start] of [["two", 80 + 1 + paragraph.length + 1], ["one", 80 + 1]] as const) {
+    expect((await reveal(page, {
+      path: "/page.htm", quote: { exact: "乙", prefix: context, suffix: context },
+      progress: Math.fround((start + context.length) / length),
+    })).resolvedBy).toBe("quote");
+    await expect(frame.locator(`#${id} mark[data-chimera-hit="current"]`)).toHaveText("乙");
+  }
+});
+
+test("相同上下文中的重叠命中各自高亮，切换时恢复原文", async ({ page }) => {
+  const text = "甲".repeat(300);
+  const { frame } = await book(page, `<!doctype html><head></head><body><p>${text}</p>`);
+  const quote = { exact: "甲甲", prefix: "甲".repeat(128), suffix: "甲".repeat(128) };
+  const marked = frame.locator('mark[data-chimera-hit="current"]');
+  for (const start of [151, 150]) {
+    expect((await reveal(page, {
+      path: "/page.htm", quote, progress: Math.fround(start / text.length),
+    })).resolvedBy).toBe("quote");
+    await expect(marked).toHaveText("甲甲");
+    expect(await marked.evaluate(el => el.previousSibling?.textContent?.length)).toBe(start);
+    await expect(frame.locator("p")).toHaveText(text);
+  }
+});
+
 test("页内查找计数、前后循环、清除并恢复 DOM", async ({ page }) => {
   const { frame } = await book(page, "<!doctype html><head></head><body><p>法<b>术</b> AbC 法术 ABC</p><script>/*法术*/</script><p hidden>法术</p>");
   const original = await frame.locator("body").innerHTML();
@@ -242,6 +276,9 @@ test("点击、组合键、中键、脚本开窗和表单", async ({ page }) => 
   }
   await frame.evaluate(() => { window.open("other.htm"); });
   expect(await receive(page, "navigate")).toEqual({ href: base + "other.htm", newTab: true });
+  const raw = base + "dir/%2e%2e/%81%5C.htm?keep+it#%81%5C";
+  await frame.evaluate(href => window.open(href), raw);
+  expect(await receive(page, "navigate")).toEqual({ href: raw, newTab: true });
   expect(await frame.evaluate(() => {
     document.forms[0].submit();
     return document.forms[0].dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));

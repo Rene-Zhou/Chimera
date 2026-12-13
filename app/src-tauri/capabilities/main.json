@@ -33,6 +33,7 @@
     "allow-prepare-external-link",
     "allow-open-external-link",
     "allow-resolve-open-book",
+    "allow-resolve-page-target",
     "allow-take-open-requests"
   ]
 }

@@ -119,6 +119,7 @@ export interface BookSearchHits {
 
 export interface SearchReport {
   schema_version: 1;
+  /** 结果达到 IPC 大小上限时，优先保留各组已计数的结果和靠前的命中。 */
   groups: BookSearchHits[];
   unavailable_books: BookId[];
 }
@@ -161,6 +162,19 @@ export interface AlinkResult {
   pages: { title: string; path: string; fragment: string | null }[];
 }
 
+export interface PageTarget {
+  /** 条目的规范路径，保留实际大小写。找不到条目时是规范化后的请求路径。
+   * Locator 写法用 %23 表示字面 #，用 %2523 / %2525 表示字面 %23 / %25。 */
+  path: string;
+  /** 原始查询串，不含 ?。 */
+  query: string | null;
+  /** 按本书编码解码的锚点，不含分隔符。 */
+  fragment: string | null;
+  /** 用本次会话的内容前缀重建，含查询和锚点，可直接设为 iframe src。 */
+  url: string;
+  exists: boolean;
+}
+
 export interface ImportReport {
   books: number;
   bookmarks: number;
@@ -191,10 +205,12 @@ export interface Commands {
   library_list: { args: undefined; result: Library };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
   library_add: { args: { path: string }; result: LibraryBook };
+  /** 仅由主界面的用户操作触发。 */
   library_remove: { args: { book: BookId }; result: null };
   book_toc: { args: { session: SessionId }; result: Sitemap };
   book_index: { args: { session: SessionId }; result: Sitemap };
-  /** 仅由主界面响应用户选择 ALink 控件。最多 32 个名称，每项最多 256 个 Unicode 字符。 */
+  /** 仅由主界面响应用户选择 ALink 控件。BookId 取自当前标签。主界面须校验分号分隔原文至多 1024 个 UTF-16 单元。
+   * 最多 32 个名称，每项最多 256 个 Unicode 字符。 */
   alink_lookup: { args: { book: BookId; keywords: string[] }; result: AlinkResult };
   search_start: { args: { request: SearchInput }; result: SearchJobId };
   /** 终态保留至多五分钟，最多八条任务。过期、淘汰或窗口重载后返回 not_found。 */
@@ -202,10 +218,11 @@ export interface Commands {
   /** 请求取消，终态可查询。关闭对应标签或重载主界面时自动取消。 */
   search_cancel: { args: { job: SearchJobId }; result: null };
   bookmarks_list: { args: { book: BookId }; result: Bookmark[] };
-  /** 标题至多 1024 个 Unicode 字符，备注至多 2000 个。 */
+  /** 仅由主界面的用户操作触发。标题至多 1024 个 Unicode 字符，备注至多 2000 个。 */
   bookmark_add: { args: { locator: Locator; title: string; note?: string }; result: number };
   /** 仅由主界面的书签编辑操作触发，至少提供一个字段。 */
   bookmark_update: { args: { id: number; patch: BookmarkPatch }; result: null };
+  /** 仅由主界面的用户操作触发。 */
   bookmark_remove: { args: { id: number }; result: null };
   /** 仅由主界面在用户打开目录时调用。未保存时返回空数组。 */
   toc_expansion_get: { args: { book: BookId }; result: number[] };
@@ -223,6 +240,8 @@ export interface Commands {
   open_external_link: { args: { token: string }; result: { opened: boolean } };
   /** 跨书跳转唯一入口。传入来源标签与保持传输层编码的完整 _chimera/open-book URL。 */
   resolve_open_book: { args: { session: SessionId; href: string }; result: OpenedBook };
+  /** 仅供主界面处理已授权的同书导航、目录或书签。传入本次会话内的完整内容地址。 */
+  resolve_page_target: { args: { session: SessionId; href: string }; result: PageTarget };
   /** 取出且清空本次积累的系统打开请求。 */
   take_open_requests: { args: undefined; result: OpenRequest[] };
 }

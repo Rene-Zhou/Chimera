@@ -13,6 +13,8 @@ test("握手版本与 session 长度", () => {
 test("按注入脚本的根路径剥离共享 origin 上的书标识，只解码一次", () => {
   expect(pagePath("/book/%E4%B9%A6/%2520.htm", "/book/_chimera/bridge.js")).toBe("/书/%20.htm");
   expect(pagePath("/book/a%23b.htm", "/_chimera/bridge.js")).toBe("/book/a%23b.htm");
+  expect(pagePath("/book/a%2523b.htm", "/_chimera/bridge.js")).toBe("/book/a%2523b.htm");
+  expect(pagePath("/book/a%25b.htm", "/_chimera/bridge.js")).toBe("/book/a%b.htm");
   expect(pagePath("/bad%.htm", "/_chimera/bridge.js")).toBe("/bad%.htm");
 });
 test("查找按字面量匹配，UTF-16 下标不受大小写扩展影响", () => {

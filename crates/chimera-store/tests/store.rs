@@ -208,6 +208,57 @@ fn v4_bookmark_notes_upgrade_and_partial_updates() {
 }
 
 #[test]
+fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("old", Some(20));
+    let locator = Locator::page(saved.id.clone(), "/index.htm");
+    {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store.add_bookmark(&locator, "旧书签").unwrap();
+    }
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "DROP VIEW recents;
+         CREATE VIEW recents AS SELECT id AS book_id, last_opened_at FROM books
+             WHERE last_opened_at IS NOT NULL;
+         UPDATE books SET in_library = 0;
+         UPDATE bookmarks SET note = '保留';
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    assert!(matches!(Store::open(&db), Err(StoreError::Database(_))));
+    let version = || {
+        sql.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    let recents = || {
+        sql.query_row("SELECT count(*) FROM recents", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!((version(), recents()), (3, 1));
+    let original: (String, String) = sql
+        .query_row("SELECT title, note FROM bookmarks", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(original, ("旧书签".into(), "保留".into()));
+
+    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN note")
+        .unwrap();
+    let store = Store::open(&db).unwrap();
+    assert_eq!((version(), recents()), (5, 0));
+    let bookmarks = store.bookmarks(&saved.id).unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0].title, "旧书签");
+    assert_eq!(bookmarks[0].locator, locator);
+    assert_eq!(bookmarks[0].note, None);
+}
+
+#[test]
 fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     let dir = tempdir().unwrap();
     let db = dir.path().join("store.sqlite");

@@ -16,8 +16,8 @@ export function matches(text: string, query: string): Span[] {
   return spans;
 }
 
-/** 忽略排版空白。重复项按左右连续相同的上下文长度选取，结构路径只打破平局。 */
-export function bestQuote(text: string, quote: TextQuote, preferred?: (offset: number) => boolean) {
+/** 忽略排版空白。上下文平局时参考结构路径，或按正文进度选择最近的命中。 */
+export function bestQuote(text: string, quote: TextQuote, preferred?: (offset: number) => boolean, progress?: number) {
   const compact = (s = "") => s.replace(/\s/g, "");
   const exact = compact(quote.exact);
   if (!exact) return;
@@ -25,21 +25,38 @@ export function bestQuote(text: string, quote: TextQuote, preferred?: (offset: n
   const after = compact(quote.suffix).slice(0, 128);
   const haystack = compact(text);
   const offsets = new Uint32Array(haystack.length);
-  for (let i = 0, j = 0; i < text.length; i++) {
-    if (!/\s/.test(text[i])) offsets[j++] = i;
+  const positions = !preferred && progress !== undefined ? new Uint32Array(haystack.length) : undefined;
+  let position = 0, gap = false, offset = 0, compactOffset = 0;
+  for (const char of text) {
+    if (/\s/.test(char)) {
+      gap = compactOffset > 0;
+    } else {
+      // 索引中的进度以折叠空白后的 Unicode 字符计数。DOM 区间仍用 UTF-16。
+      if (gap) position++;
+      gap = false;
+      for (let unit = 0; unit < char.length; unit++) {
+        if (positions) positions[compactOffset] = position;
+        offsets[compactOffset++] = offset + unit;
+      }
+      position++;
+    }
+    offset += char.length;
   }
+  const target = (progress ?? 0) * position;
   let best: Span | undefined;
-  let bestScore = -1;
+  let bestScore = -1, bestDistance = Infinity;
   for (let i = haystack.indexOf(exact); i >= 0; i = haystack.indexOf(exact, i + 1)) {
     let left = 0, right = 0;
     const end = i + exact.length;
     while (left < before.length && before[before.length - left - 1] === haystack[i - left - 1]) left++;
     while (right < after.length && after[right] === haystack[end + right]) right++;
     const score = left + right + (preferred?.(offsets[i]) ? 0.5 : 0);
-    if (score > bestScore) {
+    const distance = positions ? Math.abs(positions[i] - target) : 0;
+    if (score > bestScore || (score === bestScore && distance < bestDistance)) {
       bestScore = score;
+      bestDistance = distance;
       best = { start: offsets[i], end: offsets[end - 1] + 1 };
-      if (score >= before.length + after.length + (preferred ? 0.5 : 0)) break;
+      if (distance === 0 && score >= before.length + after.length + (preferred ? 0.5 : 0)) break;
     }
   }
   return best;

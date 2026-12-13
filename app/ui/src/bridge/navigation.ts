@@ -11,7 +11,7 @@
  * 顺序重要：在共享 origin 的平台上，跨书与保留地址必须先于普通同源规则匹配。
  */
 import { LIMITS } from "./validate";
-import { decodeRelativePath, isReservedPath, MAX_LINK_BYTES } from "../lib/paths";
+import { isReservedPath, MAX_LINK_BYTES } from "../lib/paths";
 
 export const KLINK_LIMITS = { totalLength: 1024, maxKeywords: 32 } as const;
 
@@ -28,8 +28,8 @@ export type NavDecision =
   | { kind: "open-book"; href: string }
   /** HHCtrl ALink/KLink 降级链接：只能在当前书的索引中查询关键词。 */
   | { kind: "klink"; type: "alink" | "klink"; keywords: string[] }
-  /** 当前标签同一会话内的页面。`url` 只写回同一标签的 iframe。 */
-  | { kind: "page"; url: string; path: string; fragment: string | null }
+  /** 当前标签同一会话内的地址，原样交给 Rust 解析。 */
+  | { kind: "page"; href: string }
   /** 外部链接：只交给 Rust 的确认流程。 */
   | { kind: "external"; url: string }
   | { kind: "reject"; reason: RejectReason };
@@ -39,14 +39,6 @@ const reject = (reason: RejectReason): NavDecision => ({ kind: "reject", reason 
 function isLocalHost(host: string): boolean {
   const h = host.toLowerCase().replace(/\.$/, "");
   return h === "localhost" || h.endsWith(".localhost") || h === "127.0.0.1" || h === "[::1]" || h === "0.0.0.0";
-}
-
-function safeDecode(segment: string): string {
-  try {
-    return decodeURIComponent(segment);
-  } catch {
-    return segment;
-  }
 }
 
 /** 解析 klink 参数。不合法（超长、超过 32 个、类型未知）时返回 null。 */
@@ -67,6 +59,19 @@ export function parseKlink(search: string): { type: "alink" | "klink"; keywords:
  */
 export function classifyNavigate(href: string, contentBase: string): NavDecision {
   if (href.length > LIMITS.href) return reject("malformed");
+  if (href.startsWith(contentBase)) {
+    const rest = href.slice(contentBase.length);
+    const rawPath = rest.split(/[?#]/, 1)[0] ?? "";
+    if (!rawPath || new TextEncoder().encode(rest).length > MAX_LINK_BYTES) return reject("malformed");
+    if (rest.startsWith("_chimera/open-book?")) return { kind: "open-book", href };
+    if (rest.startsWith("_chimera/klink?")) {
+      const parsed = parseKlink(rest.split("#", 1)[0]?.slice("_chimera/klink".length) ?? "");
+      return parsed ? { kind: "klink", ...parsed } : reject("klink-params");
+    }
+    if (isReservedPath("/" + rawPath)) return reject("reserved");
+    // 包括编码或点段写法在内的保留目录由 Rust 在解码后再检查。
+    return { kind: "page", href };
+  }
   let url: URL;
   let base: URL;
   try {
@@ -76,37 +81,6 @@ export function classifyNavigate(href: string, contentBase: string): NavDecision
     return reject("malformed");
   }
   const normalized = url.href;
-  const prefix = base.href;
-  if (normalized.startsWith(prefix)) {
-    const rest = normalized.slice(prefix.length);
-    // 规则 1、2：保留地址只认这两个精确写法。
-    if (rest.startsWith("_chimera/open-book?")) {
-      return new TextEncoder().encode(rest).length > MAX_LINK_BYTES ? reject("malformed") : { kind: "open-book", href: normalized };
-    }
-    const rawPath = rest.split(/[?#]/, 1)[0] ?? "";
-    if (rawPath === "_chimera/klink" && rest.startsWith("_chimera/klink?")) {
-      const parsed = parseKlink(url.search);
-      return parsed ? { kind: "klink", ...parsed } : reject("klink-params");
-    }
-    // 规则 3：任何落在 _chimera/ 的地址（含 %5F 之类编码写法、大小写变体）。
-    if (isReservedPath("/" + safeDecode(rawPath.split("/")[0] ?? ""))) return reject("reserved");
-    // 无法与 Rust 路径规范化保持一致的写法一律拒绝：原文中的反斜杠与编码分隔符、解码后的点段或空段。
-    if (/\\|%(2f|5c)/i.test(href.split(/[?#]/, 1)[0] ?? "")) return reject("malformed");
-    const path = decodeRelativePath(rawPath);
-    if (path === null) return reject("malformed");
-    if (isReservedPath(path)) return reject("reserved");
-    if (new TextEncoder().encode(rest).length > MAX_LINK_BYTES) return reject("malformed");
-    let fragment: string | null = null;
-    if (url.hash.length > 1) {
-      try {
-        fragment = decodeURIComponent(url.hash.slice(1));
-      } catch {
-        fragment = url.hash.slice(1);
-      }
-      if (fragment.length > LIMITS.fragment) return reject("malformed");
-    }
-    return { kind: "page", url: normalized, path, fragment };
-  }
   // 与内容地址同一 scheme 与 host、但前缀不同：另一本书或另一个会话（共享 origin 平台）。
   if (url.protocol === base.protocol && url.host === base.host) return reject("other-session");
   // 规则 5：外链。

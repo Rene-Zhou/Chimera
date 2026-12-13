@@ -153,7 +153,9 @@ export function resolve(locator: PageLocator, highlight: boolean): Resolution | 
   if (quote?.exact) {
     const index = textIndex();
     const run = (offset: number) => index.runs[index.runAt(offset)].node;
-    const span = bestQuote(index.text, quote, css ? offset => css.contains(run(offset)) : undefined);
+    const span = bestQuote(
+      index.text, quote, css ? offset => css.contains(run(offset)) : undefined, progress,
+    );
     if (span) {
       const target = block(run(span.start).parentElement!);
       // 阅读位置的引用取自块首，即便请求闪烁也应保持块内偏移。

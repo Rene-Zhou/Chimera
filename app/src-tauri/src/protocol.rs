@@ -4,12 +4,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use chimera_content::path::decode_fragment;
 use chimera_content::serve::{ByteRange, ContentResponse, ContentService, ServeOptions, csp};
 use chimera_locator::BookId;
+use serde::Serialize;
 use tauri::http::{Method, Request, Response, StatusCode, Uri, header};
 
 use crate::smoke::Smoke;
-use crate::{APP_ORIGIN, ApiError, ApiResult, CONTENT_ENABLED, MAIN, MAX_LINK, book::Book};
+use crate::{
+    APP_ORIGIN, ApiError, ApiResult, CONTENT_ENABLED, MAIN, MAX_LINK,
+    book::{Book, locator_path, page_url_with_query},
+};
 
 pub(crate) const MAX_SESSIONS: usize = 64;
 const WORKERS: usize = 2;
@@ -72,6 +77,50 @@ pub(crate) struct Session {
     pub base: String,
     pub book: Arc<Book>,
     service: ContentService,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PageTarget {
+    pub path: String,
+    pub query: Option<String>,
+    pub fragment: Option<String>,
+    pub url: String,
+    pub exists: bool,
+}
+
+impl Session {
+    pub fn resolve_page_target(&self, href: &str) -> ApiResult<PageTarget> {
+        let relative = href
+            .strip_prefix(&self.base)
+            .ok_or(ApiError::InvalidInput)?;
+        if relative.len() > MAX_LINK || relative.chars().any(char::is_control) {
+            return Err(ApiError::InvalidInput);
+        }
+        let (request, raw_fragment) = href
+            .split_once('#')
+            .map_or((href, None), |(request, fragment)| {
+                (request, Some(fragment))
+            });
+        let uri = request.parse::<Uri>().map_err(|_| ApiError::InvalidInput)?;
+        let raw_path = address(&uri, self.base.starts_with("http://"))
+            .ok_or(ApiError::InvalidInput)?
+            .path;
+        let (path, entry) = self
+            .service
+            .resolve_request_path(raw_path)
+            .ok_or(ApiError::InvalidInput)?;
+        let actual = entry.map_or(path.as_str(), |entry| entry.path.as_str());
+        let fragment = raw_fragment.map(|raw| decode_fragment(raw, self.book.path_encoding));
+        let query = uri.query();
+        let url = page_url_with_query(&self.base, actual, query, fragment.as_deref())?;
+        Ok(PageTarget {
+            path: locator_path(actual).into_owned(),
+            query: query.map(str::to_owned),
+            fragment,
+            url,
+            exists: entry.is_some(),
+        })
+    }
 }
 
 #[derive(Default)]

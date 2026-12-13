@@ -362,8 +362,8 @@ impl Store {
 
     /// 保存目录展开状态（整体替换）。
     pub fn set_toc_expansion(&self, book: &BookId, expanded: &[u32]) -> Result<()> {
+        let json = serde_json::to_string(expanded).map_err(format_error)?;
         self.write(|tx| {
-            let json = serde_json::to_string(expanded).map_err(format_error)?;
             tx.execute(
                 "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
                  ON CONFLICT (book_id) DO UPDATE SET expanded = excluded.expanded",

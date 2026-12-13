@@ -12,7 +12,7 @@ import type { BookId, SessionId } from "../ipc/client";
 export type ScrollState = Extract<ContentToHost, { type: "scroll" }>["payload"];
 
 export interface PendingReveal {
-  /** 目标页（规范化前的书内路径）；ready 的页面与它不同（大小写不敏感）时丢弃。 */
+  /** Rust 返回的目标路径。ready 上报另一条目时丢弃。 */
   path: string;
   locator: PageLocator;
   highlight: boolean;
@@ -29,7 +29,7 @@ export interface Tab {
   bookId: BookId;
   url: string | null;
   /**
-   * 当前文档去掉锚点后的规范地址（`URL.href`）。只有确认书页确实停在这个地址时才有值；
+   * 当前文档去掉锚点后的 Rust 规范地址。只有确认书页确实停在这个地址时才有值；
    * 书页自己导航（ready 的路径对不上）时为 null，此时不走同文档快捷路径。
    */
   docUrl: string | null;

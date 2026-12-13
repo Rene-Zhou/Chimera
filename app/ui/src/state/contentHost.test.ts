@@ -61,6 +61,17 @@ beforeEach(() => {
   forks = 0;
   ipc = installIpc({
     resolve_open_book: () => opened(OTHER, "S2", "TOKEN_B"),
+    resolve_page_target: (args) => {
+      const { session, href } = args as { session: string; href: string };
+      const prefix = useBooks.getState().sessions[session]?.contentBase;
+      if (!prefix || !href.startsWith(prefix)) throw { code: "invalid_input" };
+      const parsed = new URL(href);
+      if (!parsed.href.startsWith(prefix)) throw { code: "invalid_input" };
+      const raw = parsed.href.slice(prefix.length).split(/[?#]/, 1)[0]!;
+      const path = "/" + decodeURIComponent(raw).replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
+      if (path.toLowerCase().startsWith("/_chimera/")) throw { code: "invalid_input" };
+      return { path, fragment: parsed.hash ? decodeURIComponent(parsed.hash.slice(1)) : null, url: parsed.href, query: parsed.search.slice(1) || null, exists: true };
+    },
     fork_session: () => {
       forks += 1;
       return opened(BOOK, `F${forks}`, `TOKEN_F${forks}`);
@@ -114,7 +125,7 @@ describe("绑定核对", () => {
 
 describe("ready", () => {
   it("清理标题、执行待定的 reveal；目录标题按精确路径优先", () => {
-    useTabs.getState().update(tab.id, { pendingReveal: { path: "/DIR/page.htm", locator: { path: "/DIR/page.htm", quote: { exact: "x" } }, highlight: true } });
+    useTabs.getState().update(tab.id, { pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
     ready("/dir/page.htm", "   ");
     const t = tabById(tab.id)!;
     expect(t.path).toBe("/dir/page.htm");
@@ -163,14 +174,53 @@ describe("navigate（授权规则）", () => {
     expect(tabById(tab.id)).toMatchObject({ url: B + "next.htm", nav: 2, ready: false, position: null, selection: null, scroll: null });
     expect(commands()).not.toContain("open_book");
   });
+  it("保留 GBK 转义和点段，使用 Rust 返回的地址与区分大小写的路径", async () => {
+    ready();
+    const href = B + "dir/%2e%2e/%81%5C.htm#%81%5C";
+    ipc.handlers.resolve_page_target = () => ({
+      path: "/乗.htm", query: null, fragment: "乗", url: B + "%E4%B9%97.htm#%E4%B9%97", exists: true,
+    });
+    navigate(href);
+    await flush();
+    expect(ipc.calls.find(c => c.command === "resolve_page_target")?.args).toEqual({ session: "S1", href });
+    expect(tabById(tab.id)).toMatchObject({ path: "/乗.htm", fragment: "乗", url: B + "%E4%B9%97.htm#%E4%B9%97", nav: 2 });
+  });
+  it("区分文件名中的问号与原始查询串", async () => {
+    ready();
+    navigate(B + "a.htm%3Fx");
+    await flush();
+    ready("/a.htm?x");
+    navigate(B + "a.htm?x");
+    await flush();
+    expect(tabById(tab.id)).toMatchObject({ path: "/a.htm", url: B + "a.htm?x", nav: 3 });
+  });
+  it("两个书签分别指向含井号和含字面 %23 的文件名", async () => {
+    ready();
+    for (const path of ["/hash%23.htm", "/hash%2523.htm"]) {
+      await openPage(tab.id, { path, reveal: { locator: { path }, highlight: false } });
+      expect(tabById(tab.id)).toMatchObject({ url: B + path.slice(1), path });
+    }
+  });
+  it("同书解析完成前连接换代时，丢弃目标并且不创建新会话", async () => {
+    ready();
+    const gate = deferred<unknown>();
+    ipc.handlers.resolve_page_target = () => gate.promise;
+    navigate(B + "next.htm", true);
+    await flush();
+    fake.conn.currentGeneration = 2;
+    gate.resolve({ path: "/next.htm", query: null, fragment: null, url: B + "next.htm", exists: true });
+    await flush();
+    expect(commands()).toEqual(["resolve_page_target"]);
+    expect(useTabs.getState().tabs).toHaveLength(1);
+  });
   it("newTab：fork_session 取得新会话，凭证不复用", async () => {
     ready();
-    navigate(B + "next.htm", true);
+    navigate(B + "next.htm?mode=one+two#part", true);
     await flush();
     const tabs = useTabs.getState().tabs;
     expect(tabs).toHaveLength(2);
     expect(ipc.calls.find((c) => c.command === "fork_session")?.args).toEqual({ session: "S1" });
-    expect(tabs[1]).toMatchObject({ session: "F1", url: base(BOOK, "TOKEN_F1") + "next.htm", path: "/next.htm" });
+    expect(tabs[1]).toMatchObject({ session: "F1", url: base(BOOK, "TOKEN_F1") + "next.htm?mode=one+two#part", path: "/next.htm" });
     expect(tabs[1]!.url).not.toContain("TOKEN_A");
     expect(tabs[0]!.session).not.toBe(tabs[1]!.session);
   });
@@ -245,13 +295,10 @@ describe("navigate（授权规则）", () => {
     await flush();
     expect(useUi.getState().notice?.tone).toBe("info");
   });
-  it("保留地址、其他会话、无法安全规范化的路径与其他 scheme 不产生任何动作", async () => {
+  it("直接写出的保留地址、其他会话与其他 scheme 不触发 IPC", async () => {
     for (const href of [
       B + "_chimera/bridge.js",
       base(OTHER, "TOKEN_B") + "a.htm",
-      B + "a%2f..%2fb.htm",
-      B + "a%5cb.htm",
-      B + "a\\b.htm",
       "javascript:alert(1)",
       "file:///etc/passwd",
       "http://ipc.localhost/library_list",
@@ -259,6 +306,13 @@ describe("navigate（授权规则）", () => {
       navigate(href);
     await flush();
     expect(ipc.calls).toEqual([]);
+    expect(useTabs.getState().tabs).toHaveLength(1);
+    expect(tabById(tab.id)?.nav).toBe(1);
+  });
+  it("Rust 拒绝编码写法的保留路径后，不打开页面或新标签", async () => {
+    navigate(B + "%5Fchimera/bridge.js", true);
+    await flush();
+    expect(commands()).toEqual(["resolve_page_target"]);
     expect(useTabs.getState().tabs).toHaveLength(1);
     expect(tabById(tab.id)?.nav).toBe(1);
   });
@@ -318,10 +372,8 @@ describe("限流", () => {
       }
     }
     await flush();
-    const navigated = useTabs.getState().tabs.filter((t) => t.nav > 1).length;
-    const navs = useTabs.getState().tabs.reduce((n, t) => n + (t.nav - 1), 0);
-    expect(navigated).toBeGreaterThan(0);
-    expect(navs).toBe(8);
+    expect(commands().filter(c => c === "resolve_page_target")).toHaveLength(8);
+    expect([tab, ...others.map(o => o.tab)].map(t => tabById(t.id)?.nav)).toEqual([2, 2, 2, 2, 1]);
   });
   it("后台标签不能新开标签、弹出外链或 klink 列表", async () => {
     useBooks.getState().addSession(opened(BOOK, "S9", "TOKEN_S9"));

@@ -57,6 +57,10 @@ export const wire = {
     content_base: "chm://localhost/fork/",
     url: "chm://localhost/fork/index.htm",
   } satisfies Commands["fork_session"]["result"],
+  page_target: {
+    path: "/A.htm", query: "mode=one+two", fragment: "part",
+    url: "chm://localhost/sample/A.htm?mode=one+two#part", exists: true,
+  } satisfies Commands["resolve_page_target"]["result"],
   bookmarks: [
     { id: 4, locator, title: "Sample", created_at: 1, note: "记下" },
     { id: 5, locator, title: "Plain", created_at: 2 },
@@ -97,4 +101,5 @@ export const args = {
   toc_expansion_set: { book, ids: [0, 29] },
   alink_lookup: { book, keywords: ["reading-room"] },
   fork_session: { session: "sample-session" },
-} satisfies { [K in "bookmark_update" | "toc_expansion_get" | "toc_expansion_set" | "alink_lookup" | "fork_session"]: Commands[K]["args"] };
+  resolve_page_target: { session: "sample-session", href: "chm://localhost/sample/A.htm?mode=one+two#part" },
+} satisfies { [K in "bookmark_update" | "toc_expansion_get" | "toc_expansion_set" | "alink_lookup" | "fork_session" | "resolve_page_target"]: Commands[K]["args"] };

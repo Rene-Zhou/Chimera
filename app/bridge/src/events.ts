@@ -8,7 +8,9 @@ type Send = (message: ContentToHost) => void;
 export function navigation(send: Send) {
   function navigate(raw: string, newTab: boolean) {
     try {
-      const href = new NativeURL(raw, document.baseURI).href;
+      // 同内容 origin 的绝对地址保留原始转义和点段，交给 Rust 与协议读取统一解析。
+      const origin = location.protocol + "//" + location.host + "/";
+      const href = raw.startsWith(origin) ? raw : new NativeURL(raw, document.baseURI).href;
       send({ type: "navigate", payload: { href, newTab } });
     } catch { /* 畸形地址已阻止默认行为。 */ }
   }
