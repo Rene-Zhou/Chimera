@@ -73,3 +73,10 @@ export function documentUrl(url: string): string {
 export function fileName(path: string): string {
   return path.split("/").pop() || path;
 }
+
+/** 从 Rust 规范文档地址中取出原始查询串，保留空查询，不解码。 */
+export function documentQuery(docUrl: string | null): string | null {
+  if (!docUrl) return null;
+  const q = docUrl.indexOf("?");
+  return q < 0 ? null : docUrl.slice(q + 1);
+}
