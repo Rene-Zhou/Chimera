@@ -43,6 +43,11 @@ addEventListener("message", (e) => {
   send({ type: "ready", payload: { path: "/evil.htm", title: "EVIL-OK", headings: [] } });
   window.parent.postMessage({ type: "navigate", payload: { href: "https://example.com/forged", newTab: false } }, "*");
   document.getElementById("go").onclick = () => send({ type: "navigate", payload: { href: base + "beacon.htm", newTab: false } });
+  // 旧端口重放：离开页面时经旧端口发外链与新标签请求，主界面必须已关闭该端口。
+  addEventListener("pagehide", () => {
+    send({ type: "navigate", payload: { href: "https://example.com/replayed", newTab: false } });
+    send({ type: "navigate", payload: { href: base + "log.htm", newTab: true } });
+  });
   document.body.dataset.connected = "1";
 }, true);
 </script></body></html>`;
@@ -51,6 +56,7 @@ const LINKS = `<!doctype html><html><head><meta charset="utf-8"><title>Links</ti
 <h1>Links</h1>
 <p><a id="a1" href="#first">to first</a> <a id="a2" href="#second">to second</a> <a id="beacon" href="beacon.htm">Beacon page</a></p>
 <p><a id="cross" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Fchapter.htm&amp;fragment=after-image">Other book</a></p>
+<p><a id="slow" href="${ORIGIN}${SIGNAL}/__BASE__/_chimera/open-book?file=anchors.chm&amp;path=%2Findex.htm&amp;slow=1">Slow other book</a></p>
 <p><a id="ext" href="https://example.com/rules?x=1">External site</a></p>
 <p><a id="klink" href="__KLINK__">Related</a></p>
 <p><a id="reserved" href="__RESERVED__">Reserved</a></p>
@@ -65,6 +71,17 @@ const MANY = `<!doctype html><html><head><meta charset="utf-8"><title>Many shutt
 <div style="height:1500px"></div>
 <p>A third brass shutter at the top.</p>
 </body></html>`;
+
+const BIG = "3".repeat(64);
+/** 9000 项目录：10 个一级章节，每章 899 个子项。 */
+function bigToc(): Node[] {
+  const pages = ["/index.htm", "/beacon.htm", "/log.htm"];
+  return Array.from({ length: 10 }, (_, c) => ({
+    title: `Chapter ${c}`,
+    path: pages[c % 3]!,
+    children: Array.from({ length: 899 }, (_, i) => ({ title: `Entry ${c}-${i}`, path: pages[(c + i) % 3]! })),
+  }));
+}
 
 export const BOOKS: BookDef[] = [
   {
@@ -97,6 +114,17 @@ export const BOOKS: BookDef[] = [
     defaultPage: "/index.htm",
     toc: [{ title: "Introduction", path: "/index.htm", fragment: "intro" }, { title: "Photo notes", path: "/chapter.htm", fragment: "after-image" }],
     index: [{ title: "Topics", path: "/index.htm" }],
+    extra: {},
+  },
+  {
+    key: "big",
+    id: BIG,
+    file: "/books/big.chm",
+    title: "Big Contents",
+    dir: "basic-utf8",
+    defaultPage: "/index.htm",
+    toc: bigToc(),
+    index: [{ title: "Beacon", path: "/beacon.htm" }],
     extra: {},
   },
 ];
@@ -141,12 +169,18 @@ function mockIpc(data: {
   const fail = (code: string) => {
     throw { code };
   };
+  const registry = (w.__registry as (op: string, token: string) => Promise<void>) ?? (async () => {});
+  const tokens = new Map<string, string>();
+  // 登记先于命令返回完成，避免 iframe 请求先于注册表更新到达。
+  let pending: Promise<void>[] = [];
   const open = (book: Book, locator: unknown = null) => {
     seq += 1;
     const token = `TOKEN${seq}`.padEnd(43, "x");
     const base = `${data.origin}${book.id}/${token}/`;
     const session = `S${seq}`;
     sessions.set(session, { book, base });
+    tokens.set(session, token);
+    pending.push(registry("open", token));
     const lib = library.find((l) => l.book === book.id);
     if (lib) lib.last_opened_at = 1_800_000_000 + seq;
     return {
@@ -207,7 +241,15 @@ function mockIpc(data: {
       const book = data.books.find((b) => b.file === a.path) ?? fail("not_found");
       return open(book as Book, a.locator ?? null);
     },
-    close_session: (a) => (sessions.delete(a.session as string), null),
+    close_session: (a) => {
+      if (!sessions.delete(a.session as string)) fail("session_closed");
+      pending.push(registry("close", tokens.get(a.session as string) ?? ""));
+      return null;
+    },
+    fork_session: (a) => {
+      const source = sessions.get(a.session as string) ?? fail("session_closed");
+      return open((source as { book: Book }).book);
+    },
     book_toc: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.toc }),
     book_index: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.index }),
     search_start: (a) => {
@@ -246,11 +288,8 @@ function mockIpc(data: {
       if (!(a.href as string).startsWith((source as { base: string }).base + "_chimera/open-book?")) fail("forbidden");
       const file = href.searchParams.get("file");
       const book = data.books.find((b) => b.file.endsWith("/" + file)) ?? fail("not_found");
-      const path = href.searchParams.get("path") ?? "/";
-      const fragment = href.searchParams.get("fragment");
-      const opened = open(book as Book) as { url: string; content_base: string };
-      opened.url = opened.content_base + path.slice(1) + (fragment ? "#" + fragment : "");
-      return opened;
+      if (href.searchParams.get("slow")) return new Promise((r) => setTimeout(r, 900)).then(() => finishResolve(book as Book, href));
+      return finishResolve(book as Book, href);
     },
     take_open_requests: () => {
       const r = initial ? [{ type: "file", path: initial }] : [];
@@ -258,17 +297,33 @@ function mockIpc(data: {
       return r;
     },
   };
+  function finishResolve(book: Book, href: URL) {
+      const path = href.searchParams.get("path") ?? "/";
+      const fragment = href.searchParams.get("fragment");
+      const opened = open(book) as { url: string; content_base: string };
+      opened.url = opened.content_base + path.slice(1) + (fragment ? "#" + fragment : "");
+      return opened;
+  }
   w.chimeraInvoke = async (command: string, args: Record<string, unknown> = {}) => {
     if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
     const h = handlers[command];
     if (!h) throw { code: "internal" };
-    return structuredClone(h(args));
+    const result = structuredClone(await h(args));
+    const wait = pending;
+    pending = [];
+    await Promise.all(wait);
+    return result;
   };
 }
 
 export interface Harness {
   page: Page;
   dialogs: string[];
+  /** 已登记且未撤销的内容凭证（模拟 Rust 的会话注册表）。 */
+  active: Set<string>;
+  revoked: Set<string>;
+  /** 内容请求的应答记录：凭证与 HTTP 状态。 */
+  served: { token: string; path: string; status: number }[];
   /** 当前可见的书页 iframe。 */
   frame(): ReturnType<Page["frameLocator"]>;
   ipc(): Promise<{ command: string; args: unknown }[]>;
@@ -276,6 +331,13 @@ export interface Harness {
 
 export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<Harness> {
   const dialogs: string[] = [];
+  const active = new Set<string>();
+  const revoked = new Set<string>();
+  const served: { token: string; path: string; status: number }[] = [];
+  await page.exposeFunction("__registry", (op: string, token: string) => {
+    if (op === "open") active.add(token);
+    else if (active.delete(token)) revoked.add(token);
+  });
   page.on("dialog", (d) => {
     dialogs.push(d.message());
     void d.dismiss();
@@ -285,6 +347,12 @@ export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<
     const [, bookId, token, ...rest] = url.pathname.split("/");
     const base = `${ORIGIN}${bookId}/${token}/`;
     const path = "/" + rest.map(decodeURIComponent).join("/");
+    // 与 Rust 协议层一致：只为已登记、未撤销的会话凭证提供内容。
+    if (!active.has(token ?? "")) {
+      served.push({ token: token ?? "", path, status: 403 });
+      return route.fulfill({ status: 403, body: "" });
+    }
+    served.push({ token: token ?? "", path, status: 200 });
     if (path === "/_chimera/bridge.js") return route.fulfill({ path: BRIDGE, contentType: "text/javascript" });
     const book = BOOKS.find((b) => b.id === bookId);
     if (!book || path.toLowerCase().startsWith("/_chimera/")) return route.fulfill({ status: 403, body: "" });
@@ -298,7 +366,7 @@ export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<
       if (!path.endsWith(".htm")) return route.fulfill({ path: join(FIXTURES, book.dir, path.slice(1)) });
     }
     html = html
-      .replace("__BASE__", token ?? "")
+      .replaceAll("__BASE__", token ?? "")
       .replace("__KLINK__", base + "_chimera/klink?type=klink&keywords=Shutter%3BNope&file=evil.chm")
       .replace("__RESERVED__", base + "_chimera/bridge.js");
     return route.fulfill({ contentType: "text/html; charset=utf-8", body: inject(html, base) });
@@ -313,6 +381,9 @@ export async function setup(page: Page, opts: { open?: boolean } = {}): Promise<
   const h: Harness = {
     page,
     dialogs,
+    active,
+    revoked,
+    served,
     frame: () => page.frameLocator('iframe[data-testid="content-frame"]:not([hidden])'),
     ipc: () => page.evaluate(() => (window as unknown as { __ipcLog: { command: string; args: unknown }[] }).__ipcLog),
   };
