@@ -169,6 +169,19 @@ export interface ImportReport {
   skipped: string[];
 }
 
+/**
+ * WP2.2c（本地先行加入类型，合并时以 WP2.2c 为准）：Rust 按书的编码解码、规范化并解析到实际条目。
+ * `path` 是条目的规范路径，`url` 可直接设为该会话 iframe 的 src（保留查询参数与锚点）。
+ */
+export interface PageTarget {
+  path: string;
+  query: string | null;
+  fragment: string | null;
+  url: string;
+  /** 书中是否有这个条目。 */
+  exists: boolean;
+}
+
 export type OpenRequest =
   | { type: "file"; path: string }
   | { type: "locator"; locator: Locator }
@@ -221,6 +234,8 @@ export interface Commands {
   prepare_external_link: { args: { session: SessionId; url: string }; result: ExternalConfirmation };
   /** 由原生对话框显示规范化地址。用户明确选择打开且凭证仍有效时才交给系统。 */
   open_external_link: { args: { token: string }; result: { opened: boolean } };
+  /** WP2.2c：解析同一会话内的页面地址（书页链接、目录项、书签）。href 须以该会话的内容前缀开头。 */
+  resolve_page_target: { args: { session: SessionId; href: string }; result: PageTarget };
   /** 跨书跳转唯一入口。传入来源标签与保持传输层编码的完整 _chimera/open-book URL。 */
   resolve_open_book: { args: { session: SessionId; href: string }; result: OpenedBook };
   /** 取出且清空本次积累的系统打开请求。 */

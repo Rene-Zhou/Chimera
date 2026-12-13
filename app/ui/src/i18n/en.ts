@@ -53,6 +53,8 @@ export const en = {
     indexing: "Building the index {{percent}}%. You can keep reading; results refresh when it’s done.",
     summary: "{{count}} matches on {{pages}} pages",
     summary_one: "{{count}} match on {{pages}} pages",
+    summaryShown: "{{count}} matches in the {{shown}} pages shown ({{pages}} pages in all)",
+    summaryShown_one: "{{count}} match in the {{shown}} pages shown ({{pages}} pages in all)",
     matches: "{{count}} matches",
     matches_one: "{{count}} match",
     matchLabel: "{{title}}, match {{n}}",
@@ -286,6 +288,7 @@ export const en = {
     error: { default: "Couldn’t open this external link.", invalid_input: "This external link isn’t a valid address; it wasn’t opened." },
   },
   errors: {
+    page: { default: "Couldn’t open this page.", not_found: "This page isn’t in the book.", invalid_input: "This link’s address is invalid and wasn’t opened." },
     closeSession: "Closing the page session failed; you may need to restart the app.",
     fork: { default: "Couldn’t open this book in a new tab.", session_closed: "The source tab was closed, so the new tab couldn’t be opened." },
     noBackend: "Not connected to the Chimera backend: running as a read-only demo.",

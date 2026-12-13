@@ -14,10 +14,10 @@ import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
 import { errorCode, invokeCommand } from "../ipc/client";
 import { isMac } from "../lib/platform";
-import { fileName, samePath } from "../lib/paths";
-import { nodeForPath } from "../lib/sitemap";
+import { fileName } from "../lib/paths";
+import { tocNodeFor } from "../reader/tocSync";
 import i18n from "../i18n";
-import { adoptOpened, bindingCurrent, closeSession, confirmDocument, loadIndex, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
+import { adoptOpened, bindingCurrent, capturePositionOf, closeSession, confirmDocument, forgetRecordedPosition, isActiveTab, loadIndex, newHomeTab, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
 import { bookData, tocModel } from "./books";
 import { limitsFor, takeNavigate, takeSensitive } from "./limits";
 import { callHooks } from "./readerHooks";
@@ -46,23 +46,29 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "ready": {
       const model = tocModel(tab.bookId);
       const path = message.payload.path;
-      const node = model ? nodeForPath(model, path) : null;
+      const node = model ? tocNodeFor(model, path, null) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
-      const pending = tab.pendingReveal;
-      const docUrl = confirmDocument(tab, path);
-      const samePage = tab.path !== null && tab.path === path;
+      const confirmed = confirmDocument(tab, path);
+      const pending = confirmed ? tab.pendingReveal : null;
+      // 每次 ready 都是一次新的文档加载（含同路径重载、只改查询参数、书页自己导航）：
+      // 上一个文档的位置、选区与滚动状态一律清空，位置去重记录失效。
+      forgetRecordedPosition(tab.id);
       useTabs.getState().update(tab.id, {
         ready: true,
+        loadPending: false,
         path,
         title,
-        docUrl,
+        docConfirmed: confirmed,
+        // 书页自己导航后查询参数未知，也不再沿用导航目标的锚点。
+        ...(confirmed ? {} : { query: null, fragment: null }),
         headings: message.payload.headings,
         error: null,
         pendingReveal: null,
-        // 书页自己换了文档：清空上一页专属的状态。
-        ...(samePage ? {} : { position: null, selection: null, scroll: null }),
+        position: null,
+        selection: null,
+        scroll: null,
       });
-      if (pending && samePath(pending.path, path)) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
+      if (pending && pending.path === path) revealInTab(tab.id, { ...pending.locator, path }, pending.highlight);
       const updated = tabById(tab.id);
       if (updated) callHooks("onReady", updated, message.payload);
       return;
@@ -76,7 +82,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       switch (decision.kind) {
         case "page":
           if (newTab && (!isActive(tab) || !takeSensitive(tab.id, now))) return;
-          void openPage(tab.id, { path: decision.path, fragment: decision.fragment, url: decision.url, newTab, binding });
+          void openPage(tab.id, { path: decision.legacy?.path ?? "", fragment: decision.legacy?.fragment ?? null, href: decision.url, legacy: decision.legacy, newTab, binding });
           return;
         case "open-book":
           if ((newTab && !isActive(tab)) || !takeSensitive(tab.id, now) || crossBookBusy) return;
@@ -115,7 +121,14 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "key": {
       if (!lim.state.take(now)) return;
       const action = contentShortcut(message.payload, isMac());
-      if (action && isActive(tab)) runShortcut(action);
+      if (!action || !isActive(tab)) return;
+      // 书页转发的“新建标签”与书页请求的新标签共用敏感预算（标签级 + 窗口级），并带上来源绑定。
+      if (action === "tab.new") {
+        if (!takeSensitive(tab.id, now)) return;
+        void newHomeTab(tab.id, binding);
+        return;
+      }
+      runShortcut(action);
       return;
     }
     case "swipe":
@@ -143,13 +156,20 @@ async function crossBook(tab: Tab, href: string, newTab: boolean, binding: Frame
     if (bindingCurrent(binding)) notify(i18n.t(`errors.crossBook.${errorCode(e)}`, { defaultValue: i18n.t("errors.crossBook.default") }));
     return;
   }
-  const current = bindingCurrent(binding);
+  let current = bindingCurrent(binding);
+  if (current && !newTab) {
+    // 在原标签换书：先采集原书的位置（F11），再核对一次绑定。
+    await capturePositionOf(current);
+    current = bindingCurrent(binding);
+  }
   if (!current) {
-    // 不能先登记再关闭：目标会话从未交给任何标签。
-    void invokeCommand("close_session", { session: opened.session }).catch(() => {});
+    // 来源已关闭、正在关闭、已导航或换书：目标会话从未交给任何标签，直接释放（失败时统一提示）。
+    void closeSession(opened.session);
     return;
   }
-  adoptOpened(opened, newTab ? { newTab: true, after: current.id } : { newTab: false, replace: current });
+  // 请求发起后来源转到后台：新标签在后台打开，不抢占前台。
+  if (newTab) adoptOpened(opened, { newTab: true, after: current.id, activate: isActiveTab(current.id) });
+  else adoptOpened(opened, { newTab: false, replace: current });
 }
 
 /**

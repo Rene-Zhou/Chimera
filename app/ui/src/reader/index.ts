@@ -11,6 +11,7 @@ import type { JsonObject } from "../ipc/client";
 import { openPage } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
 import { useLibrary } from "../state/library";
+import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
 import { tabById, useTabs, type Tab } from "../state/tabs";
 import { closeFind, findStep, onActiveTabChanged, onFindPageReady, onFindResult, openFind } from "./find";
@@ -106,6 +107,7 @@ export function installReader(): () => void {
   const offTheme = watchTheme();
   const offToc = watchTocSync();
   const offRestore = watchTabsForRestore();
+  const offSearch = watchSearchContext();
   const offTabs = useTabs.subscribe((s, prev) => {
     if (s.activeId !== prev.activeId) onActiveTabChanged(s.activeId);
     if (s.tabs !== prev.tabs) {
@@ -128,6 +130,7 @@ export function installReader(): () => void {
     offTheme();
     offToc();
     offRestore();
+    offSearch();
     offTabs();
     window.removeEventListener("pagehide", onHide);
   };

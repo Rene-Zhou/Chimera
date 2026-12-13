@@ -1,10 +1,24 @@
 /**
  * 全文搜索（F5、S-4、S-5、C10）：调用 `search_start`，轮询 `search_status`，新的查询会取消旧任务。
+ *
+ * 结果与发起时的完整上下文（书、会话、查询、范围、章节、精确模式）一起保存。失效判断在状态层：
+ * 激活标签的书或会话与书内结果的上下文不一致时清除结果（{@link watchSearchContext}），不依赖面板组件的生命周期。
  */
 import { create } from "zustand";
 import { errorCode, invokeCommand, type SearchInput, type SearchProgress, type SearchReport } from "../ipc/client";
+import { activeTab, useTabs } from "./tabs";
 
 export type SearchScope = "book" | "chapter" | "library";
+
+export interface SearchContext {
+  query: string;
+  scope: SearchScope;
+  exact: boolean;
+  /** 书内范围的书与会话（书库范围时为发起标签的，可能为 null）。 */
+  book: string | null;
+  session: string | null;
+  chapterNode: number | null;
+}
 
 interface SearchState {
   query: string;
@@ -14,8 +28,8 @@ interface SearchState {
   progress: SearchProgress | null;
   report: SearchReport | null;
   error: string | null;
-  /** 发起时的范围与书，用于结果说明。 */
-  ran: { query: string; scope: SearchScope; book: string | null } | null;
+  /** 发起时的完整上下文：结果说明与失效判断。 */
+  ran: SearchContext | null;
   collapsed: ReadonlySet<string>;
   selected: string | null;
   recent: string[];
@@ -54,7 +68,10 @@ export function clearResults() {
   useSearch.setState({ status: "idle", report: null, progress: null, error: null, selected: null, ran: null });
 }
 
-/** 结果概况：命中处数、展示的页数、实际页数（`total_pages`）与是否被截断。 */
+/**
+ * 结果概况：命中处数、展示的页数、实际页数（`total_pages`）与是否被截断。
+ * 截断时 `matches` 只统计已展示的页面（界面上写明“已展示的 n 页中”）。
+ */
 export function summarize(report: SearchReport) {
   let matches = 0;
   let shown = 0;
@@ -90,12 +107,41 @@ export function searchInput(
   return { scope: { type: "session", session: ctx.session }, query: q, exact, limit: SEARCH_LIMIT };
 }
 
+/** 由输入与发起时的书得到完整上下文。 */
+export function contextOf(input: SearchInput, book: string | null): SearchContext {
+  const sc = input.scope;
+  return {
+    query: input.query,
+    scope: sc.type === "library" ? "library" : sc.toc_node !== undefined ? "chapter" : "book",
+    exact: input.exact,
+    book,
+    session: sc.session ?? null,
+    chapterNode: sc.type === "session" ? (sc.toc_node ?? null) : null,
+  };
+}
+
+/** 书内结果是否仍属于激活标签（书与会话都一致）；书库范围的结果与标签无关。 */
+export function resultsValidFor(ran: SearchContext | null, tab: { bookId: string; session: string } | null): boolean {
+  if (!ran) return true;
+  if (ran.scope === "library") return true;
+  return tab !== null && ran.book === tab.bookId && ran.session === tab.session;
+}
+
+/** 订阅激活标签：书内结果的上下文与激活标签不一致时清除（含正在运行的任务）。返回注销函数。 */
+export function watchSearchContext(): () => void {
+  return useTabs.subscribe(() => {
+    const { ran, status } = useSearch.getState();
+    if (!ran || status === "idle") return;
+    const tab = activeTab();
+    if (!resultsValidFor(ran, tab)) clearResults();
+  });
+}
+
 export async function runSearch(input: SearchInput, book: string | null) {
   cancelSearch();
   const token = current.token;
-  const { scope } = useSearch.getState();
   // 新查询运行期间不显示旧结果（旧结果可能来自另一本书或另一个标签的会话）。
-  useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: { query: input.query, scope, book } });
+  useSearch.setState({ status: "running", progress: null, error: null, selected: null, report: null, ran: contextOf(input, book) });
   try {
     const job = await invokeCommand("search_start", { request: input });
     if (current.token !== token) {

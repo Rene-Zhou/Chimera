@@ -16,7 +16,7 @@ export function AgentPanel({ overlay }: { overlay: boolean }) {
     <aside className={`panel right${overlay ? " overlay" : ""}`} style={{ width: w }} aria-label={t("agent.title")} data-testid="agent-panel">
       <div className="ph">
         <h2>{t("agent.title")}</h2>
-        <button className="ibtn" aria-label={t("common.close")} onClick={toggleRight}>
+        <button className="ibtn" aria-label={t("common.close")} onClick={() => toggleRight()}>
           <Icon icon={X} />
         </button>
       </div>

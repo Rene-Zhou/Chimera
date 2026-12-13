@@ -10,7 +10,6 @@
  * 纯数据结构 {@link TabHistory} 便于单元测试；模块级的 Map 按标签保存，变化后调用 `notifyReaderChanged()`。
  */
 import type { PageLocator } from "../../../bridge/protocol";
-import { samePath } from "../lib/paths";
 
 export interface HistoryEntry {
   path: string;
@@ -42,7 +41,7 @@ export class TabHistory {
   /** 新导航：截断前进分支并入栈。与当前项完全相同（路径与锚点）时不重复入栈。 */
   push(path: string, fragment: string | null) {
     const cur = this.current;
-    if (cur && samePath(cur.path, path) && cur.fragment === fragment) return;
+    if (cur && cur.path === path && cur.fragment === fragment) return;
     this.leaving = this.index >= 0 ? this.index : null;
     this.entries = this.entries.slice(0, this.index + 1);
     this.entries.push({ path, fragment, locator: null });
@@ -68,25 +67,22 @@ export class TabHistory {
    */
   recordPosition(locator: PageLocator) {
     const cur = this.current;
-    if (cur && samePath(cur.path, locator.path)) {
+    if (cur && cur.path === locator.path) {
       cur.locator = locator;
       return;
     }
     const left = this.leaving !== null ? this.entries[this.leaving] : undefined;
-    if (left && samePath(left.path, locator.path)) left.locator = locator;
+    if (left && left.path === locator.path) left.locator = locator;
   }
 
   /**
-   * 书页 ready：当前项路径对不上（书页自己导航）时入栈一项；对得上时用规范化路径替换写法。
+   * 书页 ready：当前项路径对不上（书页自己导航）时入栈一项。路径按条目身份精确比较。
    * 返回 true 表示历史有变化。
    */
   ready(path: string, fragment: string | null): boolean {
     this.leaving = null;
     const cur = this.current;
-    if (cur && samePath(cur.path, path)) {
-      if (cur.path !== path) cur.path = path;
-      return false;
-    }
+    if (cur && cur.path === path) return false;
     this.push(path, fragment);
     this.leaving = null;
     return true;

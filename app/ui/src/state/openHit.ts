@@ -1,6 +1,6 @@
 /** 打开一条搜索命中、书签或索引目标：定位到这一处并高亮（C10）。 */
 import type { Locator } from "../../../bridge/protocol";
-import { forkTab, openBookFile, openPage } from "./actions";
+import { openBookFile, openPage } from "./actions";
 import { useLibrary } from "./library";
 import { activeTab, useTabs } from "./tabs";
 import { closeOverlay } from "../components/panelUtil";
@@ -15,9 +15,9 @@ export async function openLocator(locator: Locator, opts: { newTab: boolean; hig
     return;
   }
   // 另一本已打开的书：从它的标签 fork 一个新会话，在新标签中打开（凭证不复用）。
-  const source = useTabs.getState().tabs.find((t) => t.bookId === locator.book);
+  const source = useTabs.getState().tabs.find((t) => t.bookId === locator.book && !t.closing);
   if (source) {
-    await forkTab(source, { kind: "page", path: locator.path, fragment: locator.fragment ?? null, reveal });
+    await openPage(source.id, { path: locator.path, fragment: locator.fragment ?? null, reveal, newTab: true });
     return;
   }
   // 书库中的书：用户点击结果，由主界面打开。

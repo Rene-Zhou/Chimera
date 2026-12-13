@@ -52,6 +52,7 @@ export const zhCN = {
     running: "正在搜索……",
     indexing: "正在建立索引 {{percent}}%，可以先阅读，完成后结果自动刷新",
     summary: "{{count}} 处，分布在 {{pages}} 页",
+    summaryShown: "已展示的 {{shown}} 页中有 {{count}} 处（共 {{pages}} 页）",
     matches: "{{count}} 处",
     matchLabel: "{{title}} 第 {{n}} 处命中",
     moreMatches: "还有 {{count}} 处",
@@ -278,6 +279,7 @@ export const zhCN = {
     error: { default: "无法打开这个外部链接。", invalid_input: "这个外部链接的地址无效，没有打开。" },
   },
   errors: {
+    page: { default: "无法打开这个页面。", not_found: "书中没有这个页面。", invalid_input: "这个链接的地址无效，没有打开。" },
     closeSession: "关闭书页会话失败，可能需要重新打开应用。",
     fork: { default: "无法在新标签中打开这本书。", session_closed: "来源标签已关闭，无法在新标签中打开。" },
     noBackend: "没有连接到 Chimera 后端：界面以只读演示方式运行。",

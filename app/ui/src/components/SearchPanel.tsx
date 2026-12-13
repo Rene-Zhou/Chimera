@@ -10,7 +10,7 @@ import { chapterOf } from "../lib/sitemap";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
 import { openLocator } from "../state/openHit";
-import { cancelSearch, clearResults, groupHits, runSearch, searchInput, summarize, useSearch, type SearchScope } from "../state/search";
+import { cancelSearch, groupHits, runSearch, searchInput, summarize, useSearch, type SearchScope } from "../state/search";
 import { useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { SpineDot } from "./Cover";
@@ -55,17 +55,9 @@ export function SearchPanel({ book }: { book: string | null }) {
     void runSearch(input, book);
   };
 
-  // 切换书或标签：旧的书内结果不再对应当前会话，先清除（书库范围的结果与标签无关，保留）。
-  const prevBook = useRef(book);
-  const prevSession = useRef(tab?.session);
+  // 切换书或标签时书内结果的失效由状态层处理（search.ts watchSearchContext）；这里只让下一次输入重新发起。
   useEffect(() => {
-    if (prevBook.current === book && prevSession.current === tab?.session) return;
-    prevBook.current = book;
-    prevSession.current = tab?.session;
-    if (useSearch.getState().ran?.scope !== "library") {
-      lastRun.current = "";
-      clearResults();
-    }
+    lastRun.current = "";
   }, [book, tab?.session]);
 
   useEffect(() => {
@@ -220,7 +212,7 @@ function SearchBody() {
             )
           ) : (
             <div className="ssum" role="status" aria-live="polite">
-              <span>{t("search.summary", { count: total, pages: summary?.pages ?? pages })}</span>
+              <span>{summary?.truncated ? t("search.summaryShown", { count: total, shown: pages, pages: summary.pages }) : t("search.summary", { count: total, pages: summary?.pages ?? pages })}</span>
               <span style={{ marginLeft: "auto" }}>{t(`search.scope.${s.ran?.scope ?? s.scope}`)}</span>
             </div>
           )}

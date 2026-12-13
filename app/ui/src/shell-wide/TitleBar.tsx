@@ -92,10 +92,10 @@ export function TitleBar() {
         <button className="ibtn" aria-label={t("titlebar.theme", { name: themeName })} data-tip={t("titlebar.theme", { name: themeName })} data-tip-pos="end" onClick={cycleTheme}>
           <Icon icon={themeIcon} />
         </button>
-        <button className="ibtn" aria-pressed={leftVisible(layout)} aria-label={t("titlebar.sidebar")} data-tip={tip(t("titlebar.sidebar"), "sidebar.toggle")} data-tip-pos="end" onClick={() => toggleLeft()}>
+        <button className="ibtn" aria-pressed={leftVisible(layout)} aria-label={t("titlebar.sidebar")} data-tip={tip(t("titlebar.sidebar"), "sidebar.toggle")} data-tip-pos="end" onClick={(e) => toggleLeft(undefined, e.currentTarget)}>
           <Icon icon={PanelLeft} />
         </button>
-        <button className="ibtn" aria-pressed={rightVisible(layout)} aria-label={t("titlebar.agent")} data-tip={tip(t("titlebar.agent"), "agent.toggle")} data-tip-pos="end" onClick={toggleRight}>
+        <button className="ibtn" aria-pressed={rightVisible(layout)} aria-label={t("titlebar.agent")} data-tip={tip(t("titlebar.agent"), "agent.toggle")} data-tip-pos="end" onClick={(e) => toggleRight(e.currentTarget)}>
           <Icon icon={PanelRight} />
         </button>
         <button className="ibtn tb-focus" aria-pressed={layout.focus} aria-label={t("titlebar.focus")} data-tip={tip(t("titlebar.focus"), "focus.toggle")} data-tip-pos="end" onClick={() => setFocus(!layout.focus)}>

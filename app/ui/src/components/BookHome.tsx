@@ -8,7 +8,8 @@ import { openDefaultPage, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { showLeft } from "../state/layout";
 import { requestFocus } from "../state/ui";
-import { nodeForPath, sectionPath } from "../lib/sitemap";
+import { sectionPath } from "../lib/sitemap";
+import { tocNodeFor } from "../reader/tocSync";
 import { fileName } from "../lib/paths";
 import type { Tab } from "../state/tabs";
 import { Cover } from "./Cover";
@@ -34,7 +35,7 @@ export function BookHome({ tab }: { tab: Tab }) {
 
   if (!session) return null;
   const info = session.info;
-  const resumeNode = resume && model ? nodeForPath(model, resume.path, resume.fragment) : null;
+  const resumeNode = resume && model ? tocNodeFor(model, resume.path, resume.fragment ?? null) : null;
   const resumeTitle = resume ? (resumeNode !== null && model ? sectionPath(model, resumeNode).join(" › ") : fileName(resume.path)) : "";
 
   return (

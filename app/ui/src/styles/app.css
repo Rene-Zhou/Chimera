@@ -144,7 +144,8 @@
   .recent-q button:hover { color: var(--ch-fg); border-color: var(--ch-border-control); }
 
   /* 索引、书签、书库 */
-  .kw { position: absolute; left: 0; right: 0; display: flex; align-items: center; gap: 8px; height: var(--ch-row-h); margin: 0 6px; padding: 0 8px 0 calc(12px + var(--d, 0) * 14px); border-radius: var(--ch-radius-sm); text-align: left; }
+  .kw-li { position: absolute; left: 0; right: 0; height: var(--ch-row-h); }
+  .kw { position: absolute; inset: 0; display: flex; align-items: center; gap: 8px; height: var(--ch-row-h); margin: 0 6px; padding: 0 8px 0 calc(12px + var(--d, 0) * 14px); border-radius: var(--ch-radius-sm); text-align: left; }
   .kw:hover { background: var(--ch-bg-hover); }
   .kw .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .kw .m { color: var(--ch-fg-subtle); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 55%; }

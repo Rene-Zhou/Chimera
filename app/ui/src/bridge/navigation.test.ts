@@ -32,22 +32,24 @@ describe("classifyNavigate（授权规则 1–6）", () => {
     }
   });
 
-  it("规则 4：同一会话前缀内的页面，解码路径并保留锚点", () => {
+  it("规则 4：同一会话前缀内的页面交给 Rust 解析；前端只附带过渡用的解码结果", () => {
     expect(classifyNavigate(B + "dir/%E6%B3%95%E6%9C%AF.htm#fire%20ball", B)).toEqual({
       kind: "page",
       url: B + "dir/%E6%B3%95%E6%9C%AF.htm#fire%20ball",
-      path: "/dir/法术.htm",
-      fragment: "fire ball",
+      legacy: { path: "/dir/法术.htm", fragment: "fire ball" },
     });
-    // 点段在解析时规范化，仍须落在前缀内。
-    expect(classifyNavigate(B + "a/../b.htm", B)).toMatchObject({ kind: "page", path: "/b.htm" });
+    // 点段在 URL 解析时规范化，仍须落在前缀内。
+    expect(classifyNavigate(B + "a/../b.htm", B)).toMatchObject({ kind: "page", legacy: { path: "/b.htm" } });
     expect(classifyNavigate(B + "../" + "b".repeat(64) + "/TOKEN_B/x.htm", B).kind).toBe("reject");
   });
 
-  it("规则 4：无法与 Rust 规范化保持一致的路径一律拒绝", () => {
-    for (const rest of ["a%2fb.htm", "a%5Cb.htm", "a\\b.htm", "a//b.htm", "a%2523b.htm", "dir/"]) {
-      expect(classifyNavigate(B + rest, B).kind, rest).toBe("reject");
+  it("规则 4：前端不再拒绝无法自行规范化的写法（字面 %、GBK 原始转义、反斜杠），交给 Rust 判断", () => {
+    for (const rest of ["a%2fb.htm", "a%5Cb.htm", "a\\b.htm", "a//b.htm", "a%2523b.htm", "dir/", "%B7%A8%CA%F5.htm"]) {
+      const d = classifyNavigate(B + rest, B);
+      expect(d.kind, rest).toBe("page");
+      expect(d.kind === "page" && d.legacy, rest).toBeNull();
     }
+    // 特殊 scheme 下浏览器把反斜杠当分隔符，落到 _chimera/ 时仍在前端拒绝
     expect(classifyNavigate(W + "a\\..\\_chimera\\bridge.js", W).kind).toBe("reject");
   });
 

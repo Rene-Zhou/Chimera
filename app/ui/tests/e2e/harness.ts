@@ -3,7 +3,7 @@
  * 由 page.route 在进程内应答，并像 chimera-content 一样在 <head> 起始处注入真实的 bridge.js。
  * iframe 是真实的 sandbox="allow-scripts" 跨源文档，握手与授权都走产品代码。
  */
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, type Page } from "@playwright/test";
@@ -151,7 +151,7 @@ function inject(html: string, base: string) {
 /** 浏览器中运行：模拟 Rust 命令。数据由测试序列化传入。 */
 function mockIpc(data: {
   origin: string;
-  books: { id: string; file: string; title: string; defaultPage: string; toc: unknown[]; index: unknown[] }[];
+  books: { id: string; file: string; title: string; defaultPage: string; toc: unknown[]; index: unknown[]; pages: string[] }[];
   pick: string | null;
   initial: string | null;
   emptyLibrary: boolean;
@@ -293,6 +293,31 @@ function mockIpc(data: {
       return { state: "finished", result: report(j.query, j.book) };
     },
     search_cancel: () => null,
+    // 与 Rust 一致：按 UTF-8 解码会话前缀之后的路径，精确匹配优先、再大小写不敏感，返回条目的规范路径与地址。
+    resolve_page_target: (a) => {
+      const sess = sessions.get(a.session as string) ?? fail("session_closed");
+      const { book, base } = sess as { book: Book; base: string };
+      const href = a.href as string;
+      if (!href.startsWith(base)) fail("forbidden");
+      const rest = href.slice(base.length);
+      const hash = rest.indexOf("#");
+      const beforeHash = hash < 0 ? rest : rest.slice(0, hash);
+      const q = beforeHash.indexOf("?");
+      const raw = q < 0 ? beforeHash : beforeHash.slice(0, q);
+      let decoded: string;
+      try {
+        decoded = "/" + raw.split("/").map(decodeURIComponent).join("/");
+      } catch {
+        return fail("invalid_input");
+      }
+      if (decoded.includes("\\") || /\/\.\.?(\/|$)/.test(decoded) || /^\/_chimera\//i.test(decoded)) fail("invalid_input");
+      const canonical = book.pages.find((p) => p === decoded) ?? book.pages.find((p) => p.toLowerCase() === decoded.toLowerCase()) ?? null;
+      const path = canonical ?? decoded;
+      const query = q < 0 ? null : beforeHash.slice(q + 1);
+      const fragment = hash < 0 ? null : decodeURIComponent(rest.slice(hash + 1));
+      const url = base + path.slice(1).split("/").map(encodeURIComponent).join("/") + (query !== null ? "?" + query : "") + (fragment !== null ? "#" + encodeURIComponent(fragment) : "");
+      return { path, query, fragment, url, exists: canonical !== null };
+    },
     bookmarks_list: (a) => bookmarks.filter((b) => b.locator.book === a.book),
     bookmark_add: (a) => {
       const id = Math.max(99, ...bookmarks.map((b) => b.id)) + 1;
@@ -453,7 +478,15 @@ export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harnes
   }
   await page.addInitScript(mockIpc, {
     origin: ORIGIN,
-    books: BOOKS.map((b) => ({ id: b.id, file: b.file, title: b.title, defaultPage: b.defaultPage, toc: flatten(b.toc), index: flatten(b.index) })),
+    books: BOOKS.map((b) => ({
+      id: b.id,
+      file: b.file,
+      title: b.title,
+      defaultPage: b.defaultPage,
+      toc: flatten(b.toc),
+      index: flatten(b.index),
+      pages: [...new Set([...readdirSync(join(FIXTURES, b.dir)).map((f) => "/" + f), ...Object.keys(b.extra)])],
+    })),
     pick: BOOKS[0]!.file,
     initial: opts.open === false ? null : BOOKS[0]!.file,
     emptyLibrary: opts.emptyLibrary ?? false,
