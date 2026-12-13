@@ -232,7 +232,7 @@ fn resolve_page_target_and_protocol_use_the_same_paths() {
             ("/hash%2523.htm", "/hash%23.htm"),
         ] {
             let locator = Locator::page(session.book.id.clone(), wire);
-            assert_eq!(session.book.locator_page(&locator).unwrap().0, actual);
+            assert_eq!(session.book.locator_page(&locator).unwrap().path, actual);
         }
         let serve = |url: &str| {
             let request = Request::builder()
@@ -327,4 +327,56 @@ fn resolve_page_target_and_protocol_use_the_same_paths() {
             Err(ApiError::InvalidInput),
         ));
     }
+}
+
+#[test]
+fn metadata_navigation_preserves_query_before_fragment() {
+    let topic = b"TOPIC.htm?view=2&v=%23&v=a+b#part%20one\0";
+    let mut system = 3u32.to_le_bytes().to_vec();
+    system.extend(2u16.to_le_bytes());
+    system.extend(u16::try_from(topic.len()).unwrap().to_le_bytes());
+    system.extend(topic);
+    let book = book_with_streams(BTreeMap::from([
+        ("/#SYSTEM", system),
+        ("/topic.htm", b"<p>page</p>".to_vec()),
+    ]));
+    let default = book.default_page().unwrap();
+    assert_eq!(
+        default.url("chm://localhost/test/").unwrap(),
+        "chm://localhost/test/topic.htm?view=2&v=%23&v=a+b#part%20one"
+    );
+    assert_eq!(
+        book.cross_book_page("/", Some("other"))
+            .unwrap()
+            .url("")
+            .unwrap(),
+        "topic.htm?view=2&v=%23&v=a+b#other"
+    );
+    assert_eq!(
+        book.info().unwrap().default_topic.as_deref(),
+        Some("/topic.htm?view=2&v=%23&v=a+b#part one")
+    );
+    let sitemap = chimera_chm::sitemap::Sitemap {
+        source: Some("/folder/toc.hhc".into()),
+        items: [
+            "../topic.htm?view=2&v=%23&v=a+b#part%20one",
+            "../topic.htm?#anchor",
+            "../topic.htm#part?foo",
+            "../topic.htm?word=中文 字&x=?",
+        ]
+        .into_iter()
+        .map(|href| SitemapItem {
+            local: Some(href.into()),
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let toc = book.sitemap(&sitemap);
+    let query = |i: usize| serde_json::to_value(&toc.nodes[i]).unwrap()["query"].clone();
+    assert_eq!(query(0), "view=2&v=%23&v=a+b");
+    assert_eq!(query(1), "");
+    assert!(query(2).is_null());
+    assert_eq!(toc.nodes[2].fragment.as_deref(), Some("part?foo"));
+    assert_eq!(query(3), "word=%E4%B8%AD%E6%96%87%20%E5%AD%97&x=?");
 }

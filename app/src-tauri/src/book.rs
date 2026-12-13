@@ -64,6 +64,8 @@ pub(crate) struct Node {
     pub parent_id: Option<TocNodeId>,
     pub title: String,
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     pub fragment: Option<String>,
     pub href: Option<String>,
 }
@@ -72,7 +74,41 @@ pub(crate) struct Node {
 pub(crate) struct AlinkPage {
     pub title: String,
     pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     pub fragment: Option<String>,
+}
+
+/// 已按书内条目解析的地址。查询串保留 URL 转义，锚点是解码后的文本。
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Page {
+    pub path: String,
+    pub query: Option<String>,
+    pub fragment: Option<String>,
+}
+
+impl Page {
+    pub fn url(&self, base: &str) -> ApiResult<String> {
+        page_url_with_query(
+            base,
+            &self.path,
+            self.query.as_deref(),
+            self.fragment.as_deref(),
+        )
+    }
+
+    fn topic(self) -> String {
+        let mut topic = self.path;
+        if let Some(query) = self.query {
+            topic.push('?');
+            topic.push_str(&query);
+        }
+        if let Some(fragment) = self.fragment {
+            topic.push('#');
+            topic.push_str(&fragment);
+        }
+        topic
+    }
 }
 
 #[derive(Default)]
@@ -121,13 +157,8 @@ impl Book {
     pub fn info(&self) -> ApiResult<BookInfo> {
         let system = self.chm.system()?;
         let default_topic = system.default_topic.as_deref().map(|raw| {
-            self.local("/", raw).map_or_else(
-                || raw.to_owned(),
-                |(entry, fragment)| match fragment {
-                    Some(fragment) => format!("{}#{fragment}", entry.path),
-                    None => entry.path.clone(),
-                },
-            )
+            self.local("/", raw)
+                .map_or_else(|| raw.to_owned(), Page::topic)
         });
         Ok(BookInfo {
             schema_version: SCHEMA_VERSION,
@@ -164,30 +195,51 @@ impl Book {
         (!entry.is_dir() && !entry.is_system()).then_some(entry)
     }
 
-    fn local(&self, base: &str, href: &str) -> Option<(&Entry, Option<String>)> {
+    fn local(&self, base: &str, href: &str) -> Option<Page> {
         let LinkTarget::Internal { path, fragment } = resolve_link(base, href, self.path_encoding)
         else {
             return None;
         };
-        Some((self.entry(&path)?, fragment))
+        let entry = self.entry(&path)?;
+        // resolve_link 只解析条目和锚点。与正文链接相同，只截取 # 之前的第一个 ?，
+        // 不解码、重排或重复转义查询参数。保留空查询，转义元数据中未编码的字符。
+        const QUERY: &AsciiSet = &percent_encoding::CONTROLS
+            .add(b' ')
+            .add(b'"')
+            .add(b'<')
+            .add(b'>');
+        let query = href
+            .trim()
+            .split('#')
+            .next()?
+            .split_once('?')
+            .map(|(_, raw)| utf8_percent_encode(raw, QUERY).to_string());
+        Some(Page {
+            path: entry.path.clone(),
+            query,
+            fragment,
+        })
     }
 
-    pub fn default_page(&self) -> ApiResult<(String, Option<String>)> {
+    pub fn default_page(&self) -> ApiResult<Page> {
         self.chm
             .system()?
             .default_topic
             .as_deref()
             .and_then(|href| self.local("/", href))
-            .filter(|(entry, _)| is_page(entry))
+            .filter(|page| html_path(&page.path))
             .or_else(|| {
                 self.chm
                     .container()
                     .entries()
                     .iter()
                     .find(|entry| is_page(entry))
-                    .map(|entry| (entry, None))
+                    .map(|entry| Page {
+                        path: entry.path.clone(),
+                        query: None,
+                        fragment: None,
+                    })
             })
-            .map(|(entry, fragment)| (entry.path.clone(), fragment))
             .ok_or(ApiError::NotFound)
     }
 
@@ -203,17 +255,18 @@ impl Book {
         let pages = topics
             .into_iter()
             .filter_map(|topic| {
-                let (entry, fragment) = self.local("/", &topic.local)?;
-                if !is_page(entry)
-                    || page_url("", &entry.path, fragment.as_deref()).is_err()
-                    || !seen.insert((entry.path.as_str(), fragment.clone()))
+                let page = self.local("/", &topic.local)?;
+                if !html_path(&page.path)
+                    || page.url("").is_err()
+                    || !seen.insert((page.path.clone(), page.query.clone(), page.fragment.clone()))
                 {
                     return None;
                 }
                 Some(AlinkPage {
-                    title: topic.title.unwrap_or_else(|| entry.path.clone()),
-                    path: entry.path.clone(),
-                    fragment,
+                    title: topic.title.unwrap_or_else(|| page.path.clone()),
+                    path: page.path,
+                    query: page.query,
+                    fragment: page.fragment,
                 })
             })
             .take(limit)
@@ -221,7 +274,7 @@ impl Book {
         Ok(Some(pages))
     }
 
-    pub fn locator_page(&self, locator: &Locator) -> ApiResult<(String, Option<String>)> {
+    pub fn locator_page(&self, locator: &Locator) -> ApiResult<Page> {
         validate_locator(locator)?;
         if locator.book != self.id {
             return Err(ApiError::NotFound);
@@ -231,27 +284,30 @@ impl Book {
             .entry(&path)
             .or_else(|| self.entry(&locator.path))
             .ok_or(ApiError::NotFound)?;
-        Ok((entry.path.clone(), locator.fragment.clone()))
+        Ok(Page {
+            path: entry.path.clone(),
+            query: None,
+            fragment: locator.fragment.clone(),
+        })
     }
 
-    pub fn cross_book_page(
-        &self,
-        raw_path: &str,
-        raw_fragment: Option<&str>,
-    ) -> ApiResult<(String, Option<String>)> {
+    pub fn cross_book_page(&self, raw_path: &str, raw_fragment: Option<&str>) -> ApiResult<Page> {
         if raw_path.trim().is_empty() || raw_path == "/" {
-            return self.default_page().map(|(path, default_fragment)| {
-                let fragment = raw_fragment
-                    .map(|value| decode_fragment(value, self.path_encoding))
-                    .or(default_fragment);
-                (path, fragment)
-            });
+            let mut page = self.default_page()?;
+            if let Some(raw) = raw_fragment {
+                page.fragment = Some(decode_fragment(raw, self.path_encoding));
+            }
+            return Ok(page);
         }
         let path =
             resolve_other_book_path(raw_path, self.path_encoding).ok_or(ApiError::InvalidInput)?;
         let entry = self.entry(&path).ok_or(ApiError::NotFound)?;
         let fragment = raw_fragment.map(|value| decode_fragment(value, self.path_encoding));
-        Ok((entry.path.clone(), fragment))
+        Ok(Page {
+            path: entry.path.clone(),
+            query: None,
+            fragment,
+        })
     }
 
     pub fn toc(&self) -> ApiResult<&Toc> {
@@ -291,14 +347,14 @@ impl Toc {
             let local =
                 href.and_then(|href| book.local(base, href).or_else(|| book.local("/", href)));
             trail.push(id);
-            let (path, fragment) = match local {
-                Some((entry, fragment)) => {
-                    let sections = self.by_path.entry(entry.path.clone()).or_default();
+            let (path, query, fragment) = match local {
+                Some(page) => {
+                    let sections = self.by_path.entry(page.path.clone()).or_default();
                     sections.first.get_or_insert(id);
                     sections.ancestors.extend(trail.iter().copied());
-                    (Some(entry.path.clone()), fragment)
+                    (Some(page.path), page.query, page.fragment)
                 }
-                None => (None, None),
+                None => (None, None, None),
             };
             self.nodes.push(Node {
                 id,
@@ -306,6 +362,7 @@ impl Toc {
                 parent_id,
                 title: item.name.clone(),
                 path,
+                query,
                 fragment,
                 href: href.cloned(),
             });
@@ -467,13 +524,15 @@ pub(crate) fn local_file(file: &Path) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn is_page(entry: &Entry) -> bool {
-    !entry.is_system()
-        && !entry.is_dir()
-        && entry.path.rsplit_once('.').is_some_and(|(_, ext)| {
-            ["htm", "html", "xhtml", "shtml", "xht"]
-                .iter()
-                .any(|html| ext.eq_ignore_ascii_case(html))
-        })
+    !entry.is_system() && !entry.is_dir() && html_path(&entry.path)
+}
+
+fn html_path(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["htm", "html", "xhtml", "shtml", "xht"]
+            .iter()
+            .any(|html| ext.eq_ignore_ascii_case(html))
+    })
 }
 
 fn seconds(time: SystemTime) -> i64 {

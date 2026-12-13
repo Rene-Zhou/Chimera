@@ -188,7 +188,7 @@ fn registered_a_cannot_read_or_embed_b_on_either_scheme() {
         let b = sessions
             .open(sample("cross-book-b.chm"), generation, None)
             .unwrap();
-        let b_path = b.book.default_page().unwrap().0;
+        let b_path = b.book.default_page().unwrap().path;
         let right = &b.base;
         let wrong = b.base.replace(&b.token, &a.token);
         let missing = if mapped {

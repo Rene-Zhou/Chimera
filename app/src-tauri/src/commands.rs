@@ -14,7 +14,7 @@ use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
 use crate::book::{
-    Book, BookInfo, Node, hash_book, local_file, locator_path, page_url, validate_file_path,
+    Book, BookInfo, Node, Page, hash_book, local_file, locator_path, validate_file_path,
     validate_locator,
 };
 use crate::open_requests::OpenRequest;
@@ -152,7 +152,7 @@ pub(crate) async fn open_book(
 fn activate(
     state: &AppState,
     book: Book,
-    (path, fragment): (String, Option<String>),
+    page: Page,
     locator: Option<Locator>,
     generation: u64,
     source: Option<&Session>,
@@ -161,7 +161,7 @@ fn activate(
     let saved = book.saved(true)?;
     let session = state.sessions.open(Arc::new(book), generation, source)?;
     let opened = (|| {
-        let url = page_url(&session.base, &path, fragment.as_deref())?;
+        let url = page.url(&session.base)?;
         state.save_book(saved)?;
         // 返回会话后界面会并行读取目录和展开状态，因此先完成旧节点 ID 的换算。
         state.store.migrate_v1_toc(&info.book, |paths| {
@@ -177,7 +177,7 @@ fn activate(
             content_base: session.base.clone(),
             url,
             locator: locator.map(|locator| Locator {
-                path: locator_path(&path).into_owned(),
+                path: locator_path(&page.path).into_owned(),
                 ..locator
             }),
         })
@@ -231,9 +231,9 @@ fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResul
     sessions.while_current(generation, Some(source), || Ok(()))?;
     let book = &source.book;
     let info = book.info()?;
-    let (path, fragment) = book.default_page()?;
+    let page = book.default_page()?;
     let session = sessions.open(book.clone(), generation, Some(source))?;
-    let url = page_url(&session.base, &path, fragment.as_deref()).inspect_err(|_| {
+    let url = page.url(&session.base).inspect_err(|_| {
         let _ = sessions.close(&session.token);
     })?;
     Ok(OpenedBook {
@@ -1045,7 +1045,11 @@ mod tests {
             other
                 .cross_book_page(&link.path, link.fragment.as_deref())
                 .unwrap(),
-            ("/index.htm".into(), Some("A".into())),
+            Page {
+                path: "/index.htm".into(),
+                query: None,
+                fragment: Some("A".into())
+            },
         );
         assert!(matches!(
             parse_cross_link(&session, query),
@@ -1225,6 +1229,7 @@ mod tests {
             AlinkResult {
                 available: true,
                 pages: vec![crate::book::AlinkPage {
+                    query: None,
                     title: "Sample".into(),
                     path: "/index.htm".into(),
                     fragment: Some("part".into()),
@@ -1332,7 +1337,7 @@ mod tests {
             let b = sessions
                 .open(crate::tests::sample("cross-book-b.chm"), generation, None)
                 .unwrap();
-            let a_page = a.book.default_page().unwrap().0;
+            let a_page = a.book.default_page().unwrap().path;
             let a_url = format!("{}{}", a.base, a_page.trim_start_matches('/'));
             let get = |url: &str| {
                 let request = Request::builder().uri(url).body(Vec::new()).unwrap();
@@ -1347,7 +1352,7 @@ mod tests {
             assert_eq!(get(&a_url), StatusCode::OK);
 
             let second = fork_book(&sessions, &a, generation).unwrap();
-            let b_page = b.book.default_page().unwrap().0;
+            let b_page = b.book.default_page().unwrap().path;
             let b_wrong_base = b.base.replace(&b.token, &second.session);
             assert_eq!(
                 get(&format!("{b_wrong_base}{}", b_page.trim_start_matches('/'))),
