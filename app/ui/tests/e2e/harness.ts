@@ -72,6 +72,14 @@ const MANY = `<!doctype html><html><head><meta charset="utf-8"><title>Many shutt
 <p>A third brass shutter at the top.</p>
 </body></html>`;
 
+/** 显式写了白底黑字与彩色单元格的页面：检验颜色重映射（theme.remap）。 */
+const COLORS = `<!doctype html><html><head><meta charset="utf-8"><title>Colors</title></head><body>
+<h1>Colors</h1>
+<p id="black" style="color:#000000">Explicit black text.</p>
+<table><tr><td id="white" bgcolor="#ffffff">white cell</td><td id="tinted" style="background:#ffcc00">tinted cell</td></tr></table>
+<p><font id="font" color="black">font tag</font></p>
+</body></html>`;
+
 const BIG = "3".repeat(64);
 /** 9000 项目录：10 个一级章节，每章 899 个子项。 */
 function bigToc(): Node[] {
@@ -100,10 +108,10 @@ export const BOOKS: BookDef[] = [
           { title: "Logbook", path: "/log.htm" },
         ],
       },
-      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Evil page", path: "/evil.htm" }] },
+      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
     ],
     index: [{ title: "Beacon", path: "/beacon.htm" }, { title: "Logbook", path: "/log.htm" }, { title: "Shutter", path: "/many.htm" }, { title: "Shutter", path: "/beacon.htm" }],
-    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/evil.htm": EVIL },
+    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/evil.htm": EVIL, "/colors.htm": COLORS },
   },
   {
     key: "anchors",
@@ -205,7 +213,8 @@ function mockIpc(data: {
       info: { schema_version: 1, book: book.id, file: book.file, title: book.title, default_topic: book.defaultPage, lcid: 1033, encoding: "utf-8", entry_count: 10, keyword_count: book.index.length },
       session,
       content_base: base,
-      url: base + book.defaultPage.slice(1),
+      // 与 Rust 一致：带 Locator 打开时直接在该页打开。
+      url: base + ((locator as { path?: string } | null)?.path ?? book.defaultPage).slice(1).split("/").map(encodeURIComponent).join("/"),
       locator,
     };
   };
