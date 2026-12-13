@@ -43,6 +43,9 @@ importers:
       cmdk:
         specifier: 1.1.1
         version: 1.1.1(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      get-nonce:
+        specifier: 1.0.1
+        version: 1.0.1
       i18next:
         specifier: 27.2.12
         version: 27.2.12(typescript@7.0.2)

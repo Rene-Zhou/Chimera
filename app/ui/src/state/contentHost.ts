@@ -151,6 +151,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       callHooks("onFindResult", tab, message.payload);
       return;
     case "revealResult":
+      callHooks("onRevealResult", tab, message.payload);
       return;
   }
 }

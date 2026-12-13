@@ -12,6 +12,7 @@ import type { Tab } from "./tabs";
 export type ReadyPayload = Extract<ContentToHost, { type: "ready" }>["payload"];
 export type SwipePayload = Extract<ContentToHost, { type: "swipe" }>["payload"];
 export type FindResult = Extract<ContentToHost, { type: "findResult" }>["payload"];
+export type RevealResult = Extract<ContentToHost, { type: "revealResult" }>["payload"];
 
 export interface NavigationTarget {
   path: string;
@@ -31,6 +32,8 @@ export interface ReaderHooks {
   onSwipe?(tab: Tab, payload: SwipePayload): void;
   /** 页内查找结果（F6）。 */
   onFindResult?(tab: Tab, payload: FindResult): void;
+  /** reveal 请求的回应（C1、C10 定位是否成功）。 */
+  onRevealResult?(tab: Tab, payload: RevealResult): void;
   /** 快捷键（历史、查找、缩放）。返回 true 表示已处理。 */
   onShortcut?(action: ContentShortcut, tab: Tab | null): boolean;
   /** 后退 / 前进是否可用（页面工具栏按钮状态）。 */
