@@ -210,7 +210,14 @@
   .doc { flex: 1; min-height: 0; position: relative; overflow: clip; background: var(--ch-frame-paper, var(--ch-page-paper)); }
   /* iframe 底色跟随书页配色（reader/theme.ts 在 .doc 上设置 --ch-frame-paper；“书的原样”时为白纸），
      书页加载与主题下发之前也不会闪出与书页不同的底色。 */
-  .doc iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: var(--ch-frame-paper, var(--ch-page-paper)); color-scheme: var(--ch-frame-scheme, light); }
+  .doc iframe {
+    position: absolute; inset: 0; width: 100%; height: 100%; border: 0;
+    background: var(--ch-frame-paper, var(--ch-page-paper));
+    color-scheme: var(--ch-frame-scheme, light);
+    /* WebKit 可能在书页主题下发前，按外层 iframe 的样式创建滚动条。透明轨道会露出白底。 */
+    --chimera-scroll-track: var(--ch-frame-paper, var(--ch-page-paper));
+    --chimera-scroll-ink: var(--ch-frame-ink, var(--ch-page-ink));
+  }
   /* 待显示和备用页保留排版宽高，移出阅读区域。WebKit 会在书页移入时更新滚轮命中区域。 */
   .doc iframe[data-staged] { left: 100%; }
   .findbar { flex: none; height: 38px; display: flex; align-items: center; gap: 6px; padding: 0 8px; border-bottom: 1px solid var(--ch-border); background: var(--ch-bg-surface); }

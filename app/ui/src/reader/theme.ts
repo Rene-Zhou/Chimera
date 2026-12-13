@@ -23,7 +23,7 @@ export function themePayloadFor(state: ThemeInputs, dark: boolean): ThemePayload
 }
 
 /**
- * 文档区（书页容器）的颜色变量：`--ch-page-*` 与 iframe 底色 `--ch-frame-paper`。
+ * 文档区（书页容器）的颜色变量：`--ch-page-*` 与 iframe 的纸色、墨色和明暗。
  * 书页加载前和主题下发前，iframe 底色就是书页纸色；“书的原样”时书自己的底色未知，按白纸显示，
  * 外壳其余部分用当前界面方案的书页颜色（DESIGN §3.6“外壳里的书页颜色”）。
  */
@@ -32,6 +32,7 @@ export function pageVarsFor(state: ThemeInputs, dark: boolean): Record<string, s
   const page = resolvePageColors(state.pageScheme, ctx);
   const vars = pageCssVars(page ?? resolveVariant(ctx.scheme, ctx.mode).page);
   vars["--ch-frame-paper"] = page ? page.paper : "#ffffff";
+  vars["--ch-frame-ink"] = page ? page.ink : "#000000";
   vars["--ch-frame-scheme"] = page ? page.mode : "light";
   return vars;
 }

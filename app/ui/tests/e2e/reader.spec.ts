@@ -3,7 +3,7 @@
  * 逐处命中、书签备注、ALink、v1 导入引导。书页是 A 层样本，经真实 bridge.js 握手。
  */
 import { expect, test, type Page } from "@playwright/test";
-import { readingSchemes } from "../../src/design/schemes";
+import { presetSchemes, readingSchemes } from "../../src/design/schemes";
 import { BOOKS, MOD, openToc, setup, type Harness } from "./harness";
 
 const rgb = (hex: string) => {
@@ -775,6 +775,33 @@ test("后退不抢走正在使用的筛选框焦点", async ({ page }) => {
   await expect(h.frame().locator("h1")).toHaveText("Signal Station");
   await expect(page.locator("iframe[data-testid=content-frame]")).toHaveCSS("opacity", "1");
   await expect(input).toBeFocused();
+});
+
+test("正文滚动条底色与轨道跟随纸色，切回原样时撤销", async ({ page }) => {
+  const h = await setup(page, { settings: { "appearance.mode": "dark", "reading.zoom": 140 } });
+  await openToc(page, "Tests", "Links");
+  await expect(h.frame().locator("h1")).toHaveText("Links");
+  // WebKit 可能使用外层 iframe 绘制滚动条，仅检查书页内的 html/body 会漏掉白色轨道。
+  const colors = (el: Element) => {
+    const parts = ["::-webkit-scrollbar", "::-webkit-scrollbar-track", "::-webkit-scrollbar-corner"];
+    return parts.map((part) => getComputedStyle(el, part).backgroundColor);
+  };
+  const owner = page.locator('iframe[data-testid="content-frame"]:not([hidden])');
+  const check = async (paper: string, ink: string, original = false) => {
+    await expect.poll(() => owner.evaluate(colors)).toEqual(Array(3).fill(rgb(paper)));
+    expect(await owner.evaluate((el) => getComputedStyle(el).getPropertyValue("--chimera-scroll-ink").trim())).toBe(ink);
+    for (const tag of ["html", "body"]) {
+      await expect.poll(() => h.frame().locator(tag).evaluate(colors)).toEqual(Array(3).fill(original ? "rgba(0, 0, 0, 0)" : rgb(paper)));
+    }
+  };
+  const dark = presetSchemes.nord.dark.page;
+  await check(dark.paper, dark.ink);
+  await page.getByRole("button", { name: "字号与主题" }).click();
+  const pop = page.getByTestId("reading-popover");
+  await pop.getByRole("button", { name: /米黄/ }).click();
+  await check(readingSchemes.sepia.page.paper, readingSchemes.sepia.page.ink);
+  await pop.getByRole("button", { name: /原样/ }).click();
+  await check("#ffffff", "#000000", true);
 });
 
 test("正文和内嵌滚动容器与外壳共用同一尺寸的滚动条", async ({ page }) => {

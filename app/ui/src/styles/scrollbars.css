@@ -1,6 +1,8 @@
 /* 同时供外壳和独立的 CHM 文档使用。未指定书页配色时沿用文本颜色。 */
 ::-webkit-scrollbar { width: 9px; height: 9px; }
-::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar, ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner {
+  background: var(--chimera-scroll-track, transparent);
+}
 ::-webkit-scrollbar-thumb {
   border-radius: 8px;
   border: 2px solid transparent;
@@ -12,6 +14,6 @@
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in srgb, var(--chimera-scroll-ink, currentColor) 26%, transparent) transparent;
+    scrollbar-color: color-mix(in srgb, var(--chimera-scroll-ink, currentColor) 26%, transparent) var(--chimera-scroll-track, transparent);
   }
 }

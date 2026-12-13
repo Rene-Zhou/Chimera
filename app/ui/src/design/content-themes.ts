@@ -123,7 +123,8 @@ export function buildContentThemeCss(
 
   if (p) {
     lines.push(
-      `:root{color-scheme:${p.mode};--chimera-scroll-ink:var(--chimera-ink);--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
+      `:root{color-scheme:${p.mode};--chimera-scroll-ink:var(--chimera-ink);--chimera-scroll-track:var(--chimera-paper);` +
+        `--chimera-paper:${p.paper};--chimera-ink:${p.ink};` +
         `--chimera-ink-muted:${p.inkMuted};--chimera-link:${p.link};--chimera-rule:${p.hairline};` +
         `--chimera-selection:${p.selection};--chimera-mark:${p.hit};` +
         `--chimera-mark-current:${p.hitCurrent};--chimera-flash:${p.flash};` +
