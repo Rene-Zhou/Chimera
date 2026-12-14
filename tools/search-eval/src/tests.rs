@@ -1,6 +1,12 @@
 use super::*;
 use chimera_testkit::built_fixtures;
 
+fn build(path: &Path, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
+    let chm = Chm::open_path(path)?;
+    let paths = PathIndex::build(chm.container().as_ref());
+    build_chm(&chm, &paths, dir, book)
+}
+
 #[test]
 fn fixture_search_expectations() -> anyhow::Result<()> {
     let mut checked = 0;
@@ -243,4 +249,111 @@ fn gate_rejects_wrong_book_or_query_count() {
         assert!(validate_manifest(&actual, &expected).is_err());
     }
     assert!(validate_manifest(&expected[..1], &expected).is_err());
+}
+
+#[test]
+fn uses_actual_toc_for_nested_and_fallback_scopes() -> Result<()> {
+    for (name, scope, word, expected) in [
+        (
+            "basic-utf8",
+            "/Signal Station/Beacon",
+            "hilltop",
+            "/beacon.htm",
+        ),
+        ("no-hhc", "/Measuring", "measuring", "/measure.htm"),
+    ] {
+        let fixture = built_fixtures("chmcmd")?
+            .into_iter()
+            .find(|f| f.case() == name)
+            .unwrap();
+        let tmp = tempfile::tempdir()?;
+        let (index, toc) = build(
+            fixture.chm_path(),
+            &tmp.path().join("index"),
+            BookId::from_content(&fs::read(fixture.chm_path())?),
+        )?;
+        let result = index.search(&SearchQuery {
+            text: word.into(),
+            mode: MatchMode::Relevance,
+            scope: Scope::TocSubtree(toc.scope(scope)?),
+            limit: 10,
+        })?;
+        assert_eq!(result.total_pages, 1);
+        assert_eq!(result.hits[0].path, expected);
+        assert_eq!(result.hits[0].section_path.join("/"), scope[1..]);
+    }
+    Ok(())
+}
+
+#[test]
+fn library_dev_queries_every_book_and_scores_each_target_independently() -> Result<()> {
+    let report = library::development()?;
+    assert_eq!((report.scores.queries, report.searches), (7, 28));
+    assert_eq!((report.scores.any, report.scores.all), (7, 7));
+    assert_eq!((report.scores.pairs, report.scores.found), (11, 11));
+    assert_eq!(report.per_book.len(), 4);
+    Ok(())
+}
+
+#[test]
+fn library_rejects_wrong_book_and_hits_outside_top_three() -> Result<()> {
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(include_str!("../library-dev.json"))?;
+    // A 的 /index.htm 有 port，basic 的同路径没有。第三本有命中，但没有标注。
+    manifest["queries"] = serde_json::json!([{
+        "q":"port", "relevant":{
+            "cross-book-a.chm":[{"path":"/INDEX.htm","grade":2}],
+            "basic-utf8.chm":[{"path":"/index.htm","grade":2}]
+        }
+    }]);
+    let root = chimera_testkit::fixtures_dir().join("chm-built/chmcmd");
+    let run = |value: &serde_json::Value| library::evaluate(&root, &serde_json::to_vec(value)?);
+    let report = run(&manifest)?;
+    assert_eq!(
+        (report.scores.any, report.scores.all, report.searches),
+        (1, 0, 4)
+    );
+    assert_eq!((report.scores.pairs, report.scores.found), (2, 1));
+    let mut missing = manifest.clone();
+    missing["books"]
+        .as_object_mut()
+        .unwrap()
+        .remove("basic-utf8.chm");
+    assert!(run(&missing).is_err());
+    let mut wrong = manifest.clone();
+    wrong["books"]["basic-utf8.chm"] = manifest["books"]["cross-book-a.chm"].clone();
+    assert!(run(&wrong).is_err());
+    manifest["queries"][0]["q"] = "航标".into();
+    manifest["queries"][0]["relevant"] = serde_json::json!({
+        "p3-search.chm":[{"path":"/noise.htm","grade":2}]
+    });
+    let report = run(&manifest)?;
+    assert_eq!(
+        (report.scores.any, report.scores.all, report.scores.found),
+        (0, 0, 0)
+    );
+    Ok(())
+}
+
+#[test]
+fn actual_repeated_reference_preserves_first_section_and_branch_membership() -> Result<()> {
+    let root = chimera_testkit::fixtures_dir().join("chm-built/chmcmd/p3-search.chm");
+    let tmp = tempfile::tempdir()?;
+    let (index, toc) = build(
+        &root,
+        &tmp.path().join("index"),
+        BookId::from_content(&fs::read(&root)?),
+    )?;
+    let relay = toc.scope("/Signal Station/Logbook/Relay")?;
+    assert_eq!(relay, 4);
+    let hits = index.search(&SearchQuery {
+        text: "航标".into(),
+        mode: MatchMode::Relevance,
+        scope: Scope::TocSubtree(relay),
+        limit: 10,
+    })?;
+    assert_eq!(hits.total_pages, 1);
+    assert_eq!(hits.hits[0].path, "/beacon.htm");
+    assert_eq!(hits.hits[0].section_path, ["Signal Station", "Beacon"]);
+    Ok(())
 }

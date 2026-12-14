@@ -16,6 +16,7 @@ const CASES: &[&str] = &[
     "enc-big5",
     "enc-gbk",
     "no-hhc",
+    "p3-search",
     "path-tolerance",
 ];
 
