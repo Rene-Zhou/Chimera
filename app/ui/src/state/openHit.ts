@@ -1,14 +1,16 @@
 /** 打开一条搜索命中、书签或索引目标：定位到这一处并高亮（C10）。 */
 import type { Locator } from "../../../bridge/protocol";
 import { openBookFile, openPage } from "./actions";
+import i18n from "../i18n";
+import { notify } from "./ui";
 import { useLibrary } from "./library";
 import { activeTab, useTabs } from "./tabs";
 import { closeOverlay } from "../components/panelUtil";
 
-export async function openLocator(locator: Locator, opts: { newTab: boolean; highlight: boolean; query?: string | null }): Promise<void> {
+export async function openLocator(locator: Locator, opts: { newTab: boolean; highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<void> {
   const { book: _book, ...page } = locator;
   const reveal = { locator: page, highlight: opts.highlight };
-  const target = { path: locator.path, fragment: locator.fragment ?? null, query: opts.query ?? null, reveal };
+  const target = { path: locator.path, fragment: locator.fragment ?? null, query: opts.query ?? null, reveal, ...(opts.valid && { valid: opts.valid }) };
   const tab = activeTab();
   closeOverlay();
   if (tab && tab.bookId === locator.book) {
@@ -25,7 +27,12 @@ export async function openLocator(locator: Locator, opts: { newTab: boolean; hig
   let book = useLibrary.getState().books.find((b) => b.book === locator.book);
   if (!book) {
     await useLibrary.getState().refresh();
+    if (opts.valid && !opts.valid()) return;
     book = useLibrary.getState().books.find((b) => b.book === locator.book);
   }
-  if (book) await openBookFile(book.file, locator, opts.query);
+  if (!book) {
+    notify(i18n.t("errors.deepLinkMissing"));
+    return;
+  }
+  await openBookFile(book.file, { locator, expectedBook: book.book, query: opts.query ?? null, ...(opts.valid && { valid: opts.valid }) });
 }

@@ -300,6 +300,7 @@ test("位置恢复：重启后恢复标签与段落；关闭再从书库打开�
   // 恢复的会话凭证全部是新的
   const opens = (await h.ipc()).filter((c) => c.command === "open_book");
   expect(opens).toHaveLength(2);
+  for (const call of opens) expect(call.args).toMatchObject({ expectedBook: BOOKS[0]!.id });
   // 关闭再从书库打开：position_get → open_book 带位置
   await page.getByRole("tab", { name: /Logbook/ }).getByRole("button", { name: /关闭标签/ }).click({ force: true });
   await page.getByRole("tab", { name: /Many shutters/ }).getByRole("button", { name: /关闭标签/ }).click({ force: true });
@@ -309,7 +310,7 @@ test("位置恢复：重启后恢复标签与段落；关闭再从书库打开�
   await expect(h.frame().locator("h1")).toHaveText("Many shutters");
   await expect.poll(() => scrollY(h)).toBeGreaterThan(2500);
   const last = (await h.ipc()).filter((c) => c.command === "open_book").pop()!.args as { locator?: { path: string } };
-  expect(last.locator?.path).toBe("/many.htm");
+  expect(last).toMatchObject({ expectedBook: BOOKS[0]!.id, locator: { path: "/many.htm" } });
 });
 
 test("页内查找：计数、上一个 / 下一个、Esc 关闭并清除高亮；换页后重新查找", async ({ page }) => {

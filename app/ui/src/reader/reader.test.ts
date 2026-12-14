@@ -384,9 +384,9 @@ describe("标签恢复（F11）", () => {
       expect(snapshotTabs().tabs[0]).not.toHaveProperty("query");
     }
   });
-  it("文件已替换，Rust 拒绝旧位置时用同一路径打开新书，不沿用旧书的位置", async () => {
+  it.each([true, false])("失效位置回退时保留原书身份，拒绝错误会话，文件替换 %s", async (replaced) => {
     const file = "/b/a.chm";
-    const book = "b".repeat(64);
+    const book = replaced ? "b".repeat(64) : BOOK;
     const locator = { book: BOOK, path: "/old.htm" };
     useSettings.setState({ sessionTabs: { active: 0, tabs: [{ file, book: BOOK, kind: "page", locator, query: "old=1" }] } });
     const ipc = installIpc({
@@ -397,8 +397,15 @@ describe("标签恢复（F11）", () => {
       book_toc: () => ({ book, nodes: [] }),
       library_list: () => ({ books: [] }),
     });
-    expect(await restoreTabs()).toBe(1);
-    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([{ path: file, locator }, { path: file }]);
+    expect(await restoreTabs()).toBe(replaced ? 0 : 1);
+    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
+      { path: file, locator, expectedBook: BOOK }, { path: file, expectedBook: BOOK },
+    ]);
+    if (replaced) {
+      expect(useTabs.getState().tabs).toHaveLength(0);
+      expect(ipc.calls).toContainEqual({ command: "close_session", args: { session: "new" } });
+      return;
+    }
     expect(useTabs.getState().tabs[0]).toMatchObject({ bookId: book, pendingReveal: null, url: "chm://localhost/new/new.htm" });
   });
   beforeEach(() => {

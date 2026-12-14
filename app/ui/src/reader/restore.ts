@@ -4,16 +4,15 @@
  *
  * - 保存文件路径、BookId、Locator 和独立的查询串，不保存会话凭证或内容地址；
  * - 每个标签各自 `open_book` 取得独立会话（与新建标签相同的隔离规则）；文件已移动或校验失败的标签跳过，
- *   结束时提示一次；文件内容变了（BookId 不同）时只打开书，不恢复旧位置；
+ *   结束时提示一次；文件内容变了（BookId 不同）时拒绝打开；
  * - 恢复期间不保存，避免把部分结果写回；用户关闭全部标签后保存空列表，下次启动不再恢复。
  */
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { errorCode, invokeCommand } from "../ipc/client";
 import { documentQuery, entryPath, pageUrl, queryContainsSession } from "../lib/paths";
-import { adoptOpened } from "../state/actions";
+import { adoptOpened, openSavedBook } from "../state/actions";
 import { useBooks } from "../state/books";
-import { useLibrary } from "../state/library";
+import { useLibrary, unavailableFile } from "../state/library";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
 import { useTabs } from "../state/tabs";
 import { notify } from "../state/ui";
@@ -84,29 +83,18 @@ export async function restoreTabs(): Promise<number> {
   try {
     for (const [i, entry] of saved.tabs.entries()) {
       let opened;
+      const path = useLibrary.getState().books.find(b => b.book === entry.book)?.file ?? entry.file;
       try {
-        opened = await invokeCommand("open_book", entry.locator ? { path: entry.file, locator: entry.locator } : { path: entry.file });
+        opened = await openSavedBook(path, entry.book, entry.locator);
       } catch (e) {
-        // 位置失效（页面不存在等）时退回只打开书。
-        // Rust 对书已替换（BookId 改变）和页面已删除均返回 not_found。
-        if (entry.locator && (errorCode(e) === "not_found" || errorCode(e) === "invalid_input")) {
-          try {
-            opened = await invokeCommand("open_book", { path: entry.file });
-          } catch {
-            failed += 1;
-            continue;
-          }
-        } else {
-          failed += 1;
-          continue;
+        if (unavailableFile(e)) {
+          useLibrary.getState().mark(entry.book, true);
         }
-      }
-      if (opened.info.book !== entry.book && opened.locator) {
-        // 不会发生（Rust 校验 locator.book），防御性处理：内容变了就不用旧位置。
-        opened = { ...opened, locator: null };
+        failed += 1;
+        continue;
       }
       // 只在 Rust 校验并返回原书的定位时恢复查询，回退到默认页时丢弃旧参数。
-      if (opened.locator && entry.query !== undefined) {
+      if (opened.locator && entry.query !== undefined && !queryContainsSession(entry.query, opened.session)) {
         const url = pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, entry.query);
         if (url) opened = { ...opened, url };
       }

@@ -50,7 +50,7 @@ test("搜索 → 点击命中跳到这一处（C10）", async ({ page }) => {
   const h = await setup(page);
   await page.getByRole("button", { name: "搜索", exact: true }).click();
   await page.getByPlaceholder("搜索全文").fill("brass shutter");
-  await expect(page.getByText("4 处，分布在 2 页")).toBeVisible();
+  await expect(page.getByText("5 处，分布在 2 页")).toBeVisible();
   await expect(page.locator(".sgh").first()).toContainText("Tests");
   // 每一处命中是独立按钮：点第二处
   await page.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();

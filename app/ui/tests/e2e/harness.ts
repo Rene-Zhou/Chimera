@@ -186,7 +186,8 @@ function mockIpc(data: {
   let initial = sessionStorage.getItem("mock-initial-taken") ? null : data.initial;
   const delays = () => (w.__delays ?? {}) as Record<string, number>;
   const failures = () => (w.__failures ?? {}) as Record<string, string>;
-  const jobs = new Map<string, { query: string; polls: number; book: string | null }>();
+  type Job = { query: string; polls: number; book: string | null; limit: number };
+  const jobs = new Map<string, Job>();
   const fail = (code: string) => {
     throw { code };
   };
@@ -270,12 +271,28 @@ function mockIpc(data: {
     library_remove: (a) => {
       const i = library.findIndex((l) => l.book === a.book);
       if (i >= 0) library.splice(i, 1);
+      save("mock-library", library);
       return null;
     },
-    pick_book: () => data.pick,
+    pick_book: () => "__pick" in w ? w.__pick : data.pick,
+    library_add: (a) => {
+      const file = String(a.path);
+      const entry = allBooks.find((b) => b.file === file || b.file.replace("/books/", "/moved/") === file);
+      if (!entry) return fail("not_found");
+      if (a.expectedBook && entry.book !== a.expectedBook) return fail("invalid_input");
+      const old = library.find((b) => b.book === entry.book);
+      const updated = { ...(old ?? entry), file };
+      if (old) Object.assign(old, updated);
+      else library.push(updated);
+      save("mock-library", library);
+      return updated;
+    },
     open_book: (a) => {
-      const book = data.books.find((b) => b.file === a.path) ?? fail("not_found");
-      return open(book as Book, a.locator ?? null);
+      const book = data.books.find((b) => b.file === a.path || b.file.replace("/books/", "/moved/") === a.path);
+      if (!book) return fail("not_found");
+      if (a.expectedBook && a.expectedBook !== book.id) return fail("invalid_input");
+      if (a.locator && !book.pages.includes((a.locator as { path: string }).path)) return fail("not_found");
+      return open(book, a.locator ?? null);
     },
     close_session: (a) => {
       if (!sessions.delete(a.session as string)) fail("session_closed");
@@ -289,18 +306,20 @@ function mockIpc(data: {
     book_toc: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.toc }),
     book_index: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.index }),
     search_start: (a) => {
-      const req = a.request as { query: string; scope: { type: string; session?: string } };
+      const req = a.request as { query: string; limit: number; scope: { type: string; session?: string } };
       const id = `job${jobs.size + 1}`;
       const book = req.scope.type === "session" ? (sessions.get(req.scope.session!)?.book.id ?? null) : null;
-      jobs.set(id, { query: req.query, polls: 0, book });
+      jobs.set(id, { query: req.query, polls: 0, book, limit: req.limit });
       return id;
     },
     search_status: (a) => {
       const job = jobs.get(a.job as string) ?? fail("not_found");
-      const j = job as { query: string; polls: number; book: string | null };
+      const j = job as Job;
       j.polls += 1;
       if (j.polls < 2) return { state: "running", progress: { books_done: 0, books_total: 1, pages_done: 3, pages_total: 6 } };
-      return { state: "finished", result: report(j.query, j.book) };
+      const result = structuredClone((w.__report as ReturnType<typeof report>) ?? report(j.query, j.book));
+      for (const group of result.groups) group.hits = group.hits.slice(0, j.limit);
+      return { state: "finished", result };
     },
     search_cancel: () => null,
     // 与 Rust 一致：按 UTF-8 解码会话前缀之后的路径，精确匹配优先、再大小写不敏感，返回条目的规范路径与地址。
