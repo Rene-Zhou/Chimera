@@ -268,30 +268,24 @@ interface SettingsState extends Settings {
   setDraft(draft: SchemeDraft | null): void;
 }
 
-// session.tabs 是完整快照，独占一个顶层键。与偏好分开排队，切换无需等待
-// 偏好写入；同一队列始终只发一个请求，在途期间同键只保留最新值。
-function writer() {
-  const pending = new Map<string, Json>();
-  let saving: Promise<void> | null = null;
-  function flush() {
-    if (saving || !pending.size) return saving;
-    const patch: JsonObject = Object.fromEntries(pending);
-    pending.clear();
-    saving = invokeCommand("settings_merge", { patch }).catch(() => {
-      // 存储失败保留当前窗口的本地选择。
-    }).then(() => {
-      saving = null;
-      flush();
-    });
-    return saving;
-  }
-  return { pending, flush };
-}
-
-const preferences = writer();
-const session = writer();
-const { pending } = preferences;
+const pending = new Map<string, Json>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let saving: Promise<void> | null = null;
+
+// 会话快照独占一个顶层键。旧请求的回执可能晚于 WebView 退出，
+// 所以后续快照最多合并到本轮微任务，提交顺序由宿主保证。
+let queuedTabs: Json | undefined;
+const tabWrites = new Set<Promise<void>>();
+
+function sendTabs() {
+  if (queuedTabs === undefined) return;
+  const patch = { [SETTING_KEYS.sessionTabs]: queuedTabs };
+  queuedTabs = undefined;
+  const write = invokeCommand("settings_merge", { patch }).catch(() => {
+    // 存储失败保留本地选择，后续快照仍可提交。
+  }).then(() => { tabWrites.delete(write); });
+  tabWrites.add(write);
+}
 
 /** 写入任意键（迁移时清空旧键用）。 */
 export function persistRaw(key: string, value: Json) {
@@ -302,11 +296,16 @@ export function persistRaw(key: string, value: Json) {
 export async function flushSettings(): Promise<void> {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
-  for (;;) {
-    const prefs = preferences.flush();
-    const tabs = session.flush();
-    if (!prefs && !tabs) return;
-    await Promise.all([prefs, tabs]);
+  while (saving || pending.size || queuedTabs !== undefined || tabWrites.size) {
+    sendTabs();
+    if (!saving && pending.size) {
+      const patch: JsonObject = Object.fromEntries(pending);
+      pending.clear();
+      saving = invokeCommand("settings_merge", { patch }).catch(() => {
+        // 存储失败保留当前窗口的本地选择。
+      }).then(() => { saving = null; });
+    }
+    await Promise.all([saving, ...tabWrites]);
   }
 }
 
@@ -316,8 +315,10 @@ function macWindow() {
 
 function persist(key: string, value: Json) {
   if (key === SETTING_KEYS.sessionTabs) {
-    session.pending.set(key, value);
-    void session.flush();
+    const scheduled = queuedTabs !== undefined;
+    queuedTabs = value;
+    if (!tabWrites.size) sendTabs();
+    else if (!scheduled) queueMicrotask(sendTabs);
     return;
   }
   pending.set(key, value);

@@ -96,7 +96,7 @@ it("同一本书快速切换，继续阅读取最新位置且旧写入不能晚�
   expect(committed).toEqual([{ locator: a.position }, { locator: latest }]);
 });
 
-it("旧位置快照写入中快速切换，放行后只提交最新选择，防抖到期也不回滚", async () => {
+it("旧位置快照写入中快速切换，本轮只追加最新选择，防抖到期也不回滚", async () => {
   const slow = gate();
   ipc.handlers.settings_merge = () => slow.wait;
   useTabs.getState().update(a.id, { position: { ...a.position!, progress: 0.7 } });
@@ -106,6 +106,8 @@ it("旧位置快照写入中快速切换，放行后只提交最新选择，防�
     for (const id of [a.id, b.id, a.id]) useTabs.getState().activate(id);
     expect(useSettings.getState().sessionTabs?.active).toBe(0);
     expect(writes()).toHaveLength(1);
+    await Promise.resolve();
+    expect(writes().map(s => s.active)).toEqual([1, 0]);
   } finally {
     slow.release();
   }
@@ -113,6 +115,27 @@ it("旧位置快照写入中快速切换，放行后只提交最新选择，防�
   expect(writes().map(s => s.active)).toEqual([1, 0]);
   await vi.advanceTimersByTimeAsync(2000);
   expect(writes()).toHaveLength(2);
+});
+
+it("切回第二个标签后即使第一笔尚未返回，退出前宿主也已收到最终选择", async () => {
+  const slow = gate();
+  ipc.handlers.settings_merge = () => writes().length === 1 ? slow.wait : null;
+  useTabs.getState().activate(a.id);
+  useTabs.getState().activate(b.id);
+  let done = false;
+  try {
+    // 模拟 WebView 在旧请求完成之前退出。既没有 pagehide，也没有计时器回调。
+    await Promise.resolve();
+    expect(writes().map(s => s.active)).toEqual([0, 1]);
+    const saving = flushSettings().then(() => { done = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(done).toBe(false);
+    slow.release();
+    await saving;
+  } finally {
+    slow.release();
+  }
+  expect(writes().map(s => s.active)).toEqual([0, 1]);
 });
 
 it("滚动只在停止后合并一次位置快照，标题等变化不重复写库", async () => {

@@ -674,6 +674,7 @@ pub(crate) async fn settings_get(
 pub(crate) async fn settings_merge(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
     patch: Value,
 ) -> ApiResult<()> {
     if !patch.is_object() {
@@ -696,13 +697,28 @@ pub(crate) async fn settings_merge(
     let writing = patch
         .get("session.tabs")
         .map(|_| state.session_writes.begin());
+    let order = request
+        .headers()
+        .get(crate::session_writes::ORDER_HEADER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .map(|number| {
+            state
+                .sessions
+                .generation()
+                .map(|generation| (generation, number))
+        })
+        .transpose()?;
     blocking(move || {
-        // 在工作线程完成事务时释放，退出不等主线程上的窗口通知。
-        let _writing = writing;
-        #[cfg(target_os = "macos")]
-        return crate::desktop::merge_preferences(&store, patch);
-        #[cfg(not(target_os = "macos"))]
-        Ok(store.merge_settings(&patch)?)
+        let merge = |patch: Value| -> ApiResult<()> {
+            #[cfg(target_os = "macos")]
+            return crate::desktop::merge_preferences(&store, patch);
+            #[cfg(not(target_os = "macos"))]
+            Ok(store.merge_settings(&patch)?)
+        };
+        match writing {
+            Some(write) => write.merge_tabs(order, patch, merge),
+            None => merge(patch),
+        }
     })
     .await?;
     #[cfg(target_os = "macos")]

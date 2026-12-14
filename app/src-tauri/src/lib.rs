@@ -227,15 +227,21 @@ fn valid_key(headers: &HeaderMap, secret: &str) -> bool {
 
 fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) -> String {
     let dev = serde_json::to_string(&dev_origin).expect("serialize development origin");
+    let order = session_writes::ORDER_HEADER;
     format!(
         r#"(() => {{
             const origin = location.protocol + "//" + location.host;
             if (window !== window.top || (origin !== "{APP_ORIGIN}" && origin !== {dev})
                 || !["/", "/index.html"].includes(location.pathname)) return;
+            let tabOrder = 0;
             Object.defineProperty(window, "chimeraInvoke", {{
-                value: (command, args = {{}}) => window.__TAURI_INTERNALS__.invoke(
-                    command, args, {{ headers: {{ "{IPC_HEADER}": "{secret}" }} }}
-                )
+                value: (command, args = {{}}) => {{
+                    const headers = {{ "{IPC_HEADER}": "{secret}" }};
+                    if (command === "settings_merge" && args.patch?.["session.tabs"] !== undefined) {{
+                        headers["{order}"] = String(++tabOrder);
+                    }}
+                    return window.__TAURI_INTERNALS__.invoke(command, args, {{ headers }});
+                }}
             }});
             Object.defineProperty(window, "chimeraSmokeEnabled", {{ value: {smoke} }});
         }})();"#
