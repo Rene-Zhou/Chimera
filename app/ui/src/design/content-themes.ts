@@ -142,14 +142,20 @@ export function buildContentThemeCss(
   }
 
   lines.push(
-    `mark[data-chimera-hit]{background:var(--chimera-mark);color:inherit;border-radius:2px;` +
+    // 跨页时 reveal 先于 theme，mark 已按浏览器默认黄底排过版。命中底与墨色必须同时生效，
+    // 不能从黄底渐变，也不能继承链接或书页彩字。原样模式只给标记本身配色。
+    `mark[data-chimera-hit]{background:var(--chimera-mark)!important;color:${(p ?? originalHitColors).ink}!important;` +
+      `-webkit-text-fill-color:currentColor!important;transition:none!important;border-radius:2px;` +
       `box-shadow:0 0 0 1px var(--chimera-mark)}`,
-    `mark[data-chimera-hit="current"]{background:var(--chimera-mark-current);` +
+    `mark[data-chimera-hit="current"]{background:var(--chimera-mark-current)!important;` +
       `box-shadow:0 0 0 2px var(--chimera-mark-current)}`,
-    `[data-chimera-flash]{background:var(--chimera-flash);border-radius:3px;` +
+    // bridge 在静置后标为 done（减少动态效果时静置更久）。只淡出轮廓，保留当前命中。
+    `mark[data-chimera-hit][data-chimera-flash]{outline:2px solid currentColor}`,
+    `mark[data-chimera-hit][data-chimera-flash="done"]{outline-color:transparent;transition:outline-color 1600ms linear!important}`,
+    `[data-chimera-flash]:not([data-chimera-hit]){background:var(--chimera-flash);border-radius:3px;` +
       `transition:background-color 1600ms linear}`,
-    `[data-chimera-flash="done"]{background:transparent}`,
-    `@media (prefers-reduced-motion:reduce){[data-chimera-flash]{transition-duration:2400ms}}`,
+    `[data-chimera-flash="done"]:not([data-chimera-hit]){background:transparent}`,
+    `@media (prefers-reduced-motion:reduce){[data-chimera-flash]:not([data-chimera-hit]){transition-duration:2400ms}}`,
   );
 
   const endSpace = Math.max(0, Math.round(options.endSpacePx ?? 0));
