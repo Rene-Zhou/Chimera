@@ -7,6 +7,7 @@ import { savedPosition } from "../reader/positions";
 import { openDefaultPage, openPage } from "../state/actions";
 import { useBooks } from "../state/books";
 import { showLeft } from "../state/layout";
+import { useSearch } from "../state/search";
 import { requestFocus } from "../state/ui";
 import { sectionPath } from "../lib/sitemap";
 import { tocNodeFor } from "../reader/tocSync";
@@ -55,6 +56,7 @@ export function BookHome({ tab }: { tab: Tab }) {
       <button
         className="home-search"
         onClick={() => {
+          useSearch.getState().set({ scope: "book" });
           showLeft("search");
           requestFocus("search");
         }}

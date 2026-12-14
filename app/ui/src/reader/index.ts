@@ -18,7 +18,7 @@ import { tabById, useTabs, type Tab } from "../state/tabs";
 import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
-import { flushPositions, positionForFile, rememberPosition } from "./positions";
+import { flushPositions, rememberPosition, savedPosition } from "./positions";
 import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
 import { updateSwipe, wheelSwipe } from "./swipe";
 import { sendTheme, watchTheme } from "./theme";
@@ -115,7 +115,7 @@ export function installReader(): () => void {
     onFindResult,
     onShortcut: runShortcut,
     canGo,
-    resolveOpenLocator: positionForFile,
+    resolveOpenLocator: savedPosition,
   });
   const offTheme = watchTheme();
   const offToc = watchTocSync();

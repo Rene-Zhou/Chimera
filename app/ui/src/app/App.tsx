@@ -46,7 +46,7 @@ function useBootstrap() {
       }
       const p = useSettings.getState().panels;
       useLayout.getState().patch({ leftOpen: p.leftOpen, leftWidth: p.leftWidth, leftView: p.leftView, rightOpen: p.rightOpen, rightWidth: p.rightWidth });
-      void useLibrary.getState().refresh();
+      await useLibrary.getState().refresh();
       // 迁移旧设置、恢复上次的标签、首次启动的 v1 导入引导；完成后再处理系统打开请求。
       await startReader(raw);
       const poll = async () => {

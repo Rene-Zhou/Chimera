@@ -10,6 +10,7 @@ import { makeTab, useTabs, type Tab } from "./tabs";
 import { buildTree } from "../lib/sitemap";
 import { useBooks } from "./books";
 import { setTocCurrent } from "./toc";
+import { useLibrary } from "./library";
 import { useUi } from "./ui";
 
 const A = "a".repeat(64);
@@ -30,7 +31,7 @@ let tabB: Tab;
 beforeEach(() => {
   useBookmarks.getState().reset();
   clearResults();
-  useSearch.setState({ query: "x", scope: "book", exact: false });
+  useSearch.setState({ query: "x", scope: "book", exact: false, countOnly: false, subtree: null });
   useUi.setState({ notice: null, toast: null });
   useTabs.setState({ tabs: [], activeId: null });
   tabA = makeTab({ kind: "page", session: "SA", bookId: A, title: "A page", docUrl: "chm://localhost/A/SA/a.htm", path: "/a.htm", ready: true, nav: 1 });
@@ -200,9 +201,47 @@ describe("S5：搜索上下文在状态层核对", () => {
       off();
     }
   });
-  it("书库范围的结果与标签无关；会话变了的书内结果失效", () => {
-    expect(resultsValidFor({ query: "q", scope: "library", exact: false, book: null, session: null, chapterNode: null }, null)).toBe(true);
-    const ran = { query: "q", scope: "book" as const, exact: false, book: A, session: "SA", chapterNode: null };
+  it.each(["switch", "replace", "remove", "register"])("全库轮询期间 %s，取消并丢弃迟到的结果", async change => {
+    const gate = deferred<unknown>();
+    const book = { book: A, file: "a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
+    useLibrary.setState({ books: [book], unavailable: new Set() });
+    ipc = installIpc({
+      search_start: () => "job", search_status: () => gate.promise, search_cancel: () => null,
+      library_remove: () => null, library_list: () => ({ books: [book] }),
+      library_add: () => book, pick_book: () => book.file,
+    });
+    useSearch.setState({ scope: "library" });
+    const off = watchSearchContext();
+    try {
+      const job = runSearch({ scope: { type: "library", session: "SA" }, query: "x", exact: false, limit: 200 }, A);
+      await flush();
+      if (change === "switch") useTabs.getState().activate(tabB.id);
+      if (change === "replace") useTabs.getState().update(tabA.id, { session: "S2", bookId: B });
+      if (change === "remove") await useLibrary.getState().remove(A);
+      if (change === "register") await useLibrary.getState().pick(A);
+      expect(ipc.calls).toContainEqual({ command: "search_cancel", args: { job: "job" } });
+      gate.resolve({ state: "finished", result: { schema_version: 1, groups: [], unavailable_books: [A] } });
+      await job;
+      expect(useSearch.getState()).toMatchObject({ status: "idle", report: null, ran: null });
+      expect(useLibrary.getState().unavailable.size).toBe(0);
+    } finally { off(); }
+  });
+
+  it("迟到的旧书库列表不能复活已移出的书", async () => {
+    const gate = deferred<unknown>();
+    const book = { book: A, file: "a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
+    useLibrary.setState({ books: [book] });
+    installIpc({ library_list: () => gate.promise, library_remove: () => null });
+    const pending = useLibrary.getState().refresh();
+    await useLibrary.getState().remove(A);
+    gate.resolve({ books: [book] });
+    await pending;
+    expect(useLibrary.getState().books).toEqual([]);
+  });
+
+  it("无标签全库搜索和书内搜索分别绑定发起时的会话", () => {
+    expect(resultsValidFor({ query: "q", scope: "library", exact: false, book: null, session: null, chapterNode: null, countOnly: false }, null)).toBe(true);
+    const ran = { query: "q", scope: "book" as const, exact: false, book: A, session: "SA", chapterNode: null, countOnly: false };
     expect(resultsValidFor(ran, { bookId: A, session: "SA" })).toBe(true);
     expect(resultsValidFor(ran, { bookId: A, session: "SX" })).toBe(false);
     expect(resultsValidFor(ran, null)).toBe(false);
