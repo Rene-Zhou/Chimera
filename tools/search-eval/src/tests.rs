@@ -282,9 +282,9 @@ fn uses_actual_toc_for_nested_and_fallback_scopes() -> Result<()> {
 #[test]
 fn library_dev_queries_every_book_and_scores_each_target_independently() -> Result<()> {
     let report = library::development()?;
-    assert_eq!((report.queries, report.searches), (7, 28));
-    assert_eq!((report.any, report.all), (7, 7));
-    assert_eq!((report.pairs, report.found), (11, 11));
+    assert_eq!((report.scores.queries, report.searches), (7, 28));
+    assert_eq!((report.scores.any, report.scores.all), (7, 7));
+    assert_eq!((report.scores.pairs, report.scores.found), (11, 11));
     assert_eq!(report.per_book.len(), 4);
     Ok(())
 }
@@ -303,8 +303,11 @@ fn library_rejects_wrong_book_and_hits_outside_top_three() -> Result<()> {
     let root = chimera_testkit::fixtures_dir().join("chm-built/chmcmd");
     let run = |value: &serde_json::Value| library::evaluate(&root, &serde_json::to_vec(value)?);
     let report = run(&manifest)?;
-    assert_eq!((report.any, report.all, report.searches), (1, 0, 4));
-    assert_eq!((report.pairs, report.found), (2, 1));
+    assert_eq!(
+        (report.scores.any, report.scores.all, report.searches),
+        (1, 0, 4)
+    );
+    assert_eq!((report.scores.pairs, report.scores.found), (2, 1));
     let mut missing = manifest.clone();
     missing["books"]
         .as_object_mut()
@@ -319,7 +322,10 @@ fn library_rejects_wrong_book_and_hits_outside_top_three() -> Result<()> {
         "p3-search.chm":[{"path":"/noise.htm","grade":2}]
     });
     let report = run(&manifest)?;
-    assert_eq!((report.any, report.all, report.found), (0, 0, 0));
+    assert_eq!(
+        (report.scores.any, report.scores.all, report.scores.found),
+        (0, 0, 0)
+    );
     Ok(())
 }
 

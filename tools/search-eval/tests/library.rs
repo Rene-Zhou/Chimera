@@ -1,0 +1,264 @@
+//! 只用 A 层样本，从进程边界检查两个输出流与退出码。
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::Result;
+use chimera_locator::BookId;
+use serde_json::{Value, json};
+
+const A: &str = "private-a.chm";
+const B: &str = "private-b.chm";
+const MANIFEST: &str = "private-manifest.json";
+const FREEZE: &str = "private-freeze.json";
+const DEV: &str = "--library-gold";
+const CHECK: &str = "--library-preflight";
+const SAVE: &str = "--library-freeze";
+const RUN: &str = "--library-summary";
+
+fn sample(root: &Path) -> Result<Value> {
+    let fixtures = chimera_testkit::fixtures_dir().join("chm-built/chmcmd");
+    let mut manifest = json!({
+        "schema_version": 1,
+        "books": {},
+        "queries": [
+            {"q":"brass shutter", "relevant":{
+                (A): [{"path":"/BEACON.htm","grade":2}],
+                (B): [{"path":"/index.htm","grade":2}]
+            }},
+            {"q":"privateAbsentToken", "relevant":{(B): [{"path":"/chapter.htm","grade":2}]}},
+            {"q":"port", "relevant":{(B): [{"path":"/index.htm","grade":2}]}}
+        ]
+    });
+    for (name, source) in [(A, "basic-utf8.chm"), (B, "cross-book-a.chm")] {
+        let data = fs::read(fixtures.join(source))?;
+        manifest["books"][name] = json!(BookId::from_content(&data));
+        fs::write(root.join(name), data)?;
+    }
+    fs::write(root.join(MANIFEST), manifest.to_string())?;
+    Ok(manifest)
+}
+
+fn invoke(root: &Path, args: &[&str], ok: bool) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_chimera-search-eval"))
+        .env("CHIMERA_CORPUS_C", root)
+        .env("RUST_BACKTRACE", "1")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(output.status.success(), ok, "{args:?} {stdout} {stderr}");
+    if args[0] != DEV || !ok {
+        for secret in [
+            root.to_str().unwrap(),
+            "private",
+            "44f1b5a8",
+            "3f76b6ef",
+            "brass shutter",
+            "port",
+            "beacon",
+            "chapter",
+            "hilltop",
+            "signal station",
+            "cross-book",
+            ".htm",
+            ".chm",
+            ".json",
+        ] {
+            for stream in [&stdout, &stderr] {
+                assert!(!stream.to_lowercase().contains(secret), "{stream}");
+            }
+        }
+        if ok {
+            assert!(stderr.is_empty());
+        } else {
+            assert!(stdout.is_empty());
+            assert_eq!(stderr.trim(), "跨书评测无效");
+        }
+    }
+    stdout
+}
+
+#[test]
+fn development_rejects_missing_wrong_book_and_non_page_targets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut data = sample(root)?;
+    for path in [
+        "/absent.htm",
+        "/chapter.htm",
+        "/contents.hhc",
+        "/beacon.htm#part",
+    ] {
+        data["queries"][0]["relevant"][A][0]["path"] = path.into();
+        fs::write(root.join(MANIFEST), data.to_string())?;
+        invoke(root, &[DEV, MANIFEST], false);
+        invoke(root, &[CHECK, MANIFEST], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn duplicate_json_keys_do_not_silently_shrink_denominators() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let fixtures = chimera_testkit::fixtures_dir().join("chm-built/chmcmd");
+    fs::copy(fixtures.join("basic-utf8.chm"), root.join(A))?;
+    fs::copy(fixtures.join("cross-book-a.chm"), root.join(B))?;
+    let raw = r#"{
+        "schema_version":1,
+        "books":{
+            BOOKS
+            "private-a.chm":"44f1b5a8f61208d14e7529651a1ed474f64e879aefe1785a0bf62087a1510279",
+            "private-b.chm":"3f76b6ef8a525793c938a13ae444b10549c60d551fd7ef09f3d5a6729856417b"
+        },
+        "queries":[{"q":"brass shutter","relevant":{
+            TARGETS
+            "private-a.chm":[{"path":"/beacon.htm","grade":2}]
+        }}]
+    }"#;
+    for key in ["private-a.chm", r"private-\u0061.chm"] {
+        for (books, targets) in [
+            (format!(r#""{key}":"{}", "#, "0".repeat(64)), String::new()),
+            (
+                String::new(),
+                format!(r#""{key}":[{{"path":"/missing.htm","grade":3}}], "#),
+            ),
+        ] {
+            let bytes = raw
+                .replace("BOOKS", &books)
+                .replace("TARGETS", &targets)
+                .into_bytes();
+            fs::write(root.join(MANIFEST), &bytes)?;
+            invoke(root, &[DEV, MANIFEST], false);
+            invoke(root, &[CHECK, MANIFEST], false);
+            invoke(root, &[SAVE, MANIFEST, FREEZE], false);
+            assert!(!root.join(FREEZE).exists());
+            // 摘要与覆盖后的分母均匹配，验收仍须拒绝原始重键。
+            let frozen = json!({"manifest_sha256":BookId::from_content(&bytes),
+                                "books":2,"queries":1,"pairs":1});
+            fs::write(root.join(FREEZE), frozen.to_string())?;
+            invoke(root, &[RUN, MANIFEST, FREEZE], false);
+            fs::remove_file(root.join(FREEZE))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_counts_partial_hits_zero_results_and_privacy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let data = sample(root)?;
+    invoke(root, &[SAVE, MANIFEST, FREEZE], true);
+    invoke(root, &[SAVE, MANIFEST, FREEZE], false);
+    let frozen: Value = serde_json::from_slice(&fs::read(root.join(FREEZE))?)?;
+    assert_eq!(
+        frozen,
+        json!({
+            "manifest_sha256":BookId::from_content(data.to_string().as_bytes()),
+            "books":2, "queries":3, "pairs":4
+        })
+    );
+    let check = invoke(root, &[CHECK, MANIFEST, FREEZE], true);
+    assert!(!check.contains("Top-3"));
+    let summary = invoke(root, &[RUN, MANIFEST, FREEZE], true);
+    for line in [
+        "2 本，3 条查询，4 对，6 次逐书检索",
+        "查询与目标书配对 Top-3 2/4",
+        "所有目标书 Top-3 1/3",
+        "至少一本目标书 Top-3 2/3",
+        "多目标子集 查询与目标书配对 Top-3 1/2",
+        "多目标子集 所有目标书 Top-3 0/1",
+        "多目标子集 至少一本目标书 Top-3 1/1",
+    ] {
+        assert!(summary.contains(line), "{summary}");
+    }
+    for field in ["books", "queries", "pairs", "manifest_sha256"] {
+        let mut bad = frozen.clone();
+        bad[field] = if field == "manifest_sha256" {
+            json!("f".repeat(64))
+        } else {
+            json!(1)
+        };
+        fs::write(root.join(FREEZE), bad.to_string())?;
+        invoke(root, &[RUN, MANIFEST, FREEZE], false);
+        invoke(root, &[CHECK, MANIFEST, FREEZE], false);
+    }
+    fs::write(root.join(FREEZE), frozen.to_string())?;
+    fs::write(root.join(MANIFEST), format!("{data}\n"))?;
+    invoke(root, &[RUN, MANIFEST, FREEZE], false);
+    fs::write(root.join(MANIFEST), data.to_string())?;
+    fs::write(root.join(B), b"private-replacement")?;
+    invoke(root, &[RUN, MANIFEST, FREEZE], false);
+    fs::remove_file(root.join(B))?;
+    invoke(root, &[RUN, MANIFEST, FREEZE], false);
+    invoke(root, &[RUN, MANIFEST], false);
+    invoke(root, &[RUN, "private-absent", FREEZE], false);
+    Ok(())
+}
+
+#[test]
+fn preflight_never_searches_and_execution_errors_invalidate_the_run() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let mut data = sample(root)?;
+    // 超过检索引擎的 4096 字节限制。放在最后，已成功的查询也不得输出分数。
+    data["queries"][2]["q"] = "private".repeat(600).into();
+    fs::write(root.join(MANIFEST), data.to_string())?;
+    invoke(root, &[CHECK, MANIFEST], true);
+    invoke(root, &[SAVE, MANIFEST, FREEZE], true);
+    invoke(root, &[RUN, MANIFEST, FREEZE], false);
+    Ok(())
+}
+
+#[test]
+fn rejects_duplicate_identity_labels_and_ambiguous_entries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let data = sample(root)?;
+    let mut repeated = data.clone();
+    repeated["queries"][0]["relevant"][A]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"path":"/beacon.htm", "grade":1}));
+    let mut query = data.clone();
+    query["queries"][1]["q"] = " brass shutter ".into();
+    let mut duplicate = data.clone();
+    fs::copy(root.join(A), root.join("copy.chm"))?;
+    duplicate["books"]["copy.chm"] = data["books"][A].clone();
+    for bad in [repeated, query, duplicate] {
+        fs::write(root.join(MANIFEST), bad.to_string())?;
+        invoke(root, &[CHECK, MANIFEST], false);
+    }
+    // 在 A 层产物 PMGL 的等长文件名中制造大小写冲突及字面 # 页面。
+    let original =
+        fs::read(chimera_testkit::fixtures_dir().join("chm-built/chmcmd/p3-search.chm"))?;
+    for (renamed, target) in [
+        ("/LOG.htm", "/log.htm"),
+        ("/a#b.htm", "/a#b.htm"),
+        ("/sos.htm", "/sos.htm"),
+    ] {
+        let mut bytes = original.clone();
+        let start = bytes.windows(8).position(|s| s == b"/sos.htm").unwrap();
+        bytes[start..start + 8].copy_from_slice(renamed.as_bytes());
+        if renamed == "/sos.htm" {
+            // 保留目录中的目标页，改成无法读取的内容节。
+            bytes[start + 8] = 2;
+        }
+        let mut bad = data.clone();
+        bad["books"][A] = json!(BookId::from_content(&bytes));
+        bad["queries"][0]["relevant"][A][0]["path"] = target.into();
+        fs::write(root.join(A), bytes)?;
+        let mut good = bad.clone();
+        good["queries"][0]["relevant"][A][0]["path"] = "/beacon.htm".into();
+        fs::write(root.join(MANIFEST), good.to_string())?;
+        invoke(root, &[CHECK, MANIFEST], true);
+        fs::write(root.join(MANIFEST), bad.to_string())?;
+        invoke(root, &[CHECK, MANIFEST], false);
+    }
+    Ok(())
+}

@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use chimera_chm::Chm;
 use chimera_chm::encoding::{decode, detect_page_encoding};
+use chimera_chm::{Chm, Entry};
 use chimera_content::text::extract_text;
 use chimera_index::{BookIndex, MatchMode, PageInput, PageSourceError, Scope, SearchQuery};
 use chimera_locator::BookId;
@@ -48,34 +48,44 @@ struct Relevant {
 
 fn build(path: &Path, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
     let chm = Chm::open_path(path).map_err(|_| anyhow::anyhow!("打开 CHM 失败"))?;
+    build_chm(&chm, dir, book)
+}
+
+fn html_entry(e: &Entry) -> bool {
+    !e.is_system()
+        && !e.is_dir()
+        && e.path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["htm", "html", "xhtml", "shtml", "xht"]
+                .iter()
+                .any(|html| ext.eq_ignore_ascii_case(html))
+        })
+}
+
+fn read_page(chm: &Chm, entry: &Entry) -> Result<Vec<u8>, PageSourceError> {
+    chm.container()
+        .read_range(entry, 0..entry.length.min(16 * 1024 * 1024))
+        .map_err(|_| PageSourceError {
+            path: entry.path.clone(),
+            message: "读取失败".into(),
+        })
+}
+
+fn build_chm(chm: &Chm, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
     let encoding = chm
         .default_encoding()
         .map_err(|_| anyhow::anyhow!("读取编码失败"))?;
-    let toc = Toc::read(&chm)?;
+    let toc = Toc::read(chm)?;
     let reader = chm.container();
     // 与桌面宿主使用相同的页面范围、读取上限和目录来源。
     let mut entries = reader
         .entries()
         .iter()
-        .filter(|e| {
-            !e.is_system()
-                && !e.is_dir()
-                && e.path.rsplit_once('.').is_some_and(|(_, ext)| {
-                    ["htm", "html", "xhtml", "shtml", "xht"]
-                        .iter()
-                        .any(|html| ext.eq_ignore_ascii_case(html))
-                })
-        })
+        .filter(|e| html_entry(e))
         .collect::<Vec<_>>();
     entries.sort_unstable_by_key(|e| (e.offset, &e.path));
     let total = entries.len();
     let pages = entries.into_iter().map(|entry| {
-        let bytes = reader
-            .read_range(entry, 0..entry.length.min(16 * 1024 * 1024))
-            .map_err(|_| PageSourceError {
-                path: entry.path.clone(),
-                message: "读取失败".into(),
-            })?;
+        let bytes = read_page(chm, entry)?;
         let html = decode(&bytes, detect_page_encoding(&bytes, encoding));
         let page = extract_text(&html);
         let section = toc.pages.get(&entry.path);
@@ -378,29 +388,31 @@ fn run(root: &Path, dirs: &[PathBuf]) -> Result<Report> {
     evaluate(root, merge(sets)?)
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|flag| flag.to_string_lossy().starts_with("--library-"))
+    {
+        // 独立进程的隐私边界。包括 RUST_BACKTRACE 在内，底层诊断不得进入报告。
+        std::panic::set_hook(Box::new(|_| eprintln!("跨书评测无效")));
+        if library::command(&args).is_err() {
+            eprintln!("跨书评测无效");
+            return std::process::ExitCode::FAILURE;
+        }
+    } else if let Err(error) = single_book(args.into_iter()) {
+        eprintln!("Error: {error:#}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn single_book(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut dirs = Vec::new();
     while let Some(flag) = args.next() {
-        if flag == "--library-dev" || flag == "--library-gold" {
-            ensure!(dirs.is_empty(), "跨书与逐书评测须分开运行");
-            let path = if flag == "--library-gold" {
-                Some(args.next().context("--library-gold 缺少清单")?)
-            } else {
-                None
-            };
-            ensure!(args.next().is_none(), "跨书评测只接受一个清单");
-            let report = if let Some(path) = path {
-                library::evaluate(&corpus_root(), &fs::read(path)?)?
-            } else {
-                library::development()?
-            };
-            report.print();
-            return Ok(());
-        }
         ensure!(
             flag == "--gold-dir",
-            "用法 chimera-search-eval [--gold-dir <目录>]... | --library-dev | --library-gold <清单>"
+            "用法 chimera-search-eval [--gold-dir <目录>]... | --library-dev | --library-gold <清单> | --library-preflight <清单> [冻结文件] | --library-freeze <清单> <冻结文件> | --library-summary <清单> <冻结文件>"
         );
         dirs.push(PathBuf::from(args.next().context("--gold-dir 缺少目录")?));
     }
