@@ -467,3 +467,195 @@ fn busy_manifest_defers_final_removal_until_windows_handle_closes() {
     assert!(!manifest.exists() && !generation.join("CLEANED").exists());
     assert_eq!(fs::read(saved).unwrap(), b"keep");
 }
+
+#[test]
+fn incomplete_manifest_preserves_all_generations_until_repaired() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"manifest");
+    let dir = directory(root, &id);
+    let older = publish(&dir, &id);
+    let newer = publish(&dir, &id);
+    let pointer = fs::read(dir.join("CURRENT")).unwrap();
+    for generation in [&older, &newer] {
+        let data = generation.join("data");
+        let manifest = data.join(".managed.json");
+        let original = fs::read(&manifest).unwrap();
+        let names: Vec<String> = serde_json::from_slice(&original).unwrap();
+        let segment = names.iter().find(|name| name.ends_with(".idx")).unwrap();
+        let missing_one: Vec<_> = names.iter().filter(|n| *n != segment).cloned().collect();
+        for incomplete in [missing_one, vec!["meta.json".to_string()]] {
+            fs::write(&manifest, serde_json::to_vec(&incomplete).unwrap()).unwrap();
+            for _ in 0..2 {
+                assert!(BookIndex::remove_cached(root, &id).is_err());
+                assert_eq!(fs::read(dir.join("CURRENT")).unwrap(), pointer);
+                assert!(older.join("COMPLETE").is_file() && newer.join("COMPLETE").is_file());
+                assert!(names.iter().all(|name| data.join(name).is_file()));
+            }
+        }
+        fs::write(manifest, original).unwrap();
+    }
+    for _ in 0..2 {
+        BookIndex::remove_cached(root, &id).unwrap();
+    }
+    assert!(!older.exists() && !newer.exists());
+}
+
+#[test]
+fn empty_published_index_has_a_complete_manifest() {
+    let tmp = tempdir().unwrap();
+    let id = BookId::from_content(b"empty");
+    let dir = directory(tmp.path(), &id);
+    BookIndex::create(&dir, id.clone(), [], 0, &|_, _| {}).unwrap();
+    assert!(BookIndex::open(&dir).unwrap().is_some());
+    BookIndex::remove_cached(tmp.path(), &id).unwrap();
+    assert!(BookIndex::open(&dir).unwrap().is_none());
+}
+
+#[test]
+fn incomplete_manifest_without_pointer_keeps_retry_evidence() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"retry");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let data = generation.join("data");
+    let manifest = data.join(".managed.json");
+    let bytes = fs::read(&manifest).unwrap();
+    let saved = data.join("notes.txt");
+    fs::write(&saved, b"keep").unwrap();
+    fs::remove_file(dir.join("CURRENT")).unwrap();
+    fs::write(&manifest, br#"["meta.json"]"#).unwrap();
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert!(generation.join("COMPLETE").is_file() && data.join("meta.json").is_file());
+    fs::write(manifest, bytes).unwrap();
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!generation.join("COMPLETE").exists());
+    assert_eq!(fs::read(saved).unwrap(), b"keep");
+}
+
+#[test]
+fn legacy_marker_uses_segment_metadata_to_check_the_manifest() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"legacy-segments");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    for path in [dir.join("CURRENT"), generation.join("COMPLETE")] {
+        let mut marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        marker.as_object_mut().unwrap().remove("segments");
+        fs::write(path, serde_json::to_vec(&marker).unwrap()).unwrap();
+    }
+    let data = generation.join("data");
+    let manifest = data.join(".managed.json");
+    let bytes = fs::read(&manifest).unwrap();
+    fs::write(&manifest, br#"["meta.json"]"#).unwrap();
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert!(dir.join("CURRENT").is_file() && generation.join("COMPLETE").is_file());
+    fs::write(manifest, bytes).unwrap();
+    assert!(BookIndex::open(&dir).unwrap().is_some());
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!generation.exists());
+}
+
+#[test]
+fn unrelated_segment_name_in_manifest_is_not_proof_of_ownership() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"notes");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let data = generation.join("data");
+    let saved = "0123456789abcdef0123456789abcdef.idx";
+    let manifest = data.join(".managed.json");
+    let mut names: Vec<String> = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    fs::write(data.join(saved), b"keep").unwrap();
+    names.push(saved.into());
+    fs::write(manifest, serde_json::to_vec(&names).unwrap()).unwrap();
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert_eq!(fs::read(data.join(saved)).unwrap(), b"keep");
+    assert!(!generation.join("COMPLETE").exists());
+}
+
+#[test]
+fn shared_cache_round_trip_preserves_other_books_and_unrelated_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("cache");
+    let book = BookId::from_content(b"round-trip");
+    let other = BookId::from_content(b"other");
+    let dir = directory(&root, &book);
+    let other_dir = directory(&root, &other);
+    publish(&other_dir, &other);
+    let other_pointer = fs::read(other_dir.join("CURRENT")).unwrap();
+    let CacheEntry::Miss(miss) = BookIndex::lookup_cached(&dir, book.clone()).unwrap() else {
+        panic!("首次查找应未命中");
+    };
+    let index = miss.create([Ok(page())], 1, &|_, _| {}).unwrap();
+    let pointer: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("CURRENT")).unwrap()).unwrap();
+    let data = dir
+        .join(pointer["generation"].as_str().unwrap())
+        .join("data");
+    let saved = [
+        dir.join("book.chm"),
+        data.join("notes"),
+        data.join("0123456789abcdef0123456789abcdef.idx"),
+    ];
+    for path in &saved {
+        fs::write(path, b"keep").unwrap();
+    }
+    let reader = BookIndex::open(&dir).unwrap().unwrap();
+    assert_eq!(reader.book(), &book);
+    drop(index);
+    assert!(BookIndex::remove_cached(&root, &book).is_err());
+    drop(reader);
+    for _ in 0..2 {
+        BookIndex::remove_cached(&root, &book).unwrap();
+        assert!(BookIndex::open(&dir).unwrap().is_none());
+        assert!(!data.join("meta.json").exists());
+        assert_eq!(fs::read(other_dir.join("CURRENT")).unwrap(), other_pointer);
+        assert_eq!(BookIndex::open(&other_dir).unwrap().unwrap().book(), &other);
+        for path in &saved {
+            assert_eq!(fs::read(path).unwrap(), b"keep");
+        }
+    }
+}
+
+#[test]
+fn missing_generation_keeps_pointer_for_retry() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"missing");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let pointer = fs::read(dir.join("CURRENT")).unwrap();
+    let paused = dir.join("paused");
+    fs::rename(&generation, &paused).unwrap();
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert_eq!(fs::read(dir.join("CURRENT")).unwrap(), pointer);
+    fs::rename(paused, generation).unwrap();
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!dir.join("CURRENT").exists());
+}
+
+#[test]
+fn publication_retains_unverified_old_generation_until_manifest_is_restored() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"old-generation");
+    let dir = directory(root, &id);
+    let old = publish(&dir, &id);
+    let manifest = old.join("data/.managed.json");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(&manifest, br#"["meta.json"]"#).unwrap();
+    publish(&dir, &id);
+    publish(&dir, &id);
+    assert!(old.join("COMPLETE").exists() && old.join("data/meta.json").exists());
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert!(BookIndex::open(&dir).unwrap().is_some());
+    fs::write(manifest, original).unwrap();
+    publish(&dir, &id);
+    assert!(!old.exists());
+    BookIndex::remove_cached(root, &id).unwrap();
+}
