@@ -45,7 +45,8 @@ function log(line: string) {
 /** 让出一次事件循环。窗口被遮挡（例如屏幕锁定）时 WebKit 会大幅节流定时器，这里用一次 IPC 往返代替 setTimeout。 */
 const tick = () => invokeCommand(window.chimeraMacWindow === "preferences" ? "settings_get" : "library_list").then(() => undefined, () => undefined);
 
-async function until<T>(what: string, fn: () => T | null | undefined | false, ms = 20_000): Promise<T> {
+/** 在真实 WebView 中限时等待走查条件，避开被遮挡时的定时器节流。 */
+export async function until<T>(what: string, fn: () => T | null | undefined | false, ms = 20_000): Promise<T> {
   const t0 = performance.now();
   for (;;) {
     const v = fn();
@@ -63,6 +64,7 @@ const samePath = (a: string | null | undefined, b: string) => a === b;
 
 /** 只在独立设置窗口内验证原生窗口的偏好读写和最小权限。 */
 export async function checkPreferences() {
+  if (import.meta.env.VITE_CHIMERA_PHASE3_DIR) return;
   await until("native appearance", () => document.querySelector(".native [data-scheme-card]"));
   const raw = await invokeCommand("settings_get");
   if ("dev.walkthrough" in raw || document.querySelector(".dclose, iframe")) throw new Error("preferences scope");
@@ -77,6 +79,10 @@ export async function checkPreferences() {
 }
 
 export async function runWalkthrough() {
+  if (import.meta.env.VITE_CHIMERA_PHASE3_DIR) {
+    const { runPhase3 } = await import("./phase3");
+    return runPhase3(import.meta.env.VITE_CHIMERA_PHASE3_DIR);
+  }
   const reveals: string[] = [];
   const violations: string[] = [];
   document.addEventListener("securitypolicyviolation", (e) => violations.push(`${e.effectiveDirective}:${e.blockedURI.split(":")[0]}`));
