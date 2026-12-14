@@ -290,10 +290,13 @@ fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResul
 #[tauri::command]
 pub(crate) async fn library_list(state: State<'_, AppState>) -> ApiResult<Library> {
     let store = state.store.clone();
+    let library = state.library.clone();
     blocking(move || {
+        let books = store.books()?;
+        library.retry();
         Ok(Library {
             schema_version: SCHEMA_VERSION,
-            books: store.books()?.into_iter().map(LibraryBook::from).collect(),
+            books: books.into_iter().map(LibraryBook::from).collect(),
         })
     })
     .await
@@ -719,7 +722,13 @@ async fn import_v1_from(
         if !directory.is_dir() {
             return Err(ApiError::NotFound);
         }
-        let report = store.import_v1_since(revision, &directory, &hash_book)?;
+        let reservations = std::cell::RefCell::new(Vec::new());
+        let report = store.import_v1_since(revision, &directory, &|path| {
+            let id = hash_book(path)?;
+            let usage = library.importing(&id).map_err(std::io::Error::other)?;
+            reservations.borrow_mut().push(usage);
+            Ok(id)
+        })?;
         library.retry();
         Ok(report)
     })

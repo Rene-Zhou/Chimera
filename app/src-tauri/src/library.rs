@@ -150,10 +150,10 @@ impl Library {
     }
 
     pub fn begin(&self, intent: Intent) -> ApiResult<Registration> {
-        Ok(Registration {
-            intent,
-            revision: self.shared.store.library_revision()?,
-        })
+        let revision = self.shared.store.library_revision()?;
+        // 旧连接的重复归属可能刚在读取版本时被修复，后续登记不一定会成功。
+        self.retry();
+        Ok(Registration { intent, revision })
     }
 
     pub fn prepare(&self, request: Registration, book: Book) -> ApiResult<Prepared> {
@@ -206,13 +206,7 @@ impl Library {
             book,
             verified_path,
         } = prepared;
-        let _activity = self
-            .shared
-            .finished
-            .wait_while(self.shared.lock()?, |activity| {
-                activity.cleaning.as_ref() == Some(&book.id)
-            })
-            .map_err(|_| ApiError::Internal)?;
+        let _activity = self.wait_for_cleanup(&book.id)?;
         let kind = match request.intent {
             Intent::Add(_) => RegistrationKind::Add,
             Intent::Open(None) => RegistrationKind::Open(verified_path.as_deref()),
@@ -236,6 +230,21 @@ impl Library {
         self.shared.store.remove_from_library(book)?;
         self.retry();
         Ok(())
+    }
+
+    fn wait_for_cleanup(&self, id: &BookId) -> ApiResult<MutexGuard<'_, Activity>> {
+        self.shared
+            .finished
+            .wait_while(self.shared.lock()?, |activity| {
+                activity.cleaning.as_ref() == Some(id)
+            })
+            .map_err(|_| ApiError::Internal)
+    }
+
+    // 导入可能恢复因重复归属暂时隐藏的书。哈希后只占用该 ID，直到整批提交或回滚。
+    pub fn importing(&self, id: &BookId) -> ApiResult<IndexUse> {
+        let mut activity = self.wait_for_cleanup(id)?;
+        Ok(self.reserve(&mut activity, vec![id.clone()]))
     }
 
     fn reserve(&self, activity: &mut Activity, books: Vec<BookId>) -> IndexUse {

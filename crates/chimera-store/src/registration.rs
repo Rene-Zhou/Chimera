@@ -2,6 +2,8 @@
 //! 旧连接写入或无法核实旧路径的离开操作会使全库在途请求失效。
 //! 版本只在提交登记的写事务内推进，哈希、解析和文件系统访问均在事务之外。
 
+mod repair;
+
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Transaction, params};
@@ -39,6 +41,16 @@ fn path_hash(path: &Path) -> [u8; 32] {
     Sha256::digest(encode_path(path)).into()
 }
 
+fn latest_revision(connection: &Connection) -> Result<i64> {
+    connection
+        .query_row(
+            "SELECT COALESCE(MAX(revision), 0) FROM library_changes",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(database_error)
+}
+
 impl LibraryRevision {
     pub(super) fn current(self, connection: &Connection, book: &Book) -> Result<bool> {
         connection
@@ -60,6 +72,17 @@ fn record_change(tx: &Transaction<'_>, id: &BookId, path: &Path, shared_open: bo
         "INSERT OR REPLACE INTO library_changes (book_id, path_hash, shared_open)
          VALUES (?1, ?2, ?3)",
         params![id.as_str(), path_hash(path), shared_open],
+    )
+    .map_err(database_error)?;
+    Ok(())
+}
+
+// ID 已经失去原址，不能使原址合法所有者的并行打开失效。空摘要与任何路径都不匹配。
+pub(super) fn record_id_change(tx: &Transaction<'_>, id: &BookId) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO library_changes (book_id, path_hash, shared_open)
+         VALUES (?1, X'', 0)",
+        [id.as_str()],
     )
     .map_err(database_error)?;
     Ok(())
@@ -132,7 +155,7 @@ impl Store {
             return Err(StoreError::ReadOnly);
         }
         loop {
-            let snapshot = self.read(unresolved)?;
+            let snapshot = self.read_library(unresolved)?;
             let paths = snapshot
                 .iter()
                 .map(|(_, raw)| Ok(resolve_path(Path::new(&decode_path(raw.clone())?))))
@@ -141,7 +164,7 @@ impl Store {
             let tx = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(database_error)?;
-            if unresolved(&tx)? != snapshot {
+            if repair::pending(&tx)? || unresolved(&tx)? != snapshot {
                 continue;
             }
             mark_canonical(&tx, "")?;
@@ -173,20 +196,12 @@ impl Store {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
-        self.read(|connection| {
-            connection
-                .query_row(
-                    "SELECT COALESCE(MAX(revision), 0) FROM library_changes",
-                    [],
-                    |row| Ok(LibraryRevision(row.get(0)?)),
-                )
-                .map_err(database_error)
-        })
+        self.read_library(latest_revision).map(LibraryRevision)
     }
 
     /// 创建临时会话前按已核实的规范路径快速预检。写入时须调用 `register_book_since` 复核。
     pub fn registration_current(&self, revision: LibraryRevision, book: &Book) -> Result<bool> {
-        self.read(|connection| revision.current(connection, book))
+        self.read_library(|connection| revision.current(connection, book))
     }
 
     /// 使用打开文件时核实的规范路径，在同一写事务内复核归属、登记、排队并保存 v1 目录。
@@ -232,6 +247,10 @@ impl Store {
                 }
             }
         };
+        let mut displaced = Default::default();
+        if compatible && matches!(&location, BookLocation::Visible(path) if path == &book.path) {
+            displaced = Self::confirm_owner(tx, book)?;
+        }
         if matches!(kind, RegistrationKind::Follow(_)) {
             let occupied: bool = tx
                 .query_row(
@@ -251,7 +270,9 @@ impl Store {
         } else {
             Update::Register
         };
-        Self::register_at(tx, book, &location, update).map(Some)
+        let mut registration = Self::register_at(tx, book, &location, update)?;
+        registration.replaced.extend(displaced);
+        Ok(Some(registration))
     }
 
     pub(super) fn register_at(

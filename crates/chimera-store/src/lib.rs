@@ -146,7 +146,7 @@ const _: () = {
 };
 
 impl Store {
-    /// 以读写方式打开（不存在则创建），并执行迁移。
+    /// 以读写方式打开（不存在则创建），执行迁移并核验旧登记中的重复归属。
     pub fn open(db_path: &Path) -> Result<Self> {
         let mut connection = Connection::open(db_path).map_err(database_error)?;
         // 先拒绝更新版本的数据库，再改动日志模式等持久化设置。
@@ -161,10 +161,12 @@ impl Store {
             return Err(StoreError::Database(format!("无法开启 WAL：{mode}")));
         }
         migrate(&mut connection)?;
-        Ok(Self {
+        let store = Self {
             connection: Some(Mutex::new(connection)),
             read_only: false,
-        })
+        };
+        store.read_library(|_| Ok(()))?;
+        Ok(store)
     }
 
     /// 以只读方式打开（CLI 使用）。不执行迁移；数据库不存在时返回空存储。
@@ -226,7 +228,7 @@ impl Store {
 
     /// 按内容 ID 区分未登记、隐藏和可见的书。旧版只读库中的书默认可见。
     pub fn book_location(&self, id: &BookId) -> Result<BookLocation> {
-        self.read(|connection| Self::location(connection, id))
+        self.read_library(|connection| Self::location(connection, id))
     }
 
     fn location(connection: &Connection, id: &BookId) -> Result<BookLocation> {
@@ -247,6 +249,7 @@ impl Store {
     }
 
     /// 按身份打开时，在登记事务中复核可见性、当前路径和目标路径归属。
+    /// 调用方须先核实文件的内容 ID 和规范路径，以便确认同址重复登记中的真实所有者。
     /// `verified_path` 是调用方已确认与规范路径等价的原库路径，首次打开传 `None`。
     /// 接受并发标签已登记的同一规范路径。冲突返回 `None`，不改变书库和清理队列。
     /// 如需检测两次调用之间的移出再加入，请使用 [`Self::register_book_since`]。
@@ -299,6 +302,11 @@ impl Store {
     /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
     pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
         self.write_library(|tx| {
+            // 即使刚被自动隐藏，用户的移出意图也优先于后续的旧数据导入。
+            if tx.execute("DELETE FROM library_displaced WHERE book_id = ?1", [book.as_str()])
+                .map_err(database_error)? != 0 {
+                registration::record_id_change(tx, book)?;
+            }
             let path: Option<Vec<u8>> = tx.query_row(
                 "UPDATE books SET in_library = 0, cleanup_pending = 1 WHERE id = ?1 AND in_library = 1 RETURNING path",
                 [book.as_str()],
@@ -313,7 +321,7 @@ impl Store {
 
     /// 返回仍然隐藏且有未完成索引清理请求的书。旧版只读数据库没有此队列。
     pub fn pending_index_cleanup(&self) -> Result<BTreeSet<BookId>> {
-        self.read(|connection| {
+        self.read_library(|connection| {
             if check_supported_version(connection)? < 7 {
                 return Ok(BTreeSet::new());
             }
@@ -365,7 +373,7 @@ impl Store {
 
     /// 书库中可见的书，按最近打开时间倒序。
     pub fn books(&self) -> Result<Vec<Book>> {
-        self.read(|connection| {
+        self.read_library(|connection| {
             let visible = if check_supported_version(connection)? >= 3 {
                 "WHERE in_library = 1"
             } else {

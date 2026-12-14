@@ -734,3 +734,50 @@ fn importing_a_replacement_and_the_displaced_book_preserves_both_positions_in_ei
         assert_eq!(import(), chimera_store::V1ImportReport::default());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn repaired_alias_allows_identity_open_and_host_import_after_cleanup() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let p = root.join("book.chm");
+    let q = root.join("moved.chm");
+    let alias = root.join("alias.chm");
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    fs::copy(&a.file, &q).unwrap();
+    fs::copy(&b.file, &p).unwrap();
+    {
+        let state = restart(&root);
+        // 旧址离线时两条记录互不冲突，重启前别名变得可解析。
+        state
+            .store
+            .upsert_book(&chimera_store::Book {
+                path: alias.clone(),
+                ..a.saved(false).unwrap()
+            })
+            .unwrap();
+        add_file(&state, &p, None).unwrap();
+        std::os::unix::fs::symlink(&p, &alias).unwrap();
+    }
+    let state = restart(&root);
+    assert_eq!(
+        state.store.pending_index_cleanup().unwrap(),
+        [a.id.clone()].into()
+    );
+    state.store.finish_index_cleanup(&a.id).unwrap();
+    let first = open_file(&state, &p, Some(&b.id), None, 0).unwrap();
+    fs::write(
+        root.join("ReadingState.json"),
+        serde_json::json!({"recents":[p,q]}).to_string(),
+    )
+    .unwrap();
+    let report = tauri::async_runtime::block_on(import_v1_from(&state, Some(root))).unwrap();
+    assert_eq!(report, chimera_store::V1ImportReport::default());
+    for (id, path) in [(&a.id, &q), (&b.id, &p)] {
+        let opened = open_file(&state, path, Some(id), None, 0).unwrap();
+        assert_eq!(&opened.info.book, id);
+    }
+    assert!(state.sessions.get(&first.session).is_ok());
+    assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+}

@@ -260,3 +260,38 @@ fn parallel_first_open_does_not_erase_an_intervening_path_conflict() {
     assert_eq!(store.books().unwrap(), [a]);
     assert_eq!(store.pending_index_cleanup().unwrap(), [b.id].into());
 }
+
+#[test]
+fn import_reserves_only_hashed_ids_until_the_batch_finishes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+    let library = Library::new(store.clone(), Default::default(), tmp.path().to_owned());
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    for book in [&a, &b] {
+        library.register(book.saved(false).unwrap()).unwrap();
+        library.remove(&book.id).unwrap();
+    }
+    let reservation = library.importing(&a.id).unwrap();
+    assert!(
+        library
+            .shared
+            .sweep_with(|_, id| {
+                assert_eq!(id, &b.id);
+                Ok(())
+            })
+            .unwrap()
+    );
+    assert_eq!(
+        store.pending_index_cleanup().unwrap(),
+        [a.id.clone()].into()
+    );
+    library.register(a.saved(false).unwrap()).unwrap();
+    drop(reservation);
+    assert!(
+        !library
+            .shared
+            .sweep_with(|_, _| panic!("不能清理已恢复的可见书"))
+            .unwrap()
+    );
+}

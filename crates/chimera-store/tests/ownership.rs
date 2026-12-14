@@ -534,3 +534,412 @@ fn old_departures_reject_all_three_intents_but_leave_unrelated_opens_valid() {
         }
     }
 }
+
+// 2deab553 的 008 只有变更表。保留这个连接，升级后仍按原生路径字节替换，
+// 并照旧记录自己的版本。两个 ID 均首次登记，走旧 upsert 的 INSERT 分支。
+fn early_v8(db: &Path) -> Connection {
+    let connection = legacy(db, 7);
+    connection
+        .execute_batch(
+            "CREATE TABLE library_changes (
+            revision INTEGER PRIMARY KEY AUTOINCREMENT,
+            book_id TEXT NOT NULL, path_hash BLOB NOT NULL,
+            shared_open INTEGER NOT NULL CHECK (shared_open IN (0, 1)),
+            UNIQUE (book_id, path_hash, shared_open)
+         ) STRICT;
+         CREATE INDEX library_changes_path ON library_changes (path_hash, revision);
+         PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    connection
+}
+
+fn old_register(old: &mut Connection, item: &Book) {
+    use sha2::{Digest, Sha256};
+    let tx = old
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+    let path = bytes(&item.path);
+    let mut replaced = tx
+        .prepare(
+            "UPDATE books SET in_library = 0, cleanup_pending = 1
+         WHERE path = ?1 AND id <> ?2 AND in_library = 1 RETURNING id",
+        )
+        .unwrap()
+        .query_map(params![path, item.id.as_str()], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    insert_legacy_book(&tx, item);
+    replaced.push(item.id.to_string());
+    for id in replaced {
+        tx.execute(
+            "INSERT OR REPLACE INTO library_changes (book_id, path_hash, shared_open)
+             VALUES (?1, ?2, 0)",
+            params![id, Sha256::digest(&path).as_slice()],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+fn cross_version(root: &Path, alias: bool) -> (Store, Book, Book) {
+    let db = root.join("library.db");
+    let (p, spelling) = paths(root);
+    let q = root.join("moved.chm");
+    let mut old = early_v8(&db);
+    fs::write(
+        &p,
+        include_bytes!("../../../fixtures/chm-built/chmcmd/basic-utf8.chm"),
+    )
+    .unwrap();
+    let mut a = book("A", if alias { &spelling } else { &p });
+    a.id = hash(&a.path).unwrap();
+    a.size = fs::metadata(&p).unwrap().len();
+    old_register(&mut old, &a);
+    let store = Store::open(&db).unwrap();
+    let position = Locator::page(a.id.clone(), "/kept.htm");
+    store.set_position(&position).unwrap();
+    store
+        .add_bookmark_with_note(&position, "书签", Some("保留"))
+        .unwrap();
+    let stale = store.library_revision().unwrap();
+    fs::rename(&p, &q).unwrap();
+    fs::write(
+        &p,
+        include_bytes!("../../../fixtures/chm-built/chmcmd/anchors.chm"),
+    )
+    .unwrap();
+    let mut b = book("B", &p);
+    b.id = hash(&p).unwrap();
+    b.size = fs::metadata(&p).unwrap().len();
+    old_register(&mut old, &b);
+    assert!(
+        store
+            .register_book_since(
+                stale,
+                &Book {
+                    path: p,
+                    ..a.clone()
+                },
+                RegistrationKind::Open(None),
+                None
+            )
+            .unwrap()
+            .is_none()
+    );
+    a.path = q;
+    (store, a, b)
+}
+
+#[test]
+fn cross_version_canonical_control() {
+    let tmp = tempdir().unwrap();
+    let (store, a, b) = cross_version(&tmp.path().canonicalize().unwrap(), false);
+    assert_eq!(store.books().unwrap(), [b]);
+    assert_eq!(store.pending_index_cleanup().unwrap(), [a.id].into());
+}
+
+#[test]
+fn cross_version_live_alias_has_one_owner_and_allows_identity_opens() {
+    let tmp = tempdir().unwrap();
+    let (store, a, b) = cross_version(&tmp.path().canonicalize().unwrap(), true);
+    assert_eq!(store.books().unwrap(), [b.clone()]);
+    assert_eq!(store.pending_index_cleanup().unwrap(), [a.id].into());
+    let start = store.library_revision().unwrap();
+    for _ in 0..2 {
+        store
+            .register_book_since(start, &b, RegistrationKind::Follow(Some(&b.path)), None)
+            .unwrap()
+            .unwrap();
+    }
+}
+
+#[test]
+fn cross_version_reopen_repairs_existing_aliases() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (store, a, b) = cross_version(&root, true);
+    drop(store);
+    let writer = Store::open(&root.join("library.db")).unwrap();
+    assert_eq!(writer.pending_index_cleanup().unwrap(), [a.id].into());
+    assert_eq!(writer.books().unwrap(), [b]);
+}
+
+fn import_pair(root: &Path, store: &Store, a: &Book, b: &Book, reverse: bool) {
+    let paths = if reverse {
+        [&b.path, &a.path]
+    } else {
+        [&a.path, &b.path]
+    };
+    fs::write(
+        root.join("ReadingState.json"),
+        json!({"recents":paths}).to_string(),
+    )
+    .unwrap();
+    let report = store.import_v1(root, &hash).unwrap();
+    assert_eq!(report, chimera_store::V1ImportReport::default());
+}
+
+#[test]
+fn cross_version_import_recovers_both_existing_ids_in_either_order() {
+    for reverse in [false, true] {
+        for restart in [false, true] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (mut store, a, b) = cross_version(&root, true);
+            let marks = store.bookmarks(&a.id).unwrap();
+            if restart {
+                store = Store::open(&root.join("library.db")).unwrap();
+                store.finish_index_cleanup(&a.id).unwrap();
+            }
+            import_pair(&root, &store, &a, &b, reverse);
+            assert_eq!(
+                store.book_location(&a.id).unwrap(),
+                BookLocation::Visible(a.path.clone())
+            );
+            assert_eq!(
+                store.book_location(&b.id).unwrap(),
+                BookLocation::Visible(b.path.clone())
+            );
+            assert!(store.pending_index_cleanup().unwrap().is_empty());
+            assert_eq!(
+                store.position(&a.id).unwrap(),
+                Some(Locator::page(a.id.clone(), "/kept.htm"))
+            );
+            assert_eq!(store.bookmarks(&a.id).unwrap(), marks);
+            let saved = store
+                .books()
+                .unwrap()
+                .into_iter()
+                .find(|item| item.id == a.id)
+                .unwrap();
+            assert_eq!(
+                (saved.added_at, saved.last_opened_at),
+                (a.added_at, a.last_opened_at)
+            );
+            store
+                .register_book_if_current(&b, Some(&b.path))
+                .unwrap()
+                .unwrap();
+            import_pair(&root, &store, &a, &b, !reverse);
+            assert_eq!(store.books().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn duplicate_owners_preexisting_at_upgrade_require_content_evidence() {
+    for version in [6, 7, 8] {
+        for marked in [false, true] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let db = root.join("library.db");
+            let (p, alias) = paths(&root);
+            let old = if version == 8 {
+                early_v8(&db)
+            } else {
+                legacy(&db, version)
+            };
+            let mut a = book("A", if marked { &p } else { &alias });
+            let b = book("B", &p);
+            // A 的时间更新，大小和 mtime 与 B 相同。
+            a.last_opened_at = Some(999);
+            insert_legacy_book(&old, &a);
+            insert_legacy_book(&old, &b);
+            if version == 8 && marked {
+                old.execute_batch(
+                    "CREATE TABLE library_canonical (book_id TEXT PRIMARY KEY NOT NULL) STRICT;
+                     INSERT INTO library_canonical SELECT id FROM books;",
+                )
+                .unwrap();
+            }
+            fs::write(&p, "B").unwrap();
+            let reader = Store::open_read_only(&db).unwrap();
+            assert_eq!(reader.books().unwrap().len(), 2);
+            assert!(reader.pending_index_cleanup().unwrap().is_empty());
+            let writer = Store::open(&db).unwrap();
+            assert_eq!(reader.books().unwrap(), [b.clone()]);
+            assert_eq!(
+                reader.pending_index_cleanup().unwrap(),
+                [a.id.clone()].into()
+            );
+            writer
+                .register_book_if_current(&b, Some(&p))
+                .unwrap()
+                .unwrap();
+            assert_eq!(hash(&p).unwrap(), b.id);
+        }
+    }
+}
+
+#[test]
+fn unverified_conflict_defers_until_an_import_can_prove_both_paths() {
+    for missing in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = root.join("library.db");
+        let (p, alias) = paths(&root);
+        let old = early_v8(&db);
+        let mut a = book("A", &alias);
+        let b = book("B", &p);
+        insert_legacy_book(&old, &a);
+        insert_legacy_book(&old, &b);
+        if !missing {
+            fs::write(&p, "C").unwrap();
+        }
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.books().unwrap().len(), 2);
+        assert!(store.pending_index_cleanup().unwrap().is_empty());
+        a.path = root.join("moved.chm");
+        fs::write(&a.path, "A").unwrap();
+        fs::write(&p, "B").unwrap();
+        import_pair(&root, &store, &a, &b, false);
+        assert_eq!(
+            store.book_location(&a.id).unwrap(),
+            BookLocation::Visible(a.path)
+        );
+        assert_eq!(
+            store.book_location(&b.id).unwrap(),
+            BookLocation::Visible(p)
+        );
+        assert!(store.pending_index_cleanup().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn repair_rolls_back_with_cleanup_and_retries_on_the_next_read() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("library.db");
+    let (p, alias) = paths(&root);
+    let mut old = early_v8(&db);
+    let a = book("A", &alias);
+    let b = book("B", &p);
+    fs::write(&p, "A").unwrap();
+    old_register(&mut old, &a);
+    let store = Store::open(&db).unwrap();
+    let reader = Store::open_read_only(&db).unwrap();
+    fs::write(&p, "B").unwrap();
+    old_register(&mut old, &b);
+    old.execute_batch(
+        "CREATE TRIGGER reject_repair BEFORE INSERT ON library_displaced
+         BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+    )
+    .unwrap();
+    assert!(store.books().is_err());
+    assert_eq!(reader.books().unwrap().len(), 2);
+    assert!(reader.pending_index_cleanup().unwrap().is_empty());
+    old.execute_batch("DROP TRIGGER reject_repair").unwrap();
+    assert_eq!(store.book_location(&a.id).unwrap(), BookLocation::Hidden);
+    assert_eq!(reader.books().unwrap(), [b]);
+    assert_eq!(reader.pending_index_cleanup().unwrap(), [a.id].into());
+}
+
+#[test]
+fn cross_version_recovery_respects_user_removal_and_newer_registrations() {
+    for action in ["remove", "relocate", "occupied", "reopen", "partial"] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (store, a, b) = cross_version(&root, true);
+        let r = root.join("newer.chm");
+        match action {
+            "remove" => store.remove_from_library(&a.id).unwrap(),
+            "relocate" => {
+                fs::copy(&a.path, &r).unwrap();
+                store
+                    .register_book(&Book {
+                        path: r,
+                        ..a.clone()
+                    })
+                    .unwrap();
+            }
+            "occupied" => {
+                store.register_book(&book("C", &a.path)).unwrap();
+            }
+            "reopen" => {
+                store.remove_from_library(&b.id).unwrap();
+                store.register_book(&b).unwrap();
+            }
+            "partial" => {
+                fs::write(
+                    root.join("ReadingState.json"),
+                    json!({"recents":[a.path]}).to_string(),
+                )
+                .unwrap();
+                store.import_v1(&root, &hash).unwrap();
+                assert_eq!(store.book_location(&a.id).unwrap(), BookLocation::Hidden);
+                continue;
+            }
+            _ => unreachable!(),
+        }
+        let newer = store.books().unwrap();
+        let pending = store.pending_index_cleanup().unwrap();
+        let reopened = Store::open(&root.join("library.db")).unwrap();
+        import_pair(&root, &reopened, &a, &b, true);
+        assert_eq!(reopened.books().unwrap(), newer, "{action}");
+        assert_eq!(reopened.pending_index_cleanup().unwrap(), pending);
+    }
+}
+
+#[test]
+fn identity_open_after_reconnection_can_only_confirm_an_existing_owner() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("library.db");
+    let (p, alias) = paths(&root);
+    let old = early_v8(&db);
+    let mut a = book("A", &alias);
+    let b = book("B", &p);
+    insert_legacy_book(&old, &a);
+    insert_legacy_book(&old, &b);
+    let store = Store::open(&db).unwrap();
+    fs::write(&p, "C").unwrap();
+    assert!(
+        store
+            .register_book_if_current(&book("C", &p), None)
+            .unwrap()
+            .is_none()
+    );
+    fs::write(&p, "B").unwrap();
+    let start = store.library_revision().unwrap();
+    for _ in 0..2 {
+        assert_eq!(hash(&p).unwrap(), b.id);
+        store
+            .register_book_since(start, &b, RegistrationKind::Follow(Some(&p)), None)
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(store.books().unwrap(), [b.clone()]);
+    assert_eq!(
+        store.pending_index_cleanup().unwrap(),
+        [a.id.clone()].into()
+    );
+    a.path = root.join("moved.chm");
+    fs::write(&a.path, "A").unwrap();
+    import_pair(&root, &store, &a, &b, true);
+    assert_eq!(
+        store.book_location(&a.id).unwrap(),
+        BookLocation::Visible(a.path)
+    );
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+}
+
+#[test]
+fn explicit_removal_during_automatic_displacement_rejects_delayed_readdition() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let (store, a, b) = cross_version(&root, true);
+    let start = store.library_revision().unwrap();
+    store.remove_from_library(&a.id).unwrap();
+    assert!(
+        store
+            .register_book_since(start, &a, RegistrationKind::Add, None)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.registration_current(start, &b).unwrap());
+    assert_eq!(store.books().unwrap(), [b]);
+}

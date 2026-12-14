@@ -4,15 +4,15 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::SystemTime;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
     Book, BookId, BookLocation, LibraryRevision, Locator, Result, Store, Update, V1ImportReport,
-    database_error, encode_locator, format_error, insert_bookmark, read_settings, unix_seconds,
-    write_settings,
+    database_error, encode_locator, encode_path, format_error, insert_bookmark, read_settings,
+    unix_seconds, write_settings,
 };
 
 const COCOA_EPOCH: f64 = 978_307_200.0;
@@ -209,6 +209,8 @@ impl Import {
         let mut seen = HashSet::new();
         let mut claims = Vec::new();
         let mut existing = BTreeMap::new();
+        let mut displaced = Vec::new();
+        let mut verified = HashSet::new();
         for imported in self.books {
             let book = &imported.book;
             if !revision.current(tx, book)? {
@@ -217,25 +219,41 @@ impl Import {
                     .push(format!("{}：导入期间书库归属已变更", book.path.display()));
                 continue;
             }
+            verified.insert((book.id.to_string(), encode_path(&book.path)));
+            accepted.push(imported);
+        }
+        // 先判定整批的时效，再核对升级时离线的重复归属，最后按同一份结果规划迁移。
+        for imported in &accepted {
+            Store::confirm_owner(tx, &imported.book)?;
+        }
+        for (index, imported) in accepted.iter().enumerate() {
+            let book = &imported.book;
             if seen.insert(book.id.clone()) {
                 match Store::location(tx, &book.id)? {
                     BookLocation::Unregistered => {
-                        claims.push(accepted.len());
+                        claims.push(index);
                     }
                     BookLocation::Visible(path) if path != book.path => {
-                        existing
-                            .entry(path)
-                            .or_insert_with(Vec::new)
-                            .push(accepted.len());
+                        existing.entry(path).or_insert_with(Vec::new).push(index);
+                    }
+                    BookLocation::Hidden => {
+                        if let Some(owner) = recovery_owner(tx, book)? {
+                            displaced.push((index, owner));
+                        }
                     }
                     _ => {}
                 }
             }
-            accepted.push(imported);
         }
         self.report.books = claims.len();
-        // 只有原位置被本批新书占用的可见书才随之迁移。普通重试不挪动
-        // v2 已登记的副本，也不会复活已隐藏的 ID。迁移不重复计入新增书数。
+        // 旧写者可能已经登记了替代书。只有同批也核实了原址现任所有者，
+        // 才能迁回因重复归属被自动隐藏的书。两者顺序无关，均不计入新增。
+        for (index, owner) in displaced {
+            if verified.contains(&owner) {
+                claims.push(index);
+            }
+        }
+        // 普通重试不挪动 v2 已登记的副本，也不会复活用户移出的 ID。
         let mut next = 0;
         while next < claims.len() {
             let target = &accepted[claims[next]].book.path;
@@ -424,6 +442,23 @@ impl Import {
         }
         matched
     }
+}
+
+// 新址必须空闲，不能用旧数据覆盖用户后来在该处的登记。显式移出、
+// 重新登记或原址所有者的变化都会作废自动隐藏凭据。
+fn recovery_owner(tx: &Transaction<'_>, book: &Book) -> Result<Option<(String, Vec<u8>)>> {
+    tx.query_row(
+        "SELECT owner.id, owner.path FROM library_displaced d
+         JOIN books owner ON owner.id = d.owner_id
+         JOIN books hidden ON hidden.id = d.book_id
+         WHERE d.book_id = ?1 AND hidden.in_library = 0
+           AND owner.in_library = 1 AND owner.path = hidden.path
+           AND NOT EXISTS (SELECT 1 FROM books WHERE in_library = 1 AND path = ?2)",
+        params![book.id.as_str(), encode_path(&book.path)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(database_error)
 }
 
 fn load_book(
