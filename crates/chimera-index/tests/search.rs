@@ -395,6 +395,14 @@ fn single_character_recall_is_independent_of_surrounding_words() {
             assert_eq!(hit.locator.quote.as_ref().unwrap().exact, original);
         }
     }
+    let only_count = index
+        .search(&SearchQuery {
+            limit: 0,
+            ..query("干")
+        })
+        .unwrap();
+    assert_eq!(only_count.total_pages, 2);
+    assert!(only_count.hits.is_empty());
     assert_eq!(index.search(&query("乾坤")).unwrap().total_pages, 1);
     assert_eq!(index.search(&query("乾 法術")).unwrap().total_pages, 2);
 }
@@ -743,4 +751,40 @@ fn repeated_subtree_references_count_each_page_once_before_truncation() {
             );
         }
     }
+}
+
+#[test]
+fn rejected_prefix_retries_without_double_counting_accepted_names() {
+    let body = format!("{}🎲XSOS SOS SOS SOS", "XSOSX ".repeat(10_000));
+    let (_tmp, index) = build(vec![page("a", &body)]);
+    let r = index.search(&query("求救 SOS SOS")).unwrap();
+    let hit = &r.hits[0];
+    assert_eq!((hit.match_count, hit.matches_total), (1, 2));
+    let offsets: Vec<_> = hit
+        .matches
+        .iter()
+        .map(|m| {
+            let [(start, end)] = m.snippet.highlights[..] else {
+                panic!()
+            };
+            assert_eq!(&m.snippet.text[start..end], "SOS SOS");
+            let utf16 = |i| m.snippet.text[..i].encode_utf16().count();
+            (utf16(start), utf16(end))
+        })
+        .collect();
+    assert_eq!(offsets, [(25, 32), (25, 32)]);
+    assert!(hit.matches[0].locator.progress < hit.matches[1].locator.progress);
+}
+
+#[test]
+fn contextual_only_han_keeps_each_original_match() {
+    let (_tmp, index) = build(vec![page("a", "藉口 借 藉口")]);
+    let hit = index.search(&query("借")).unwrap().hits.remove(0);
+    assert_eq!((hit.match_count, hit.matches_total), (3, 3));
+    let quotes: Vec<_> = hit
+        .matches
+        .iter()
+        .map(|m| m.locator.quote.as_ref().unwrap().exact.as_str())
+        .collect();
+    assert_eq!(quotes, ["藉", "借", "藉"]);
 }

@@ -6,7 +6,7 @@ use tantivy::query::{AllQuery, BooleanQuery, BoostQuery, Occur, Query, TermQuery
 use tantivy::schema::{Field, IndexRecordOption, Value};
 use tantivy::{DocAddress, TantivyDocument, Term};
 
-use super::analyzer::{Normalized, is_cjk, original_ranges};
+use super::analyzer::{Normalized, is_cjk, original_ranges, single_matches};
 use super::ranking;
 use super::storage::{Fields, corrupt, facet};
 use super::{
@@ -58,6 +58,13 @@ impl<'a> Body<'a> {
         let latin = |c: char| c.is_alphanumeric() && !is_cjk(c);
         let left = !exact && term.starts_with(latin);
         let right = !exact && term.ends_with(latin);
+        // 词界不合格时，后面的词仍可能是另一处合法起点（XSOS SOS SOS）。
+        // 拉丁首词内部没有左词界，可整词跳过，避免长连续串逐字节重试。
+        let retry = if left {
+            term.find(|c| !latin(c)).unwrap_or(term.len())
+        } else {
+            1
+        };
         let finder = memchr::memmem::Finder::new(term);
         let mut cursor = 0;
         std::iter::from_fn(move || {
@@ -69,12 +76,14 @@ impl<'a> Body<'a> {
                     cursor = i + 1;
                     continue;
                 }
-                cursor = if overlaps { i + 1 } else { end };
-                if !(left && self.text[..i].ends_with(latin)
-                    || right && self.text[end..].starts_with(latin))
+                if left && self.text[..i].ends_with(latin)
+                    || right && self.text[end..].starts_with(latin)
                 {
-                    return Some(i..end);
+                    cursor = i + retry;
+                    continue;
                 }
+                cursor = if overlaps { i + 1 } else { end };
+                return Some(i..end);
             }
         })
     }
@@ -108,6 +117,7 @@ struct Request {
     parts: Vec<String>,
     aliases: Option<[String; 2]>,
     exact: bool,
+    initials: bool,
 }
 
 impl Request {
@@ -136,6 +146,14 @@ impl Request {
                 rest = tail;
             }
         }
+        // 独立输入的带点缩写保留标点和字母次序，倒排仍按各字母召回。
+        let initials = !exact
+            && parts.len() > 1
+            && phrase
+                .strip_suffix('.')
+                .unwrap_or(&phrase)
+                .split('.')
+                .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic());
         let aliases = if exact { None } else { bilingual(&parts) };
         parts.sort();
         parts.dedup();
@@ -149,6 +167,7 @@ impl Request {
             parts,
             aliases,
             exact,
+            initials,
         })
     }
 
@@ -236,7 +255,7 @@ impl Request {
     }
 
     fn terms(&self) -> &[String] {
-        if self.exact {
+        if self.exact || self.initials {
             std::slice::from_ref(&self.phrase)
         } else if let Some(names) = &self.aliases {
             names
@@ -557,6 +576,7 @@ fn hit(
     index: &BookIndex,
     request: &Request,
     stable: bool,
+    single: Option<char>,
     score: f32,
     addr: DocAddress,
 ) -> Result<SearchHit, IndexError> {
@@ -579,13 +599,23 @@ fn hit(
         (body, original == body.text && body.interior.is_empty())
     };
     let (match_count, mut ranges) = request.locations(body);
-    let (matches_total, detailed_ranges) = request.page_matches(body);
-    let legacy_len = ranges.len();
-    ranges.extend(detailed_ranges);
-    if !aligned {
-        original_ranges(original, stable, &mut ranges);
-    }
-    let detailed_ranges = ranges.split_off(legacy_len);
+    // 单字的词级命中可能只覆盖同一页中的部分字形（如「乾坤 干」）。
+    // 只对保存了字级差异的返回页补齐逐处定位，旧摘要、计数及打分仍用首选词形。
+    let supplement = single.filter(|_| !stable && doc.get_first(f.stable_expanded).is_some());
+    let (matches_total, detailed_ranges) = if let Some(single) = supplement {
+        if !aligned {
+            original_ranges(original, false, &mut ranges);
+        }
+        single_matches(original, single, MAX_PAGE_MATCHES)
+    } else {
+        let (count, details) = request.page_matches(body);
+        let legacy_len = ranges.len();
+        ranges.extend(details);
+        if !aligned {
+            original_ranges(original, stable, &mut ranges);
+        }
+        (count, ranges.split_off(legacy_len))
+    };
     if !aligned {
         ranges.dedup();
     }
@@ -634,10 +664,15 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
     }
     let stable = Request::parse(query, true)?;
     let fields = &index.fields;
-    let single_cjk = |s: &str| s.starts_with(is_cjk) && s.chars().nth(1).is_none();
+    let single_cjk = |s: &str| {
+        let mut chars = s.chars();
+        chars
+            .next()
+            .filter(|&c| is_cjk(c) && chars.next().is_none())
+    };
     // 单查原字可能被简化，而它在一个有上下文的词中会保留原形。
     let raw = query.text.trim();
-    let literal = (single_cjk(raw) && raw != request.phrase)
+    let literal = (single_cjk(raw).is_some() && raw != request.phrase)
         .then(|| Request::from_phrase(raw.to_owned(), request.exact))
         .transpose()?;
     let different = request.phrase != stable.phrase;
@@ -677,6 +712,7 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
         .map_err(corrupt)?;
     // 按段内物理顺序读取，复用文档块。先校验全部候选，再截取前 k 条。
     candidates.sort_unstable_by_key(|p| p.1);
+    let mut total_pages = 0;
     let mut ranked = Vec::new();
     for (bm25, addr) in candidates {
         let doc = searcher.doc::<TantivyDocument>(addr).map_err(corrupt)?;
@@ -685,13 +721,7 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
             .iter()
             .chain([&request])
             .find_map(|req| req.verify(body).map(|evidence| (req, evidence)));
-        let (score, matched, by_char) = if let Some((matched, evidence)) = direct {
-            (
-                matched.score(&doc, fields, body, bm25, evidence)?,
-                matched,
-                false,
-            )
-        } else {
+        if direct.is_none() {
             if !can_fallback {
                 continue;
             }
@@ -701,7 +731,7 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
                 .get_first(fields.stable_expanded)
                 .and_then(|v| v.as_bool())
             {
-                if !single || expanded || !body.interior.is_empty() {
+                if single.is_none() || expanded || !body.interior.is_empty() {
                     let original = doc
                         .get_first(fields.original)
                         .and_then(|v| v.as_str())
@@ -714,6 +744,19 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
             } else if !different || stable.verify(body).is_none() {
                 continue;
             }
+        }
+        total_pages += 1;
+        // 零页请求仍要完成原文校验，但无需读取标题、计算权重或保存待排序的页面。
+        if query.limit == 0 {
+            continue;
+        }
+        let (score, matched, by_char) = if let Some((matched, evidence)) = direct {
+            (
+                matched.score(&doc, fields, body, bm25, evidence)?,
+                matched,
+                false,
+            )
+        } else {
             (ranking::STABLE_RECALL, &stable, true)
         };
         ranked.push((
@@ -725,11 +768,10 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
         ));
     }
     ranked.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
-    let total_pages = ranked.len();
     let hits = ranked
         .into_iter()
         .take(query.limit)
-        .map(|(score, addr, _, req, by_char)| hit(index, req, by_char, score, addr))
+        .map(|(score, addr, _, req, by_char)| hit(index, req, by_char, single, score, addr))
         .collect::<Result<_, _>>()?;
     Ok(SearchResults { total_pages, hits })
 }
