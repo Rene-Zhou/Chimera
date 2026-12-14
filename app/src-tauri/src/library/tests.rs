@@ -185,15 +185,78 @@ fn open_rechecks_revision_at_commit_even_after_a_successful_preflight() {
     let library = Library::new(store.clone(), Default::default(), temp.path().to_owned());
     let a = sample("basic-utf8.chm");
     let original = library.register(a.saved(false).unwrap()).unwrap();
-    let request = library.begin_open(a.id.clone()).unwrap();
+    let request = library.begin(Intent::Open(Some(a.id.clone()))).unwrap();
     let opened = a.saved(true).unwrap();
-    library.validate_open(&request, &opened).unwrap();
+    let prepared = library.prepare(request, opened).unwrap();
     library.remove(&a.id).unwrap();
     library.register(original.clone()).unwrap();
-    assert!(matches!(
-        library.register_open(opened, Some(&request)),
-        Err(ApiError::NotFound)
-    ));
+    assert!(matches!(library.commit(prepared), Err(ApiError::NotFound)));
     assert_eq!(store.books().unwrap(), [original]);
     assert!(store.pending_index_cleanup().unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_first_registrations_recheck_path_after_preflight() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&temp.path().join("library.db")).unwrap());
+    let library = Library::new(store.clone(), Default::default(), temp.path().join("cache"));
+    let a = sample("basic-utf8.chm").saved(false).unwrap();
+    let b = Book {
+        path: a.path.clone(),
+        ..sample("anchors.chm").saved(false).unwrap()
+    };
+    let prepare = |book| {
+        library
+            .prepare(library.begin(Intent::Add(None)).unwrap(), book)
+            .unwrap()
+    };
+    let first = prepare(a.clone());
+    let second = prepare(b.clone());
+    let barrier = std::sync::Barrier::new(2);
+    let commit = |prepared| {
+        barrier.wait();
+        library.commit(prepared)
+    };
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| commit(first));
+        let right = scope.spawn(|| commit(second));
+        (left.join().unwrap(), right.join().unwrap())
+    });
+    let (winner, other) = match (left, right) {
+        (Ok(saved), Err(ApiError::NotFound)) => (saved, b),
+        (Err(ApiError::NotFound), Ok(saved)) => (saved, a),
+        results => panic!("并发登记结果不符合预期：{results:?}"),
+    };
+    assert_eq!(store.books().unwrap(), [winner.clone()]);
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+    // 冲突结束后发起的新操作仍可明确替换该路径。
+    library.register(other.clone()).unwrap();
+    assert_eq!(store.books().unwrap(), [other]);
+    assert_eq!(store.pending_index_cleanup().unwrap(), [winner.id].into());
+}
+
+#[test]
+fn parallel_first_open_does_not_erase_an_intervening_path_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(&temp.path().join("library.db")).unwrap());
+    let library = Library::new(store.clone(), Default::default(), temp.path().join("cache"));
+    let a = sample("basic-utf8.chm").saved(true).unwrap();
+    let b = Book {
+        path: a.path.clone(),
+        ..sample("anchors.chm").saved(false).unwrap()
+    };
+    let prepare = || {
+        let request = library.begin(Intent::Open(Some(a.id.clone()))).unwrap();
+        library.prepare(request, a.clone()).unwrap()
+    };
+    let stale = prepare();
+    library.register(b.clone()).unwrap();
+    library.remove(&b.id).unwrap();
+    let fresh = prepare();
+    let parallel = prepare();
+    library.commit(fresh).unwrap();
+    library.commit(parallel).unwrap();
+    assert!(matches!(library.commit(stale), Err(ApiError::NotFound)));
+    assert_eq!(store.books().unwrap(), [a]);
+    assert_eq!(store.pending_index_cleanup().unwrap(), [b.id].into());
 }

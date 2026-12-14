@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use chimera_index::BookIndex;
 use chimera_locator::BookId;
-use chimera_store::{Book, Store};
+use chimera_store::{Book, BookLocation, Store};
 
 use crate::protocol::{Session, Sessions};
 use crate::{ApiError, ApiResult};
@@ -33,38 +33,85 @@ struct Shared {
 #[derive(Default)]
 struct Activity {
     users: HashMap<BookId, usize>,
-    changes: HashMap<BookId, Change>,
+    revision: u64,
+    books: HashMap<BookId, Change>,
+    paths: HashMap<PathBuf, PathClaim>,
     // 只有一个清理线程。磁盘 I/O 期间只需拦住同 ID 的重新登记。
     cleaning: Option<BookId>,
 }
 
-// 只跟踪本次运行发生的变更。没有记录时允许首次按 ID 打开（包括旧版导入路径）。
-// 每次主动登记和移出都换代，即使移出后又加回相同路径，旧请求也不能更新最近阅读。
+// 同路径的按身份打开可以并发。后续打开不能抹掉移出、重加等主动操作留下的版本。
 #[derive(Default)]
 struct Change {
-    revision: u64,
-    path: Option<PathBuf>,
+    modified: u64,
+    opened: u64,
 }
 
-pub(crate) struct ExpectedOpen {
-    pub id: BookId,
+// 保留上一个不同 ID 的最后登记版本。B 占用路径后移出，再由 A 首次按 ID 打开，
+// 并发打开 A 的标签只允许来自 B 登记之后的请求。
+struct PathClaim {
+    owner: BookId,
+    latest: u64,
+    previous_revision: u64,
+}
+
+/// 此次登记的来源。打开与重定位都可指定 ID，但只有后者可主动更换已登记路径。
+pub(crate) enum Intent {
+    Open(Option<BookId>),
+    Add(Option<BookId>),
+    CrossBook,
+}
+
+/// 在排队、解析路径、哈希和跨书查找之前获取的登记版本。
+pub(crate) struct Registration {
+    intent: Intent,
     revision: u64,
+}
+
+impl Registration {
+    pub fn expected(&self) -> Option<&BookId> {
+        match &self.intent {
+            Intent::Open(id) | Intent::Add(id) => id.as_ref(),
+            Intent::CrossBook => None,
+        }
+    }
+
+    fn follows_identity(&self) -> bool {
+        // 主动按路径打开也可能带历史 Locator。只有明确绑定 ID 的打开和跨书导航
+        // 必须服从已有路径；重定位用 ID 校验文件，但允许主动改变路径和可见性。
+        matches!(self.intent, Intent::Open(Some(_)) | Intent::CrossBook)
+    }
+}
+
+/// 通过预检的登记。会话准备和等待索引清理之后仍须在提交时复核。
+pub(crate) struct Prepared {
+    request: Registration,
+    book: Book,
+    verified_path: Option<PathBuf>,
 }
 
 impl Activity {
-    fn changed(&mut self, id: BookId, path: Option<PathBuf>) {
-        let change = self.changes.entry(id).or_default();
-        change.revision = change.revision.wrapping_add(1);
-        change.path = path;
+    // 该路径最近一次被其他 ID 登记的版本；即使对方已移出或移走也保留。
+    fn other_registration(&self, book: &Book) -> u64 {
+        self.paths.get(&book.path).map_or(0, |claim| {
+            if claim.owner == book.id {
+                claim.previous_revision
+            } else {
+                claim.latest
+            }
+        })
     }
 
-    fn validate(&self, request: &ExpectedOpen, book: &Book) -> ApiResult<()> {
-        if request.id != book.id {
+    fn validate(&self, request: &Registration, book: &Book) -> ApiResult<()> {
+        if request.expected().is_some_and(|id| id != &book.id) {
             return Err(ApiError::InvalidInput);
         }
-        if let Some(change) = self.changes.get(&book.id)
-            && (change.revision != request.revision || change.path.as_ref() != Some(&book.path))
-        {
+        // 哈希前可能既不知道 ID 也不知道规范路径。只比较本次实际命中的两个键。
+        let changed = self.books.get(&book.id).is_some_and(|change| {
+            change.modified > request.revision
+                || (!request.follows_identity() && change.opened > request.revision)
+        });
+        if changed || self.other_registration(book) > request.revision {
             return Err(ApiError::NotFound);
         }
         Ok(())
@@ -148,25 +195,51 @@ impl Library {
         }
     }
 
-    pub fn begin_open(&self, id: BookId) -> ApiResult<ExpectedOpen> {
-        let revision = self
-            .shared
-            .lock()?
-            .changes
-            .get(&id)
-            .map_or(0, |c| c.revision);
-        Ok(ExpectedOpen { id, revision })
+    pub fn begin(&self, intent: Intent) -> ApiResult<Registration> {
+        Ok(Registration {
+            intent,
+            revision: self.shared.lock()?.revision,
+        })
     }
 
+    pub fn prepare(&self, request: Registration, book: Book) -> ApiResult<Prepared> {
+        self.shared.lock()?.validate(&request, &book)?;
+        // 旧版导入可能保留了符号链接或非规范路径。文件系统访问放在两把锁之外，
+        // 写事务内再核对原路径，不能用内容相同的另一份副本代替当前文件。
+        let verified_path = if request.follows_identity() {
+            match self.shared.store.book_location(&book.id)? {
+                BookLocation::Unregistered => None,
+                BookLocation::Hidden => return Err(ApiError::NotFound),
+                BookLocation::Visible(path) => {
+                    if path != book.path
+                        && crate::book::local_file(&path).ok().as_ref() != Some(&book.path)
+                    {
+                        return Err(ApiError::NotFound);
+                    }
+                    Some(path)
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Prepared {
+            request,
+            book,
+            verified_path,
+        })
+    }
+
+    #[cfg(test)]
     pub fn register(&self, book: Book) -> ApiResult<Book> {
-        self.register_open(book, None)
+        self.commit(self.prepare(self.begin(Intent::Add(None))?, book)?)
     }
 
-    pub fn validate_open(&self, request: &ExpectedOpen, book: &Book) -> ApiResult<()> {
-        self.shared.lock()?.validate(request, book)
-    }
-
-    pub fn register_open(&self, book: Book, expected: Option<&ExpectedOpen>) -> ApiResult<Book> {
+    pub fn commit(&self, prepared: Prepared) -> ApiResult<Book> {
+        let Prepared {
+            request,
+            book,
+            verified_path,
+        } = prepared;
         let mut activity = self
             .shared
             .finished
@@ -174,19 +247,35 @@ impl Library {
                 activity.cleaning.as_ref() == Some(&book.id)
             })
             .map_err(|_| ApiError::Internal)?;
-        if let Some(request) = expected {
-            activity.validate(request, &book)?;
-        }
-        let registration = self.shared.store.register_book(&book)?;
-        if expected.is_some() {
-            // 同一路径的并发标签打开不互相作废。
-            activity.changes.entry(book.id).or_default().path = Some(book.path);
+        activity.validate(&request, &book)?;
+        let revision = activity.revision.checked_add(1).ok_or(ApiError::Internal)?;
+        let registration = if request.follows_identity() {
+            self.shared
+                .store
+                .register_book_if_current(&book, verified_path.as_deref())?
+                .ok_or(ApiError::NotFound)?
         } else {
-            activity.changed(book.id, Some(book.path));
+            self.shared.store.register_book(&book)?
+        };
+        activity.revision = revision;
+        let change = activity.books.entry(book.id.clone()).or_default();
+        if request.follows_identity() {
+            change.opened = revision;
+        } else {
+            change.modified = revision;
         }
+        let previous_revision = activity.other_registration(&book);
+        activity.paths.insert(
+            book.path,
+            PathClaim {
+                owner: book.id,
+                latest: revision,
+                previous_revision,
+            },
+        );
         if !registration.replaced.is_empty() {
             for id in registration.replaced {
-                activity.changed(id, None);
+                activity.books.entry(id).or_default().modified = revision;
             }
             self.retry();
         }
@@ -195,8 +284,10 @@ impl Library {
 
     pub fn remove(&self, book: &BookId) -> ApiResult<()> {
         let mut activity = self.shared.lock()?;
+        let revision = activity.revision.checked_add(1).ok_or(ApiError::Internal)?;
         self.shared.store.remove_from_library(book)?;
-        activity.changed(book.clone(), None);
+        activity.revision = revision;
+        activity.books.entry(book.clone()).or_default().modified = revision;
         self.retry();
         Ok(())
     }
@@ -228,7 +319,10 @@ impl Library {
     pub fn warming(&self, id: &BookId) -> ApiResult<Option<IndexUse>> {
         let mut activity = self.shared.lock()?;
         if self.shared.sessions.book(id)?.is_none()
-            || !self.shared.store.books()?.iter().any(|b| &b.id == id)
+            || !matches!(
+                self.shared.store.book_location(id)?,
+                BookLocation::Visible(_)
+            )
         {
             return Ok(None);
         }

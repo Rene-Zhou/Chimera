@@ -17,7 +17,7 @@ use crate::book::{
     Book, BookInfo, Node, Page, hash_book, local_file, locator_path, validate_file_path,
     validate_locator,
 };
-use crate::library::ExpectedOpen;
+use crate::library::{Intent, Registration};
 use crate::open_requests::OpenRequest;
 use crate::protocol::{Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
@@ -138,11 +138,8 @@ pub(crate) async fn open_book(
         return Err(ApiError::ContentUnavailable);
     }
     // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
-    let request = expected_book
-        .map(|id| state.library.begin_open(id))
-        .transpose()?;
-    blocking(move || open_requested_file(&state, &path, request.as_ref(), locator, generation))
-        .await
+    let request = state.library.begin(Intent::Open(expected_book))?;
+    blocking(move || open_requested_file(&state, &path, request, locator, generation)).await
 }
 
 fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
@@ -157,11 +154,11 @@ fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> 
 fn open_requested_file(
     state: &AppState,
     path: &Path,
-    request: Option<&ExpectedOpen>,
+    request: Registration,
     locator: Option<Locator>,
     generation: u64,
 ) -> ApiResult<OpenedBook> {
-    let expected_book = request.map(|r| &r.id);
+    let expected_book = request.expected();
     if let Some(locator) = &locator {
         validate_locator(locator)?;
         if expected_book.is_some_and(|id| id != &locator.book) {
@@ -183,18 +180,15 @@ fn activate(
     locator: Option<Locator>,
     generation: u64,
     source: Option<&Session>,
-    request: Option<&ExpectedOpen>,
+    request: Registration,
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
-    let saved = book.saved(true)?;
-    if let Some(request) = request {
-        // 已过期的请求不创建会话。会话准备期间仍可能发生变更，写入时再在锁内复核。
-        state.library.validate_open(request, &saved)?;
-    }
+    // 已过期的请求不创建会话。会话准备期间仍可能发生变更，写入时再在锁内复核。
+    let prepared = state.library.prepare(request, book.saved(true)?)?;
     let session = state.sessions.open(Arc::new(book), generation, source)?;
     let opened = (|| {
         let url = page.url(&session.base)?;
-        state.library.register_open(saved, request)?;
+        state.library.commit(prepared)?;
         // 返回会话后界面会并行读取目录和展开状态，因此先完成旧节点 ID 的换算。
         state.store.migrate_v1_toc(&info.book, |paths| {
             let toc = session.book.toc().ok()?;
@@ -298,16 +292,18 @@ pub(crate) async fn library_add(
     expected_book: Option<BookId>,
 ) -> ApiResult<LibraryBook> {
     let state = state.inner().clone();
-    blocking(move || add_file(&state, &path, expected_book.as_ref())).await
+    let request = state.library.begin(Intent::Add(expected_book))?;
+    blocking(move || add_requested_file(&state, &path, request)).await
 }
 
-fn add_file(
+fn add_requested_file(
     state: &AppState,
     path: &Path,
-    expected_book: Option<&BookId>,
+    request: Registration,
 ) -> ApiResult<LibraryBook> {
-    let book = checked_book(path, expected_book)?;
-    Ok(state.library.register(book.saved(false)?)?.into())
+    let book = checked_book(path, request.expected())?;
+    let prepared = state.library.prepare(request, book.saved(false)?)?;
+    Ok(state.library.commit(prepared)?.into())
 }
 
 #[tauri::command]
@@ -895,6 +891,7 @@ pub(crate) async fn resolve_open_book(
     session: String,
     href: String,
 ) -> ApiResult<OpenedBook> {
+    let request = state.library.begin(Intent::CrossBook)?;
     let generation = state.sessions.generation()?;
     let source = state.sessions.get(&session)?;
     let state = state.inner().clone();
@@ -902,7 +899,7 @@ pub(crate) async fn resolve_open_book(
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;
-        activate(&state, book, page, None, generation, Some(&source), None)
+        activate(&state, book, page, None, generation, Some(&source), request)
     })
     .await
 }
@@ -1021,9 +1018,8 @@ mod smoke_commands {
             let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
             let reloaded = smoke.check_reload(&state.sessions, generation)?;
             let mut open = |path: &Path| {
-                let book = Book::open(path)?;
-                let page = book.default_page()?;
-                activate(&state, book, page, None, generation, None, None)
+                let request = state.library.begin(Intent::Open(None))?;
+                open_requested_file(&state, path, request, None, generation)
             };
             let a = open(&smoke.a)?;
             let b = open(&smoke.b)?;
@@ -1067,6 +1063,8 @@ mod smoke_commands {
 mod tests {
     use super::*;
 
+    mod registration;
+
     fn open_file(
         state: &AppState,
         path: &Path,
@@ -1074,17 +1072,28 @@ mod tests {
         locator: Option<Locator>,
         generation: u64,
     ) -> ApiResult<OpenedBook> {
-        let request = expected_book
-            .map(|id| state.library.begin_open(id.clone()))
-            .transpose()?;
-        open_requested_file(state, path, request.as_ref(), locator, generation)
+        let request = state.library.begin(Intent::Open(expected_book.cloned()))?;
+        open_requested_file(state, path, request, locator, generation)
+    }
+
+    fn add_file(
+        state: &AppState,
+        path: &Path,
+        expected_book: Option<&BookId>,
+    ) -> ApiResult<LibraryBook> {
+        let request = state.library.begin(Intent::Add(expected_book.cloned()))?;
+        add_requested_file(state, path, request)
     }
 
     fn library_state() -> AppState {
-        let store = Arc::new(chimera_store::Store::open(Path::new(":memory:")).unwrap());
+        state_at(Path::new(":memory:"), PathBuf::new())
+    }
+
+    fn state_at(db: &Path, cache: PathBuf) -> AppState {
+        let store = Arc::new(chimera_store::Store::open(db).unwrap());
         let sessions = Arc::new(Sessions::default());
         AppState {
-            library: crate::library::Library::new(store.clone(), sessions.clone(), PathBuf::new()),
+            library: crate::library::Library::new(store.clone(), sessions.clone(), cache),
             store,
             warmup: None,
             v1_dir: None,
@@ -1109,7 +1118,7 @@ mod tests {
             let id = &original.id;
             add_file(&state, &original.file, None).unwrap();
             // 在文件与页面都已核验、即将创建会话的边界暂停旧请求。
-            let pending = state.library.begin_open(id.clone()).unwrap();
+            let pending = state.library.begin(Intent::Open(Some(id.clone()))).unwrap();
             let book = checked_book(&original.file, Some(id)).unwrap();
             let page = book.default_page().unwrap();
             match change {
@@ -1136,7 +1145,7 @@ mod tests {
             let cleanup = state.store.pending_index_cleanup().unwrap();
             assert!(
                 matches!(
-                    activate(&state, book, page, None, 0, None, Some(&pending)),
+                    activate(&state, book, page, None, 0, None, pending),
                     Err(ApiError::NotFound)
                 ),
                 "{change}"
@@ -1160,12 +1169,18 @@ mod tests {
     fn opening_an_unregistered_expected_book_and_parallel_tabs_is_allowed() {
         let state = library_state();
         let a = crate::tests::sample("basic-utf8.chm");
-        let first = state.library.begin_open(a.id.clone()).unwrap();
-        let second = state.library.begin_open(a.id.clone()).unwrap();
+        let first = state
+            .library
+            .begin(Intent::Open(Some(a.id.clone())))
+            .unwrap();
+        let second = state
+            .library
+            .begin(Intent::Open(Some(a.id.clone())))
+            .unwrap();
         let other = crate::tests::sample("anchors.chm");
         add_file(&state, &other.file, None).unwrap();
         for request in [first, second] {
-            let opened = open_requested_file(&state, &a.file, Some(&request), None, 0).unwrap();
+            let opened = open_requested_file(&state, &a.file, request, None, 0).unwrap();
             assert_eq!(opened.info.book, a.id);
             assert!(state.sessions.get(&opened.session).is_ok());
         }
