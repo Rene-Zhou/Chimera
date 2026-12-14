@@ -40,6 +40,7 @@ pub(crate) struct Book {
     pub path_encoding: &'static Encoding,
     pub title: String,
     metadata: Metadata,
+    source: Arc<FileSource>,
     paths: PathIndex,
     toc: OnceLock<Toc>,
 }
@@ -149,9 +150,15 @@ impl Book {
             path_encoding,
             title,
             metadata,
+            source,
             paths,
             toc: OnceLock::new(),
         })
+    }
+
+    // 文件被原地改写时，之前打开的句柄也会读到新内容。原子改名则不影响旧句柄。
+    pub fn source_unchanged(&self) -> bool {
+        hash_source(self.source.as_ref()).is_ok_and(|id| id == self.id)
     }
 
     pub fn info(&self) -> ApiResult<BookInfo> {

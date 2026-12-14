@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use chimera_locator::{BookId, Locator};
-use chimera_store::{Book, Store, StoreError};
+use chimera_store::{Book, BookLocation, Store, StoreError};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::tempdir;
@@ -167,7 +167,7 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
 }
 
 #[test]
@@ -185,7 +185,7 @@ fn v5_bookmarks_keep_notes_and_distinguish_empty_and_absent_queries() {
     }
     Connection::open(&db)
         .unwrap()
-        .execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
+        .execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
         .unwrap();
     let before = Store::open_read_only(&db)
         .unwrap()
@@ -228,7 +228,7 @@ fn v4_bookmark_notes_upgrade_and_partial_updates() {
         store.add_bookmark(&locator, "旧标题").unwrap()
     };
     let sql = Connection::open(&db).unwrap();
-    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
+    sql.execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
         .unwrap();
     let before = Store::open_read_only(&db)
         .unwrap()
@@ -294,11 +294,11 @@ fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
     assert_eq!(original, ("旧书签".into(), "保留".into()));
 
     sql.execute_batch(
-        "ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
+        "ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
     )
     .unwrap();
     let store = Store::open(&db).unwrap();
-    assert_eq!((version(), recents()), (6, 0));
+    assert_eq!((version(), recents()), (7, 0));
     let bookmarks = store.bookmarks(&saved.id).unwrap();
     assert_eq!(bookmarks.len(), 1);
     assert_eq!(bookmarks[0].title, "旧书签");
@@ -366,6 +366,10 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     let expected = [opened.clone(), retained.clone(), unread.clone()];
     assert_eq!(reader.books().unwrap(), expected);
     assert_eq!(
+        reader.book_location(&opened.id).unwrap(),
+        BookLocation::Visible(opened.path.clone())
+    );
+    assert_eq!(
         reader.position(&opened.id).unwrap(),
         Some(positions.clone())
     );
@@ -374,7 +378,7 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     drop(reader);
 
     let writer = Store::open(&db).unwrap();
-    assert_eq!(version(), 6);
+    assert_eq!(version(), 7);
     assert_eq!(writer.books().unwrap(), expected);
     writer.remove_from_library(&opened.id).unwrap();
     assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);
@@ -836,4 +840,268 @@ fn library_removal_preserves_reading_state_across_reopen_and_add() {
     assert_eq!(store.bookmarks(&entry.id).unwrap()[0].id, bookmark);
     assert_eq!(store.position(&entry.id).unwrap(), Some(locator));
     assert_eq!(store.toc_expansion(&entry.id).unwrap(), [2, 3]);
+}
+
+#[test]
+fn registration_replaces_every_visible_conflict_and_restores_hidden_history() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let first = book("first", Some(123));
+    let second = Book {
+        path: first.path.clone(),
+        ..book("second", None)
+    };
+    let prior = Book {
+        path: first.path.clone(),
+        ..book("prior", None)
+    };
+    // 旧版允许同路径多个可见 ID，另有已隐藏且已完成清理的历史记录。
+    for saved in [&first, &second, &prior] {
+        store.upsert_book(saved).unwrap();
+    }
+    store.remove_from_library(&prior.id).unwrap();
+    store.finish_index_cleanup(&prior.id).unwrap();
+    let position = Locator::page(first.id.clone(), "/p.htm");
+    store.set_position(&position).unwrap();
+    store.set_toc_expansion(&first.id, &[0, 4]).unwrap();
+    store
+        .add_bookmark_target(&position, "书签", Some("备注"), Some("a"))
+        .unwrap();
+    let bookmarks = store.bookmarks(&first.id).unwrap();
+    let replacement = Book {
+        path: first.path.clone(),
+        ..book("replacement", None)
+    };
+    let change = store.register_book(&replacement).unwrap();
+    assert_eq!(change.book, replacement);
+    assert_eq!(
+        change.replaced,
+        [first.id.clone(), second.id.clone()].into()
+    );
+    assert_eq!(store.pending_index_cleanup().unwrap(), change.replaced);
+    assert_eq!(store.books().unwrap(), [replacement.clone()]);
+    assert!(
+        store
+            .register_book(&replacement)
+            .unwrap()
+            .replaced
+            .is_empty()
+    );
+    assert!(store.position(&replacement.id).unwrap().is_none());
+    assert!(store.bookmarks(&replacement.id).unwrap().is_empty());
+    drop(store);
+
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.pending_index_cleanup().unwrap(), change.replaced);
+    let mut moved = Book {
+        path: "moved.chm".into(),
+        size: 11,
+        mtime: 45,
+        title: "新名".into(),
+        added_at: 456,
+        last_opened_at: None,
+        ..first.clone()
+    };
+    let restored = store.register_book(&moved).unwrap();
+    assert!(restored.replaced.is_empty());
+    moved.added_at = first.added_at;
+    moved.last_opened_at = first.last_opened_at;
+    assert_eq!(restored.book, moved);
+    assert_eq!(store.books().unwrap(), [moved.clone(), replacement]);
+    assert_eq!(store.position(&first.id).unwrap(), Some(position));
+    assert_eq!(store.toc_expansion(&first.id).unwrap(), [0, 4]);
+    assert_eq!(store.bookmarks(&first.id).unwrap(), bookmarks);
+    assert_eq!(store.pending_index_cleanup().unwrap(), [second.id].into());
+    moved.last_opened_at = Some(555);
+    assert_eq!(store.register_book(&moved).unwrap().book, moved);
+}
+
+#[test]
+fn failed_registration_rolls_back_both_visibility_and_cleanup() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let old = book("old", None);
+    let new = Book {
+        path: old.path.clone(),
+        ..book("new", None)
+    };
+    store.register_book(&old).unwrap();
+    Connection::open(&db).unwrap().execute_batch(
+        "CREATE TRIGGER reject_book BEFORE INSERT ON books BEGIN SELECT RAISE(ABORT, 'stop'); END;"
+    ).unwrap();
+    assert!(store.register_book(&new).is_err());
+    assert_eq!(store.books().unwrap(), [old]);
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+    let reader = Store::open_read_only(&db).unwrap();
+    assert!(matches!(
+        reader.register_book(&new),
+        Err(StoreError::ReadOnly)
+    ));
+    assert!(matches!(
+        reader.finish_index_cleanup(&new.id),
+        Err(StoreError::ReadOnly)
+    ));
+}
+
+#[test]
+fn simultaneous_registrations_are_serialized_across_connections() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let ready = Arc::new(Barrier::new(4));
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let conn = Store::open(&db).unwrap();
+            let ready = ready.clone();
+            thread::spawn(move || {
+                let candidate = Book {
+                    path: "one.chm".into(),
+                    ..book(&i.to_string(), None)
+                };
+                ready.wait();
+                conn.register_book(&candidate).unwrap()
+            })
+        })
+        .collect();
+    let changes: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    let pending = store.pending_index_cleanup().unwrap();
+    assert_eq!(pending.len(), 3);
+    assert_eq!(
+        pending,
+        changes.into_iter().flat_map(|c| c.replaced).collect()
+    );
+    let books = store.books().unwrap();
+    assert_eq!(books.len(), 1);
+    assert!(!pending.contains(&books[0].id));
+}
+
+#[test]
+fn v6_upgrade_preserves_old_hidden_records_and_queues_only_new_transitions() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let old = book("old", Some(55));
+    let store = Store::open(&db).unwrap();
+    store.upsert_book(&old).unwrap();
+    store.remove_from_library(&old.id).unwrap();
+    drop(store);
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; PRAGMA user_version = 6;")
+        .unwrap();
+    let reader = Store::open_read_only(&db).unwrap();
+    assert!(reader.pending_index_cleanup().unwrap().is_empty());
+    assert!(reader.books().unwrap().is_empty());
+    assert_eq!(reader.book_location(&old.id).unwrap(), BookLocation::Hidden);
+    assert_eq!(
+        sql.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
+            .unwrap(),
+        6
+    );
+    let store = Store::open(&db).unwrap();
+    let remove = || store.remove_from_library(&old.id).unwrap();
+    assert!(
+        store
+            .register_book_if_current(&old, None)
+            .unwrap()
+            .is_none()
+    );
+    remove();
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+    store.register_book(&old).unwrap();
+    remove();
+    remove();
+    assert_eq!(
+        reader.pending_index_cleanup().unwrap(),
+        [old.id.clone()].into()
+    );
+    store.finish_index_cleanup(&old.id).unwrap();
+    remove();
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+    store.register_book(&old).unwrap();
+    remove();
+    assert_eq!(
+        store.pending_index_cleanup().unwrap(),
+        [old.id.clone()].into()
+    );
+    store.upsert_book(&old).unwrap();
+    assert!(store.pending_index_cleanup().unwrap().is_empty());
+}
+
+#[test]
+fn conditional_open_rechecks_visibility_path_and_owner_in_the_write_transaction() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let reader = Store::open(&db).unwrap();
+    let writer = Store::open(&db).unwrap();
+    let a = book("a", Some(12));
+    let b = Book {
+        path: a.path.clone(),
+        ..book("b", None)
+    };
+    assert_eq!(
+        reader.book_location(&a.id).unwrap(),
+        BookLocation::Unregistered
+    );
+    assert_eq!(
+        reader
+            .register_book_if_current(&a, None)
+            .unwrap()
+            .unwrap()
+            .book,
+        a
+    );
+    let location = reader.book_location(&a.id).unwrap();
+    assert_eq!(location, BookLocation::Visible(a.path.clone()));
+
+    let moved = Book {
+        path: "moved.chm".into(),
+        ..a.clone()
+    };
+    writer.register_book(&moved).unwrap();
+    assert!(
+        reader
+            .register_book_if_current(&a, Some(&a.path))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reader.books().unwrap(), [moved.clone()]);
+    writer.remove_from_library(&a.id).unwrap();
+    for _ in 0..2 {
+        assert_eq!(reader.book_location(&a.id).unwrap(), BookLocation::Hidden);
+        let pending = reader.pending_index_cleanup().unwrap();
+        assert!(
+            reader
+                .register_book_if_current(&moved, Some(&moved.path))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reader.pending_index_cleanup().unwrap(), pending);
+        writer.finish_index_cleanup(&a.id).unwrap();
+    }
+    writer.register_book(&a).unwrap();
+    assert!(reader.register_book_if_current(&b, None).unwrap().is_none());
+    assert_eq!(reader.books().unwrap(), [a.clone()]);
+    assert!(reader.pending_index_cleanup().unwrap().is_empty());
+    let canonical = Book {
+        path: "canonical.chm".into(),
+        ..a.clone()
+    };
+    assert_eq!(
+        reader
+            .register_book_if_current(&canonical, Some(&a.path))
+            .unwrap()
+            .unwrap()
+            .book,
+        canonical
+    );
+    let readonly = Store::open_read_only(&db).unwrap();
+    assert_eq!(
+        readonly.book_location(&a.id).unwrap(),
+        BookLocation::Visible(canonical.path)
+    );
+    assert!(matches!(
+        readonly.register_book_if_current(&a, None),
+        Err(StoreError::ReadOnly)
+    ));
 }
