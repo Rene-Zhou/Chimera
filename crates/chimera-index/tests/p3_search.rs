@@ -347,3 +347,27 @@ fn page_limit_and_occurrence_cap_preserve_separate_counts_and_order() {
     assert_eq!(limited.total_pages, 3);
     assert_eq!(limited.hits, result.hits[..1]);
 }
+
+#[test]
+fn bilingual_abbreviation_retries_after_a_left_boundary_rejection() {
+    let book = Book::load("p3-search");
+    // “XSOS SOS SOS” 中首个 “SOS SOS” 左侧嵌在词内，后一个有完整词界。
+    // 相关性模式允许单独命中英文名称；精确模式仍须有完整的中英短语。
+    let text = "求救 SOS SOS";
+    assert_paths(
+        &book.search(text, MatchMode::ExactPhrase, Scope::Book, 10),
+        &[],
+    );
+    let result = book.all(text);
+    assert_paths(&result, &["/log.htm"]);
+    let hit = &result.hits[0];
+    assert_eq!(
+        (hit.match_count, hit.matches_total, hit.matches.len()),
+        (1, 1, 1)
+    );
+    for locator in [&hit.locator, &hit.matches[0].locator] {
+        let quote = locator.quote.as_ref().unwrap();
+        assert!(quote.prefix.ends_with("XSOS "));
+        assert_eq!(quote.exact, "SOS SOS");
+    }
+}
