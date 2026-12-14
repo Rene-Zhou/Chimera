@@ -17,7 +17,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::book::{Book, Toc, index_path, is_page, open_store};
+use crate::book::{Book, Toc, index_paths, is_page, open_store};
 
 #[cfg(test)]
 mod cache_tests;
@@ -290,27 +290,29 @@ pub(crate) fn search(args: SearchArgs) -> Result<Report> {
         MAX_ARG_CHARS,
     )?;
     let book = Book::open(&args.book)?;
-    let directory = index_path(&book.id).map_err(Failure::Index)?;
+    let (root, directory) = index_paths(&book.id).map_err(Failure::Index)?;
     let cache = BookIndex::lookup_cached(&directory, book.id.clone())
         .map_err(|e| Failure::Index(e.into()))?;
     #[cfg(test)]
     if matches!(cache, CacheEntry::Miss(_)) {
         cache_tests::pause_after_miss();
     }
-    let mut toc = None;
-    let scope = if let Some(scope) = args.scope.as_deref() {
-        let directory = Toc::load(&book)?;
-        let id = directory.scope(scope)?;
-        toc = Some(directory);
-        Scope::TocSubtree(id)
-    } else {
-        Scope::Book
-    };
-    let index = match cache {
-        CacheEntry::Hit(index) => index,
+    let id = book.id.clone();
+    let (index, scope) = match cache {
+        CacheEntry::Hit(index) => {
+            let scope = match args.scope.as_deref() {
+                Some(scope) => Scope::TocSubtree(Toc::load(&book)?.scope(scope)?),
+                None => Scope::Book,
+            };
+            (index, scope)
+        }
         CacheEntry::Miss(miss) => {
-            let toc = toc.map_or_else(|| Toc::load(&book), Ok)?;
-            build_index(&book, &toc, miss)?
+            let (book, toc) = book.into_index_snapshot(&root)?;
+            let scope = match args.scope.as_deref() {
+                Some(scope) => Scope::TocSubtree(toc.scope(scope)?),
+                None => Scope::Book,
+            };
+            (build_index(&book, &toc, miss)?, scope)
         }
     };
     let mode = if args.exact {
@@ -338,7 +340,7 @@ pub(crate) fn search(args: SearchArgs) -> Result<Report> {
         );
     }
     Ok(Report::new(
-        json!({"book": book.id, "total_pages": results.total_pages, "hits": results.hits}),
+        json!({"book": id, "total_pages": results.total_pages, "hits": results.hits}),
         human,
     ))
 }
