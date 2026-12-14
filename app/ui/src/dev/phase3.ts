@@ -1,9 +1,11 @@
 /** 由 tools/desktop-walkthrough/phase3.py 构建和启动。只操作脚本复制的 A 层样本。 */
-import type { Locator } from "../../../bridge/protocol";
+import type { Locator, PageLocator } from "../../../bridge/protocol";
+import { FrameConnection } from "../bridge/connection";
 import { errorCode, invokeCommand, type BookSearchHits } from "../ipc/client";
 import { flushPositions } from "../reader/positions";
 import { saveTabsNow } from "../reader/restore";
 import { closeV1Import, useV1Import } from "../reader/v1Import";
+import { connectionFor } from "../state/actions";
 import { tocModel } from "../state/books";
 import { showLeft } from "../state/layout";
 import { libraryFile, useLibrary } from "../state/library";
@@ -67,32 +69,47 @@ async function jump(book: string, n: 4 | 20) {
     const buttons = page.querySelectorAll<HTMLButtonElement>("button.match");
     return buttons.length === 20 && buttons[n - 1];
   });
+  const isTarget = (locator: PageLocator) => locator.path === NOISE && locator.quote?.prefix === quote.prefix
+    && locator.quote?.exact === quote.exact && locator.quote?.suffix === quote.suffix;
   let target: string | undefined;
+  let request: number | undefined;
   let sent = false;
-  let resolved = false;
+  let resolved: boolean | undefined;
   const off = useTabs.subscribe(() => {
     const tab = activeTab();
     const pending = tab?.pendingReveal;
-    if (tab?.bookId === book && pending?.highlight && pending.locator.path === NOISE
-      && pending.locator.quote?.prefix === quote.prefix && pending.locator.quote?.exact === quote.exact
-      && pending.locator.quote?.suffix === quote.suffix) target = tab.id;
+    if (tab?.bookId === book && pending?.highlight && isTarget(pending.locator)) target = tab.id;
   });
   const unhook = registerReaderHooks({
     onReady(tab, payload, revealSent) {
       if (tab.id === target && payload.path === NOISE) sent = revealSent;
     },
     onRevealResult(tab, result) {
-      if (sent && tab.id === target && tab.path === NOISE) resolved = result.found && result.resolvedBy === "quote";
+      if (sent && tab.id === target && tab.path === NOISE && result.requestId === request) {
+        resolved = result.found && result.resolvedBy === "quote";
+      }
     },
   });
+  // onReady 只报告是否发送。走查期间旁听真实发送，按请求号匹配回执，不另发定位请求。
+  const send = FrameConnection.prototype.send;
   try {
+    FrameConnection.prototype.send = function (message) {
+      const ok = send.call(this, message);
+      if (ok && request === undefined && target && this === connectionFor(target)
+        && message.type === "reveal" && message.payload.highlight && isTarget(message.payload.locator)) {
+        request = message.payload.requestId;
+      }
+      return ok;
+    };
     button.click();
-    await until("第 " + n + " 处引用定位", () => resolved && activeTab()?.id === target && activeTab()?.ready);
+    await until("第 " + n + " 处引用定位", () => resolved !== undefined && activeTab()?.id === target && activeTab()?.ready);
+    check(resolved && request !== undefined, "第 " + n + " 处未按引用定位");
+    return { locator: match.locator, request };
   } finally {
+    FrameConnection.prototype.send = send;
     off();
     unhook();
   }
-  return match.locator;
 }
 
 async function subtreeSearch(book: string) {
@@ -172,11 +189,12 @@ async function prepare(root: string) {
   for (const id of [book, control.book]) pages(groups, id, ["/index.htm", "/beacon.htm"]);
   await until("两组结果", () => document.querySelectorAll(".sbook").length === 2);
   await report("第 4 处全库跳转");
-  await jump(book, 4);
+  const first = await jump(book, 4);
   await report("Beacon 和 Logbook 子树");
   await subtreeSearch(book);
   await report("第 20 处书内跳转");
-  const locator = await jump(book, 20);
+  const { locator, request } = await jump(book, 20);
+  check(first.request !== request, "两处定位回执的请求号重复");
   await report("保存阅读数据、带标签移出");
   await removeWithTab(locator, control.book);
   await report("prepared");

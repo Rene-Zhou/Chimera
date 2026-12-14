@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -83,6 +84,24 @@ def poll(path, root, initialize):
         return data.get(STATUS)
 
 
+def require_running(child):
+    code = child.poll()
+    require(code is None, f"测试宿主提前退出，退出码 {code}")
+
+
+def stop_at_checkpoint(child):
+    # SQLite 读取期间宿主也可能退出。只有本轮主动发送 SIGTERM 并收到对应退出码才算成功。
+    require_running(child)
+    child.terminate()
+    # Popen.terminate 内部还会 poll，发现进程已退出时可能直接返回而未发信号。
+    require(child.returncode is None, f"测试宿主提前退出，退出码 {child.returncode}")
+    try:
+        code = child.wait(timeout=5)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError("测试宿主收到 SIGTERM 后退出超时") from error
+    require(code == -signal.SIGTERM, f"测试宿主未按 SIGTERM 退出，退出码 {code}")
+
+
 def launch(binary, root, expected):
     home = str(root / "home")
     env = {"HOME": home, "CFFIXED_USER_HOME": home, "TMPDIR": str(root / "tmp"),
@@ -95,9 +114,10 @@ def launch(binary, root, expected):
         deadline = time.monotonic() + 120
         last = None
         while time.monotonic() < deadline:
-            require(child.poll() is None, f"测试宿主提前退出，退出码 {child.returncode}")
+            require_running(child)
             status = poll(root / "state/store.sqlite", root, expected == "prepared" and last is None)
             if status == expected:
+                stop_at_checkpoint(child)
                 return
             if status and status != last:
                 require(not status.startswith("FAIL"), status)
@@ -105,15 +125,17 @@ def launch(binary, root, expected):
                 last = status
             time.sleep(0.1)
         raise RuntimeError(f"等待 {expected} 超时，最后阶段 {last}")
-    finally:
-        # 主窗口不提供退出 IPC。只结束自己启动的子进程，等待退出后再读取 SQLite。
-        if child.poll() is None:
-            child.terminate()
+    except BaseException:
+        # 包括中断、SQLite 异常和终止超时。强杀只用于失败清理，不能改变验收结果。
+        try:
             try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
+                if child.poll() is None:
+                    child.kill()
+            finally:
                 child.wait()
+        except Exception as error:
+            print(f"回收测试宿主失败，{error}", file=sys.stderr)
+        raise
 
 
 def verify(root, book, control, restored):
