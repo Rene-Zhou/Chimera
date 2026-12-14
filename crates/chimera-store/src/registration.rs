@@ -1,14 +1,15 @@
-//! 先取得全库版本，确定内容身份后只核对相关的 ID 和规范路径。
+//! 先取得全库版本，确定内容身份后核对相关的 ID 和规范路径。
+//! 旧连接写入或无法核实旧路径的离开操作会使全库在途请求失效。
 //! 版本只在提交登记的写事务内推进，哈希、解析和文件系统访问均在事务之外。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, Transaction, params};
 use sha2::{Digest, Sha256};
 
 use super::{
     Book, BookId, BookLocation, BookRegistration, Result, Store, StoreError, database_error,
-    encode_path,
+    decode_path, encode_path, format_error,
 };
 
 /// 在当前书库排队或读取文件之前取得的版本，只能用于同一数据库。
@@ -26,6 +27,14 @@ pub enum RegistrationKind<'a> {
     Follow(Option<&'a Path>),
 }
 
+/// 全量 upsert 覆盖时间，正常登记保留历史，兼容打开还允许同位置的其他标签提交。
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Update {
+    Upsert,
+    Register,
+    SharedOpen,
+}
+
 fn path_hash(path: &Path) -> [u8; 32] {
     Sha256::digest(encode_path(path)).into()
 }
@@ -36,7 +45,7 @@ impl LibraryRevision {
             .query_row(
                 "SELECT NOT EXISTS (
                     SELECT 1 FROM library_changes
-                    WHERE revision > ?1 AND (book_id = ?2 OR path_hash = ?3)
+                    WHERE revision > ?1 AND (book_id = ?2 OR path_hash = ?3 OR book_id = '')
                       AND NOT (shared_open = 1 AND book_id = ?2 AND path_hash = ?3)
                  )",
                 params![self.0, book.id.as_str(), path_hash(&book.path)],
@@ -46,12 +55,7 @@ impl LibraryRevision {
     }
 }
 
-pub(super) fn record_change(
-    tx: &Transaction<'_>,
-    id: &BookId,
-    path: &Path,
-    shared_open: bool,
-) -> Result<()> {
+fn record_change(tx: &Transaction<'_>, id: &BookId, path: &Path, shared_open: bool) -> Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO library_changes (book_id, path_hash, shared_open)
          VALUES (?1, ?2, ?3)",
@@ -61,7 +65,109 @@ pub(super) fn record_change(
     Ok(())
 }
 
+// 移出和重定位时文件通常已经不在原处。仍可核实父目录，包含其符号链接和
+// “..”。目录也不可访问时保留原路径，不能让一本离线的书阻塞其他登记。
+pub(super) fn resolve_path(path: &Path) -> (PathBuf, bool) {
+    if let Ok(canonical) = path.canonicalize() {
+        return (canonical, true);
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(parent) = parent.canonicalize()
+    {
+        return (parent.join(name), false);
+    }
+    (path.to_owned(), false)
+}
+
+// 原生路径字节也参与复核，不能用 Path 的组件相等替代 SQLite 的 BLOB 比较。
+fn unresolved(connection: &Connection) -> Result<Vec<(String, Vec<u8>)>> {
+    connection
+        .prepare(
+            "SELECT id, path FROM books WHERE in_library = 1 AND NOT EXISTS
+             (SELECT 1 FROM library_canonical WHERE book_id = books.id) ORDER BY id",
+        )
+        .map_err(database_error)?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(database_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(database_error)
+}
+
+fn mark_canonical(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO library_canonical (book_id) VALUES (?1)",
+        [id],
+    )
+    .map_err(database_error)?;
+    Ok(())
+}
+
 impl Store {
+    pub(super) fn forget_canonical(tx: &Transaction<'_>, id: &BookId) -> Result<bool> {
+        let removed = tx
+            .execute(
+                "DELETE FROM library_canonical WHERE book_id = ?1",
+                [id.as_str()],
+            )
+            .map_err(database_error)?;
+        Ok(removed != 0)
+    }
+
+    pub(super) fn write_library<T>(
+        &self,
+        write: impl FnOnce(&Transaction<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.try_write_library(|tx| write(tx).map(Some))?
+            .ok_or_else(|| format_error("书库写入未返回结果"))
+    }
+
+    // 哈希和文件系统解析不占 SQLite 写锁或连接锁。仅旧库、旧连接写入、
+    // 尚未找到的路径需要解析。取得写锁后重读整个待核实集合，其他写者可在
+    // 解析期间增删或更改任意记录。冲突拒绝时连本次路径归一化也一并回滚。
+    pub(super) fn try_write_library<T>(
+        &self,
+        write: impl FnOnce(&Transaction<'_>) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        loop {
+            let snapshot = self.read(unresolved)?;
+            let paths = snapshot
+                .iter()
+                .map(|(_, raw)| Ok(resolve_path(Path::new(&decode_path(raw.clone())?))))
+                .collect::<Result<Vec<_>>>()?;
+            let mut connection = self.writer()?;
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(database_error)?;
+            if unresolved(&tx)? != snapshot {
+                continue;
+            }
+            mark_canonical(&tx, "")?;
+            for ((id, raw), (path, resolved)) in snapshot.iter().zip(paths) {
+                let canonical = encode_path(&path);
+                if canonical != *raw {
+                    tx.execute(
+                        "UPDATE books SET path = ?1 WHERE id = ?2",
+                        params![canonical, id],
+                    )
+                    .map_err(database_error)?;
+                }
+                if resolved {
+                    mark_canonical(&tx, id)?;
+                }
+            }
+            let Some(result) = write(&tx)? else {
+                return Ok(None);
+            };
+            tx.execute("DELETE FROM library_canonical WHERE book_id = ''", [])
+                .map_err(database_error)?;
+            tx.commit().map_err(database_error)?;
+            return Ok(Some(result));
+        }
+    }
+
     /// 捕获写库的当前版本。只读连接不发起登记，也不要求旧库包含版本表。
     pub fn library_revision(&self) -> Result<LibraryRevision> {
         if self.read_only {
@@ -78,12 +184,13 @@ impl Store {
         })
     }
 
-    /// 创建临时会话前的快速预检。写入时仍须调用 `register_book_since` 复核。
+    /// 创建临时会话前按已核实的规范路径快速预检。写入时须调用 `register_book_since` 复核。
     pub fn registration_current(&self, revision: LibraryRevision, book: &Book) -> Result<bool> {
         self.read(|connection| revision.current(connection, book))
     }
 
-    /// 在同一写事务内复核归属、登记、排队并保存预先换算的 v1 目录（若有）。
+    /// 使用打开文件时核实的规范路径，在同一写事务内复核归属、登记、排队并保存 v1 目录。
+    /// 不重新解析本次打开的路径，避免在哈希后跟随被替换的符号链接。
     /// 过期或与现有身份冲突时返回 None，已有的 v2 目录始终优先。
     pub fn register_book_since(
         &self,
@@ -92,7 +199,7 @@ impl Store {
         kind: RegistrationKind<'_>,
         expanded: Option<&[u32]>,
     ) -> Result<Option<BookRegistration>> {
-        self.write(|tx| {
+        self.try_write_library(|tx| {
             if !revision.current(tx, book)? {
                 return Ok(None);
             }
@@ -139,38 +246,46 @@ impl Store {
                 return Ok(None);
             }
         }
-        Self::register_at(tx, book, &location, compatible).map(Some)
+        let update = if compatible {
+            Update::SharedOpen
+        } else {
+            Update::Register
+        };
+        Self::register_at(tx, book, &location, update).map(Some)
     }
 
     pub(super) fn register_at(
         tx: &Transaction<'_>,
         book: &Book,
         location: &BookLocation,
-        compatible: bool,
+        update: Update,
     ) -> Result<BookRegistration> {
-        let registration = Self::register(tx, book)?;
-        let shared = compatible && registration.replaced.is_empty();
-        if !shared {
-            record_departure(tx, location, book)?;
+        let registration = Self::register(tx, book, update == Update::Upsert)?;
+        let shared = update == Update::SharedOpen && registration.replaced.is_empty();
+        if !shared
+            && let BookLocation::Visible(old) = location
+            && *old != book.path
+        {
+            record_departure(tx, &book.id, old)?;
         }
         for replaced in &registration.replaced {
-            record_change(tx, replaced, &book.path, false)?;
+            record_departure(tx, replaced, &book.path)?;
         }
+        mark_canonical(tx, book.id.as_str())?;
         record_change(tx, &book.id, &book.path, shared)?;
         Ok(registration)
     }
 }
 
 // 即使迁走后旧路径已空，先前在该路径开始、随后才发现另一个 ID 的请求仍已过期。
-pub(super) fn record_departure(
-    tx: &Transaction<'_>,
-    location: &BookLocation,
-    book: &Book,
-) -> Result<()> {
-    if let BookLocation::Visible(old) = location
-        && *old != book.path
-    {
-        record_change(tx, &book.id, old, false)?;
+pub(super) fn record_departure(tx: &Transaction<'_>, id: &BookId, path: &Path) -> Result<()> {
+    // 未能核实的旧路径可能经过已经消失的符号链接。原生字节不能证明旧目标，
+    // 此时与旧版写入共用全库屏障。已核实过的路径即使文件已被移走也只影响相关请求。
+    if !Store::forget_canonical(tx, id)? {
+        tx.execute(
+            "INSERT OR REPLACE INTO library_changes (book_id, path_hash, shared_open) VALUES ('', X'', 0)",
+            [],
+        ).map_err(database_error)?;
     }
-    Ok(())
+    record_change(tx, id, path, false)
 }

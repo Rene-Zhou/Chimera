@@ -605,3 +605,132 @@ fn normalizing_a_legacy_alias_by_path_keeps_a_parallel_identity_open_valid() {
         path.canonicalize().unwrap()
     );
 }
+
+// 已算出 A@P 的哈希，另一连接随后把原登记的 B 从 P 移出或迁走。
+// 即使 P 上再无登记、源文件已消失，也必须记住离开的规范位置。
+#[test]
+fn departure_invalidates_six_operations_per_path_spelling() {
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    for alias in [true, false] {
+        for removed in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let state = restart(&root);
+            let writer = restart(&root);
+            let p = root.join("book.chm");
+            let q = root.join("moved.chm");
+            fs::create_dir(root.join("sub")).unwrap();
+            fs::copy(&b.file, &p).unwrap();
+            writer
+                .store
+                .upsert_book(&chimera_store::Book {
+                    path: if alias {
+                        root.join("sub/../book.chm")
+                    } else {
+                        p.clone()
+                    },
+                    ..b.saved(false).unwrap()
+                })
+                .unwrap();
+            fs::rename(&p, &q).unwrap();
+            fs::copy(&a.file, &p).unwrap();
+            add_file(&state, &a.file, None).unwrap();
+            let open = pending_open(&state, &p, None);
+            let add = pending_add(&state, &p, None);
+            let relocate = pending_add(&state, &p, Some(&a.id));
+            fs::remove_file(&p).unwrap();
+            if removed {
+                writer.library.remove(&b.id).unwrap();
+                assert_eq!(
+                    writer.store.pending_index_cleanup().unwrap(),
+                    [b.id.clone()].into()
+                );
+            } else {
+                add_file(&writer, &q, Some(&b.id)).unwrap();
+                assert!(writer.store.pending_index_cleanup().unwrap().is_empty());
+            }
+            assert_rejected(&state, &a.id, open);
+            assert_rejected(&state, &a.id, add);
+            assert_rejected(&state, &a.id, relocate);
+        }
+    }
+}
+
+#[test]
+fn another_connection_upserting_an_alias_invalidates_the_pending_session() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let state = restart(&root);
+    let writer = restart(&root);
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    let file = root.join("book.chm");
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::copy(&a.file, &file).unwrap();
+    let open = pending_open(&state, &file, None);
+    let replacement = root.join("new.chm");
+    fs::copy(&b.file, &replacement).unwrap();
+    fs::rename(replacement, &file).unwrap();
+    writer
+        .store
+        .upsert_book(&chimera_store::Book {
+            path: root.join("sub/../book.chm"),
+            ..b.saved(false).unwrap()
+        })
+        .unwrap();
+    assert_rejected(&state, &a.id, open);
+    let saved = state.store.books().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!((&saved[0].id, &saved[0].path), (&b.id, &file));
+    assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+}
+
+#[test]
+fn importing_a_replacement_and_the_displaced_book_preserves_both_positions_in_either_order() {
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    for reverse in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let state = restart(&root);
+        let p = root.join("book.chm");
+        let q = root.join("moved.chm");
+        fs::copy(&a.file, &p).unwrap();
+        add_file(&state, &p, None).unwrap();
+        fs::rename(&p, &q).unwrap();
+        fs::copy(&b.file, &p).unwrap();
+        let paths = if reverse { [&q, &p] } else { [&p, &q] };
+        fs::write(
+            root.join("ReadingState.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "recents": paths,
+                "books": {
+                    (p.to_str().unwrap()): {"lastPath":"/second.htm"},
+                    (q.to_str().unwrap()): {"lastPath":"/first.htm"}
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let import =
+            || tauri::async_runtime::block_on(import_v1_from(&state, Some(root.clone()))).unwrap();
+        let report = import();
+        assert_eq!(
+            (report.books, report.positions, report.skipped.len()),
+            (1, 2, 0)
+        );
+        for (id, path, page) in [(&a.id, &q, "/first.htm"), (&b.id, &p, "/second.htm")] {
+            assert_eq!(
+                state.store.book_location(id).unwrap(),
+                chimera_store::BookLocation::Visible(path.clone())
+            );
+            assert_eq!(
+                state.store.position(id).unwrap(),
+                Some(Locator::page(id.clone(), page))
+            );
+        }
+        assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+        assert_eq!(import(), chimera_store::V1ImportReport::default());
+    }
+}

@@ -8,7 +8,7 @@ mod registration;
 mod v1;
 
 pub use registration::{LibraryRevision, RegistrationKind};
-use registration::{record_change, record_departure};
+use registration::{Update, record_departure, resolve_path};
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -193,28 +193,35 @@ impl Store {
         })
     }
 
-    /// 新增或更新书（按 `id` 去重；路径变化时更新路径）。
+    /// 按 ID 更新全部元数据。同一规范路径只保留当前书，其他书隐藏并排队清理。
     pub fn upsert_book(&self, book: &Book) -> Result<()> {
-        self.write(|tx| {
-            record_departure(tx, &Self::location(tx, &book.id)?, book)?;
-            tx.execute(
-                "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
-                     size = excluded.size, mtime = excluded.mtime, added_at = excluded.added_at,
-                     last_opened_at = excluded.last_opened_at, in_library = 1, cleanup_pending = 0",
-                book_params(book),
-            )
-            .map_err(database_error)?;
-            record_change(tx, &book.id, &book.path, false)
-        })
+        self.register_direct(book, Update::Upsert).map(|_| ())
     }
 
-    /// 按内容 ID 登记调用方验证过的规范路径，原子隐藏同路径旧书并排队清理其索引。
+    /// 按内容 ID 登记书的规范路径，原子隐藏同路径旧书并排队清理其索引。
     /// 重新加入时恢复历史时间；仅打开书时传入新的最近打开时间。
     /// 若操作包含排队或哈希，请先取 [`Self::library_revision`]，再用 [`Self::register_book_since`]。
     pub fn register_book(&self, book: &Book) -> Result<BookRegistration> {
-        self.write(|tx| Self::register_at(tx, book, &Self::location(tx, &book.id)?, false))
+        self.register_direct(book, Update::Register)
+    }
+
+    fn register_direct(&self, book: &Book, update: Update) -> Result<BookRegistration> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        let (path, resolved) = resolve_path(&book.path);
+        let book = Book {
+            path,
+            ..book.clone()
+        };
+        self.write_library(|tx| {
+            let location = Self::location(tx, &book.id)?;
+            let registration = Self::register_at(tx, &book, &location, update)?;
+            if !resolved {
+                Self::forget_canonical(tx, &book.id)?;
+            }
+            Ok(registration)
+        })
     }
 
     /// 按内容 ID 区分未登记、隐藏和可见的书。旧版只读库中的书默认可见。
@@ -248,10 +255,16 @@ impl Store {
         book: &Book,
         verified_path: Option<&Path>,
     ) -> Result<Option<BookRegistration>> {
-        self.write(|tx| Self::register_checked(tx, book, RegistrationKind::Follow(verified_path)))
+        self.try_write_library(|tx| {
+            Self::register_checked(tx, book, RegistrationKind::Follow(verified_path))
+        })
     }
 
-    fn register(tx: &Transaction<'_>, book: &Book) -> Result<BookRegistration> {
+    fn register(
+        tx: &Transaction<'_>,
+        book: &Book,
+        overwrite_times: bool,
+    ) -> Result<BookRegistration> {
         let replaced = query_ids(
             tx,
             "UPDATE books SET in_library = 0, cleanup_pending = 1
@@ -264,11 +277,15 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
                      size = excluded.size, mtime = excluded.mtime, in_library = 1, cleanup_pending = 0,
-                     last_opened_at = COALESCE(excluded.last_opened_at, books.last_opened_at)
+                     added_at = CASE WHEN ?8 THEN excluded.added_at ELSE books.added_at END,
+                     last_opened_at = CASE WHEN ?8 THEN excluded.last_opened_at
+                                          ELSE COALESCE(excluded.last_opened_at, books.last_opened_at) END
                  RETURNING id, path, title, size, mtime, added_at, last_opened_at",
             )
             .map_err(database_error)?;
-        let mut rows = statement.query(book_params(book)).map_err(database_error)?;
+        let mut rows = statement
+            .query(book_params(book, overwrite_times))
+            .map_err(database_error)?;
         let row = rows
             .next()
             .map_err(database_error)?
@@ -281,14 +298,14 @@ impl Store {
 
     /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
     pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
-        self.write(|tx| {
+        self.write_library(|tx| {
             let path: Option<Vec<u8>> = tx.query_row(
                 "UPDATE books SET in_library = 0, cleanup_pending = 1 WHERE id = ?1 AND in_library = 1 RETURNING path",
                 [book.as_str()],
                 |row| row.get(0),
             ).optional().map_err(database_error)?;
             if let Some(path) = path {
-                record_change(tx, book, Path::new(&decode_path(path)?), false)?;
+                record_departure(tx, book, Path::new(&decode_path(path)?))?;
             }
             Ok(())
         })
@@ -606,7 +623,7 @@ impl Store {
             return Err(StoreError::ReadOnly);
         }
         let import = v1::Import::load(v1_dir, hash_book);
-        self.write(|tx| import.save(tx, revision))
+        self.write_library(|tx| import.save(tx, revision))
     }
 
     fn lock(connection: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>> {
@@ -622,13 +639,17 @@ impl Store {
         }
     }
 
-    fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+    fn writer(&self) -> Result<MutexGuard<'_, Connection>> {
         let connection = self
             .connection
             .as_ref()
             .filter(|_| !self.read_only)
             .ok_or(StoreError::ReadOnly)?;
-        let mut connection = Self::lock(connection)?;
+        Self::lock(connection)
+    }
+
+    fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut connection = self.writer()?;
         let tx = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(database_error)?;
@@ -679,6 +700,11 @@ fn migrate(connection: &mut Connection) -> Result<()> {
         tx.pragma_update(None, "user_version", next)
             .map_err(database_error)?;
     }
+    // 008 尚未发布。为已试用过早期 008 的库补齐兼容旧连接的触发器，保留原有版本记录。
+    if version == 8 {
+        tx.execute_batch(include_str!("migrations/008_library_changes.sql"))
+            .map_err(database_error)?;
+    }
     tx.commit().map_err(database_error)?;
     Ok(())
 }
@@ -694,7 +720,7 @@ fn query_ids(connection: &Connection, sql: &str, params: impl Params) -> Result<
     Ok(ids)
 }
 
-fn book_params(book: &Book) -> impl Params + '_ {
+fn book_params(book: &Book, overwrite_times: bool) -> impl Params + '_ {
     (
         book.id.as_str(),
         encode_path(&book.path),
@@ -703,6 +729,7 @@ fn book_params(book: &Book) -> impl Params + '_ {
         book.mtime,
         book.added_at,
         book.last_opened_at,
+        overwrite_times,
     )
 }
 

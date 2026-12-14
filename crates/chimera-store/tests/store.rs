@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
@@ -5,9 +7,20 @@ use std::thread;
 
 use chimera_locator::{BookId, Locator};
 use chimera_store::{Book, BookLocation, RegistrationKind, Store, StoreError};
+use common::insert_legacy_book;
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::tempdir;
+
+fn remove_v8(sql: &Connection) {
+    sql.execute_batch(
+        "DROP TRIGGER library_legacy_insert;
+         DROP TRIGGER library_legacy_update;
+         DROP TABLE library_canonical;
+         DROP TABLE library_changes;",
+    )
+    .unwrap();
+}
 
 fn book(name: &str, last_opened_at: Option<i64>) -> Book {
     Book {
@@ -183,9 +196,9 @@ fn v5_bookmarks_keep_notes_and_distinguish_empty_and_absent_queries() {
             .add_bookmark_with_note(&locator, "旧书签", Some("旧备注"))
             .unwrap();
     }
-    Connection::open(&db)
-        .unwrap()
-        .execute_batch("DROP TABLE library_changes; ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
+    let sql = Connection::open(&db).unwrap();
+    remove_v8(&sql);
+    sql.execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
         .unwrap();
     let before = Store::open_read_only(&db)
         .unwrap()
@@ -228,7 +241,8 @@ fn v4_bookmark_notes_upgrade_and_partial_updates() {
         store.add_bookmark(&locator, "旧标题").unwrap()
     };
     let sql = Connection::open(&db).unwrap();
-    sql.execute_batch("DROP TABLE library_changes; ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
+    remove_v8(&sql);
+    sql.execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
         .unwrap();
     let before = Store::open_read_only(&db)
         .unwrap()
@@ -293,8 +307,9 @@ fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
         .unwrap();
     assert_eq!(original, ("旧书签".into(), "保留".into()));
 
+    remove_v8(&sql);
     sql.execute_batch(
-        "DROP TABLE library_changes; ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
+        "ALTER TABLE books DROP COLUMN cleanup_pending; ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
     )
     .unwrap();
     let store = Store::open(&db).unwrap();
@@ -321,24 +336,7 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     let retained = book("retained", Some(19));
     let unread = book("unread", None);
     for entry in [&opened, &retained, &unread] {
-        let raw_path = entry.path.to_str().unwrap();
-        #[cfg(unix)]
-        let path = raw_path.as_bytes().to_vec();
-        #[cfg(windows)]
-        let path: Vec<_> = raw_path.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        sql.execute(
-            "INSERT INTO books VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                entry.id.as_str(),
-                path,
-                entry.title,
-                entry.size.to_be_bytes(),
-                entry.mtime,
-                entry.added_at,
-                entry.last_opened_at,
-            ],
-        )
-        .unwrap();
+        insert_legacy_book(&sql, entry);
     }
     let positions = Locator::page(opened.id.clone(), "/index.htm");
     sql.execute(
@@ -857,8 +855,9 @@ fn registration_replaces_every_visible_conflict_and_restores_hidden_history() {
         ..book("prior", None)
     };
     // 旧版允许同路径多个可见 ID，另有已隐藏且已完成清理的历史记录。
+    let sql = Connection::open(&db).unwrap();
     for saved in [&first, &second, &prior] {
-        store.upsert_book(saved).unwrap();
+        insert_legacy_book(&sql, saved);
     }
     store.remove_from_library(&prior.id).unwrap();
     store.finish_index_cleanup(&prior.id).unwrap();
@@ -987,7 +986,8 @@ fn v6_upgrade_preserves_old_hidden_records_and_queues_only_new_transitions() {
     store.remove_from_library(&old.id).unwrap();
     drop(store);
     let sql = Connection::open(&db).unwrap();
-    sql.execute_batch("DROP TABLE library_changes; ALTER TABLE books DROP COLUMN cleanup_pending; PRAGMA user_version = 6;")
+    remove_v8(&sql);
+    sql.execute_batch("ALTER TABLE books DROP COLUMN cleanup_pending; PRAGMA user_version = 6;")
         .unwrap();
     let reader = Store::open_read_only(&db).unwrap();
     assert!(reader.pending_index_cleanup().unwrap().is_empty());
@@ -1211,8 +1211,8 @@ fn v7_read_only_and_upgrade_keep_visible_hidden_and_pending_states() {
         store.remove_from_library(&pending.id).unwrap();
     }
     let sql = Connection::open(&db).unwrap();
-    sql.execute_batch("DROP TABLE library_changes; PRAGMA user_version = 7;")
-        .unwrap();
+    remove_v8(&sql);
+    sql.execute_batch("PRAGMA user_version = 7;").unwrap();
     let version = || {
         sql.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap()
