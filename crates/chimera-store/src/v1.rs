@@ -10,8 +10,9 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Book, BookId, Locator, Result, V1ImportReport, book_params, database_error, encode_locator,
-    format_error, insert_bookmark, read_settings, unix_seconds, write_settings,
+    Book, BookId, BookLocation, LibraryRevision, Locator, Result, Store, V1ImportReport,
+    database_error, encode_locator, format_error, insert_bookmark, read_settings, unix_seconds,
+    write_settings,
 };
 
 const COCOA_EPOCH: f64 = 978_307_200.0;
@@ -197,17 +198,30 @@ impl Import {
         import
     }
 
-    pub(super) fn save(mut self, tx: &Transaction<'_>) -> Result<V1ImportReport> {
+    pub(super) fn save(
+        mut self,
+        tx: &Transaction<'_>,
+        revision: LibraryRevision,
+    ) -> Result<V1ImportReport> {
+        let mut inserted = HashSet::new();
         for imported in self.books {
             let book = &imported.book;
             let id = book.id.as_str();
-            self.report.books += tx
-                .execute(
-                    "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
-                    book_params(book),
-                )
-                .map_err(database_error)?;
+            // 同一批次中一本书可能有多个旧路径，各自的旁文件仍需合并。
+            if !inserted.contains(id) {
+                if !revision.current(tx, book)? {
+                    self.report
+                        .skipped
+                        .push(format!("{}：导入期间书库归属已变更", book.path.display()));
+                    continue;
+                }
+                // 重试不挪动或恢复已有书。新 ID 按规范路径登记，与主动添加共用替换和排队逻辑。
+                if Store::location(tx, &book.id)? == BookLocation::Unregistered {
+                    Store::register_at(tx, book, &BookLocation::Unregistered, false)?;
+                    inserted.insert(id.to_owned());
+                    self.report.books += 1;
+                }
+            }
             if let Some(last_opened_at) = book.last_opened_at {
                 tx.execute(
                     "UPDATE books SET last_opened_at = ?2 WHERE id = ?1 AND last_opened_at IS NULL",
@@ -382,13 +396,20 @@ fn load_book(
     now: i64,
     last_opened_at: Option<i64>,
 ) -> io::Result<Book> {
-    let metadata = path.metadata()?;
+    // 旁文件仍按 v1 原路径和大小匹配，书库则只登记实际读取的规范路径。
+    let canonical = path.canonicalize()?;
+    let metadata = canonical.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(ErrorKind::InvalidData, "书路径不是普通文件"));
     }
+    // 哈希回调仍接收用户指定的原路径，保留宿主对扩展名和路径类型的校验。
+    let id = hash_book(path)?;
+    if path.canonicalize()? != canonical {
+        return Err(io::Error::other("计算内容哈希期间书路径已变更"));
+    }
     Ok(Book {
-        id: hash_book(path)?,
-        path: path.to_owned(),
+        id,
+        path: canonical,
         title: path
             .file_name()
             .unwrap_or(path.as_os_str())

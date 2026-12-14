@@ -17,7 +17,7 @@ use crate::book::{
     Book, BookInfo, Node, Page, hash_book, local_file, locator_path, validate_file_path,
     validate_locator,
 };
-use crate::library::{Intent, Registration};
+use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
 use crate::protocol::{Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
@@ -183,20 +183,34 @@ fn activate(
     request: Registration,
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
-    // 已过期的请求不创建会话。会话准备期间仍可能发生变更，写入时再在锁内复核。
+    // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
     let prepared = state.library.prepare(request, book.saved(true)?)?;
     let session = state.sessions.open(Arc::new(book), generation, source)?;
+    finish_open(state, &session, info, page, locator, prepared)
+}
+
+// 登记成功才把临时会话交给调用方。任一步失败都只撤销本次会话。
+fn finish_open(
+    state: &AppState,
+    session: &Session,
+    info: BookInfo,
+    page: Page,
+    locator: Option<Locator>,
+    prepared: Prepared,
+) -> ApiResult<OpenedBook> {
     let opened = (|| {
         let url = page.url(&session.base)?;
-        state.library.commit(prepared)?;
-        // 返回会话后界面会并行读取目录和展开状态，因此先完成旧节点 ID 的换算。
-        state.store.migrate_v1_toc(&info.book, |paths| {
+        // 换算不持有写锁。将旧目录与登记一同提交，避免迁移失败时已隐藏旧书。
+        let expanded = state.store.prepare_v1_toc(&info.book, |paths| {
             let toc = session.book.toc().ok()?;
             Some(legacy_expansion(
                 toc.nodes.iter().map(|n| n.parent_id),
                 paths,
             ))
         })?;
+        state
+            .library
+            .commit_with_toc(prepared, expanded.as_deref())?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -687,16 +701,27 @@ pub(crate) async fn import_v1(
     state: State<'_, AppState>,
     directory: Option<PathBuf>,
 ) -> ApiResult<chimera_store::V1ImportReport> {
+    import_v1_from(&state, directory).await
+}
+
+async fn import_v1_from(
+    state: &AppState,
+    directory: Option<PathBuf>,
+) -> ApiResult<chimera_store::V1ImportReport> {
     let directory = directory
         .or_else(|| state.v1_dir.clone())
         .ok_or(ApiError::InvalidInput)?;
     validate_file_path(&directory)?;
     let store = state.store.clone();
+    let revision = store.library_revision()?;
+    let library = state.library.clone();
     blocking(move || {
         if !directory.is_dir() {
             return Err(ApiError::NotFound);
         }
-        Ok(store.import_v1(&directory, &hash_book)?)
+        let report = store.import_v1_since(revision, &directory, &hash_book)?;
+        library.retry();
+        Ok(report)
     })
     .await
 }

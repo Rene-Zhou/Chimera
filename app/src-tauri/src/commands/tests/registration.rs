@@ -295,8 +295,13 @@ fn store_path_conflict_closes_only_the_provisional_session() {
     let a = sample("basic-utf8.chm");
     let b = sample("anchors.chm");
     let active = open_file(&state, &b.file, None, None, 0).unwrap();
-    let open = pending_open(&state, &a.file, Some(&a.id));
-    // 模拟独立连接写入，绕过进程内版本。直到创建会话后的写事务才会发现路径已被占用。
+    let request = state.library.begin(Intent::Open(None)).unwrap();
+    let prepared = state
+        .library
+        .prepare(request, a.saved(true).unwrap())
+        .unwrap();
+    let provisional = state.sessions.open(a.clone(), 0, None).unwrap();
+    // 在预检和创建会话之后插入另一连接的写入。只有提交事务内的复核能发现冲突。
     let writer = chimera_store::Store::open(&temp.path().join("library.db")).unwrap();
     writer
         .register_book(&chimera_store::Book {
@@ -304,7 +309,20 @@ fn store_path_conflict_closes_only_the_provisional_session() {
             ..b.saved(false).unwrap()
         })
         .unwrap();
-    assert_rejected(&state, &a.id, open);
+    assert_rejected(&state, &a.id, || {
+        finish_open(
+            &state,
+            &provisional,
+            a.info()?,
+            a.default_page()?,
+            None,
+            prepared,
+        )
+    });
+    assert!(matches!(
+        state.sessions.get(&provisional.token),
+        Err(ApiError::SessionClosed)
+    ));
     assert!(state.sessions.get(&active.session).is_ok());
     assert_eq!(
         open_file(&state, &a.file, None, None, 0).unwrap().info.book,
@@ -352,4 +370,238 @@ fn legacy_paths_allow_parallel_identity_opens_and_converge_on_the_canonical_path
     assert_eq!(books.len(), 1);
     assert_eq!(books[0].path, path.canonicalize().unwrap());
     assert_eq!(books[0].added_at, 10);
+}
+
+fn import_recent(state: &AppState, dir: &Path, file: &Path) -> chimera_store::V1ImportReport {
+    fs::write(
+        dir.join("ReadingState.json"),
+        serde_json::to_vec(&serde_json::json!({"recents": [file]})).unwrap(),
+    )
+    .unwrap();
+    tauri::async_runtime::block_on(import_v1_from(state, Some(dir.to_owned()))).unwrap()
+}
+
+#[test]
+fn host_import_wins_against_already_hashed_open_add_and_relocation() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let state = restart(&root);
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    add_file(&state, &a.file, None).unwrap();
+    let p = root.join("book.chm");
+    fs::copy(&a.file, &p).unwrap();
+    let open = pending_open(&state, &p, None);
+    let add = pending_add(&state, &p, None);
+    let relocate = pending_add(&state, &p, Some(&a.id));
+    let replacement = root.join("b.chm");
+    fs::copy(&b.file, &replacement).unwrap();
+    fs::rename(replacement, &p).unwrap();
+    let report = import_recent(&state, &root, &p);
+    assert_eq!(report.books, 1);
+    assert_eq!(
+        state.store.book_location(&b.id).unwrap(),
+        chimera_store::BookLocation::Visible(p.clone())
+    );
+    assert_rejected(&state, &a.id, open);
+    assert_rejected(&state, &a.id, add);
+    assert_rejected(&state, &a.id, relocate);
+    assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+    assert_eq!(
+        open_file(&state, &p, Some(&b.id), None, 0)
+            .unwrap()
+            .info
+            .book,
+        b.id
+    );
+}
+
+#[test]
+fn independent_writer_invalidates_unknown_ids_and_cross_book_even_after_readdition() {
+    let a = sample("cross-book-a.chm");
+    let b = sample("cross-book-b.chm");
+    for change in ["remove", "relocate", "readd", "replace", "move_back"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let state = restart(root);
+        let writer = chimera_store::Store::open(&root.join("library.db")).unwrap();
+        let copy = root.join("copy.chm");
+        let moved = root.join("moved.chm");
+        fs::copy(&a.file, &copy).unwrap();
+        fs::copy(&a.file, &moved).unwrap();
+        let original = a.saved(false).unwrap();
+        writer.register_book(&original).unwrap();
+        let source = state.sessions.open(b.clone(), 0, None).unwrap();
+        let cross = pending_cross(&state, &source, "cross-book-a.chm");
+        let open = pending_open(&state, &copy, None);
+        let add = pending_add(&state, &copy, None);
+        let relocate = pending_add(&state, &copy, Some(&a.id));
+        match change {
+            "remove" | "readd" => {
+                writer.remove_from_library(&a.id).unwrap();
+                if change == "readd" {
+                    writer.register_book(&original).unwrap();
+                }
+            }
+            "replace" => {
+                writer
+                    .register_book(&chimera_store::Book {
+                        path: a.file.clone(),
+                        ..b.saved(false).unwrap()
+                    })
+                    .unwrap();
+            }
+            _ => {
+                writer
+                    .upsert_book(&chimera_store::Book {
+                        path: moved.canonicalize().unwrap(),
+                        ..original.clone()
+                    })
+                    .unwrap();
+                if change == "move_back" {
+                    writer.upsert_book(&original).unwrap();
+                }
+            }
+        }
+        assert_rejected(&state, &a.id, cross);
+        assert_rejected(&state, &a.id, open);
+        assert_rejected(&state, &a.id, add);
+        assert_rejected(&state, &a.id, relocate);
+        assert!(state.sessions.get(&source.token).is_ok());
+        assert_eq!(add_file(&state, &copy, None).unwrap().book, a.id);
+    }
+}
+
+#[test]
+fn independent_path_claim_survives_vacating_the_path_before_the_hash_is_known() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = restart(temp.path());
+    let writer = chimera_store::Store::open(&temp.path().join("library.db")).unwrap();
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    let request = state.library.begin(Intent::Open(None)).unwrap();
+    let stale = pending_add(&state, &a.file, None);
+    writer
+        .register_book(&chimera_store::Book {
+            path: a.file.clone(),
+            ..b.saved(false).unwrap()
+        })
+        .unwrap();
+    writer.register_book(&b.saved(false).unwrap()).unwrap();
+    assert_rejected(&state, &a.id, || {
+        open_requested_file(&state, &a.file, request, None, 0)
+    });
+    assert_rejected(&state, &a.id, stale);
+    assert_eq!(add_file(&state, &a.file, None).unwrap().book, a.id);
+}
+
+#[test]
+fn parallel_tabs_accept_every_mix_of_path_and_id_for_the_same_registration() {
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    for (left, right) in [(true, true), (false, false), (false, true), (true, false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let state = restart(temp.path());
+        add_file(&state, &a.file, None).unwrap();
+        let one = pending_open(&state, &a.file, left.then_some(&a.id));
+        let two = pending_open(&state, &a.file, right.then_some(&a.id));
+        let other = pending_open(&state, &b.file, None);
+        let barrier = std::sync::Barrier::new(3);
+        let (first, second, third) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                barrier.wait();
+                one()
+            });
+            let second = scope.spawn(|| {
+                barrier.wait();
+                two()
+            });
+            let third = scope.spawn(|| {
+                barrier.wait();
+                other()
+            });
+            (
+                first.join().unwrap().unwrap(),
+                second.join().unwrap().unwrap(),
+                third.join().unwrap().unwrap(),
+            )
+        });
+        assert_ne!(first.session, second.session);
+        assert_eq!(state.sessions.get(&first.session).unwrap().book.id, a.id);
+        assert_eq!(state.sessions.get(&second.session).unwrap().book.id, a.id);
+        assert_eq!(state.sessions.get(&third.session).unwrap().book.id, b.id);
+        assert_eq!(state.store.books().unwrap().len(), 2);
+        assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn host_import_uses_canonical_ownership_and_does_not_restore_hidden_books_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    let path = root.join("target.chm");
+    fs::create_dir(root.join("alias")).unwrap();
+    let alias = root.join("alias/../target.chm");
+    let state = restart(root);
+    fs::copy(&a.file, &path).unwrap();
+    add_file(&state, &path, None).unwrap();
+    let open = pending_open(&state, &path, None);
+    let next = root.join("replacement.chm");
+    fs::copy(&b.file, &next).unwrap();
+    fs::rename(&next, &path).unwrap();
+    assert_eq!(import_recent(&state, root, &alias).books, 1);
+    assert_rejected(&state, &a.id, open);
+    let saved = state.store.books().unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].id, b.id);
+    assert_eq!(saved[0].path, path.canonicalize().unwrap());
+    assert_eq!(
+        state.store.pending_index_cleanup().unwrap(),
+        [a.id.clone()].into()
+    );
+    state.library.remove(&b.id).unwrap();
+    drop(state);
+    let state = restart(root);
+    assert_eq!(import_recent(&state, root, &alias).books, 0);
+    assert!(state.store.books().unwrap().is_empty());
+    assert_rejected(&state, &b.id, || {
+        open_file(&state, &path, Some(&b.id), None, 0)
+    });
+    assert_eq!(
+        state.store.pending_index_cleanup().unwrap(),
+        [a.id.clone(), b.id.clone()].into()
+    );
+    assert_eq!(add_file(&state, &path, None).unwrap().book, b.id);
+    assert_eq!(
+        state.store.pending_index_cleanup().unwrap(),
+        [a.id.clone()].into()
+    );
+}
+
+#[test]
+fn normalizing_a_legacy_alias_by_path_keeps_a_parallel_identity_open_valid() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = restart(temp.path());
+    let a = sample("basic-utf8.chm");
+    let path = temp.path().join("book.chm");
+    fs::copy(&a.file, &path).unwrap();
+    fs::create_dir(temp.path().join("alias")).unwrap();
+    state
+        .store
+        .upsert_book(&chimera_store::Book {
+            path: temp.path().join("alias/../book.chm"),
+            ..a.saved(false).unwrap()
+        })
+        .unwrap();
+    let by_path = pending_open(&state, &path, None);
+    let by_id = pending_open(&state, &path, Some(&a.id));
+    let first = by_path().unwrap();
+    let second = by_id().unwrap();
+    assert_ne!(first.session, second.session);
+    assert_eq!(
+        state.store.books().unwrap()[0].path,
+        path.canonicalize().unwrap()
+    );
 }

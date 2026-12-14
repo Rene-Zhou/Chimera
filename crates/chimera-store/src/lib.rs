@@ -4,7 +4,11 @@
 //! **实现归属：WP1.5**（书库扩展在 WP3.1，会话在 WP5.x）。实现使用 rusqlite（bundled），
 //! 迁移脚本按版本号顺序执行且可重复执行。CLI 以只读方式打开（[`Store::open_read_only`]），避免与 App 冲突。
 
+mod registration;
 mod v1;
+
+pub use registration::{LibraryRevision, RegistrationKind};
+use registration::{record_change, record_departure};
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -28,6 +32,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (5, include_str!("migrations/005_bookmark_notes.sql")),
     (6, include_str!("migrations/006_bookmark_query.sql")),
     (7, include_str!("migrations/007_index_cleanup.sql")),
+    (8, include_str!("migrations/008_library_changes.sql")),
 ];
 
 /// 书库中的一本书。
@@ -191,6 +196,7 @@ impl Store {
     /// 新增或更新书（按 `id` 去重；路径变化时更新路径）。
     pub fn upsert_book(&self, book: &Book) -> Result<()> {
         self.write(|tx| {
+            record_departure(tx, &Self::location(tx, &book.id)?, book)?;
             tx.execute(
                 "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -200,63 +206,49 @@ impl Store {
                 book_params(book),
             )
             .map_err(database_error)?;
-            Ok(())
+            record_change(tx, &book.id, &book.path, false)
         })
     }
 
     /// 按内容 ID 登记调用方验证过的规范路径，原子隐藏同路径旧书并排队清理其索引。
     /// 重新加入时恢复历史时间；仅打开书时传入新的最近打开时间。
+    /// 若操作包含排队或哈希，请先取 [`Self::library_revision`]，再用 [`Self::register_book_since`]。
     pub fn register_book(&self, book: &Book) -> Result<BookRegistration> {
-        self.write(|tx| Self::register(tx, book))
+        self.write(|tx| Self::register_at(tx, book, &Self::location(tx, &book.id)?, false))
     }
 
     /// 按内容 ID 区分未登记、隐藏和可见的书。旧版只读库中的书默认可见。
     pub fn book_location(&self, id: &BookId) -> Result<BookLocation> {
-        self.read(|connection| {
-            let sql = if check_supported_version(connection)? >= 3 {
-                "SELECT in_library, path FROM books WHERE id = ?1"
-            } else {
-                "SELECT 1, path FROM books WHERE id = ?1"
-            };
-            let row: Option<(bool, Vec<u8>)> = connection
-                .query_row(sql, [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
-                .optional()
-                .map_err(database_error)?;
-            Ok(match row {
-                None => BookLocation::Unregistered,
-                Some((false, _)) => BookLocation::Hidden,
-                Some((true, path)) => BookLocation::Visible(decode_path(path)?.into()),
-            })
+        self.read(|connection| Self::location(connection, id))
+    }
+
+    fn location(connection: &Connection, id: &BookId) -> Result<BookLocation> {
+        let sql = if check_supported_version(connection)? >= 3 {
+            "SELECT in_library, path FROM books WHERE id = ?1"
+        } else {
+            "SELECT 1, path FROM books WHERE id = ?1"
+        };
+        let row: Option<(bool, Vec<u8>)> = connection
+            .query_row(sql, [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()
+            .map_err(database_error)?;
+        Ok(match row {
+            None => BookLocation::Unregistered,
+            Some((false, _)) => BookLocation::Hidden,
+            Some((true, path)) => BookLocation::Visible(decode_path(path)?.into()),
         })
     }
 
     /// 按身份打开时，在登记事务中复核可见性、当前路径和目标路径归属。
     /// `verified_path` 是调用方已确认与规范路径等价的原库路径，首次打开传 `None`。
     /// 接受并发标签已登记的同一规范路径。冲突返回 `None`，不改变书库和清理队列。
+    /// 如需检测两次调用之间的移出再加入，请使用 [`Self::register_book_since`]。
     pub fn register_book_if_current(
         &self,
         book: &Book,
         verified_path: Option<&Path>,
     ) -> Result<Option<BookRegistration>> {
-        self.write(|tx| {
-            let allowed: bool = tx
-                .query_row(
-                    "SELECT COALESCE(
-                        (SELECT in_library = 1 AND (path = ?2 OR path IS ?3)
-                         FROM books WHERE id = ?1), ?3 IS NULL)
-                     AND NOT EXISTS (
-                        SELECT 1 FROM books WHERE path = ?2 AND id <> ?1 AND in_library = 1
-                     )",
-                    params![
-                        book.id.as_str(),
-                        encode_path(&book.path),
-                        verified_path.map(encode_path)
-                    ],
-                    |row| row.get(0),
-                )
-                .map_err(database_error)?;
-            allowed.then(|| Self::register(tx, book)).transpose()
-        })
+        self.write(|tx| Self::register_checked(tx, book, RegistrationKind::Follow(verified_path)))
     }
 
     fn register(tx: &Transaction<'_>, book: &Book) -> Result<BookRegistration> {
@@ -290,11 +282,14 @@ impl Store {
     /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
     pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
         self.write(|tx| {
-            tx.execute(
-                "UPDATE books SET in_library = 0, cleanup_pending = 1 WHERE id = ?1 AND in_library = 1",
+            let path: Option<Vec<u8>> = tx.query_row(
+                "UPDATE books SET in_library = 0, cleanup_pending = 1 WHERE id = ?1 AND in_library = 1 RETURNING path",
                 [book.as_str()],
-            )
-            .map_err(database_error)?;
+                |row| row.get(0),
+            ).optional().map_err(database_error)?;
+            if let Some(path) = path {
+                record_change(tx, book, Path::new(&decode_path(path)?), false)?;
+            }
             Ok(())
         })
     }
@@ -518,6 +513,18 @@ impl Store {
         book: &BookId,
         convert: impl FnOnce(&[String]) -> Option<Vec<u32>>,
     ) -> Result<()> {
+        if let Some(expanded) = self.prepare_v1_toc(book, convert)? {
+            self.write(|tx| Self::insert_v1_toc(tx, book, &expanded))?;
+        }
+        Ok(())
+    }
+
+    /// 独立于写事务加载和换算旧节点，交给 `register_book_since` 随登记一起保存。
+    pub fn prepare_v1_toc(
+        &self,
+        book: &BookId,
+        convert: impl FnOnce(&[String]) -> Option<Vec<u32>>,
+    ) -> Result<Option<Vec<u32>>> {
         let paths: Option<Vec<String>> = self.read(|connection| {
             read_json(
                 connection,
@@ -526,20 +533,21 @@ impl Store {
                 [book.as_str()],
             )
         })?;
-        let Some(expanded) = paths.as_deref().and_then(convert) else {
-            return Ok(());
-        };
-        let json = serde_json::to_string(&expanded).map_err(format_error)?;
-        self.write(|tx| {
-            // 转换期间，其他标签可能已经保存了用户的新选择。
-            tx.execute(
-                "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
-                 ON CONFLICT (book_id) DO NOTHING",
-                params![book.as_str(), json],
-            )
-            .map_err(database_error)?;
-            Ok(())
-        })
+        Ok(paths.as_deref().and_then(convert))
+    }
+
+    fn insert_v1_toc(tx: &Transaction<'_>, book: &BookId, expanded: &[u32]) -> Result<()> {
+        // 转换期间，其他标签可能已经保存了用户的新选择。
+        tx.execute(
+            "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
+             ON CONFLICT (book_id) DO NOTHING",
+            params![
+                book.as_str(),
+                serde_json::to_string(expanded).map_err(format_error)?
+            ],
+        )
+        .map_err(database_error)?;
+        Ok(())
     }
 
     /// 保存目录展开状态（整体替换）。
@@ -584,12 +592,21 @@ impl Store {
         v1_dir: &Path,
         hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
     ) -> Result<V1ImportReport> {
+        self.import_v1_since(self.library_revision()?, v1_dir, hash_book)
+    }
+
+    /// 在宿主排队前捕获版本。读取文件与哈希不持锁，提交时逐书跳过已变更的归属。
+    pub fn import_v1_since(
+        &self,
+        revision: LibraryRevision,
+        v1_dir: &Path,
+        hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
+    ) -> Result<V1ImportReport> {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
-        // 不持有数据库锁读取文件或调用外部哈希函数。
         let import = v1::Import::load(v1_dir, hash_book);
-        self.write(|tx| import.save(tx))
+        self.write(|tx| import.save(tx, revision))
     }
 
     fn lock(connection: &Mutex<Connection>) -> Result<MutexGuard<'_, Connection>> {
