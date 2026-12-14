@@ -879,7 +879,7 @@ fn registration_replaces_every_visible_conflict_and_restores_hidden_history() {
         [first.id.clone(), second.id.clone()].into()
     );
     assert_eq!(store.pending_index_cleanup().unwrap(), change.replaced);
-    assert_eq!(store.books().unwrap(), [replacement.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&replacement));
     assert!(
         store
             .register_book(&replacement)
@@ -1065,7 +1065,7 @@ fn conditional_open_rechecks_visibility_path_and_owner_in_the_write_transaction(
             .unwrap()
             .is_none()
     );
-    assert_eq!(reader.books().unwrap(), [moved.clone()]);
+    assert_eq!(reader.books().unwrap(), std::slice::from_ref(&moved));
     writer.remove_from_library(&a.id).unwrap();
     for _ in 0..2 {
         assert_eq!(reader.book_location(&a.id).unwrap(), BookLocation::Hidden);
@@ -1081,7 +1081,7 @@ fn conditional_open_rechecks_visibility_path_and_owner_in_the_write_transaction(
     }
     writer.register_book(&a).unwrap();
     assert!(reader.register_book_if_current(&b, None).unwrap().is_none());
-    assert_eq!(reader.books().unwrap(), [a.clone()]);
+    assert_eq!(reader.books().unwrap(), std::slice::from_ref(&a));
     assert!(reader.pending_index_cleanup().unwrap().is_empty());
     let canonical = Book {
         path: "canonical.chm".into(),
@@ -1134,7 +1134,7 @@ fn stalled_import_skips_newly_claimed_path_but_imports_unrelated_books() {
             if hash == BookId::from_content(b"old") {
                 // 回调尚未退出时，另一连接必须可以完成登记，同一连接也能读取。
                 writer.register_book(&winner).unwrap();
-                assert_eq!(store.books().unwrap(), [winner.clone()]);
+                assert_eq!(store.books().unwrap(), std::slice::from_ref(&winner));
             }
             Ok(hash)
         })
@@ -1182,7 +1182,7 @@ fn failed_toc_migration_rolls_back_the_open_and_preserves_both_books() {
     let before = store.library_revision().unwrap();
     let result = open();
     assert!(matches!(result, Err(StoreError::Database(_))));
-    assert_eq!(store.books().unwrap(), [old.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&old));
     assert_eq!(
         store.pending_index_cleanup().unwrap(),
         [new.id.clone()].into()
@@ -1218,7 +1218,7 @@ fn v7_read_only_and_upgrade_keep_visible_hidden_and_pending_states() {
             .unwrap()
     };
     let check = |store: &Store| {
-        assert_eq!(store.books().unwrap(), [visible.clone()]);
+        assert_eq!(store.books().unwrap(), std::slice::from_ref(&visible));
         assert_eq!(
             store.book_location(&hidden.id).unwrap(),
             BookLocation::Hidden

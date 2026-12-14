@@ -83,7 +83,7 @@ fn replacement_waits_for_last_session_and_search_then_rechecks_registration() {
             ..b.saved(false).unwrap()
         })
         .unwrap();
-    assert_eq!(snapshot, [saved.clone()]);
+    assert_eq!(snapshot, std::slice::from_ref(&saved));
     assert!(library.warming(&a.id).unwrap().is_none());
     sessions.close(&first.token).unwrap();
     assert!(library.shared.sweep().unwrap());
@@ -227,7 +227,7 @@ fn concurrent_first_registrations_recheck_path_after_preflight() {
         (Err(ApiError::NotFound), Ok(saved)) => (saved, a),
         results => panic!("并发登记结果不符合预期：{results:?}"),
     };
-    assert_eq!(store.books().unwrap(), [winner.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&winner));
     assert!(store.pending_index_cleanup().unwrap().is_empty());
     // 冲突结束后发起的新操作仍可明确替换该路径。
     library.register(other.clone()).unwrap();

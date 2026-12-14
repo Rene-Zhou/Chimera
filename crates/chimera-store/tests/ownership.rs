@@ -170,7 +170,7 @@ fn visible_legacy_alias_blocks_an_identity_claim_and_allows_same_book_tabs() {
                 .is_some()
         );
     }
-    assert_eq!(store.books().unwrap(), [a.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&a));
     writer.remove_from_library(&a.id).unwrap();
     writer.upsert_book(&book("A", &alias)).unwrap();
     writer
@@ -646,7 +646,7 @@ fn cross_version_canonical_control() {
 fn cross_version_live_alias_has_one_owner_and_allows_identity_opens() {
     let tmp = tempdir().unwrap();
     let (store, a, b) = cross_version(&tmp.path().canonicalize().unwrap(), true);
-    assert_eq!(store.books().unwrap(), [b.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&b));
     assert_eq!(store.pending_index_cleanup().unwrap(), [a.id].into());
     let start = store.library_revision().unwrap();
     for _ in 0..2 {
@@ -761,7 +761,7 @@ fn duplicate_owners_preexisting_at_upgrade_require_content_evidence() {
             assert_eq!(reader.books().unwrap().len(), 2);
             assert!(reader.pending_index_cleanup().unwrap().is_empty());
             let writer = Store::open(&db).unwrap();
-            assert_eq!(reader.books().unwrap(), [b.clone()]);
+            assert_eq!(reader.books().unwrap(), std::slice::from_ref(&b));
             assert_eq!(
                 reader.pending_index_cleanup().unwrap(),
                 [a.id.clone()].into()
@@ -912,7 +912,7 @@ fn identity_open_after_reconnection_can_only_confirm_an_existing_owner() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(store.books().unwrap(), [b.clone()]);
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&b));
     assert_eq!(
         store.pending_index_cleanup().unwrap(),
         [a.id.clone()].into()
