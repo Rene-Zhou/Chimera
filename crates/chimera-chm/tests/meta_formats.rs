@@ -86,6 +86,132 @@ fn set(bytes: &mut [u8], offset: usize, value: u32) {
 }
 
 #[test]
+fn alink_listing_resolves_topic_ids_across_blocks() {
+    const ALINK: &str = "/$WWAssociativeLinks/BTree";
+    let mut tree = vec![0; 76 + 3 * 2048];
+    tree[..2].copy_from_slice(b";)");
+    tree[4..6].copy_from_slice(&2048u16.to_le_bytes());
+    tree[6..9].copy_from_slice(b"X44");
+    set(&mut tree, 26, 1); // 两个叶块，第三块为索引块。
+    set(&mut tree, 38, 3);
+    set(&mut tree, 44, 3);
+    set(&mut tree, 56, 1);
+    let entry = |keyword: &str, see_also: bool, payload: &[u8]| {
+        let mut bytes = Vec::new();
+        for unit in keyword.encode_utf16().chain([0]) {
+            bytes.extend(unit.to_le_bytes());
+        }
+        let start = bytes.len();
+        bytes.resize(start + 16, 0);
+        if see_also {
+            bytes[start] = 2;
+        }
+        set(&mut bytes, start + 12, 1);
+        bytes.extend(payload);
+        bytes.extend([0; 8]);
+        bytes
+    };
+    let mut block = |index: usize, count: u16, entries: &[u8]| {
+        let start = 76 + index * 2048;
+        let space = u16::try_from(2048 - 12 - entries.len()).unwrap();
+        tree[start..start + 2].copy_from_slice(&space.to_le_bytes());
+        tree[start + 2..start + 4].copy_from_slice(&count.to_le_bytes());
+        tree[start + 12..start + 12 + entries.len()].copy_from_slice(entries);
+    };
+    block(
+        0,
+        2,
+        &[
+            entry("alias", true, b"x\x00\x00\x00"),
+            entry("甲", false, &0u32.to_le_bytes()),
+        ]
+        .concat(),
+    );
+    block(1, 1, &entry("乙🎲", false, &1u32.to_le_bytes()));
+    let make_chm = |tree| {
+        let mut topics = vec![0; 32];
+        set(&mut topics, 4, 1);
+        set(&mut topics, 20, u32::MAX);
+        set(&mut topics, 24, 12);
+        let mut urls = vec![0; 24];
+        set(&mut urls, 20, 16);
+        let mut strings = vec![0; 16];
+        strings[8..16].copy_from_slice(b"one.htm\0");
+        strings.extend(b"\0\0\0\0\0\0\0\0two.htm#end\0");
+        chm([
+            (ALINK, Some(tree)),
+            ("/#TOPICS", Some(topics)),
+            ("/#STRINGS", Some(b"\0One\0".to_vec())),
+            ("/#URLTBL", Some(urls)),
+            ("/#URLSTR", Some(strings)),
+        ])
+    };
+    let book = make_chm(tree.clone());
+    let topics = book
+        .alink_topics(&["乙🎲", "甲", "乙🎲"], 100)
+        .unwrap()
+        .unwrap();
+    assert_eq!(topics.len(), 2);
+    assert_eq!(topics[0].local, "one.htm");
+    assert_eq!(topics[0].title.as_deref(), Some("One"));
+    assert_eq!(topics[1].local, "two.htm#end");
+    assert!(
+        book.alink_topics(&["乙", "alias"], 100)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(chm([]).alink_topics(&["甲"], 100).unwrap().is_none());
+    set(&mut tree, 26, u32::MAX);
+    assert!(matches!(
+        make_chm(tree).alink_topics(&["甲"], 100),
+        Err(ChmError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn alink_rejects_malformed_leaf_records_and_out_of_range_topic() {
+    const ALINK: &str = "/$WWAssociativeLinks/BTree";
+    let leaf = |record: &[u8]| {
+        let mut tree = vec![0; 76 + 2048];
+        tree[..2].copy_from_slice(b";)");
+        tree[4..6].copy_from_slice(&2048u16.to_le_bytes());
+        tree[6..9].copy_from_slice(b"X44");
+        set(&mut tree, 38, 1);
+        set(&mut tree, 44, 1);
+        set(&mut tree, 56, 1);
+        let spare = u16::try_from(2048 - 12 - record.len()).unwrap();
+        tree[76..78].copy_from_slice(&spare.to_le_bytes());
+        tree[78..80].copy_from_slice(&1u16.to_le_bytes());
+        tree[88..88 + record.len()].copy_from_slice(record);
+        tree
+    };
+    let mut topic = vec![b'a', 0, 0, 0];
+    topic.extend([0; 28]);
+    set(&mut topic, 16, 1); // 一个主题引用。
+    set(&mut topic, 20, 1); // #TOPICS 只有序号 0。
+    let mut length = topic.clone();
+    set(&mut length, 16, 2);
+    for (case, record) in [
+        ("truncated UTF-16", &b"a"[..]),
+        ("missing terminator", &[b'a', 0, b'b', 0]),
+        ("unpaired surrogate", &[0, 0xd8, 0, 0]),
+        ("record length", &length),
+        ("missing footer", &topic[..topic.len() - 1]),
+        ("topic out of range", &topic),
+    ] {
+        let book = chm([(ALINK, Some(leaf(record))), ("/#TOPICS", Some(vec![0; 16]))]);
+        assert!(
+            matches!(
+                book.alink_topics(&["a"], 100),
+                Err(ChmError::Corrupt { .. })
+            ),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn system_reads_lcid_after_strings_and_distinguishes_title_from_toc() {
     let mut merge_header = vec![0; 0x54];
     merge_header[..4].copy_from_slice(b"T#SM");

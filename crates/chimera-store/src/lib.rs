@@ -22,6 +22,10 @@ use serde_json::{Map, Value};
 const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("migrations/001_initial.sql")),
     (2, include_str!("migrations/002_v1_import.sql")),
+    (3, include_str!("migrations/003_library_visibility.sql")),
+    (4, include_str!("migrations/004_visible_recents.sql")),
+    (5, include_str!("migrations/005_bookmark_notes.sql")),
+    (6, include_str!("migrations/006_bookmark_query.sql")),
 ];
 
 /// 书库中的一本书。
@@ -50,8 +54,14 @@ pub struct Bookmark {
     pub id: i64,
     /// 位置。
     pub locator: Locator,
+    /// 文档查询串（不含问号），与条目路径分开保存。空串表示显式的空查询。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
     /// 标题。
     pub title: String,
+    /// 用户添加的备注。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// 创建时间（Unix 秒）。
     pub created_at: i64,
 }
@@ -163,8 +173,20 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
                      size = excluded.size, mtime = excluded.mtime, added_at = excluded.added_at,
-                     last_opened_at = excluded.last_opened_at",
+                     last_opened_at = excluded.last_opened_at, in_library = 1",
                 book_params(book),
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
+    pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE books SET in_library = 0 WHERE id = ?1",
+                [book.as_str()],
             )
             .map_err(database_error)?;
             Ok(())
@@ -197,14 +219,19 @@ impl Store {
         })
     }
 
-    /// 全部书，按最近打开时间倒序。
+    /// 书库中可见的书，按最近打开时间倒序。
     pub fn books(&self) -> Result<Vec<Book>> {
         self.read(|connection| {
+            let visible = if check_supported_version(connection)? >= 3 {
+                "WHERE in_library = 1"
+            } else {
+                ""
+            };
             let mut statement = connection
-                .prepare(
+                .prepare(&format!(
                     "SELECT id, path, title, size, mtime, added_at, last_opened_at FROM books
-                 ORDER BY last_opened_at DESC, added_at DESC, id",
-                )
+                     {visible} ORDER BY last_opened_at DESC, added_at DESC, id",
+                ))
                 .map_err(database_error)?;
             let mut rows = statement.query([]).map_err(database_error)?;
             let mut books = Vec::new();
@@ -218,11 +245,18 @@ impl Store {
     /// 某本书的书签，按创建时间排序。
     pub fn bookmarks(&self, book: &BookId) -> Result<Vec<Bookmark>> {
         self.read(|connection| {
+            let version = check_supported_version(connection)?;
+            let note = if version >= 5 { "note" } else { "NULL" };
+            let query = if version >= 6 {
+                "document_query"
+            } else {
+                "NULL"
+            };
             let mut statement = connection
-                .prepare(
-                    "SELECT id, locator, title, created_at FROM bookmarks
-                 WHERE book_id = ?1 ORDER BY created_at, id",
-                )
+                .prepare(&format!(
+                    "SELECT id, locator, title, created_at, {note}, {query} FROM bookmarks
+                 WHERE book_id = ?1 ORDER BY created_at, id"
+                ))
                 .map_err(database_error)?;
             let mut rows = statement.query([book.as_str()]).map_err(database_error)?;
             let mut bookmarks = Vec::new();
@@ -233,6 +267,8 @@ impl Store {
                     locator: decode_locator(&locator, book)?,
                     title: row.get(2).map_err(database_error)?,
                     created_at: row.get(3).map_err(database_error)?,
+                    note: row.get(4).map_err(database_error)?,
+                    query: row.get(5).map_err(database_error)?,
                 });
             }
             Ok(bookmarks)
@@ -241,6 +277,27 @@ impl Store {
 
     /// 添加书签，返回 ID。
     pub fn add_bookmark(&self, locator: &Locator, title: &str) -> Result<i64> {
+        self.add_bookmark_with_note(locator, title, None)
+    }
+
+    /// 添加带有可选备注的书签，返回 ID。
+    pub fn add_bookmark_with_note(
+        &self,
+        locator: &Locator,
+        title: &str,
+        note: Option<&str>,
+    ) -> Result<i64> {
+        self.add_bookmark_target(locator, title, note, None)
+    }
+
+    /// 在同一事务中保存书签、可选备注和不含会话地址的文档查询串。
+    pub fn add_bookmark_target(
+        &self,
+        locator: &Locator,
+        title: &str,
+        note: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<i64> {
         self.write(|tx| {
             let json = encode_locator(locator)?;
             insert_bookmark(
@@ -248,8 +305,29 @@ impl Store {
                 &locator.book,
                 &json,
                 title,
+                note,
+                query,
                 unix_seconds(SystemTime::now()),
             )
+        })
+    }
+
+    /// 原子更新标题和备注。省略字段时保留原值，`Some(None)` 清空备注。返回书签是否存在。
+    pub fn update_bookmark(
+        &self,
+        id: i64,
+        title: Option<&str>,
+        note: Option<Option<&str>>,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE bookmarks SET title = COALESCE(?2, title),
+                 note = CASE WHEN ?3 THEN ?4 ELSE note END WHERE id = ?1",
+                    params![id, title, note.is_some(), note.flatten()],
+                )
+                .map_err(database_error)?;
+            Ok(changed != 0)
         })
     }
 
@@ -301,10 +379,41 @@ impl Store {
         })
     }
 
+    /// 首次打开导入的书时，将 v1 目录索引路径换算为先序序号。
+    /// 仅在缺少 v2 状态时调用转换函数，期间不持有数据库锁。返回 None 表示稍后重试。
+    pub fn migrate_v1_toc(
+        &self,
+        book: &BookId,
+        convert: impl FnOnce(&[String]) -> Option<Vec<u32>>,
+    ) -> Result<()> {
+        let paths: Option<Vec<String>> = self.read(|connection| {
+            read_json(
+                connection,
+                "SELECT node_ids FROM v1_toc_expansion WHERE book_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM toc_expansion WHERE book_id = ?1)",
+                [book.as_str()],
+            )
+        })?;
+        let Some(expanded) = paths.as_deref().and_then(convert) else {
+            return Ok(());
+        };
+        let json = serde_json::to_string(&expanded).map_err(format_error)?;
+        self.write(|tx| {
+            // 转换期间，其他标签可能已经保存了用户的新选择。
+            tx.execute(
+                "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
+                 ON CONFLICT (book_id) DO NOTHING",
+                params![book.as_str(), json],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
     /// 保存目录展开状态（整体替换）。
     pub fn set_toc_expansion(&self, book: &BookId, expanded: &[u32]) -> Result<()> {
+        let json = serde_json::to_string(expanded).map_err(format_error)?;
         self.write(|tx| {
-            let json = serde_json::to_string(expanded).map_err(format_error)?;
             tx.execute(
                 "INSERT INTO toc_expansion (book_id, expanded) VALUES (?1, ?2)
                  ON CONFLICT (book_id) DO UPDATE SET expanded = excluded.expanded",
@@ -493,11 +602,13 @@ fn insert_bookmark(
     book: &BookId,
     locator: &str,
     title: &str,
+    note: Option<&str>,
+    query: Option<&str>,
     created_at: i64,
 ) -> Result<i64> {
     tx.execute(
-        "INSERT INTO bookmarks (book_id, locator, title, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![book.as_str(), locator, title, created_at],
+        "INSERT INTO bookmarks (book_id, locator, title, note, document_query, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![book.as_str(), locator, title, note, query, created_at],
     )
     .map_err(database_error)?;
     Ok(tx.last_insert_rowid())

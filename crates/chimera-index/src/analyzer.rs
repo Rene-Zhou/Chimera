@@ -164,29 +164,39 @@ fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
 
 /// 只映射需要显示的几个区间，不为整本书存储逐字节偏移表。
 pub(super) fn original_ranges(text: &str, by_char: bool, ranges: &mut [Range<usize>]) {
+    let mut starts: Vec<_> = ranges
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.start, i))
+        .collect();
+    let mut ends: Vec<_> = ranges.iter().enumerate().map(|(i, r)| (r.end, i)).collect();
+    starts.sort_unstable();
+    ends.sort_unstable();
+    let mut starts = starts.into_iter().peekable();
+    let mut ends = ends.into_iter().peekable();
     let mut offset = 0;
-    let mut i = 0;
-    let mut start = 0;
     fold(text, by_char, |c, span| {
-        if let Some(r) = ranges.get_mut(i) {
-            if offset == r.start {
-                start = span.start;
-            }
-            if offset + c.len_utf8() == r.end {
-                *r = start..span.end;
-                i += 1;
-            }
+        while let Some((_, i)) = starts.next_if(|&(start, _)| start == offset) {
+            ranges[i].start = span.start;
         }
         offset += c.len_utf8();
+        while let Some((_, i)) = ends.next_if(|&(end, _)| end == offset) {
+            ranges[i].end = span.end;
+        }
     });
     // 分解形式的重音随基字符一起高亮（例如 e + U+0301）。
+    let mut extended = std::collections::HashMap::new();
     for range in ranges {
-        if let Some(rest) = text.get(range.end..) {
-            range.end += rest
-                .chars()
-                .take_while(|&c| is_combining_mark(c))
-                .map(char::len_utf8)
-                .sum::<usize>();
+        if let Some(rest) = text
+            .get(range.end..)
+            .filter(|rest| rest.chars().next().is_some_and(is_combining_mark))
+        {
+            range.end += *extended.entry(range.end).or_insert_with(|| {
+                rest.chars()
+                    .take_while(|&c| is_combining_mark(c))
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+            });
         }
     }
 }

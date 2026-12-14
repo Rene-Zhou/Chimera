@@ -1,0 +1,6 @@
+packages:
+  - app/ui
+  - app/bridge
+
+allowBuilds:
+  esbuild: true

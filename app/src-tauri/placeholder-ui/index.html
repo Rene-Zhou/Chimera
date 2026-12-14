@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chimera</title>
+  <!-- WP2.4 完成后，将 tauri.conf.json 的 frontendDist 改为 ../ui/dist。 -->
+  <link rel="stylesheet" href="shell.css">
+  <script type="module" src="shell.js"></script>
+</head>
+<body>
+  <header>
+    <button id="open">打开 CHM…</button>
+    <span id="title"></span>
+    <span id="status" role="status"></span>
+  </header>
+  <main>
+    <nav aria-label="目录"><ul id="toc"></ul></nav>
+    <section id="reader" aria-label="正文"></section>
+  </main>
+</body>
+</html>

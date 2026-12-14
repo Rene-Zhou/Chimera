@@ -4,5 +4,7 @@
  */
 
 export * from "./tokens";
+export * from "./color";
+export * from "./schemes";
 export * from "./content-themes";
 // tailwind-preset.ts 是构建期配置，不从这里导出，避免进入运行时包。

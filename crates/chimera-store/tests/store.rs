@@ -167,7 +167,221 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 6);
+}
+
+#[test]
+fn v5_bookmarks_keep_notes_and_distinguish_empty_and_absent_queries() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("variants", None);
+    let locator = Locator::page(saved.id.clone(), "/links.htm");
+    {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store
+            .add_bookmark_with_note(&locator, "旧书签", Some("旧备注"))
+            .unwrap();
+    }
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; PRAGMA user_version = 5;")
+        .unwrap();
+    let before = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(before[0].query, None);
+    assert_eq!(before[0].note.as_deref(), Some("旧备注"));
+    {
+        let store = Store::open(&db).unwrap();
+        assert_eq!(store.bookmarks(&saved.id).unwrap(), before);
+        store
+            .add_bookmark_target(&locator, "空查询", None, Some(""))
+            .unwrap();
+        let id = store
+            .add_bookmark_target(&locator, "查询", None, Some("view=2&v=a%23b&v=c+d"))
+            .unwrap();
+        store.update_bookmark(id, None, Some(Some("备注"))).unwrap();
+    }
+    let list = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0], before[0]);
+    assert_eq!(list[1].query.as_deref(), Some(""));
+    assert_eq!(list[2].query.as_deref(), Some("view=2&v=a%23b&v=c+d"));
+    assert_eq!(list[2].note.as_deref(), Some("备注"));
+    assert!(list.iter().all(|b| b.locator == locator));
+}
+
+#[test]
+fn v4_bookmark_notes_upgrade_and_partial_updates() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("old", None);
+    let locator = Locator::page(saved.id.clone(), "/index.htm");
+    let id = {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store.add_bookmark(&locator, "旧标题").unwrap()
+    };
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch("ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note; PRAGMA user_version = 4;")
+        .unwrap();
+    let before = Store::open_read_only(&db)
+        .unwrap()
+        .bookmarks(&saved.id)
+        .unwrap();
+    assert_eq!(before[0].note, None);
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.bookmarks(&saved.id).unwrap(), before);
+    assert!(store.update_bookmark(id, None, Some(Some("注释"))).unwrap());
+    assert!(store.update_bookmark(id, Some("新标题"), None).unwrap());
+    let edited = &store.bookmarks(&saved.id).unwrap()[0];
+    assert_eq!((edited.id, edited.created_at), (id, before[0].created_at));
+    assert_eq!(edited.locator, locator);
+    assert_eq!(edited.title, "新标题");
+    assert_eq!(edited.note.as_deref(), Some("注释"));
+    assert!(store.update_bookmark(id, None, Some(None)).unwrap());
+    assert_eq!(store.bookmarks(&saved.id).unwrap()[0].note, None);
+    assert!(
+        !store
+            .update_bookmark(id + 1, Some("missing"), None)
+            .unwrap()
+    );
+}
+
+#[test]
+fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let saved = book("old", Some(20));
+    let locator = Locator::page(saved.id.clone(), "/index.htm");
+    {
+        let store = Store::open(&db).unwrap();
+        store.upsert_book(&saved).unwrap();
+        store.add_bookmark(&locator, "旧书签").unwrap();
+    }
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "DROP VIEW recents;
+         CREATE VIEW recents AS SELECT id AS book_id, last_opened_at FROM books
+             WHERE last_opened_at IS NOT NULL;
+         UPDATE books SET in_library = 0;
+         UPDATE bookmarks SET note = '保留';
+         PRAGMA user_version = 3;",
+    )
+    .unwrap();
+    assert!(matches!(Store::open(&db), Err(StoreError::Database(_))));
+    let version = || {
+        sql.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+            .unwrap()
+    };
+    let recents = || {
+        sql.query_row("SELECT count(*) FROM recents", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!((version(), recents()), (3, 1));
+    let original: (String, String) = sql
+        .query_row("SELECT title, note FROM bookmarks", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(original, ("旧书签".into(), "保留".into()));
+
+    sql.execute_batch(
+        "ALTER TABLE bookmarks DROP COLUMN document_query; ALTER TABLE bookmarks DROP COLUMN note",
+    )
+    .unwrap();
+    let store = Store::open(&db).unwrap();
+    assert_eq!((version(), recents()), (6, 0));
+    let bookmarks = store.bookmarks(&saved.id).unwrap();
+    assert_eq!(bookmarks.len(), 1);
+    assert_eq!(bookmarks[0].title, "旧书签");
+    assert_eq!(bookmarks[0].locator, locator);
+    assert_eq!(bookmarks[0].note, None);
+}
+
+#[test]
+fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch(include_str!("../src/migrations/001_initial.sql"))
+        .unwrap();
+    sql.execute_batch(include_str!("../src/migrations/002_v1_import.sql"))
+        .unwrap();
+    sql.pragma_update(None, "user_version", 2).unwrap();
+
+    let opened = book("opened", Some(20));
+    let retained = book("retained", Some(19));
+    let unread = book("unread", None);
+    for entry in [&opened, &retained, &unread] {
+        let raw_path = entry.path.to_str().unwrap();
+        #[cfg(unix)]
+        let path = raw_path.as_bytes().to_vec();
+        #[cfg(windows)]
+        let path: Vec<_> = raw_path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        sql.execute(
+            "INSERT INTO books VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                entry.id.as_str(),
+                path,
+                entry.title,
+                entry.size.to_be_bytes(),
+                entry.mtime,
+                entry.added_at,
+                entry.last_opened_at,
+            ],
+        )
+        .unwrap();
+    }
+    let positions = Locator::page(opened.id.clone(), "/index.htm");
+    sql.execute(
+        "INSERT INTO positions VALUES (?1, ?2)",
+        [
+            opened.id.as_str(),
+            &serde_json::to_string(&positions).unwrap(),
+        ],
+    )
+    .unwrap();
+
+    let recent_ids = || {
+        sql.prepare("SELECT book_id FROM recents ORDER BY last_opened_at DESC")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    let version = || -> u32 {
+        sql.pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap()
+    };
+    let reader = Store::open_read_only(&db).unwrap();
+    let expected = [opened.clone(), retained.clone(), unread.clone()];
+    assert_eq!(reader.books().unwrap(), expected);
+    assert_eq!(
+        reader.position(&opened.id).unwrap(),
+        Some(positions.clone())
+    );
+    assert_eq!(version(), 2);
+    assert_eq!(recent_ids(), [opened.id.as_str(), retained.id.as_str()]);
+    drop(reader);
+
+    let writer = Store::open(&db).unwrap();
+    assert_eq!(version(), 6);
+    assert_eq!(writer.books().unwrap(), expected);
+    writer.remove_from_library(&opened.id).unwrap();
+    assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);
+    assert_eq!(writer.position(&opened.id).unwrap(), Some(positions));
+    assert_eq!(recent_ids(), [retained.id.as_str()]);
+    writer.upsert_book(&opened).unwrap();
+    assert_eq!(recent_ids(), [opened.id.as_str(), retained.id.as_str()]);
 }
 
 #[test]
@@ -335,7 +549,7 @@ fn v1_import_uses_swift_formats_and_can_be_repeated() {
             .any(|item| item.contains("missing.chm"))
     );
     assert!(
-        report
+        !report
             .skipped
             .iter()
             .any(|item| item.contains("TOCExpansion"))
@@ -371,8 +585,22 @@ fn v1_import_uses_swift_formats_and_can_be_repeated() {
         serde_json::from_str::<Vec<String>>(&legacy_nodes).unwrap(),
         ["0", "0.1", "2"]
     );
+    // 目录暂不可用时保留待转换数据，首次成功后即使用户收起全部也不能被重导入覆盖。
+    store.migrate_v1_toc(&id, |_| None).unwrap();
+    store
+        .migrate_v1_toc(&id, |nodes| {
+            assert_eq!(nodes, ["0", "0.1", "2"]);
+            Some(vec![0, 2, 5])
+        })
+        .unwrap();
+    assert_eq!(store.toc_expansion(&id).unwrap(), [0, 2, 5]);
+    store.set_toc_expansion(&id, &[]).unwrap();
 
     let retry = store.import_v1(&v1, &hash).unwrap();
+    store
+        .migrate_v1_toc(&id, |_| panic!("已有 v2 状态不应再加载目录"))
+        .unwrap();
+    assert!(store.toc_expansion(&id).unwrap().is_empty());
     assert_eq!(
         (
             retry.books,
@@ -577,4 +805,35 @@ fn v1_import_matches_sidecars_for_symlinked_books() {
         "{:?}",
         report.skipped
     );
+}
+
+#[test]
+fn library_removal_preserves_reading_state_across_reopen_and_add() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let entry = book("removed", Some(20));
+    let locator = Locator::page(entry.id.clone(), "/a.htm");
+    let store = Store::open(&db).unwrap();
+    store.upsert_book(&entry).unwrap();
+    let bookmark = store.add_bookmark(&locator, "saved").unwrap();
+    store.set_position(&locator).unwrap();
+    store.set_toc_expansion(&entry.id, &[2, 3]).unwrap();
+    store.remove_from_library(&entry.id).unwrap();
+    store.remove_from_library(&entry.id).unwrap();
+    assert!(store.books().unwrap().is_empty());
+    drop(store);
+    assert!(
+        Store::open_read_only(&db)
+            .unwrap()
+            .books()
+            .unwrap()
+            .is_empty()
+    );
+
+    let store = Store::open(&db).unwrap();
+    store.upsert_book(&entry).unwrap();
+    assert_eq!(store.books().unwrap(), std::slice::from_ref(&entry));
+    assert_eq!(store.bookmarks(&entry.id).unwrap()[0].id, bookmark);
+    assert_eq!(store.position(&entry.id).unwrap(), Some(locator));
+    assert_eq!(store.toc_expansion(&entry.id).unwrap(), [2, 3]);
 }

@@ -190,12 +190,6 @@ impl Import {
 
         for (index, path) in import.sidecars(&v1_dir.join("TOCExpansion"), &legacy_keys) {
             if let Some(expanded) = import.read_json::<Vec<String>>(&path) {
-                if !expanded.is_empty() {
-                    import.report.skipped.push(format!(
-                        "{}：已保留 v1 节点 ID，等待目录树换算先序序号",
-                        path.display()
-                    ));
-                }
                 import.books[index].toc_expansion = Some(expanded);
             }
         }
@@ -244,6 +238,8 @@ impl Import {
                         &book.id,
                         &bookmark.locator,
                         &bookmark.title,
+                        None,
+                        None,
                         bookmark.created_at,
                     )?;
                     self.report.bookmarks += 1;

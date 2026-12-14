@@ -1,0 +1,367 @@
+name: Release v2
+
+on:
+  push:
+    tags: ["v2.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "仅构建安装包。填写 v2 版本号，例如 2.0.0-beta.1"
+        default: "2.0.0-beta.1"
+        required: true
+        type: string
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: 校验版本号
+        id: version
+        env:
+          DRY_RUN_VERSION: ${{ inputs.version }}
+        run: |
+          version="${DRY_RUN_VERSION:-${GITHUB_REF_NAME#v}}"
+          if [[ ! "$version" =~ ^2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[1-9][0-9]*)?$ ]]; then
+            echo "::error::需要 2.X.Y 或 2.X.Y-{alpha,beta,rc}.N"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  frontend:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @chimera/bridge exec playwright install --with-deps chromium webkit
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  package:
+    needs: [version, frontend]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos
+            runner: macos-26
+            target: universal-apple-darwin
+            bundles: dmg
+          - platform: windows
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - platform: linux
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      BUNDLES: ${{ matrix.bundles }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @chimera/bridge build
+      - run: pnpm --filter @chimera/ui build
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-v2-${{ matrix.target }}
+      - name: 安装 Linux 系统依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev rpm
+      - name: 安装 macOS 通用包编译目标
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked --workspace
+      - name: 生成版本覆盖配置
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
+          import { join } from 'node:path';
+          const { VERSION, RUNNER_OS, RUNNER_TEMP, GITHUB_RUN_NUMBER } = process.env;
+          const numericVersion = VERSION.split('-')[0];
+          const config = { version: VERSION };
+          if (RUNNER_OS === 'macOS') {
+            config.version = numericVersion;
+            config.bundle = { macOS: { bundleVersion: GITHUB_RUN_NUMBER } };
+          }
+          if (RUNNER_OS === 'Windows') {
+            config.bundle = { windows: { wix: { version: numericVersion } } };
+          }
+          writeFileSync(join(RUNNER_TEMP, 'chimera-version.json'), JSON.stringify(config));
+          JS
+      - name: 打包 macOS DMG
+        if: runner.os == 'macOS'
+        working-directory: app/src-tauri
+        env:
+          APPLE_CERTIFICATE: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_ISSUER: ${{ github.event_name == 'push' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ github.event_name == 'push' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_KEY_P8_BASE64: ${{ github.event_name == 'push' && secrets.APPLE_API_KEY_P8_BASE64 || '' }}
+        run: |
+          status='应用仅有临时签名，DMG 未签名，均未经公证'
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" ]]; then
+            status='应用与 DMG 均经 Developer ID 签名，未经公证'
+          else
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            export APPLE_SIGNING_IDENTITY=-
+          fi
+          if [[ -n "${APPLE_CERTIFICATE:-}" && -n "$APPLE_API_ISSUER" && -n "$APPLE_API_KEY" && -n "$APPLE_API_KEY_P8_BASE64" ]]; then
+            umask 077
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/chimera-notary.p8"
+            trap 'rm -f "$APPLE_API_KEY_PATH"' EXIT
+            printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$APPLE_API_KEY_PATH"
+          else
+            unset APPLE_API_ISSUER APPLE_API_KEY
+          fi
+          unset APPLE_API_KEY_P8_BASE64
+
+          pnpm dlx @tauri-apps/cli@2.13.0 build --ci --target "$TARGET" --bundles "$BUNDLES" \
+            --config tauri.release.conf.json --config "$RUNNER_TEMP/chimera-version.json" -- --locked
+
+          bundle="$CARGO_TARGET_DIR/$TARGET/release/bundle"
+          app="$bundle/macos/Chimera.app"
+          if [[ -n "${APPLE_CERTIFICATE:-}" ]]; then
+            shopt -s nullglob
+            dmgs=("$bundle"/dmg/*.dmg)
+            [[ ${#dmgs[@]} == 1 ]]
+            codesign --verify --deep --strict "$app"
+            codesign -dv "$app" 2>&1 | grep '^Authority=Developer ID Application:'
+            codesign --verify "${dmgs[0]}"
+          fi
+          if [[ -n "${APPLE_API_KEY_PATH:-}" ]]; then
+            xcrun stapler validate "$app"
+            xcrun notarytool submit "${dmgs[0]}" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" \
+              --issuer "$APPLE_API_ISSUER" --wait --output-format json > "$RUNNER_TEMP/dmg-notary.json"
+            jq -e '.status == "Accepted"' "$RUNNER_TEMP/dmg-notary.json"
+            xcrun stapler staple "${dmgs[0]}"
+            xcrun stapler validate "${dmgs[0]}"
+            status='应用与 DMG 均经 Developer ID 签名和公证'
+          fi
+          echo "macOS：$status" > "$RUNNER_TEMP/signing-macos.txt"
+      - name: 准备 Windows 签名证书
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ github.event_name == 'push' && secrets.WINDOWS_CERTIFICATE || '' }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ github.event_name == 'push' && secrets.WINDOWS_CERTIFICATE_PASSWORD || '' }}
+        run: |
+          if (!$env:WINDOWS_CERTIFICATE -or !$env:WINDOWS_CERTIFICATE_PASSWORD) { exit 0 }
+          $pfx = Join-Path $env:RUNNER_TEMP 'chimera-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+            $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $cert = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password |
+              Where-Object HasPrivateKey)
+            if ($cert.Count -ne 1) { throw 'PFX 必须包含一个带私钥的签名证书' }
+            @{ bundle = @{ windows = @{
+              certificateThumbprint = $cert[0].Thumbprint
+              digestAlgorithm = 'sha256'
+              timestampUrl = 'http://timestamp.digicert.com'
+              tsp = $true
+            } } } | ConvertTo-Json -Depth 5 |
+              Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'chimera-windows-signing.json')
+          } finally {
+            Remove-Item -LiteralPath $pfx -ErrorAction SilentlyContinue
+          }
+      - name: 打包 Windows 和 Linux 安装器
+        if: runner.os != 'macOS'
+        working-directory: app/src-tauri
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: 1
+        run: |
+          config=(--config tauri.release.conf.json --config "$RUNNER_TEMP/chimera-version.json")
+          if [[ -f "$RUNNER_TEMP/chimera-windows-signing.json" ]]; then
+            config+=(--config "$RUNNER_TEMP/chimera-windows-signing.json")
+          fi
+          pnpm dlx @tauri-apps/cli@2.13.0 build --ci --target "$TARGET" --bundles "$BUNDLES" "${config[@]}" -- --locked
+      - name: 验证 Windows 签名状态
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $status = '未签名'
+          if (Test-Path (Join-Path $env:RUNNER_TEMP 'chimera-windows-signing.json')) {
+            $bundle = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/bundle"
+            $files = @(Get-ChildItem "$bundle/nsis/*.exe", "$bundle/msi/*.msi")
+            if ($files.Count -ne 2) { throw '需要一个 NSIS 安装器及一个 MSI 安装器' }
+            foreach ($file in $files) {
+              $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+              if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) {
+                throw "签名或时间戳验证失败 $($file.Name)"
+              }
+            }
+            $status = '已签名'
+          }
+          "Windows：$status" | Set-Content -Encoding utf8 (Join-Path $env:RUNNER_TEMP 'signing-windows.txt')
+      - name: 收集安装器与 SHA256
+        shell: bash
+        run: |
+          bundle="$CARGO_TARGET_DIR/$TARGET/release/bundle"
+          mkdir -p dist-v2
+          shopt -s nullglob
+          packages=()
+          case "$RUNNER_OS" in
+            macOS)
+              dmgs=("$bundle"/dmg/*.dmg)
+              [[ ${#dmgs[@]} == 1 ]]
+              cp "${dmgs[0]}" dist-v2/Chimera.dmg
+              packages=(dist-v2/Chimera.dmg)
+              ;;
+            Windows)
+              msi=("$bundle"/msi/*.msi)
+              nsis=("$bundle"/nsis/*.exe)
+              [[ ${#msi[@]} == 1 && ${#nsis[@]} == 1 ]]
+              packages=("${msi[0]}" "${nsis[0]}")
+              ;;
+            Linux)
+              appimage=("$bundle"/appimage/*.AppImage)
+              deb=("$bundle"/deb/*.deb)
+              rpm=("$bundle"/rpm/*.rpm)
+              [[ ${#appimage[@]} == 1 && ${#deb[@]} == 1 && ${#rpm[@]} == 1 ]]
+              dpkg-deb -f "${deb[0]}" Depends | grep -F 'libwebkit2gtk-4.1-0'
+              rpm -qp --requires "${rpm[0]}" | grep -Fx 'webkit2gtk4.1'
+              packages=("${appimage[0]}" "${deb[0]}" "${rpm[0]}")
+              ;;
+          esac
+          if [[ "$RUNNER_OS" != macOS ]]; then
+            cp "${packages[@]}" dist-v2/
+          fi
+          for status in "$RUNNER_TEMP"/signing-*.txt; do
+            cp "$status" dist-v2/
+          done
+          cd dist-v2
+          for file in *.dmg *.msi *.exe *.AppImage *.deb *.rpm; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              shasum -a 256 "$file" > "$file.sha256"
+            else
+              sha256sum "$file" > "$file.sha256"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.platform }}
+          path: dist-v2/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push'
+    needs: [version, package]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: chimera-v2-draft-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installers-*
+          merge-multiple: true
+          path: dist-v2
+      - name: 创建 GitHub Release 草稿
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist-v2
+          sha256sum --check --strict ./*.sha256
+          {
+            echo '## 签名状态'
+            echo
+            for file in signing-macos.txt signing-windows.txt; do
+              printf -- '- %s\n' "$(cat "$file")"
+            done
+            echo '- Linux：未签名'
+          } > "$RUNNER_TEMP/chimera-release-notes.md"
+          options=()
+          if [[ "$VERSION" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            "${options[@]}" --title "Chimera v$VERSION" --generate-notes \
+            --notes-file "$RUNNER_TEMP/chimera-release-notes.md" \
+            ./*.dmg ./*.msi ./*.exe ./*.AppImage ./*.deb ./*.rpm ./*.sha256
+
+  cask:
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v2.')
+    runs-on: macos-26
+    concurrency:
+      group: chimera-v2-cask-sync
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: 将已公开的 DMG 同步到 Homebrew tap
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          PRERELEASE: ${{ github.event.release.prerelease }}
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+        run: |
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo '::warning::未配置 TAP_TOKEN，跳过 Cask 同步'
+            exit 0
+          fi
+          version="${TAG#v}"
+          if [[ "$version" =~ ^2\.[0-9]+\.[0-9]+-(alpha|beta|rc)\.[1-9][0-9]*$ && "$PRERELEASE" == true ]]; then
+            cask=chimera@beta
+            template="Casks/$cask.rb"
+          elif [[ "$version" =~ ^2\.[0-9]+\.[0-9]+$ && "$PRERELEASE" == false ]]; then
+            cask=chimera
+            template=Casks/v2/chimera.rb
+          else
+            echo '::error::发布版本号与 prerelease 标记不匹配'
+            exit 1
+          fi
+
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern Chimera.dmg --pattern Chimera.dmg.sha256 --dir "$RUNNER_TEMP"
+          sha="$(shasum -a 256 "$RUNNER_TEMP/Chimera.dmg" | awk '{print $1}')"
+          printf '%s  Chimera.dmg\n' "$sha" | cmp - "$RUNNER_TEMP/Chimera.dmg.sha256"
+
+          export GH_TOKEN="$TAP_TOKEN"
+          gh auth setup-git
+          gh repo clone Rene-Zhou/homebrew-tap "$RUNNER_TEMP/tap" -- --single-branch --branch main
+          sed -e "s/^  version .*/  version \"$version\"/" \
+              -e "s/^  sha256 .*/  sha256 \"$sha\"/" \
+              "$template" > "$RUNNER_TEMP/tap/Casks/$cask.rb"
+          cd "$RUNNER_TEMP/tap"
+          ruby -c "Casks/$cask.rb"
+          git config user.name release-bot
+          git config user.email actions@users.noreply.github.com
+          git add "Casks/$cask.rb"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(cask): 更新 $cask 到 $TAG"
+            git push origin HEAD:main
+          fi

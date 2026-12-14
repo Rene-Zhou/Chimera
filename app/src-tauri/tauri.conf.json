@@ -1,0 +1,47 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Chimera",
+  "identifier": "io.github.rene.chimera.debug",
+  "build": {
+    "beforeDevCommand": "pnpm --filter @chimera/bridge build && pnpm --filter @chimera/ui dev",
+    "devUrl": "http://localhost:5173",
+    "beforeBuildCommand": "pnpm --filter @chimera/bridge build && pnpm --filter @chimera/ui build",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Chimera",
+        "create": false,
+        "width": 1000,
+        "height": 680,
+        "minWidth": 640,
+        "minHeight": 480
+      }
+    ],
+    "security": {
+      "capabilities": ["main", {
+        "identifier": "preferences",
+        "description": "macOS 本地设置窗口",
+        "platforms": ["macOS"],
+        "local": true,
+        "webviews": ["preferences"],
+        "permissions": ["allow-desktop-window", "allow-settings-get", "allow-settings-merge"]
+      }],
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; frame-src chm: http://chm.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icons/icon.png",
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.icns"
+    ],
+    "fileAssociations": []
+  }
+}

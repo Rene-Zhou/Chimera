@@ -1,0 +1,1 @@
+ALTER TABLE books ADD COLUMN in_library INTEGER NOT NULL DEFAULT 1 CHECK (in_library IN (0, 1));

@@ -86,6 +86,18 @@ pub struct Snippet {
     pub highlights: Vec<(usize, usize)>,
 }
 
+/// 单页检索返回的逐处匹配上限。
+pub const MAX_PAGE_MATCHES: usize = 20;
+
+/// 页内一处命中及其跳转位置。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchMatch {
+    /// 命中周围的原文，带本处命中的高亮。
+    pub snippet: Snippet,
+    /// 使用原文和上下文定位到本处。
+    pub locator: Locator,
+}
+
 /// 一条命中（一个页面，可能包含多处匹配，以最相关的一处作为摘要和定位点）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
@@ -103,6 +115,12 @@ pub struct SearchHit {
     pub locator: Locator,
     /// 本页的匹配次数。
     pub match_count: u32,
+    /// 按正文顺序排列的逐处匹配。由应用 IPC 单独序列化。
+    #[serde(skip)]
+    pub matches: Vec<SearchMatch>,
+    /// 逐处匹配的总数，包括超出返回上限的匹配。
+    #[serde(skip)]
+    pub matches_total: u32,
     /// 相关性分数（仅用于同一次检索内的排序，不同检索之间不可比较）。
     pub score: f32,
 }

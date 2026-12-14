@@ -3,6 +3,8 @@
 //! **实现归属：WP1.2**。所有函数只依赖 [`ContainerRead`]，因此可以在 WP1.1 完成前
 //! 基于 chmlib 参考读取器开发。移植 v1 的 `CHMSystemInfo` 及其测试。
 
+mod alink;
+
 use std::collections::BTreeMap;
 
 use crate::container::ContainerRead;
@@ -256,6 +258,16 @@ pub fn read_windows(c: &dyn ContainerRead) -> Result<Vec<WindowDef>> {
 /// 路径字符串在 **`#URLSTR`** 中的偏移（不要把 `#URLTBL` 的偏移当作字符串）。所有偏移都要做越界检查。
 pub fn read_topics(c: &dyn ContainerRead) -> Result<Vec<Topic>> {
     topics(c)?.collect()
+}
+
+/// 查询本书 X44 关联链接索引，按叶块顺序返回至多 `limit` 个去重主题。
+/// 缺少可读取的索引时返回 `None`，存在索引但无匹配时返回空列表。
+pub fn read_alink_topics(
+    c: &dyn ContainerRead,
+    keywords: &[&str],
+    limit: usize,
+) -> Result<Option<Vec<Topic>>> {
+    alink::lookup(c, keywords, limit)
 }
 
 pub(crate) fn read_toc_topics(c: &dyn ContainerRead) -> Result<Vec<Topic>> {

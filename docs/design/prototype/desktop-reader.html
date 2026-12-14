@@ -5,21 +5,23 @@
 <!--
   Chimera v2 · WP2.1 高保真原型：桌面阅读页（宽屏三栏 + 中屏浮层）
   单文件、无外部依赖。令牌取值与 app/ui/src/design/tokens.css 相同；规格见 docs/DESIGN.md。
+  WP2.1b：默认配色方案 Nord；Aa 弹层切换书页配色；设置 › 外观与阅读切换明暗、配色方案（Nord / GitHub / Solarized），
+  “自定义…”打开配色编辑器（改背景、文字、强调色、链接色，实时生效并显示对比度与自动调整）。
+  SCHEME-LIB 块由 gen-scheme-lib.mjs 从 app/ui/src/design/{color,schemes}.ts 生成；APPEARANCE 块与 phone.html 相同。
   示例书《雾港编年：核心规则》为原型自编内容。
 -->
 <style>
-/* 布局：标题栏 / 活动栏 | 左栏 | 标签+文档 | 问答栏 / 状态栏。令牌与 tokens.css 一致。 */
+/* 布局：标题栏 / 活动栏 | 左栏 | 标签+文档 | 问答栏 / 状态栏。令牌与 tokens.css 一致（默认配色方案 Nord）；
+   其他方案由 SCHEME-LIB 的 buildUiSchemeCss() 注入 <style id="ch-scheme"> 并设 data-scheme。 */
 :root {
   color-scheme: light;
-  --ch-bg-chrome: #f3f2f6; --ch-bg-surface: #ffffff; --ch-bg-elevated: #ffffff; --ch-bg-sunken: #ebe9ef;
-  --ch-bg-hover: #e9e7ee; --ch-bg-active: #e1dee7; --ch-bg-selected: #ece6f4;
-  --ch-border: #e2e0e7; --ch-border-strong: #cfcbd6; --ch-border-control: #8e8999;
-  --ch-fg: #1f1c24; --ch-fg-muted: #5b5664; --ch-fg-subtle: #7c7787;
-  --ch-accent: #5c4676; --ch-accent-hover: #4d3a64; --ch-accent-soft: #ece6f4; --ch-fg-on-accent: #ffffff; --ch-focus-ring: #7b5fa6;
-  --ch-mark: #fce7a1; --ch-mark-current: #f5c451; --ch-mark-fg: #1f1c24; --ch-cite-flash: rgb(92 70 118 / 0.22);
-  --ch-danger: #9f2f28; --ch-danger-soft: #fbe9e7; --ch-warning: #8a5a00; --ch-warning-soft: #fbf1dc; --ch-success: #2f6b45; --ch-success-soft: #e6f2ea;
-  --ch-scrim: rgb(24 20 30 / 0.32); --ch-shadow-color: 32 24 44;
-  --ch-spine-1: #5c4676; --ch-spine-2: #3d5a80; --ch-spine-3: #2f6b5a; --ch-spine-4: #8a5a2b; --ch-spine-5: #9a3d3d; --ch-spine-6: #8c7322; --ch-spine-7: #56606b; --ch-spine-8: #6b4a3a; --ch-fg-on-spine: #ffffff;
+  --ch-bg-chrome: #e5e9f0; --ch-bg-surface: #eceff4; --ch-bg-elevated: #f6f7fa; --ch-bg-sunken: #dee3ed; --ch-bg-hover: #e0e5ee; --ch-bg-active: #d8dee9;
+  --ch-bg-selected: #d4dde9; --ch-border: #d8dee9; --ch-border-strong: #bac1ce; --ch-border-control: #7e8696; --ch-fg: #2e3440; --ch-fg-muted: #4c566a;
+  --ch-fg-subtle: #798191; --ch-accent: #42638d; --ch-accent-hover: #32527b; --ch-accent-soft: #d4dde9; --ch-fg-on-accent: #eceff4; --ch-focus-ring: #5d7faa;
+  --ch-mark: #ecd9b4; --ch-mark-current: #ebcb8b; --ch-mark-fg: #2e3440; --ch-cite-flash: rgb(94 129 172 / 0.22); --ch-danger: #9e444e; --ch-danger-soft: #e7d8dd;
+  --ch-warning: #95513c; --ch-warning-soft: #e9dede; --ch-success: #566e40; --ch-success-soft: #e0e7e3; --ch-scrim: rgb(46 52 64 / 0.32); --ch-shadow-color: 46 52 64;
+  --ch-spine-1: #5376a0; --ch-spine-2: #507b7b; --ch-spine-3: #b35760; --ch-spine-4: #a7614c; --ch-spine-5: #8d6f30; --ch-spine-6: #637b4c;
+  --ch-spine-7: #8d6886; --ch-spine-8: #4c566a; --ch-fg-on-spine: #ffffff;
   --ch-font-ui: system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
   --ch-font-serif: "Iowan Old Style", Charter, Georgia, "Noto Serif", "Songti SC", STSong, "Noto Serif CJK SC", "Source Han Serif SC", "Noto Serif SC", SimSun, serif;
   --ch-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, "Noto Sans Mono", monospace;
@@ -34,37 +36,30 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     color-scheme: dark;
-    --ch-bg-chrome: #18171c; --ch-bg-surface: #1e1d23; --ch-bg-elevated: #26252c; --ch-bg-sunken: #131217;
-    --ch-bg-hover: #24232a; --ch-bg-active: #2c2b33; --ch-bg-selected: #2d2639;
-    --ch-border: #2e2c35; --ch-border-strong: #403d48; --ch-border-control: #747080;
-    --ch-fg: #e8e6ed; --ch-fg-muted: #a8a3b2; --ch-fg-subtle: #8a8594;
-    --ch-accent: #b9a6da; --ch-accent-hover: #cbbbe6; --ch-accent-soft: #2d2639; --ch-fg-on-accent: #1a1520; --ch-focus-ring: #c6b3e6;
-    --ch-mark: #5a4714; --ch-mark-current: #8c6a12; --ch-mark-fg: #f4f1f7; --ch-cite-flash: rgb(185 166 218 / 0.24);
-    --ch-danger: #f08a80; --ch-danger-soft: #3a2523; --ch-warning: #e0b55c; --ch-warning-soft: #3a3020; --ch-success: #7fc79a; --ch-success-soft: #1f3328;
-    --ch-scrim: rgb(6 5 9 / 0.56); --ch-shadow-color: 0 0 0;
-    --ch-spine-1: #b9a6da; --ch-spine-2: #93b3db; --ch-spine-3: #86c2ae; --ch-spine-4: #d9a877; --ch-spine-5: #e39a93; --ch-spine-6: #d8c06c; --ch-spine-7: #aab4bf; --ch-spine-8: #c9a48f; --ch-fg-on-spine: #1a1520;
+    --ch-bg-chrome: #242933; --ch-bg-surface: #2e3440; --ch-bg-elevated: #3b4252; --ch-bg-sunken: #1c2028; --ch-bg-hover: #363c4b; --ch-bg-active: #434c5e;
+    --ch-bg-selected: #384350; --ch-border: #3b4252; --ch-border-strong: #434c5e; --ch-border-control: #838d9f; --ch-fg: #eceff4; --ch-fg-muted: #a6aebd;
+    --ch-fg-subtle: #838d9e; --ch-accent: #88c0d0; --ch-accent-hover: #98d0e0; --ch-accent-soft: #384350; --ch-fg-on-accent: #2e3440; --ch-focus-ring: #88c0d0;
+    --ch-mark: #5b4b28; --ch-mark-current: #705a2c; --ch-mark-fg: #eceff4; --ch-cite-flash: rgb(136 192 208 / 0.24); --ch-danger: #f59199; --ch-danger-soft: #4a3e49;
+    --ch-warning: #eda189; --ch-warning-soft: #4c444a; --ch-success: #a8c390; --ch-success-soft: #434d4f; --ch-scrim: rgb(15 17 22 / 0.6); --ch-shadow-color: 0 0 0;
+    --ch-spine-1: #82a7d3; --ch-spine-2: #8fbcbb; --ch-spine-3: #ea888f; --ch-spine-4: #dc927a; --ch-spine-5: #ebcb8b; --ch-spine-6: #a3be8c;
+    --ch-spine-7: #bf99b8; --ch-spine-8: #9aa5b8; --ch-fg-on-spine: #2e3440;
   }
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ch-bg-chrome: #18171c; --ch-bg-surface: #1e1d23; --ch-bg-elevated: #26252c; --ch-bg-sunken: #131217;
-  --ch-bg-hover: #24232a; --ch-bg-active: #2c2b33; --ch-bg-selected: #2d2639;
-  --ch-border: #2e2c35; --ch-border-strong: #403d48; --ch-border-control: #747080;
-  --ch-fg: #e8e6ed; --ch-fg-muted: #a8a3b2; --ch-fg-subtle: #8a8594;
-  --ch-accent: #b9a6da; --ch-accent-hover: #cbbbe6; --ch-accent-soft: #2d2639; --ch-fg-on-accent: #1a1520; --ch-focus-ring: #c6b3e6;
-  --ch-mark: #5a4714; --ch-mark-current: #8c6a12; --ch-mark-fg: #f4f1f7; --ch-cite-flash: rgb(185 166 218 / 0.24);
-  --ch-danger: #f08a80; --ch-danger-soft: #3a2523; --ch-warning: #e0b55c; --ch-warning-soft: #3a3020; --ch-success: #7fc79a; --ch-success-soft: #1f3328;
-  --ch-scrim: rgb(6 5 9 / 0.56); --ch-shadow-color: 0 0 0;
-  --ch-spine-1: #b9a6da; --ch-spine-2: #93b3db; --ch-spine-3: #86c2ae; --ch-spine-4: #d9a877; --ch-spine-5: #e39a93; --ch-spine-6: #d8c06c; --ch-spine-7: #aab4bf; --ch-spine-8: #c9a48f; --ch-fg-on-spine: #1a1520;
+  --ch-bg-chrome: #242933; --ch-bg-surface: #2e3440; --ch-bg-elevated: #3b4252; --ch-bg-sunken: #1c2028; --ch-bg-hover: #363c4b; --ch-bg-active: #434c5e;
+  --ch-bg-selected: #384350; --ch-border: #3b4252; --ch-border-strong: #434c5e; --ch-border-control: #838d9f; --ch-fg: #eceff4; --ch-fg-muted: #a6aebd;
+  --ch-fg-subtle: #838d9e; --ch-accent: #88c0d0; --ch-accent-hover: #98d0e0; --ch-accent-soft: #384350; --ch-fg-on-accent: #2e3440; --ch-focus-ring: #88c0d0;
+  --ch-mark: #5b4b28; --ch-mark-current: #705a2c; --ch-mark-fg: #eceff4; --ch-cite-flash: rgb(136 192 208 / 0.24); --ch-danger: #f59199; --ch-danger-soft: #4a3e49;
+  --ch-warning: #eda189; --ch-warning-soft: #4c444a; --ch-success: #a8c390; --ch-success-soft: #434d4f; --ch-scrim: rgb(15 17 22 / 0.6); --ch-shadow-color: 0 0 0;
+  --ch-spine-1: #82a7d3; --ch-spine-2: #8fbcbb; --ch-spine-3: #ea888f; --ch-spine-4: #dc927a; --ch-spine-5: #ebcb8b; --ch-spine-6: #a3be8c;
+  --ch-spine-7: #bf99b8; --ch-spine-8: #9aa5b8; --ch-fg-on-spine: #2e3440;
 }
 @media (prefers-reduced-motion: reduce) { :root { --ch-dur-fast: 0ms; --ch-dur-base: 60ms; } }
 
-/* 阅读内容主题（content-themes.ts） */
-.doc { --paper:#ffffff; --ink:#1f1c24; --ink-muted:#5b5664; --link:#5a3f86; --rule:#e2e0e7; --mk:#fce7a1; --mk-cur:#f5c451; --flash:rgb(92 70 118 / .22); --img:none; }
-.doc[data-ct="sepia"] { --paper:#f5eedf; --ink:#3a2f24; --ink-muted:#6b5b48; --link:#7a4320; --rule:#e2d6bf; --mk:#f7dc8a; --mk-cur:#eebc45; --flash:rgb(122 67 32 / .2); }
-.doc[data-ct="green"] { --paper:#c7edcc; --ink:#1e2b21; --ink-muted:#41574a; --link:#2b4f7e; --rule:#a9d4b0; --mk:#f4e48c; --mk-cur:#e9c847; --flash:rgb(43 79 126 / .2); }
-.doc[data-ct="night"] { --paper:#1e1d23; --ink:#d4d0da; --ink-muted:#9c97a6; --link:#b9a6da; --rule:#34313c; --mk:#5a4714; --mk-cur:#8c6a12; --flash:rgb(185 166 218 / .26); --img:brightness(.88); color-scheme: dark; }
-.doc[data-ct="black"] { --paper:#000000; --ink:#c4c0ca; --ink-muted:#8f8a99; --link:#a794cb; --rule:#26242b; --mk:#4d3d10; --mk-cur:#7a5c0f; --flash:rgb(167 148 203 / .28); --img:brightness(.8); color-scheme: dark; }
+/* 书页颜色：JS 按配色方案设置（模拟 bridge 注入的 --chimera-*），这里是 Nord 浅色的默认值 */
+.doc { --paper:#eceff4; --ink:#2e3440; --ink-muted:#4c566a; --link:#42638d; --rule:#d8dee9; --sel:rgb(94 129 172 / .24); --mk:#ecd9b4; --mk-cur:#ebcb8b; --flash:rgb(94 129 172 / .22); --img:none; }
+.doc ::selection { background: var(--sel); }
 
 *, *::before, *::after { box-sizing: border-box; }
 [hidden] { display: none !important; }
@@ -401,7 +396,11 @@ details.more dt { color: var(--ch-fg-subtle); } details.more dd { margin: 0; col
 .sw .s { width: 36px; height: 36px; border-radius: var(--ch-radius-md); display: grid; place-items: center; font-size: 15px; border: 1px solid var(--ch-border-strong); }
 .sw[aria-pressed="true"] .s { box-shadow: 0 0 0 2px var(--ch-bg-elevated), 0 0 0 4px var(--ch-accent); }
 .sw[aria-pressed="true"] { color: var(--ch-fg); }
-.sw .s.auto { background: linear-gradient(135deg, #ffffff 50%, #1e1d23 50%); color: transparent; }
+.sw .s.orig { background: repeating-linear-gradient(135deg, #ffffff 0 5px, #e5e9f0 5px 6px); color: #000000; }
+.sw .sub { font-size: 10px; color: var(--ch-fg-subtle); margin-top: -3px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.swatches.wide { grid-template-columns: repeat(auto-fill, 56px); }
+.aa .more-link { justify-self: start; font-size: 12px; color: var(--ch-accent); padding: 2px 0; }
+.aa .more-link:hover { text-decoration: underline; }
 .slider { display: flex; align-items: center; gap: 8px; }
 .slider input { flex: 1; accent-color: var(--ch-accent); }
 .slider .a { font-size: 12px; color: var(--ch-fg-muted); width: 16px; text-align: center; }
@@ -449,8 +448,69 @@ details.more dt { color: var(--ch-fg-subtle); } details.more dd { margin: 0; col
 .tcard { display: grid; gap: 6px; text-align: center; font-size: 12px; color: var(--ch-fg-muted); }
 .tcard .prev { height: 64px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-strong); overflow: hidden; display: grid; grid-template-columns: 30% 1fr; }
 .tcard .prev i { display: block; }
+.tcard .prev.thumbs { display: grid; grid-template-columns: 1fr; height: auto; border: 0; border-radius: var(--ch-radius-md); }
+.tcard .prev.thumbs.split { grid-template-columns: 1fr 1fr; }
+.tcard .prev.thumbs .thumb { height: 64px; }
+.tcard .prev.thumbs.split .thumb:first-child { border-radius: 5px 0 0 5px; border-right: 0; }
+.tcard .prev.thumbs.split .thumb:last-child { border-radius: 0 5px 5px 0; }
 .tcard[aria-pressed="true"] .prev { box-shadow: 0 0 0 2px var(--ch-bg-elevated), 0 0 0 4px var(--ch-accent); }
 .tcard[aria-pressed="true"] { color: var(--ch-fg); font-weight: 500; }
+/* 配色方案卡片与编辑器（DESIGN §3.5.6） */
+.scards { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.scard-w { position: relative; min-width: 0; }
+.scard { display: grid; gap: 4px; width: 100%; text-align: left; padding: 8px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-strong); background: var(--ch-bg-surface); }
+.scard:hover { border-color: var(--ch-border-control); }
+.scard[aria-pressed="true"] { border-color: transparent; box-shadow: 0 0 0 2px var(--ch-bg-elevated), 0 0 0 4px var(--ch-accent); }
+.scard .n { font-weight: 500; display: flex; gap: 6px; align-items: baseline; }
+.scard .n small { font-size: 11px; color: var(--ch-fg-subtle); font-weight: 400; }
+.scard .d { font-size: 12px; color: var(--ch-fg-muted); line-height: 1.45; }
+.scard.add { border-style: dashed; background: none; }
+.scard-x { position: absolute; top: 12px; right: 12px; width: 24px; height: 24px; display: grid; place-items: center; border-radius: var(--ch-radius-sm); background: var(--ch-bg-elevated); color: var(--ch-fg-muted); box-shadow: 0 0 0 1px var(--ch-border-strong); opacity: 0; }
+.scard-w:hover .scard-x, .scard-x:focus-visible { opacity: 1; }
+.scard-x:hover { color: var(--ch-fg); }
+.thumb { display: grid; grid-template-columns: 34% 1fr; height: 56px; border-radius: 5px; border: 1px solid; overflow: hidden; font-size: 9px; line-height: 1.4; }
+.thumb i { display: grid; align-content: start; gap: 3px; padding: 6px 5px; font-style: normal; min-width: 0; }
+.thumb b { display: block; font-weight: 500; padding: 0 4px; border-radius: 2px; white-space: nowrap; overflow: hidden; justify-self: start; max-width: 100%; }
+.thumb.add { grid-template-columns: 1fr; place-items: center; color: var(--ch-fg-subtle); border-style: dashed; border-color: var(--ch-border-strong); }
+.ce { display: grid; gap: 14px; }
+.ce-top { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; }
+.ce-name { display: grid; gap: 4px; font-size: 12px; color: var(--ch-fg-muted); }
+.ce-name input, .ce-name select { height: 30px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-control); background: var(--ch-bg-surface); padding: 0 8px; color: var(--ch-fg); font-size: 13px; min-width: 0; }
+.ce-slot { justify-self: start; }
+.ce-seeds { display: grid; gap: 6px; }
+.ce-seed { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-height: 32px; }
+.ce-seed .l { width: 56px; font-weight: 500; }
+.ce-seed input[type="color"] { width: 34px; height: 26px; padding: 0 2px; border: 1px solid var(--ch-border-control); border-radius: var(--ch-radius-sm); background: var(--ch-bg-surface); }
+.ce-seed .hex { height: 28px; width: 96px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-control); background: var(--ch-bg-surface); padding: 0 8px; font: 12.5px var(--ch-font-mono); color: var(--ch-fg); }
+.ce-seed.follow input[type="color"], .ce-seed.follow .hex { opacity: .5; }
+.ce-seed .err { width: 100%; padding-left: 64px; color: var(--ch-danger); font-size: 12px; }
+.ce-follow { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ch-fg-muted); }
+.ce-follow input { accent-color: var(--ch-accent); margin: 0; }
+.ce-link { color: var(--ch-accent); font-size: 12px; }
+.ce-link:hover { text-decoration: underline; }
+.ce-link:disabled { color: var(--ch-fg-subtle); text-decoration: none; }
+.ce-prev { display: grid; grid-template-columns: 120px minmax(0, 1fr); border: 1px solid; border-radius: var(--ch-radius-md); overflow: hidden; font-size: 12px; margin-bottom: 10px; }
+.ce-prev .side { display: grid; align-content: start; gap: 2px; padding: 8px 6px; }
+.ce-prev .side span { padding: 2px 6px; border-radius: var(--ch-radius-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ce-prev .pg { padding: 10px 12px; line-height: 1.7; font-size: 13px; border-left: 1px solid; }
+.ce-prev .pg mark { border-radius: 2px; padding: 0 1px; }
+.ce-prev .pg a { text-decoration: underline; text-underline-offset: .2em; }
+.ce-prev .pg .m { display: block; font-size: 11.5px; margin-top: 2px; }
+.ce-prev .pg .btn { display: inline-flex; height: 24px; padding: 0 10px; border: 0; font-size: 12px; margin-top: 6px; }
+.ce-checks { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--ch-border); }
+.ce-chk { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 2px 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid var(--ch-border); font-size: 13px; }
+.ce-chk .ic { display: grid; place-items: center; }
+.ce-chk .r { font-variant-numeric: tabular-nums; color: var(--ch-fg-muted); font-size: 12px; }
+.ce-chk .note { grid-column: 2 / -1; font-size: 12px; color: var(--ch-fg-muted); line-height: 1.6; }
+.ce-chk .note .ce-link { margin-left: 6px; }
+.ce-chk.ok .ic { color: var(--ch-success); } .ce-chk.warn .ic { color: var(--ch-warning); } .ce-chk.adj .ic { color: var(--ch-accent); } .ce-chk.bad .ic { color: var(--ch-danger); }
+.ce-chk code { font: 12px var(--ch-font-mono); color: var(--ch-fg); }
+.ce-hint { margin: 0; font-size: 12px; color: var(--ch-fg-muted); line-height: 1.6; }
+.ce-foot { display: flex; gap: 8px; justify-content: flex-end; position: sticky; bottom: -24px; margin: 4px -24px -24px; padding: 12px 24px; background: var(--ch-bg-elevated); border-top: 1px solid var(--ch-border); }
+.btn.danger-text { color: var(--ch-danger); border-color: transparent; background: none; margin-right: auto; }
+.btn.danger-text:hover { background: var(--ch-danger-soft); }
+.ce-back { display: inline-flex; align-items: center; gap: 2px; color: var(--ch-accent); margin: -4px 0 8px -4px; padding: 2px 4px; border-radius: var(--ch-radius-sm); font-size: 12.5px; }
+.ce-back:hover { background: var(--ch-bg-hover); }
 select.sel { height: 28px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-control); background: var(--ch-bg-surface); padding: 0 8px; }
 .provider { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 2px 10px; align-items: center; padding: 10px 12px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-strong); }
 .provider .d { grid-column: 2; color: var(--ch-fg-muted); font-size: 12px; }
@@ -493,6 +553,1269 @@ select.sel { height: 28px; border-radius: var(--ch-radius-md); border: 1px solid
     <div id="layer"></div>
   </div>
 </div>
+
+<script>
+/* SCHEME-LIB:BEGIN — 由 docs/design/prototype/gen-scheme-lib.mjs 从 app/ui/src/design/{color,schemes}.ts 生成，勿手改 */
+const SCHEMES = (() => {
+"use strict";
+const HEX_RE = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i;
+const RGB_RE = /^rgba?\(\s*(\d{1,3})[\s,]+(\d{1,3})[\s,]+(\d{1,3})\s*(?:[/,]\s*(\d*\.?\d+)\s*)?\)$/i;
+function isHex6(value) {
+    return /^#[0-9a-f]{6}$/i.test(value);
+}
+function parseColor(input) {
+    const s = input.trim();
+    const hex = HEX_RE.exec(s);
+    if (hex) {
+        let h = hex[1] ?? "";
+        if (h.length === 3)
+            h = [...h].map((ch) => ch + ch).join("");
+        return {
+            r: parseInt(h.slice(0, 2), 16),
+            g: parseInt(h.slice(2, 4), 16),
+            b: parseInt(h.slice(4, 6), 16),
+            a: 1,
+        };
+    }
+    const m = RGB_RE.exec(s);
+    if (m) {
+        const [r, g, b] = [m[1], m[2], m[3]].map((x) => Number(x));
+        const a = m[4] === undefined ? 1 : Number(m[4]);
+        if ([r, g, b].every((x) => x !== undefined && x <= 255) && a >= 0 && a <= 1) {
+            return { r: r ?? 0, g: g ?? 0, b: b ?? 0, a };
+        }
+    }
+    throw new RangeError(`不支持的颜色值：${input}`);
+}
+const clamp255 = (x) => Math.min(255, Math.max(0, Math.round(x)));
+function toHex(c) {
+    return ("#" +
+        [c.r, c.g, c.b]
+            .map((x) => clamp255(x).toString(16).padStart(2, "0"))
+            .join(""));
+}
+function withAlpha(color, alpha) {
+    const c = parseColor(color);
+    const a = Math.round(alpha * 1000) / 1000;
+    return `rgb(${clamp255(c.r)} ${clamp255(c.g)} ${clamp255(c.b)} / ${a})`;
+}
+function composite(fg, bg) {
+    const f = parseColor(fg);
+    const b = parseColor(bg);
+    return toHex({
+        r: f.r * f.a + b.r * (1 - f.a),
+        g: f.g * f.a + b.g * (1 - f.a),
+        b: f.b * f.a + b.b * (1 - f.a),
+        a: 1,
+    });
+}
+const toLinear = (v) => {
+    const x = v / 255;
+    return x <= 0.04045 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4;
+};
+const fromLinear = (x) => 255 * (x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);
+function relativeLuminance(color) {
+    const c = parseColor(color);
+    return 0.2126 * toLinear(c.r) + 0.7152 * toLinear(c.g) + 0.0722 * toLinear(c.b);
+}
+function contrastRatio(fg, bg) {
+    const f = parseColor(fg).a < 1 ? composite(fg, bg) : fg;
+    const l1 = relativeLuminance(f);
+    const l2 = relativeLuminance(bg);
+    const [hi, lo] = l1 > l2 ? [l1, l2] : [l2, l1];
+    return (hi + 0.05) / (lo + 0.05);
+}
+function formatRatio(ratio) {
+    return `${(Math.floor(ratio * 100) / 100).toFixed(2)}:1`;
+}
+function rgbToOklab(c) {
+    const r = toLinear(c.r);
+    const g = toLinear(c.g);
+    const b = toLinear(c.b);
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return [
+        0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s,
+    ];
+}
+function oklabToLinear(L, a, b) {
+    const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
+    const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
+    const s = (L - 0.0894841775 * a - 1.291485548 * b) ** 3;
+    return [
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s,
+    ];
+}
+function toOklch(color) {
+    const [L, a, b] = rgbToOklab(parseColor(color));
+    const c = Math.hypot(a, b);
+    let h = (Math.atan2(b, a) * 180) / Math.PI;
+    if (h < 0)
+        h += 360;
+    return { l: L, c, h };
+}
+const inGamut = (lin) => lin.every((x) => x >= -1e-4 && x <= 1 + 1e-4);
+function fromOklch({ l, c, h }) {
+    const L = Math.min(1, Math.max(0, l));
+    const rad = (h * Math.PI) / 180;
+    const at = (chroma) => oklabToLinear(L, chroma * Math.cos(rad), chroma * Math.sin(rad));
+    let lin = at(c);
+    if (!inGamut(lin)) {
+        let lo = 0;
+        let hi = c;
+        for (let i = 0; i < 24; i += 1) {
+            const mid = (lo + hi) / 2;
+            if (inGamut(at(mid)))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        lin = at(lo);
+    }
+    const [r, g, b] = lin.map((x) => fromLinear(Math.min(1, Math.max(0, x))));
+    return toHex({ r: r ?? 0, g: g ?? 0, b: b ?? 0, a: 1 });
+}
+function mix(a, b, t) {
+    const [l1, a1, b1] = rgbToOklab(parseColor(a));
+    const [l2, a2, b2] = rgbToOklab(parseColor(b));
+    const lin = oklabToLinear(l1 + (l2 - l1) * t, a1 + (a2 - a1) * t, b1 + (b2 - b1) * t);
+    const [r, g, bl] = lin.map((x) => fromLinear(Math.min(1, Math.max(0, x))));
+    return toHex({ r: r ?? 0, g: g ?? 0, b: bl ?? 0, a: 1 });
+}
+function shiftLightness(color, delta) {
+    const o = toOklch(color);
+    return fromOklch({ ...o, l: o.l + delta });
+}
+function deltaE(a, b) {
+    const [l1, a1, b1] = rgbToOklab(parseColor(a));
+    const [l2, a2, b2] = rgbToOklab(parseColor(b));
+    return Math.hypot(l1 - l2, a1 - a2, b1 - b2);
+}
+function minContrast(color, against) {
+    return Math.min(...against.map((bg) => contrastRatio(color, bg)));
+}
+function ensureContrast(color, against, target) {
+    const start = toHex(parseColor(color));
+    if (minContrast(start, against) >= target)
+        return start;
+    const avgLum = against.reduce((s, bg) => s + relativeLuminance(bg), 0) / against.length;
+    const darken = avgLum > 0.18;
+    const o = toOklch(start);
+    const end = darken ? 0 : 1;
+    const at = (t) => fromOklch({ ...o, l: o.l + (end - o.l) * t });
+    if (minContrast(at(1), against) < target)
+        return at(1);
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 28; i += 1) {
+        const mid = (lo + hi) / 2;
+        if (minContrast(at(mid), against) >= target)
+            hi = mid;
+        else
+            lo = mid;
+    }
+    return at(hi);
+}
+function bestOn(bg, candidates) {
+    let best = candidates[0] ?? "#000000";
+    let bestRatio = 0;
+    for (const c of candidates) {
+        const r = contrastRatio(c, bg);
+        if (r > bestRatio) {
+            best = c;
+            bestRatio = r;
+        }
+    }
+    return best;
+}
+
+
+const colorTokens = [
+    "bg-chrome",
+    "bg-surface",
+    "bg-elevated",
+    "bg-sunken",
+    "bg-hover",
+    "bg-active",
+    "bg-selected",
+    "border",
+    "border-strong",
+    "border-control",
+    "fg",
+    "fg-muted",
+    "fg-subtle",
+    "accent",
+    "accent-hover",
+    "accent-soft",
+    "fg-on-accent",
+    "focus-ring",
+    "mark",
+    "mark-current",
+    "mark-fg",
+    "cite-flash",
+    "danger",
+    "danger-soft",
+    "warning",
+    "warning-soft",
+    "success",
+    "success-soft",
+    "scrim",
+];
+const nordPalette = {
+    nord0: "#2e3440",
+    nord1: "#3b4252",
+    nord2: "#434c5e",
+    nord3: "#4c566a",
+    nord4: "#d8dee9",
+    nord5: "#e5e9f0",
+    nord6: "#eceff4",
+    nord7: "#8fbcbb",
+    nord8: "#88c0d0",
+    nord9: "#81a1c1",
+    nord10: "#5e81ac",
+    nord11: "#bf616a",
+    nord12: "#d08770",
+    nord13: "#ebcb8b",
+    nord14: "#a3be8c",
+    nord15: "#b48ead",
+};
+const nordLight = {
+    mode: "light",
+    seeds: { background: "#eceff4", text: "#2e3440", accent: "#5e81ac" },
+    ui: {
+        "bg-chrome": "#e5e9f0",
+        "bg-surface": "#eceff4",
+        "bg-elevated": "#f6f7fa",
+        "bg-sunken": "#dee3ed",
+        "bg-hover": "#e0e5ee",
+        "bg-active": "#d8dee9",
+        "bg-selected": "#d4dde9",
+        border: "#d8dee9",
+        "border-strong": "#bac1ce",
+        "border-control": "#7e8696",
+        fg: "#2e3440",
+        "fg-muted": "#4c566a",
+        "fg-subtle": "#798191",
+        accent: "#42638d",
+        "accent-hover": "#32527b",
+        "accent-soft": "#d4dde9",
+        "fg-on-accent": "#eceff4",
+        "focus-ring": "#5d7faa",
+        mark: "#ecd9b4",
+        "mark-current": "#ebcb8b",
+        "mark-fg": "#2e3440",
+        "cite-flash": "rgb(94 129 172 / 0.22)",
+        danger: "#9e444e",
+        "danger-soft": "#e7d8dd",
+        warning: "#95513c",
+        "warning-soft": "#e9dede",
+        success: "#566e40",
+        "success-soft": "#e0e7e3",
+        scrim: "rgb(46 52 64 / 0.32)",
+    },
+    shadowRgb: "46 52 64",
+    page: {
+        mode: "light",
+        paper: "#eceff4",
+        ink: "#2e3440",
+        inkMuted: "#4c566a",
+        link: "#42638d",
+        hairline: "#d8dee9",
+        selection: "rgb(94 129 172 / 0.24)",
+        hit: "#ecd9b4",
+        hitCurrent: "#ebcb8b",
+        flash: "rgb(94 129 172 / 0.22)",
+        imageFilter: "none",
+    },
+};
+const nordDark = {
+    mode: "dark",
+    seeds: { background: "#2e3440", text: "#eceff4", accent: "#88c0d0" },
+    ui: {
+        "bg-chrome": "#242933",
+        "bg-surface": "#2e3440",
+        "bg-elevated": "#3b4252",
+        "bg-sunken": "#1c2028",
+        "bg-hover": "#363c4b",
+        "bg-active": "#434c5e",
+        "bg-selected": "#384350",
+        border: "#3b4252",
+        "border-strong": "#434c5e",
+        "border-control": "#838d9f",
+        fg: "#eceff4",
+        "fg-muted": "#a6aebd",
+        "fg-subtle": "#838d9e",
+        accent: "#88c0d0",
+        "accent-hover": "#98d0e0",
+        "accent-soft": "#384350",
+        "fg-on-accent": "#2e3440",
+        "focus-ring": "#88c0d0",
+        mark: "#5b4b28",
+        "mark-current": "#705a2c",
+        "mark-fg": "#eceff4",
+        "cite-flash": "rgb(136 192 208 / 0.24)",
+        danger: "#f59199",
+        "danger-soft": "#4a3e49",
+        warning: "#eda189",
+        "warning-soft": "#4c444a",
+        success: "#a8c390",
+        "success-soft": "#434d4f",
+        scrim: "rgb(15 17 22 / 0.6)",
+    },
+    shadowRgb: "0 0 0",
+    page: {
+        mode: "dark",
+        paper: "#2e3440",
+        ink: "#d8dee9",
+        inkMuted: "#a6aebd",
+        link: "#88c0d0",
+        hairline: "#434c5e",
+        selection: "rgb(136 192 208 / 0.26)",
+        hit: "#5b4b28",
+        hitCurrent: "#705a2c",
+        flash: "rgb(136 192 208 / 0.24)",
+        imageFilter: "brightness(0.9)",
+    },
+};
+const githubLight = {
+    mode: "light",
+    seeds: { background: "#ffffff", text: "#1f2328", accent: "#0969da" },
+    ui: {
+        "bg-chrome": "#f6f8fa",
+        "bg-surface": "#ffffff",
+        "bg-elevated": "#ffffff",
+        "bg-sunken": "#eff2f5",
+        "bg-hover": "#eff2f5",
+        "bg-active": "#e6eaef",
+        "bg-selected": "#ddf4ff",
+        border: "#d1d9e0",
+        "border-strong": "#c1cad4",
+        "border-control": "#818b98",
+        fg: "#1f2328",
+        "fg-muted": "#59636e",
+        "fg-subtle": "#818b98",
+        accent: "#0969da",
+        "accent-hover": "#0550ae",
+        "accent-soft": "#ddf4ff",
+        "fg-on-accent": "#ffffff",
+        "focus-ring": "#0969da",
+        mark: "#fbe7a6",
+        "mark-current": "#f2cc60",
+        "mark-fg": "#1f2328",
+        "cite-flash": "rgb(9 105 218 / 0.16)",
+        danger: "#d1242f",
+        "danger-soft": "#ffebe9",
+        warning: "#9a6700",
+        "warning-soft": "#fff8c5",
+        success: "#1a7f37",
+        "success-soft": "#dafbe1",
+        scrim: "rgb(31 35 40 / 0.3)",
+    },
+    shadowRgb: "31 35 40",
+    page: {
+        mode: "light",
+        paper: "#ffffff",
+        ink: "#1f2328",
+        inkMuted: "#59636e",
+        link: "#0969da",
+        hairline: "#d1d9e0",
+        selection: "rgb(9 105 218 / 0.2)",
+        hit: "#fbe7a6",
+        hitCurrent: "#f2cc60",
+        flash: "rgb(9 105 218 / 0.16)",
+        imageFilter: "none",
+    },
+};
+const githubDark = {
+    mode: "dark",
+    seeds: { background: "#0d1117", text: "#f0f6fc", accent: "#4493f8" },
+    ui: {
+        "bg-chrome": "#010409",
+        "bg-surface": "#0d1117",
+        "bg-elevated": "#151b23",
+        "bg-sunken": "#0d1117",
+        "bg-hover": "#151b23",
+        "bg-active": "#212830",
+        "bg-selected": "#13233a",
+        border: "#30363d",
+        "border-strong": "#3d444d",
+        "border-control": "#656c76",
+        fg: "#f0f6fc",
+        "fg-muted": "#9198a1",
+        "fg-subtle": "#656c76",
+        accent: "#4493f8",
+        "accent-hover": "#58a6ff",
+        "accent-soft": "#13233a",
+        "fg-on-accent": "#0d1117",
+        "focus-ring": "#4493f8",
+        mark: "#533d11",
+        "mark-current": "#83631e",
+        "mark-fg": "#f0f6fc",
+        "cite-flash": "rgb(56 139 253 / 0.24)",
+        danger: "#f85149",
+        "danger-soft": "#301b1f",
+        warning: "#d29922",
+        "warning-soft": "#2b2519",
+        success: "#3fb950",
+        "success-soft": "#152a20",
+        scrim: "rgb(1 4 9 / 0.6)",
+    },
+    shadowRgb: "0 0 0",
+    page: {
+        mode: "dark",
+        paper: "#0d1117",
+        ink: "#e6edf3",
+        inkMuted: "#9198a1",
+        link: "#4493f8",
+        hairline: "#30363d",
+        selection: "rgb(56 139 253 / 0.3)",
+        hit: "#533d11",
+        hitCurrent: "#83631e",
+        flash: "rgb(56 139 253 / 0.24)",
+        imageFilter: "brightness(0.9)",
+    },
+};
+const solarizedPalette = {
+    base03: "#002b36",
+    base02: "#073642",
+    base01: "#586e75",
+    base00: "#657b83",
+    base0: "#839496",
+    base1: "#93a1a1",
+    base2: "#eee8d5",
+    base3: "#fdf6e3",
+    yellow: "#b58900",
+    orange: "#cb4b16",
+    red: "#dc322f",
+    magenta: "#d33682",
+    violet: "#6c71c4",
+    blue: "#268bd2",
+    cyan: "#2aa198",
+    green: "#859900",
+};
+const solarizedLight = {
+    mode: "light",
+    seeds: { background: "#fdf6e3", text: "#586e75", accent: "#268bd2" },
+    ui: {
+        "bg-chrome": "#eee8d5",
+        "bg-surface": "#fdf6e3",
+        "bg-elevated": "#fffaee",
+        "bg-sunken": "#e3dfcf",
+        "bg-hover": "#f2ecd9",
+        "bg-active": "#dddbcc",
+        "bg-selected": "#e1e7e2",
+        border: "#d4d4c6",
+        "border-strong": "#c0c4bb",
+        "border-control": "#78888a",
+        fg: "#354950",
+        "fg-muted": "#51666e",
+        "fg-subtle": "#7a8888",
+        accent: "#006baa",
+        "accent-hover": "#00598f",
+        "accent-soft": "#e1e7e2",
+        "fg-on-accent": "#fdf6e3",
+        "focus-ring": "#2489d0",
+        mark: "#ebd6a3",
+        "mark-current": "#deb866",
+        "mark-fg": "#354950",
+        "cite-flash": "rgb(38 139 210 / 0.2)",
+        danger: "#c7151c",
+        "danger-soft": "#fddac6",
+        warning: "#b33b00",
+        "warning-soft": "#f8dcc4",
+        success: "#5f6d00",
+        "success-soft": "#e9e7c5",
+        scrim: "rgb(0 43 54 / 0.3)",
+    },
+    shadowRgb: "0 43 54",
+    page: {
+        mode: "light",
+        paper: "#fdf6e3",
+        ink: "#354950",
+        inkMuted: "#51666e",
+        link: "#006baa",
+        hairline: "#d4d4c6",
+        selection: "rgb(38 139 210 / 0.2)",
+        hit: "#ebd6a3",
+        hitCurrent: "#deb866",
+        flash: "rgb(38 139 210 / 0.2)",
+        imageFilter: "none",
+    },
+};
+const solarizedDark = {
+    mode: "dark",
+    seeds: { background: "#002b36", text: "#93a1a1", accent: "#268bd2" },
+    ui: {
+        "bg-chrome": "#001d25",
+        "bg-surface": "#002b36",
+        "bg-elevated": "#073642",
+        "bg-sunken": "#00131a",
+        "bg-hover": "#04323d",
+        "bg-active": "#1f444e",
+        "bg-selected": "#03394c",
+        border: "#073642",
+        "border-strong": "#234651",
+        "border-control": "#677d85",
+        fg: "#b3c1c1",
+        "fg-muted": "#8e9fa1",
+        "fg-subtle": "#677d85",
+        accent: "#43a3eb",
+        "accent-hover": "#54b3fc",
+        "accent-soft": "#03394c",
+        "fg-on-accent": "#002b36",
+        "focus-ring": "#268bd2",
+        mark: "#514019",
+        "mark-current": "#61480c",
+        "mark-fg": "#b3c1c1",
+        "cite-flash": "rgb(38 139 210 / 0.26)",
+        danger: "#ff7064",
+        "danger-soft": "#383439",
+        warning: "#fb7648",
+        "warning-soft": "#333637",
+        success: "#97ad2a",
+        "success-soft": "#1c4039",
+        scrim: "rgb(0 15 20 / 0.6)",
+    },
+    shadowRgb: "0 0 0",
+    page: {
+        mode: "dark",
+        paper: "#002b36",
+        ink: "#b3c1c1",
+        inkMuted: "#8e9fa1",
+        link: "#43a3eb",
+        hairline: "#234651",
+        selection: "rgb(38 139 210 / 0.3)",
+        hit: "#514019",
+        hitCurrent: "#61480c",
+        flash: "rgb(38 139 210 / 0.26)",
+        imageFilter: "brightness(0.88)",
+    },
+};
+const presetSchemes = {
+    nord: {
+        id: "nord",
+        label: "Nord",
+        labelEn: "Nord",
+        description: "北极蓝灰，默认方案",
+        light: nordLight,
+        dark: nordDark,
+    },
+    github: {
+        id: "github",
+        label: "GitHub",
+        labelEn: "GitHub",
+        description: "白底与高对比的蓝色链接",
+        light: githubLight,
+        dark: githubDark,
+    },
+    solarized: {
+        id: "solarized",
+        label: "Solarized",
+        labelEn: "Solarized",
+        description: "暖米色与深青色，正文已加深以便长时间阅读",
+        light: solarizedLight,
+        dark: solarizedDark,
+    },
+};
+const presetSchemeIds = Object.keys(presetSchemes);
+const defaultSchemeId = "nord";
+const readingSchemes = {
+    paper: {
+        id: "paper",
+        label: "白纸",
+        labelEn: "Paper",
+        description: "纯白纸面，与多数书的原色一致",
+        page: {
+            mode: "light",
+            paper: "#ffffff",
+            ink: "#2e3440",
+            inkMuted: "#4c566a",
+            link: "#42638d",
+            hairline: "#e5e9f0",
+            selection: "rgb(94 129 172 / 0.24)",
+            hit: "#f4e3c0",
+            hitCurrent: "#ebcb8b",
+            flash: "rgb(94 129 172 / 0.22)",
+            imageFilter: "none",
+        },
+    },
+    sepia: {
+        id: "sepia",
+        label: "米黄",
+        labelEn: "Sepia",
+        description: "暖色纸面，适合长时间阅读",
+        page: {
+            mode: "light",
+            paper: "#f5eedf",
+            ink: "#3a2f24",
+            inkMuted: "#6b5b48",
+            link: "#7a4320",
+            hairline: "#e2d6bf",
+            selection: "rgb(122 67 32 / 0.16)",
+            hit: "#f7dc8a",
+            hitCurrent: "#eebc45",
+            flash: "rgb(122 67 32 / 0.2)",
+            imageFilter: "none",
+        },
+    },
+    green: {
+        id: "green",
+        label: "豆沙绿",
+        labelEn: "Green",
+        description: "国内读者熟悉的护眼色（RGB 199, 237, 204）",
+        page: {
+            mode: "light",
+            paper: "#c7edcc",
+            ink: "#1e2b21",
+            inkMuted: "#41574a",
+            link: "#2b4f7e",
+            hairline: "#a9d4b0",
+            selection: "rgb(43 79 126 / 0.18)",
+            hit: "#f4e48c",
+            hitCurrent: "#e9c847",
+            flash: "rgb(43 79 126 / 0.2)",
+            imageFilter: "none",
+        },
+    },
+    black: {
+        id: "black",
+        label: "墨黑",
+        labelEn: "Black",
+        description: "纯黑纸面，适合 OLED 屏幕和夜间",
+        page: {
+            mode: "dark",
+            paper: "#000000",
+            ink: "#c7ccd7",
+            inkMuted: "#7d8697",
+            link: "#75a7b5",
+            hairline: "#20242b",
+            selection: "rgb(136 192 208 / 0.28)",
+            hit: "#4b3b18",
+            hitCurrent: "#654f20",
+            flash: "rgb(136 192 208 / 0.26)",
+            imageFilter: "brightness(0.8)",
+        },
+    },
+};
+const readingSchemeIds = Object.keys(readingSchemes);
+function resolveVariant(scheme, mode) {
+    const v = scheme[mode] ?? scheme[mode === "light" ? "dark" : "light"];
+    if (!v)
+        throw new RangeError(`配色方案 ${scheme.id} 没有任何变体`);
+    return v;
+}
+function modeForBackground(background) {
+    return relativeLuminance(background) < 0.18 ? "dark" : "light";
+}
+const contrastTargets = {
+    body: 7,
+    text: 4.5,
+    nonText: 3,
+};
+const uiContrastRules = [
+    {
+        id: "fg-body",
+        label: "主文字",
+        fg: "fg",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated", "bg-sunken"],
+        min: contrastTargets.body,
+        level: "recommended",
+    },
+    {
+        id: "fg-floor",
+        label: "主文字（下限）",
+        fg: "fg",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated", "bg-sunken", "bg-hover", "bg-active", "bg-selected"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "fg-muted",
+        label: "次要文字",
+        fg: "fg-muted",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated", "bg-sunken", "bg-hover", "bg-selected"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "fg-subtle",
+        label: "占位与禁用文字",
+        fg: "fg-subtle",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated"],
+        min: contrastTargets.nonText,
+        level: "required",
+    },
+    {
+        id: "border-control",
+        label: "控件边界",
+        fg: "border-control",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated"],
+        min: contrastTargets.nonText,
+        level: "required",
+    },
+    {
+        id: "focus-ring",
+        label: "焦点环",
+        fg: "focus-ring",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated", "bg-selected"],
+        min: contrastTargets.nonText,
+        level: "required",
+    },
+    {
+        id: "accent-text",
+        label: "强调色作文字",
+        fg: "accent",
+        bg: ["bg-chrome", "bg-surface", "bg-elevated", "bg-selected"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "on-accent",
+        label: "主按钮文字",
+        fg: "fg-on-accent",
+        bg: ["accent", "accent-hover"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "mark",
+        label: "搜索命中上的文字",
+        fg: "mark-fg",
+        bg: ["mark", "mark-current"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "cite-flash",
+        label: "回跳闪烁上的文字",
+        fg: "fg",
+        bg: [{ over: "bg-surface", layer: "cite-flash" }],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "danger",
+        label: "危险",
+        fg: "danger",
+        bg: ["bg-surface", "bg-elevated", "danger-soft"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "warning",
+        label: "警告",
+        fg: "warning",
+        bg: ["bg-surface", "bg-elevated", "warning-soft"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "success",
+        label: "成功",
+        fg: "success",
+        bg: ["bg-surface", "bg-elevated", "success-soft"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+];
+const pageContrastRules = [
+    { id: "ink-body", label: "正文", fg: "ink", bg: ["paper"], min: contrastTargets.body, level: "recommended" },
+    { id: "ink-floor", label: "正文（下限）", fg: "ink", bg: ["paper"], min: contrastTargets.text, level: "required" },
+    { id: "ink-muted", label: "次要文字", fg: "inkMuted", bg: ["paper"], min: contrastTargets.text, level: "required" },
+    { id: "link", label: "链接", fg: "link", bg: ["paper"], min: contrastTargets.text, level: "required" },
+    {
+        id: "hit",
+        label: "命中上的正文",
+        fg: "ink",
+        bg: ["hit", "hitCurrent"],
+        min: contrastTargets.text,
+        level: "required",
+    },
+    {
+        id: "selection",
+        label: "选区与闪烁上的正文",
+        fg: "ink",
+        bg: [
+            { over: "paper", layer: "selection" },
+            { over: "paper", layer: "flash" },
+        ],
+        min: contrastTargets.text,
+        level: "required",
+    },
+];
+function runRules(rules, get) {
+    const out = [];
+    for (const rule of rules) {
+        const fgValue = get(rule.fg);
+        for (const ref of rule.bg) {
+            const [bgName, bgValue] = typeof ref === "string"
+                ? [ref, get(ref)]
+                : [`${ref.layer} over ${ref.over}`, composite(get(ref.layer), get(ref.over))];
+            const ratio = contrastRatio(fgValue, bgValue);
+            out.push({
+                rule: rule.id,
+                label: rule.label,
+                fg: rule.fg,
+                bg: bgName,
+                fgValue,
+                bgValue,
+                ratio,
+                min: rule.min,
+                level: rule.level,
+                pass: ratio >= rule.min - 0.005,
+            });
+        }
+    }
+    return out;
+}
+function checkUiColors(ui) {
+    return runRules(uiContrastRules, (k) => ui[k]);
+}
+function checkPageColors(page) {
+    return runRules(pageContrastRules, (k) => page[k]);
+}
+function checkVariant(v) {
+    return [...checkUiColors(v.ui), ...checkPageColors(v.page)];
+}
+const WHITE = "#ffffff";
+const BLACK = "#000000";
+function normHex(value, field) {
+    if (!isHex6(value))
+        throw new RangeError(`${field} 必须是 #rrggbb：${value}`);
+    return value.toLowerCase();
+}
+function hueDistance(a, b) {
+    const x = toOklch(a);
+    const y = toOklch(b);
+    if (x.c < 0.03 || y.c < 0.03)
+        return null;
+    const d = Math.abs(x.h - y.h) % 360;
+    return d > 180 ? 360 - d : d;
+}
+function fitAlpha(color, alpha, over, text) {
+    let a = alpha;
+    while (a > 0.06 && contrastRatio(text, composite(withAlpha(color, a), over)) < contrastTargets.text)
+        a -= 0.02;
+    return withAlpha(color, Math.max(0.06, a));
+}
+const rgbTriplet = (color) => {
+    const c = parseColor(color);
+    return `${c.r} ${c.g} ${c.b}`;
+};
+function deriveVariant(seeds, base) {
+    const B = normHex(seeds.background, "背景");
+    const T0 = normHex(seeds.text, "文字");
+    const A0 = normHex(seeds.accent, "强调色");
+    const L0 = seeds.link === undefined ? undefined : normHex(seeds.link, "链接色");
+    const mode = modeForBackground(B);
+    const light = mode === "light";
+    const adjustments = [];
+    const warnings = [];
+    const adjust = (seed, from, against, target, againstLabel) => {
+        const to = ensureContrast(from, against, target);
+        const after = minContrast(to, against);
+        if (to !== from) {
+            adjustments.push({
+                seed,
+                from,
+                to,
+                target,
+                against: againstLabel,
+                ratioBefore: minContrast(from, against),
+                ratioAfter: after,
+            });
+        }
+        if (after < target - 0.005)
+            warnings.push({ kind: "unreachable", seed, ratio: after, target });
+        return to;
+    };
+    const sameBase = base !== undefined &&
+        base.mode === mode &&
+        base.ui["bg-surface"].toLowerCase() === B &&
+        base.ui.fg.toLowerCase() === T0;
+    let chrome;
+    let elevated;
+    let sunken;
+    let hover;
+    let active;
+    let border;
+    let borderStrong;
+    let scrim;
+    let shadowRgb;
+    if (sameBase && base) {
+        ({
+            "bg-chrome": chrome,
+            "bg-elevated": elevated,
+            "bg-sunken": sunken,
+            "bg-hover": hover,
+            "bg-active": active,
+            border,
+            "border-strong": borderStrong,
+            scrim,
+        } = base.ui);
+        shadowRgb = base.shadowRgb;
+    }
+    else if (light) {
+        chrome = mix(B, T0, 0.045);
+        elevated = mix(B, WHITE, 0.55);
+        sunken = mix(B, T0, 0.08);
+        hover = mix(B, T0, 0.06);
+        active = mix(B, T0, 0.11);
+        border = mix(B, T0, 0.12);
+        borderStrong = mix(B, T0, 0.22);
+        scrim = withAlpha(mix(T0, BLACK, 0.3), 0.32);
+        shadowRgb = rgbTriplet(mix(T0, BLACK, 0.3));
+    }
+    else {
+        chrome = mix(B, BLACK, 0.18);
+        elevated = mix(B, T0, 0.07);
+        sunken = mix(B, BLACK, 0.3);
+        hover = mix(B, T0, 0.05);
+        active = mix(B, T0, 0.1);
+        border = mix(B, T0, 0.1);
+        borderStrong = mix(B, T0, 0.17);
+        scrim = withAlpha(mix(B, BLACK, 0.6), 0.6);
+        shadowRgb = "0 0 0";
+    }
+    const selected = mix(B, A0, light ? 0.16 : 0.12);
+    const T = adjust("text", T0, [B, chrome, elevated, sunken, hover, active, selected], contrastTargets.text, "背景与界面底色");
+    const bodyRatio = contrastRatio(T, B);
+    if (bodyRatio < contrastTargets.body - 0.005) {
+        warnings.push({ kind: "body-below-recommended", ratio: bodyRatio });
+    }
+    const accentBgs = [chrome, B, elevated, selected];
+    const accent = adjust("accent", A0, accentBgs, contrastTargets.text, "界面底色与选中底色");
+    const accentHover = shiftLightness(accent, light ? -0.06 : 0.05);
+    const onAccentCandidates = [B, T, WHITE, BLACK];
+    const fgOnAccent = onAccentCandidates.find((c) => minContrast(c, [accent, accentHover]) >= contrastTargets.text) ??
+        bestOn(accent, [WHITE, BLACK]);
+    const focusRing = ensureContrast(A0, accentBgs, contrastTargets.nonText);
+    const allBgs = [chrome, B, elevated, sunken, hover, selected];
+    const fgMuted = sameBase && base ? base.ui["fg-muted"] : ensureContrast(mix(T, B, 0.3), allBgs, contrastTargets.text);
+    const fgSubtle = sameBase && base
+        ? base.ui["fg-subtle"]
+        : ensureContrast(mix(T, B, 0.48), [chrome, B, elevated], contrastTargets.nonText);
+    const borderControl = sameBase && base
+        ? base.ui["border-control"]
+        : ensureContrast(mix(B, T, 0.5), [chrome, B, elevated], contrastTargets.nonText);
+    const ref = base && base.mode === mode ? base : presetSchemes.nord[mode];
+    const semantic = (name) => {
+        const hue = ref.ui[name];
+        const soft = mix(B, hue, light ? 0.14 : 0.18);
+        return [ensureContrast(hue, [B, elevated, soft], contrastTargets.text), soft];
+    };
+    const [danger, dangerSoft] = semantic("danger");
+    const [warning, warningSoft] = semantic("warning");
+    const [success, successSoft] = semantic("success");
+    const markFg = T;
+    const mark = ensureContrast(ref.ui.mark, [markFg], contrastTargets.text);
+    const markCurrent = ensureContrast(ref.ui["mark-current"], [markFg], contrastTargets.text);
+    const citeFlash = fitAlpha(A0, light ? 0.22 : 0.24, B, T);
+    const hueDelta = hueDistance(A0, ref.ui["mark-current"]);
+    if (hueDelta !== null && hueDelta < 30)
+        warnings.push({ kind: "accent-near-hit", hueDelta });
+    const ui = {
+        "bg-chrome": chrome,
+        "bg-surface": B,
+        "bg-elevated": elevated,
+        "bg-sunken": sunken,
+        "bg-hover": hover,
+        "bg-active": active,
+        "bg-selected": selected,
+        border,
+        "border-strong": borderStrong,
+        "border-control": borderControl,
+        fg: T,
+        "fg-muted": fgMuted,
+        "fg-subtle": fgSubtle,
+        accent,
+        "accent-hover": accentHover,
+        "accent-soft": selected,
+        "fg-on-accent": fgOnAccent,
+        "focus-ring": focusRing,
+        mark,
+        "mark-current": markCurrent,
+        "mark-fg": markFg,
+        "cite-flash": citeFlash,
+        danger,
+        "danger-soft": dangerSoft,
+        warning,
+        "warning-soft": warningSoft,
+        success,
+        "success-soft": successSoft,
+        scrim,
+    };
+    const link = L0 === undefined ? ensureContrast(accent, [B], contrastTargets.text) : adjust("link", L0, [B], contrastTargets.text, "纸色");
+    const keepPage = sameBase ? base : undefined;
+    const page = {
+        mode,
+        paper: B,
+        ink: keepPage ? keepPage.page.ink : T,
+        inkMuted: keepPage ? keepPage.page.inkMuted : ensureContrast(fgMuted, [B], contrastTargets.text),
+        link,
+        hairline: keepPage ? keepPage.page.hairline : light ? border : borderStrong,
+        selection: fitAlpha(A0, light ? 0.22 : 0.28, B, keepPage ? keepPage.page.ink : T),
+        hit: mark,
+        hitCurrent: markCurrent,
+        flash: fitAlpha(A0, light ? 0.22 : 0.24, B, keepPage ? keepPage.page.ink : T),
+        imageFilter: light ? "none" : "brightness(0.9)",
+    };
+    const seedsOut = L0 === undefined ? { background: B, text: T0, accent: A0 } : { background: B, text: T0, accent: A0, link: L0 };
+    const variant = { mode, seeds: seedsOut, ui, shadowRgb, page };
+    const issues = checkVariant(variant).filter((r) => !r.pass);
+    return { variant, report: { mode, adjustments, warnings, issues } };
+}
+const CUSTOM_ID_RE = /^custom:[a-z0-9-]{1,40}$/;
+function isCustomSchemeId(id) {
+    return CUSTOM_ID_RE.test(id);
+}
+function buildCustomScheme(spec) {
+    if (!isCustomSchemeId(spec.id))
+        throw new RangeError(`自定义方案 ID 不合法：${spec.id}`);
+    const base = presetSchemes[spec.base];
+    const reports = {};
+    const build = (slot) => {
+        const over = spec[slot];
+        const baseVariant = base[slot];
+        if (!over || Object.values(over).every((v) => v === undefined))
+            return baseVariant;
+        const merged = { ...baseVariant.seeds, ...stripUndefined(over) };
+        const seeds = {
+            ...merged,
+            background: over.background ?? baseVariant.ui["bg-surface"],
+            text: over.text ?? baseVariant.ui.fg,
+        };
+        const { variant, report } = deriveVariant(seeds, baseVariant);
+        const warnings = variant.mode === slot ? report.warnings : [...report.warnings, { kind: "mode-mismatch", slot, actual: variant.mode }];
+        reports[slot] = { ...report, warnings };
+        return variant;
+    };
+    const scheme = {
+        id: spec.id,
+        label: spec.label,
+        labelEn: spec.label,
+        description: `基于 ${base.label} 自定义`,
+        light: build("light"),
+        dark: build("dark"),
+    };
+    return { scheme, reports };
+}
+function stripUndefined(o) {
+    return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+}
+function uiVariantDeclarations(v) {
+    const decls = [`color-scheme:${v.mode}`];
+    for (const token of colorTokens)
+        decls.push(`--ch-${token}:${v.ui[token]}`);
+    decls.push(`--ch-shadow-color:${v.shadowRgb}`);
+    for (const [name, value] of Object.entries(pageCssVars(v.page)))
+        decls.push(`${name}:${value}`);
+    return decls.join(";");
+}
+function buildUiSchemeCss(scheme) {
+    if (!isCustomSchemeId(scheme.id) && !(scheme.id in presetSchemes)) {
+        throw new RangeError(`配色方案 ID 不合法：${scheme.id}`);
+    }
+    const sel = `:root[data-scheme="${scheme.id}"]`;
+    const light = resolveVariant(scheme, "light");
+    const dark = resolveVariant(scheme, "dark");
+    return [
+        `${sel}{${uiVariantDeclarations(light)}}`,
+        `@media (prefers-color-scheme: dark){${sel}:not([data-theme="light"]){${uiVariantDeclarations(dark)}}}`,
+        `${sel}[data-theme="dark"]{${uiVariantDeclarations(dark)}}`,
+    ].join("\n");
+}
+function pageCssVars(page) {
+    return {
+        "--ch-page-paper": page.paper,
+        "--ch-page-ink": page.ink,
+        "--ch-page-ink-muted": page.inkMuted,
+        "--ch-page-link": page.link,
+        "--ch-page-hairline": page.hairline,
+        "--ch-page-bar": withAlpha(page.paper, 0.86),
+    };
+}
+function isWhitePaper(paper) {
+    return deltaE(toHex(parseColor(paper)), WHITE) < 0.01;
+}
+return { isHex6, parseColor, toHex, withAlpha, composite, relativeLuminance, contrastRatio, formatRatio, toOklch, fromOklch, mix, shiftLightness, deltaE, minContrast, ensureContrast, bestOn, colorTokens, nordPalette, solarizedPalette, presetSchemes, presetSchemeIds, defaultSchemeId, readingSchemes, readingSchemeIds, resolveVariant, modeForBackground, contrastTargets, uiContrastRules, pageContrastRules, checkUiColors, checkPageColors, checkVariant, hueDistance, deriveVariant, isCustomSchemeId, buildCustomScheme, uiVariantDeclarations, buildUiSchemeCss, pageCssVars, isWhitePaper };
+})();
+/* SCHEME-LIB:END */
+
+/* APPEARANCE:BEGIN —— 两个原型共用（内容相同）：明暗、配色方案、书页配色、自定义编辑器。规格见 DESIGN §3.5、§3.6 */
+function makeAppearance({ store, esc, ic }) {
+  const X = SCHEMES;
+  const MODES = [["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]];
+  const SEEDS = [["background", "背景"], ["text", "文字"], ["accent", "强调色"], ["link", "链接色"]];
+  /* “书的原样”：原型的示例书没有自带颜色，用浏览器默认的白底黑字蓝链接示意 */
+  const ORIGINAL = { mode: "light", paper: "#ffffff", ink: "#000000", inkMuted: "#555555", link: "#0000ee", hairline: "#cccccc", selection: "rgb(0 0 238 / 0.18)", hit: X.readingSchemes.paper.page.hit, hitCurrent: X.readingSchemes.paper.page.hitCurrent, flash: X.readingSchemes.paper.page.flash, imageFilter: "none" };
+  const st = {
+    mode: store.get("theme", "system"),
+    scheme: store.get("scheme", "nord"),
+    customs: store.get("customs", []),
+    page: store.get("pageScheme", "follow"),
+    draft: null, /* 编辑中的自定义方案：{ spec, slot, isNew, prevScheme } */
+  };
+  const built = new Map();
+  function build(spec) { try { return X.buildCustomScheme(spec); } catch (e) { return null; } }
+  function schemeById(id) {
+    if (st.draft && id === st.draft.spec.id) return build(st.draft.spec)?.scheme || X.presetSchemes.nord;
+    if (X.presetSchemes[id]) return X.presetSchemes[id];
+    const spec = st.customs.find((c) => c.id === id); if (!spec) return X.presetSchemes.nord;
+    if (!built.has(id)) built.set(id, build(spec)?.scheme || X.presetSchemes[spec.base]);
+    return built.get(id);
+  }
+  const list = () => [...X.presetSchemeIds.map((id) => ({ id, custom: false, scheme: X.presetSchemes[id] })), ...st.customs.map((c) => ({ id: c.id, custom: true, scheme: schemeById(c.id) }))];
+  const isDark = () => st.mode === "dark" || (st.mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const modeNow = () => (isDark() ? "dark" : "light");
+  const current = () => schemeById(st.draft ? st.draft.spec.id : st.scheme);
+  const variant = (scheme = current(), m = modeNow()) => X.resolveVariant(scheme, m);
+  function save() { store.set("theme", st.mode); store.set("scheme", st.scheme); store.set("customs", st.customs); store.set("pageScheme", st.page); }
+  /* 应用到界面：Nord 的取值已写在静态 CSS 里；其他方案注入 buildUiSchemeCss() 并设 data-scheme（与 WP2.4 的做法相同） */
+  function apply() {
+    const r = document.documentElement; const s = current();
+    if (st.mode === "system") r.removeAttribute("data-theme"); else r.setAttribute("data-theme", st.mode);
+    let tag = document.getElementById("ch-scheme");
+    if (s.id === "nord") { r.removeAttribute("data-scheme"); if (tag) tag.remove(); }
+    else {
+      if (!tag) { tag = document.createElement("style"); tag.id = "ch-scheme"; document.head.appendChild(tag); }
+      tag.textContent = X.buildUiSchemeCss(s); r.setAttribute("data-scheme", s.id);
+    }
+    save();
+  }
+  /* 书页颜色：null 表示“书的原样” */
+  function pageColors() {
+    if (st.page === "original") return null;
+    if (st.page === "follow") return variant().page;
+    return X.readingSchemes[st.page].page;
+  }
+  /* 原型里书页是普通 div，用这些变量模拟 bridge 注入的 --chimera-* */
+  function pageVars(p = pageColors() || ORIGINAL) {
+    return { "--paper": p.paper, "--ink": p.ink, "--ink-muted": p.inkMuted, "--link": p.link, "--rule": p.hairline, "--sel": p.selection, "--mk": p.hit, "--mk-cur": p.hitCurrent, "--flash": p.flash, "--img": p.imageFilter, "--bar": X.withAlpha(p.paper, 0.86), "color-scheme": p.mode };
+  }
+  const label = (id) => schemeById(id).label;
+  const pageChoices = () => [["follow", "跟随", variant().page], ...X.readingSchemeIds.map((id) => [id, X.readingSchemes[id].label, X.readingSchemes[id].page]), ["original", "原样", null]];
+  function pageSwatches(act, cls = "") {
+    return `<div class="swatches ${cls}">${pageChoices().map(([k, n, p]) => `<button class="sw" data-act="${act}" data-v="${k}" aria-pressed="${st.page === k}" title="${k === "follow" ? "跟随界面方案：" + esc(current().label) : esc(n)}"><span class="s${p ? "" : " orig"}" style="${p ? `background:${p.paper};color:${p.ink}` : ""}">文</span><span class="n">${esc(n)}</span>${k === "follow" ? `<span class="sub">${esc(current().label)}</span>` : ""}</button>`).join("")}</div>`;
+  }
+  /* 方案缩略预览：侧栏 + 文档区 + 一行强调色“当前行” + 一处命中 */
+  function thumb(scheme, m = modeNow()) {
+    const v = X.resolveVariant(scheme, m); const u = v.ui;
+    return `<span class="thumb" aria-hidden="true" style="background:${u["bg-surface"]};border-color:${u["border-strong"]}"><i style="background:${u["bg-chrome"]};border-right:1px solid ${u.border}"><b style="background:${u["bg-selected"]};color:${u.accent}">—</b><b style="background:transparent;color:${u["fg-muted"]}">—</b></i><i><b style="color:${u.fg}">正文</b><b style="background:${u.mark};color:${u["mark-fg"]}">命中</b><b style="background:${u.accent};color:${u["fg-on-accent"]};border-radius:3px">按钮</b></i></span>`;
+  }
+  function schemeCards(act) {
+    return `<div class="scards">${list().map(({ id, custom, scheme }) => `<div class="scard-w"><button class="scard" data-act="${act}" data-v="${id}" aria-pressed="${(st.draft ? st.draft.spec.id : st.scheme) === id}">${thumb(scheme)}<span class="n">${esc(scheme.label)}${id === "nord" ? "<small>默认</small>" : ""}</span><span class="d">${esc(scheme.description)}</span></button>${custom ? `<button class="scard-x" data-act="ce-edit" data-v="${id}" aria-label="编辑 ${esc(scheme.label)}">${ic("pencil", "sm")}</button>` : `<button class="scard-x" data-act="ce-new" data-v="${id}" aria-label="基于 ${esc(scheme.label)} 自定义" title="基于此方案自定义">${ic("square-pen", "sm")}</button>`}</div>`).join("")}<div class="scard-w"><button class="scard add" data-act="ce-new" data-v="${X.presetSchemes[st.scheme] ? st.scheme : "nord"}"><span class="thumb add">${ic("plus")}</span><span class="n">自定义…</span><span class="d">基于当前方案改背景、文字、强调色</span></button></div></div>`;
+  }
+  /* ── 自定义编辑器 ── */
+  function startEdit(id, isNew) {
+    const prev = st.scheme;
+    let spec;
+    if (isNew) { const base = X.presetSchemes[id] ? id : (st.customs.find((c) => c.id === id) || { base: "nord" }).base; spec = { id: "custom:s" + Date.now().toString(36), label: "我的 " + X.presetSchemes[base].label, base }; }
+    else spec = JSON.parse(JSON.stringify(st.customs.find((c) => c.id === id)));
+    st.draft = { spec, slot: modeNow(), isNew, prevScheme: prev, prevMode: st.mode, err: {} };
+    apply();
+  }
+  function baseVariant(slot = st.draft.slot) { return X.presetSchemes[st.draft.spec.base][slot]; }
+  function seedValue(k, slot = st.draft.slot) {
+    const o = st.draft.spec[slot] || {}; if (o[k]) return o[k];
+    const b = baseVariant(slot); if (k === "background") return b.ui["bg-surface"]; if (k === "text") return b.ui.fg; if (k === "accent") return b.seeds.accent; return null;
+  }
+  function setSeed(k, v) {
+    const d = st.draft; const o = (d.spec[d.slot] = { ...(d.spec[d.slot] || {}) });
+    if (v == null) delete o[k]; else o[k] = v.toLowerCase();
+    if (!Object.keys(o).length) delete d.spec[d.slot];
+    built.delete(d.spec.id); apply();
+  }
+  function setSlot(slot) { st.draft.slot = slot; st.mode = slot; apply(); }
+  function setBase(b) { st.draft.spec.base = b; apply(); }
+  function draftReport() { const r = build(st.draft.spec); return r ? { variant: r.scheme[st.draft.slot], report: r.reports[st.draft.slot] || null } : null; }
+  function saveDraft() {
+    const d = st.draft; if (!d) return;
+    d.spec.label = (d.spec.label || "").trim() || "我的配色";
+    const i = st.customs.findIndex((c) => c.id === d.spec.id);
+    if (i >= 0) st.customs[i] = d.spec; else st.customs.push(d.spec);
+    built.delete(d.spec.id); st.scheme = d.spec.id; st.mode = d.prevMode; st.draft = null; apply();
+  }
+  function cancelDraft() { const d = st.draft; if (!d) return; st.scheme = d.prevScheme; st.mode = d.prevMode; st.draft = null; apply(); }
+  function deleteDraft() {
+    const d = st.draft; if (!d) return;
+    st.customs = st.customs.filter((c) => c.id !== d.spec.id); built.delete(d.spec.id);
+    const keep = d.prevScheme !== d.spec.id && (X.presetSchemes[d.prevScheme] || st.customs.some((c) => c.id === d.prevScheme));
+    st.scheme = keep ? d.prevScheme : "nord"; st.mode = d.prevMode; st.draft = null; apply();
+  }
+  /* 对比度清单（DESIGN §3.5.6）：达标 / 提示 / 已自动调整 */
+  function checksHtml() {
+    const r = draftReport(); if (!r) return "";
+    const v = r.variant; const rep = r.report; const res = X.checkVariant(v);
+    const min = (rule) => Math.min(...res.filter((x) => x.rule === rule).map((x) => x.ratio));
+    const adj = (seed) => rep && rep.adjustments.find((a) => a.seed === seed);
+    const rows = [
+      ["正文", X.contrastRatio(v.page.ink, v.page.paper), 7, 4.5, adj("text")],
+      ["次要文字", min("fg-muted"), 4.5, 4.5, null],
+      ["强调色作文字", min("accent-text"), 4.5, 4.5, adj("accent")],
+      ["链接", X.contrastRatio(v.page.link, v.page.paper), 4.5, 4.5, adj("link")],
+      ["主按钮文字", min("on-accent"), 4.5, 4.5, null],
+    ];
+    const li = rows.map(([n, ratio, rec, floor, a]) => {
+      const st2 = a ? "adj" : ratio >= rec - 0.005 ? "ok" : ratio >= floor - 0.005 ? "warn" : "bad";
+      const icon = st2 === "ok" ? ic("check", "sm") : st2 === "adj" ? ic("info", "sm") : ic("triangle-alert", "sm");
+      const note = a ? `作文字时已调整为 <code>${a.to}</code>（${X.formatRatio(a.ratioBefore)} → ${X.formatRatio(a.ratioAfter)}）<button class="ce-link" data-act="ce-adopt" data-k="${a.seed}" data-v="${a.to}">用调整后的颜色作为基色</button>` : st2 === "warn" ? `低于建议的 ${rec}:1，长时间阅读可能吃力` : st2 === "bad" ? "未达到 4.5:1" : "";
+      return `<li class="ce-chk ${st2}"><span class="ic">${icon}</span><span class="n">${n}</span><span class="r">${X.formatRatio(ratio)}</span>${note ? `<span class="note">${note}</span>` : ""}</li>`;
+    }).join("");
+    const extra = (rep ? rep.warnings : []).filter((w) => w.kind === "mode-mismatch" || w.kind === "accent-near-hit" || w.kind === "unreachable").map((w) => `<li class="ce-chk warn"><span class="ic">${ic("triangle-alert", "sm")}</span><span class="n" style="grid-column:2 / span 2">${w.kind === "mode-mismatch" ? `这个背景会让${w.slot === "light" ? "浅色" : "深色"}模式变成${w.actual === "light" ? "浅色" : "深色"}` : w.kind === "accent-near-hit" ? "强调色与搜索命中的黄色接近，“位置”和“命中”可能分不清" : "这个背景上无法让该颜色达到阈值"}</span></li>`).join("");
+    return `<ul class="ce-checks" aria-live="polite">${li}${extra}</ul>`;
+  }
+  function previewHtml() {
+    const r = draftReport(); if (!r) return ""; const u = r.variant.ui; const p = r.variant.page;
+    return `<div class="ce-prev" aria-hidden="true" style="background:${u["bg-chrome"]};border-color:${u["border-strong"]}">
+      <div class="side" style="color:${u["fg-muted"]}"><span>3.3 移动与站位</span><span style="background:${u["bg-selected"]};color:${u.accent};font-weight:500">3.4 趁隙攻击</span><span>3.5 掩体</span></div>
+      <div class="pg" style="background:${p.paper};color:${p.ink};border-color:${u.border}">敌人在你身边露出<mark style="background:${p.hit};color:${p.ink}">破绽</mark>时，你可以出手，详见<a style="color:${p.link}">3.3 移动与站位</a>。<span class="m" style="color:${p.inkMuted}">图注：次要文字</span><span class="btn" style="background:${u.accent};color:${u["fg-on-accent"]}">主按钮</span></div></div>`;
+  }
+  function editorHtml() {
+    const d = st.draft; if (!d) return "";
+    const seedRow = ([k, n]) => {
+      const v = seedValue(k); const follow = k === "link" && !v;
+      const own = d.spec[d.slot] && d.spec[d.slot][k];
+      return `<div class="ce-seed${follow ? " follow" : ""}"><span class="l">${n}</span>
+        ${k === "link" ? `<label class="ce-follow"><input type="checkbox" id="ceLinkFollow" ${follow ? "checked" : ""}>跟随强调色</label>` : ""}
+        <input type="color" id="ceC-${k}" value="${v || seedValue("accent")}" ${follow ? "disabled" : ""} aria-label="${n}取色">
+        <input class="hex" id="ceH-${k}" value="${v || ""}" placeholder="${follow ? "跟随强调色" : "#rrggbb"}" maxlength="7" spellcheck="false" autocomplete="off" ${follow ? "disabled" : ""} aria-label="${n}（#rrggbb）">
+        <button class="ce-link" data-act="ce-reset" data-k="${k}" ${own ? "" : "disabled"}>恢复</button>
+        ${d.err[k] ? `<span class="err">请输入 #rrggbb</span>` : ""}</div>`;
+    };
+    return `<div class="ce">
+      <div class="ce-top"><label class="ce-name"><span class="l">名称</span><input id="ceName" value="${esc(d.spec.label)}" maxlength="24"></label>
+        <label class="ce-name"><span class="l">基于</span><select id="ceBase">${X.presetSchemeIds.map((id) => `<option value="${id}" ${d.spec.base === id ? "selected" : ""}>${X.presetSchemes[id].label}</option>`).join("")}</select></label></div>
+      <div class="seg ce-slot" role="group" aria-label="变体">${[["light", "浅色"], ["dark", "深色"]].map(([k, n]) => `<button data-act="ce-slot" data-v="${k}" aria-pressed="${d.slot === k}">${n}${d.spec[k] ? " ·" : ""}</button>`).join("")}</div>
+      <div class="ce-seeds">${SEEDS.map(seedRow).join("")}</div>
+      <div id="ceLive">${previewHtml()}${checksHtml()}</div>
+      <p class="ce-hint">改动即时作用于整个应用；取消时还原。只保存你改过的基色，其余颜色每次按规则推导。</p>
+    </div>`;
+  }
+  function liveHtml() { return previewHtml() + checksHtml(); }
+  /* 编辑器输入：颜色选择器即时生效；十六进制输入框在回车或失焦时校验 */
+  function onInput(e) {
+    const id = e.target.id || ""; const d = st.draft; if (!d) return false;
+    if (id.startsWith("ceC-")) { const k = id.slice(4); setSeed(k, e.target.value); const h = document.getElementById("ceH-" + k); if (h) h.value = e.target.value; const rb = document.querySelector('[data-act="ce-reset"][data-k="' + k + '"]'); if (rb) rb.disabled = false; d.err[k] = false; return "live"; }
+    if (id === "ceName") { d.spec.label = e.target.value; return true; }
+    return false;
+  }
+  function onChange(e) {
+    const id = e.target.id || ""; const d = st.draft; if (!d) return false;
+    if (id.startsWith("ceH-")) { const k = id.slice(4); const v = e.target.value.trim(); if (X.isHex6(v)) { d.err[k] = false; setSeed(k, v); } else { d.err[k] = true; } return "form"; }
+    if (id === "ceBase") { setBase(e.target.value); return "form"; }
+    if (id === "ceLinkFollow") { if (e.target.checked) setSeed("link", null); else setSeed("link", X.resolveVariant(build(d.spec).scheme, d.slot).page.link); return "form"; }
+    return false;
+  }
+  return { st, X, MODES, apply, isDark, modeNow, current, variant, schemeById, list, label, pageColors, pageVars, pageSwatches, schemeCards, thumb, startEdit, setSeed, setSlot, saveDraft, cancelDraft, deleteDraft, editorHtml, liveHtml, onInput, onChange, save };
+}
+/* APPEARANCE:END */
+</script>
 
 <script>
 /* ICONS:BEGIN —— Lucide 1.75.0（ISC License, Copyright (c) Lucide Icons and Contributors），只内联用到的图标 */
@@ -786,6 +2109,7 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem("chimera-proto-desktop:" + k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
   set(k, v) { try { localStorage.setItem("chimera-proto-desktop:" + k, JSON.stringify(v)); } catch (e) { /* 存储不可用时忽略 */ } },
 };
+const AP = makeAppearance({ store, esc, ic });
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 const MOD = isMac ? "⌘" : "Ctrl+";
 const ALT = isMac ? "⌥" : "Alt+";
@@ -797,8 +2121,9 @@ const CUR_BOOK = LIBRARY[0];
 
 /* ───────────── 状态 ───────────── */
 const S = {
-  theme: store.get("theme", "system"),
-  read: Object.assign({ ct: "auto", fs: 17, lh: 1.75, font: "book", width: "medium", keep: false }, store.get("read", {})),
+  get theme() { return AP.st.mode; },
+  set theme(v) { AP.st.mode = v; },
+  read: Object.assign({ fs: 17, lh: 1.75, font: "book", width: "medium", keep: false }, store.get("read", {})),
   left: { open: true, view: "toc", w: store.get("lw", 288) },
   right: { open: true, w: store.get("rw", 360) },
   ovl: null,
@@ -829,16 +2154,11 @@ S.active = S.tabs[0].id;
 const activeTab = () => S.tabs.find((t) => t.id === S.active) || null;
 
 /* ───────────── 主题 ───────────── */
-function applyTheme() {
-  const r = document.documentElement;
-  if (S.theme === "system") r.removeAttribute("data-theme"); else r.setAttribute("data-theme", S.theme);
-  store.set("theme", S.theme);
-}
-const uiIsDark = () => S.theme === "dark" || (S.theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+/* 明暗与配色方案（DESIGN §3.5）：状态在 AP（APPEARANCE 块）里 */
+function applyTheme() { AP.apply(); }
 function applyRead() {
   const doc = $("#doc"); const r = S.read;
-  const ct = r.ct === "auto" ? (uiIsDark() ? "night" : "paper") : r.ct;
-  doc.dataset.ct = ct;
+  for (const [k, v] of Object.entries(AP.pageVars())) doc.style.setProperty(k, v);
   doc.style.setProperty("--fs", r.fs + "px");
   doc.style.setProperty("--lh", r.lh);
   doc.style.setProperty("--measure", { narrow: "32em", medium: "38em", wide: "46em", full: "none" }[r.width]);
@@ -1345,20 +2665,21 @@ function openPop(kind, anchor) {
 function closePop() { S.pop = null; $("#layer").innerHTML = ""; renderOverlays(); }
 function aaHtml() {
   const r = S.read;
-  const sw = [["auto", "跟随", ""], ["paper", "白纸", "#ffffff;color:#1f1c24"], ["sepia", "米黄", "#f5eedf;color:#3a2f24"], ["green", "豆沙绿", "#c7edcc;color:#1e2b21"], ["night", "夜间", "#1e1d23;color:#d4d0da"], ["black", "墨黑", "#000000;color:#c4c0ca"]];
   const seg = (key, opts) => `<div class="seg">${opts.map(([v, n]) => `<button data-act="read" data-k="${key}" data-v="${v}" aria-pressed="${String(r[key]) === String(v)}">${n}</button>`).join("")}</div>`;
   return `<div class="aa" aria-label="阅读设置">
-    <div><div class="lab"><span>阅读主题</span><span>只影响书页</span></div><div class="swatches">${sw.map(([k, n, s]) => `<button class="sw" data-act="read" data-k="ct" data-v="${k}" aria-pressed="${r.ct === k}"><span class="s ${k === "auto" ? "auto" : ""}" style="${s ? "background:" + s : ""}">文</span>${n}</button>`).join("")}</div></div>
+    <div><div class="lab"><span>书页配色</span><span>只影响书页</span></div>${AP.pageSwatches("page-scheme")}</div>
     <div><div class="lab"><span>字号</span><span>${r.fs}px</span></div><div class="slider"><span class="a">A</span><input type="range" id="fsRange" min="12" max="28" step="1" value="${r.fs}" aria-label="字号"><span class="a big">A</span></div></div>
     <div><div class="lab"><span>行距</span></div>${seg("lh", [[1.5, "紧凑"], [1.75, "适中"], [2, "宽松"]])}</div>
     <div><div class="lab"><span>字体</span></div>${seg("font", [["book", "书的字体"], ["sans", "黑体"], ["serif", "宋体"]])}</div>
     <div><div class="lab"><span>行宽</span></div>${seg("width", [["narrow", "窄"], ["medium", "适中"], ["wide", "宽"], ["full", "不限"]])}</div>
+    <button class="more-link" data-act="open-appearance">界面配色方案：${esc(AP.current().label)} ›</button>
   </div>`;
 }
 
 /* 命令面板（U5：加速器，所有命令都有可见入口） */
 const COMMANDS = () => [
-  { icon: "sun", t: "界面主题：切换浅色 / 深色 / 跟随系统", run: () => cycleTheme() },
+  { icon: "sun", t: "明暗：切换浅色 / 深色 / 跟随系统", run: () => cycleTheme() },
+  ...AP.list().map(({ id, scheme }) => ({ icon: "monitor", t: "配色方案：" + scheme.label, run: () => { AP.st.scheme = id; AP.apply(); applyRead(); renderTitlebar(); toast("配色方案：" + scheme.label); } })),
   { icon: "scan", t: S.focus ? "退出专注模式" : "进入专注模式", k: `${MOD}${SHIFT}↵`, run: () => setFocus(!S.focus) },
   { icon: "panel-left", t: "显示或隐藏侧栏", k: `${MOD}B`, run: () => toggleLeft() },
   { icon: "panel-right", t: "显示或隐藏问答栏", k: `${MOD}${ALT}B`, run: () => toggleRight() },
@@ -1403,6 +2724,8 @@ function closePopSilently() { S.pop = null; }
 function openSettings(sec) { S.settings.open = true; if (sec) S.settings.sec = sec; S.ovl = null; renderShell(); renderSettings(); }
 function sw(key, label) { return `<button class="switch" role="switch" aria-checked="${!!S.settings[key]}" aria-label="${label}" data-act="set-toggle" data-k="${key}"></button>`; }
 function renderSettings() {
+  const keep = $(".dbody"); const keepTop = keep ? keep.scrollTop : 0;
+  requestAnimationFrame(() => { const d = $(".dbody"); if (d && keep) d.scrollTop = keepTop; });
   const sec = S.settings.sec;
   const nav = [["general", "通用", "settings"], ["appearance", "外观与阅读", "a-large-small"], ["search", "搜索", "search"], ["ai", "问答与隐私", "shield-check"], ["keys", "快捷键", "keyboard"]];
   let body = "";
@@ -1410,9 +2733,12 @@ function renderSettings() {
     <div class="set"><span class="l">界面语言</span><span class="d">默认跟随系统。</span><span class="c"><select class="sel" aria-label="界面语言"><option>跟随系统</option><option>简体中文</option><option>English</option></select></span></div>
     <div class="set"><span class="l">打开外部链接前询问</span><span class="d">书中的 http 链接会用系统浏览器打开。</span><span class="c">${sw("askExternal", "打开外部链接前询问")}</span></div>
     <div class="set"><span class="l">自动检查更新</span><span class="d">默认关闭。开启后会定期联网查询新版本，这是 Chimera 唯一的后台网络请求。</span><span class="c">${sw("updates", "自动检查更新")}</span></div>`;
-  if (sec === "appearance") body = `<h3>外观与阅读</h3>
-    <div class="set stack"><span class="l">界面主题</span><div class="c theme-cards">${[["system", "跟随系统"], ["light", "浅色"], ["dark", "深色"]].map(([k, n]) => `<button class="tcard" data-act="set-theme" data-v="${k}" aria-pressed="${S.theme === k}"><span class="prev">${k === "system" ? `<i style="background:#f3f2f6"></i><i style="background:linear-gradient(90deg,#fff 50%,#1e1d23 50%)"></i>` : k === "light" ? `<i style="background:#f3f2f6"></i><i style="background:#fff"></i>` : `<i style="background:#18171c"></i><i style="background:#1e1d23"></i>`}</span>${n}</button>`).join("")}</div></div>
-    <div class="set"><span class="l">阅读主题</span><span class="d">书页的纸色和字色，与界面主题分开设置。页面工具栏的 Aa 按钮里也能改。</span><span class="c"><button class="btn" data-act="pop-aa-from-settings">${ic("a-large-small", "sm")}调整</button></span></div>
+  if (sec === "appearance" && AP.st.draft) body = `<button class="ce-back" data-act="ce-cancel">${ic("chevron-left", "sm")}外观与阅读</button><h3>${AP.st.draft.isNew ? "新建配色方案" : "编辑配色方案"}</h3>${AP.editorHtml()}
+    <div class="ce-foot">${AP.st.draft.isNew ? "" : `<button class="btn danger-text" data-act="ce-del">删除</button>`}<button class="btn" data-act="ce-cancel">取消</button><button class="btn primary" data-act="ce-save">保存</button></div>`;
+  else if (sec === "appearance") body = `<h3>外观与阅读</h3>
+    <div class="set stack"><span class="l">明暗</span><div class="c theme-cards">${AP.MODES.map(([k, n]) => `<button class="tcard" data-act="set-theme" data-v="${k}" aria-pressed="${S.theme === k}"><span class="prev thumbs${k === "system" ? " split" : ""}">${k === "dark" ? AP.thumb(AP.current(), "dark") : AP.thumb(AP.current(), "light")}${k === "system" ? AP.thumb(AP.current(), "dark") : ""}</span>${n}</button>`).join("")}</div></div>
+    <div class="set stack"><span class="l">配色方案</span><span class="d">界面与书页共用一套方案，明暗另外设置。悬停卡片可以基于它自定义。</span><div class="c">${AP.schemeCards("set-scheme")}</div></div>
+    <div class="set stack"><span class="l">书页配色</span><span class="d">默认跟随界面方案；单独指定后不随明暗变化。页面工具栏的 Aa 里也能改。</span><div class="c">${AP.pageSwatches("page-scheme", "wide")}</div></div>
     <div class="set"><span class="l">目录自动定位当前页</span><span class="d">翻页或切换标签时，目录展开到当前页并高亮。</span><span class="c">${sw("autoReveal", "目录自动定位当前页")}</span></div>`;
   if (sec === "search") body = `<h3>搜索</h3>
     <div class="set"><span class="l">繁简互搜</span><span class="d">用简体词也能搜到繁体书，反之亦然。</span><span class="c">${sw("tc", "繁简互搜")}</span></div>
@@ -1460,6 +2786,8 @@ function toast(msg) {
 }
 
 /* ───────────── 动作 ───────────── */
+/* 方案、明暗或自定义基色变化后：书页、标题栏、设置一起刷新 */
+function afterAppearance(settings = true) { applyRead(); renderTitlebar(); if (settings && S.settings.open) renderSettings(); }
 function cycleTheme() { S.theme = { system: "light", light: "dark", dark: "system" }[S.theme]; applyTheme(); applyRead(); renderTitlebar(); toast("界面主题：" + { system: "跟随系统", light: "浅色", dark: "深色" }[S.theme]); }
 function ensureLeft() { if (S.L.leftDock) S.left.open = true; else S.ovl = "left"; S.focus = false; computeLayout(); renderShell(); }
 function focusLater(sel) { requestAnimationFrame(() => { const el = $(sel); if (el) { el.focus(); el.select && el.select(); } }); }
@@ -1569,11 +2897,21 @@ document.addEventListener("click", (e) => {
     case "toast": toast(el.dataset.msg); closePop(); break;
     case "pal-close": if (e.target === el) closePalette(); break;
     case "pal-run": { const flat = paletteItems().flatMap((g) => g[1]); const it = flat[+el.dataset.i]; closePalette(); if (it) it.run(e); break; }
-    case "set-close": if (e.target === el || el.classList.contains("dclose")) { S.settings.open = false; $("#layer").innerHTML = ""; } break;
+    case "set-close": if (e.target === el || el.classList.contains("dclose")) { if (AP.st.draft) { AP.cancelDraft(); afterAppearance(false); } S.settings.open = false; $("#layer").innerHTML = ""; } break;
+    case "set-scheme": AP.st.scheme = el.dataset.v; AP.apply(); afterAppearance(); break;
+    case "page-scheme": { AP.st.page = el.dataset.v; AP.save(); applyRead(); const pop = $("#pop"); if (pop) pop.innerHTML = aaHtml(); if (S.settings.open) renderSettings(); break; }
+    case "open-appearance": closePop(); openSettings("appearance"); break;
+    case "ce-new": case "ce-edit": AP.startEdit(el.dataset.v, a === "ce-new"); S.settings.sec = "appearance"; S.settings.open = true; afterAppearance(); requestAnimationFrame(() => { const d = $(".dbody"); if (d) d.scrollTop = 0; }); break;
+    case "ce-cancel": AP.cancelDraft(); afterAppearance(); break;
+    case "ce-save": AP.saveDraft(); afterAppearance(); toast("已保存配色方案"); break;
+    case "ce-del": if (confirm("删除这个配色方案？")) { AP.deleteDraft(); afterAppearance(); toast("已删除配色方案"); } break;
+    case "ce-slot": AP.setSlot(el.dataset.v); afterAppearance(); break;
+    case "ce-reset": AP.setSeed(el.dataset.k, null); afterAppearance(); break;
+    case "ce-adopt": AP.setSeed(el.dataset.k, el.dataset.v); afterAppearance(); break;
     case "set-sec": S.settings.sec = el.dataset.sec; renderSettings(); break;
     case "set-toggle": S.settings[el.dataset.k] = !S.settings[el.dataset.k]; renderSettings(); break;
     case "set-theme": S.theme = el.dataset.v; applyTheme(); applyRead(); renderTitlebar(); renderSettings(); break;
-    case "pop-aa-from-settings": S.settings.open = false; $("#layer").innerHTML = ""; requestAnimationFrame(() => { const b = $("#aaBtn"); if (b && !S.empty) openPop("aa", b); else toast("先打开一页书，再调整阅读主题"); }); break;
+    case "pop-aa-from-settings": S.settings.open = false; $("#layer").innerHTML = ""; requestAnimationFrame(() => { const b = $("#aaBtn"); if (b && !S.empty) openPop("aa", b); else toast("先打开一页书，再调整书页配色"); }); break;
   }
 });
 document.addEventListener("dblclick", (e) => { if (e.target.closest(".tabs-scroll") && !e.target.closest(".tab")) newTab(); });
@@ -1620,6 +2958,7 @@ document.addEventListener("keydown", (e) => {
   if (mod && e.key.toLowerCase() === "k") { e.preventDefault(); S.palette.open ? closePalette() : openPalette(); return; }
   if (e.key === "Escape") {
     if (S.palette.open) { closePalette(); return; }
+    if (S.settings.open && AP.st.draft) { AP.cancelDraft(); afterAppearance(); return; }
     if (S.settings.open) { S.settings.open = false; $("#layer").innerHTML = ""; return; }
     if (S.pop) { closePop(); return; }
     if (S.ovl) { S.ovl = null; renderShell(); return; }
@@ -1649,9 +2988,11 @@ document.addEventListener("input", (e) => {
   if (id === "kwFilter") { S.kwFilter = e.target.value; renderLeftBody(); }
   if (id === "findInput") { S.find.q = e.target.value; S.find.idx = 0; runFind(0); }
   if (id === "palInput") { S.palette.q = e.target.value; S.palette.sel = 0; renderPalette(); }
+  { const r = AP.onInput(e); if (r === "live") { applyRead(); renderTitlebar(); const l = $("#ceLive"); if (l) l.innerHTML = AP.liveHtml(); } }
   if (id === "fsRange") { S.read.fs = +e.target.value; applyRead(); const labs = $$("#pop .lab"); if (labs[1]) labs[1].lastElementChild.textContent = S.read.fs + "px"; }
   if (id === "ask") { S.draft = e.target.value; e.target.style.height = "auto"; e.target.style.height = Math.min(160, e.target.scrollHeight) + "px"; $("#sendBtn").disabled = !e.target.value.trim(); }
 });
+document.addEventListener("change", (e) => { if (AP.onChange(e)) afterAppearance(); });
 $("#doc").addEventListener("scroll", () => { const t = activeTab(); if (t) t.scroll = $("#doc").scrollTop; }, { passive: true });
 
 /* 拖动调整面板宽度 */

@@ -1,0 +1,19 @@
+{
+  "name": "@chimera/bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "lint": "oxlint --deny-warnings src tests playwright.config.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run tests/unit.test.ts && pnpm build && playwright test",
+    "build": "esbuild src/index.ts --bundle --format=iife --target=es2020 --minify --outfile=dist/_chimera/bridge.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.61.1",
+    "@types/node": "24.10.1",
+    "esbuild": "0.27.4",
+    "oxlint": "1.50.0",
+    "typescript": "5.9.3",
+    "vitest": "4.1.4"
+  }
+}

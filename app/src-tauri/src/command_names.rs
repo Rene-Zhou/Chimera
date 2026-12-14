@@ -1,0 +1,50 @@
+// 统一 build.rs 的 ACL 清单与运行时的 handler 清单。
+macro_rules! production_commands {
+    ($callback:ident $(, $extra:ident)*) => {
+        $callback!(
+            desktop_window,
+            pick_book,
+            open_book,
+            close_session,
+            fork_session,
+            library_list,
+            library_add,
+            library_remove,
+            book_toc,
+            book_index,
+            alink_lookup,
+            search_start,
+            search_status,
+            search_cancel,
+            bookmarks_list,
+            bookmark_add,
+            bookmark_update,
+            bookmark_remove,
+            toc_expansion_get,
+            toc_expansion_set,
+            position_get,
+            position_set,
+            settings_get,
+            settings_merge,
+            import_v1,
+            prepare_external_link,
+            open_external_link,
+            resolve_open_book,
+            resolve_page_target,
+            take_open_requests
+            $(, $extra)*
+        )
+    };
+}
+
+#[cfg(not(feature = "smoke"))]
+macro_rules! app_commands {
+    ($callback:ident) => { production_commands!($callback) };
+}
+
+#[cfg(feature = "smoke")]
+macro_rules! app_commands {
+    ($callback:ident) => {
+        production_commands!($callback, smoke_setup, smoke_finish, smoke_snapshot)
+    };
+}
