@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "books": {
+    "cross-book-a.chm": "3f76b6ef8a525793c938a13ae444b10549c60d551fd7ef09f3d5a6729856417b",
+    "cross-book-b.chm": "1e8ecc2d0f1c4a06826192f7cdded99d91e43af7b8bbadbcf04b463447c5e6e6",
+    "basic-utf8.chm": "44f1b5a8f61208d14e7529651a1ed474f64e879aefe1785a0bf62087a1510279",
+    "p3-search.chm": "3e684899ad336e8aab3a2c405de84402c6b5d682475d422a51a7a27dc75ff6df"
+  },
+  "queries": [
+    {
+      "q": "port",
+      "relevant": {
+        "cross-book-a.chm": [{"path": "/index.htm", "grade": 2}, {"path": "/chapter.htm", "grade": 1}],
+        "cross-book-b.chm": [{"path": "/index.htm", "grade": 2}, {"path": "/chapter.htm", "grade": 1}]
+      }
+    },
+    {
+      "q": "keeper records",
+      "mode": "exact-phrase",
+      "relevant": {
+        "basic-utf8.chm": [{"path": "/log.htm", "grade": 2}],
+        "cross-book-a.chm": [{"path": "/chapter.htm", "grade": 2}],
+        "cross-book-b.chm": [{"path": "/chapter.htm", "grade": 2}]
+      }
+    },
+    {
+      "q": "hilltop",
+      "relevant": {
+        "basic-utf8.chm": [{"path": "/index.htm", "grade": 2}, {"path": "/beacon.htm", "grade": 1}],
+        "p3-search.chm": [{"path": "/index.htm", "grade": 2}, {"path": "/beacon.htm", "grade": 1}]
+      }
+    },
+    {
+      "q": "SOS",
+      "relevant": {"p3-search.chm": [{"path": "/sos.htm", "grade": 2}]}
+    },
+    {
+      "q": "燈",
+      "relevant": {"p3-search.chm": [{"path": "/lamp.htm", "grade": 2}]}
+    },
+    {
+      "q": "星图 SOS",
+      "mode": "exact-phrase",
+      "relevant": {"p3-search.chm": [{"path": "/beacon.htm", "grade": 2}, {"path": "/lamp.htm", "grade": 2}]}
+    },
+    {
+      "q": "求救 SOS SOS",
+      "relevant": {"p3-search.chm": [{"path": "/log.htm", "grade": 2}]}
+    }
+  ]
+}
