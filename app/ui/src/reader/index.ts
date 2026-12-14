@@ -128,12 +128,13 @@ export function installReader(): () => void {
       if (active?.ready && active.position?.book === active.bookId && active.position.path === active.path) {
         rememberPosition(active.position);
       }
+      if (prev.activeId) void flushPositions();
     }
     if (s.tabs !== prev.tabs) {
       if (s.tabs.length < prev.tabs.length) {
         const live = new Set(s.tabs.map((t) => t.id));
         pruneHistories(live);
-        void flushPositions();
+        if (s.activeId === prev.activeId) void flushPositions();
       }
       notifyReaderChanged();
     }

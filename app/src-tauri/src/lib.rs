@@ -8,6 +8,7 @@ mod library;
 mod open_requests;
 mod protocol;
 mod search;
+mod session_writes;
 mod smoke;
 include!("command_names.rs");
 
@@ -99,6 +100,7 @@ impl From<chimera_store::StoreError> for ApiError {
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
+    session_writes: Arc<session_writes::SessionWrites>,
     library: library::Library,
     warmup: Option<search::Warmup>,
     v1_dir: Option<PathBuf>,
@@ -149,6 +151,7 @@ impl AppState {
         };
         Ok(Self {
             store,
+            session_writes: Default::default(),
             warmup: smoke
                 .is_none()
                 .then(|| search::Warmup::new(library.clone()).ok())
@@ -474,6 +477,11 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
             }
         }
         RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>()
+                && !state.session_writes.drain(Duration::from_secs(1))
+            {
+                eprintln!("退出时会话写入超时");
+            }
             if let Some(smoke) = &smoke_events {
                 smoke.fail(format_args!("event-loop-exit"));
             }

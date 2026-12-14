@@ -620,7 +620,12 @@ pub(crate) async fn position_get(
 pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -> ApiResult<()> {
     validate_locator(&locator)?;
     let store = state.store.clone();
-    blocking(move || Ok(store.set_position(&locator)?)).await
+    let writing = state.session_writes.begin();
+    blocking(move || {
+        let _writing = writing;
+        Ok(store.set_position(&locator)?)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -688,10 +693,18 @@ pub(crate) async fn settings_merge(
     #[cfg(not(target_os = "macos"))]
     let _ = window;
     let store = state.store.clone();
-    #[cfg(target_os = "macos")]
-    blocking(move || crate::desktop::merge_preferences(&store, patch)).await?;
-    #[cfg(not(target_os = "macos"))]
-    blocking(move || Ok(store.merge_settings(&patch)?)).await?;
+    let writing = patch
+        .get("session.tabs")
+        .map(|_| state.session_writes.begin());
+    blocking(move || {
+        // 在工作线程完成事务时释放，退出不等主线程上的窗口通知。
+        let _writing = writing;
+        #[cfg(target_os = "macos")]
+        return crate::desktop::merge_preferences(&store, patch);
+        #[cfg(not(target_os = "macos"))]
+        Ok(store.merge_settings(&patch)?)
+    })
+    .await?;
     #[cfg(target_os = "macos")]
     if notify {
         crate::desktop::notify_change(&window);
@@ -1129,6 +1142,7 @@ mod tests {
         AppState {
             library: crate::library::Library::new(store.clone(), sessions.clone(), cache),
             store,
+            session_writes: Default::default(),
             warmup: None,
             v1_dir: None,
             sessions,
