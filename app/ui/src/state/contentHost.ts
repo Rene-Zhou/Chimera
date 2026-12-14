@@ -177,11 +177,8 @@ async function crossBook(tab: Tab, href: string, newTab: boolean, binding: Frame
       return;
     }
     const { book, file, title } = opened.info;
-    finishWrite(book);
-    if (valid()) {
-      useLibrary.getState().registered({ book, file, title });
-      void useLibrary.getState().refresh();
-    }
+    finishWrite({ book, file, title });
+    if (valid()) void useLibrary.getState().refresh();
     let current = bindingCurrent(binding);
     if (valid() && current && !newTab) {
       // 在原标签换书：先采集原书的位置（F11），再核对一次绑定。

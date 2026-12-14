@@ -63,11 +63,12 @@ let inFlight = 0;
  * 按 ID 的操作只与同书串行。未绑定文件可能是任意一本书，必须等先前写入完成；
  * 后发的移出、改址和文件操作也必须等它的写入结果。按 ID 打开其他书可越过尚未
  * 开始的文件操作，但不能越过正在写的文件。只等前项或已开始的项，避免相互等待。
- * 文件确认后立刻释放写入位，后续位置解析仍按实际 ID 检查是否过期。
+ * finishWrite 先合并宿主已确认的登记，再放行后续写入。current 只决定是否仍可
+ * 接纳会话或提示，不能用来撤销已经提交的登记。
  */
 export async function withBookOperation<T>(
   book: string | undefined, kind: "open" | "change" | "file",
-  run: (current: () => boolean, finishWrite: (id?: string) => void) => Promise<T>,
+  run: (current: () => boolean, finishWrite: (entry?: LibraryEntry, added?: boolean) => void) => Promise<T>,
 ): Promise<T> {
   const order = ++sequence;
   if (book && kind === "change") changedAt.set(book, order);
@@ -76,12 +77,17 @@ export async function withBookOperation<T>(
   let release!: () => void;
   const done = new Promise<void>(resolve => { release = resolve; });
   const write: Write = { order, book, started: false, done };
-  const finishWrite = (id?: string) => {
-    if (kind === "file" && id) {
-      actual = id;
-      if (current()) changedAt.set(id, order);
+  const finishWrite = (entry?: LibraryEntry, added = false) => {
+    if (!writes.has(write)) return;
+    if (entry) {
+      if (kind === "file") {
+        actual = entry.book;
+        if (current()) changedAt.set(actual, order);
+      }
+      useLibrary.getState().registered(entry, added);
     }
-    if (writes.delete(write)) release();
+    writes.delete(write);
+    release();
   };
   writes.add(write);
   inFlight++;
@@ -189,10 +195,9 @@ export const useLibrary = create<LibraryState>((set, get) => ({
       if (!valid()) return;
       try {
         const added = await invokeCommand("library_add", expectedBook ? { path, expectedBook } : { path });
-        finishWrite(added.book);
-        if (!valid()) return;
         if (expectedBook && added.book !== expectedBook) throw { code: "invalid_input" };
-        get().registered(added, true);
+        finishWrite(added, true);
+        if (!valid()) return;
         set({ issue: null });
         toast(i18n.t(expectedBook ? "library.relocated" : "library.addedBook"));
         void get().refresh();

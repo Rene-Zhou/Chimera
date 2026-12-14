@@ -217,7 +217,10 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       } else {
         opened = await invokeCommand("open_book", { path });
       }
-      finishWrite(opened.info.book);
+      const { book, file, title } = opened.info;
+      // 按 ID 打开不会改址。若刷新已确认移出或换址，旧响应不能恢复旧路径。
+      const matches = !expectedBook || (book === expectedBook && libraryFile(book) === path);
+      finishWrite(matches ? { book, file, title } : undefined);
       if (!valid()) {
         await closeSession(opened.session);
         return null;
@@ -226,8 +229,6 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
         await closeSession(opened.session);
         throw { code: "invalid_input" };
       }
-      const { book, file, title } = opened.info;
-      useLibrary.getState().registered({ book, file, title });
       if (!expectedBook) {
         // 未绑定打开已取得实际身份。读取位置时该路径仍可能被另一书占用。
         const stillRegistered = () => valid() && libraryFile(book) === file;

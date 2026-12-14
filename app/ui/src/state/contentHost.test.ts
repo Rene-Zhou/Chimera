@@ -313,7 +313,7 @@ describe("navigate（授权规则）", () => {
     list.resolve({ books: [] });
     await flush();
   });
-  it("跨书打开在宿主写库前遇到移出，丢弃目标会话且不补发登记或移出", async () => {
+  it.each([false, true])("跨书打开在宿主写库前遇到移出，丢弃目标会话且不补发登记或移出（先移出：%s）", async first => {
     ready();
     const entry = { book: OTHER, file: "Other.chm", title: "Other", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
     useLibrary.setState({ books: [entry], status: "ready" });
@@ -324,14 +324,15 @@ describe("navigate（授权规则）", () => {
       writes.push("resolve");
       return opened(OTHER, "S2", "TOKEN_B");
     };
-    ipc.handlers.library_remove = () => { writes.push("remove"); };
+    ipc.handlers.library_remove = async () => { await slow.promise; writes.push("remove"); };
+    const previous = first && useLibrary.getState().remove(OTHER);
     navigate(B + "_chimera/open-book?file=other.chm&path=%2Findex.htm");
     const removal = useLibrary.getState().remove(OTHER);
     await flush();
     slow.resolve();
-    await removal;
+    await Promise.all([previous, removal]);
     await flush();
-    expect(writes).toEqual(["resolve", "remove"]);
+    expect(writes).toEqual(first ? ["remove", "resolve", "remove"] : ["resolve", "remove"]);
     expect(sessionsClosed()).toEqual(["S2"]);
     expect(tabById(tab.id)?.bookId).toBe(BOOK);
     expect(useLibrary.getState().books).toEqual([]);

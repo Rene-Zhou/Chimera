@@ -7,6 +7,83 @@ const panel = (p: Page) => p.getByTestId("left-panel");
 const search = (p: Page) => p.getByPlaceholder("搜索全文");
 const pick = (p: Page, path: string | null) => p.evaluate((__pick) => { Object.assign(window, { __pick }); }, path);
 
+for (const source of ["打开", "添加"]) {
+  for (const last of ["移出", "重新定位"]) {
+    test(`首次移出挂起时从 Q ${source}，随后${last}同一本书，刷新和重启保留末次写入`, async ({ page }) => {
+      const p = "/old/signal.chm";
+      const q = "/moved/signal.chm";
+      const r = signal.file;
+      const initial = [signal, anchors].map(({ id, file, title }) => ({
+        book: id, file: id === signal.id ? p : file, title, size: 1, mtime: 1, added_at: 1, last_opened_at: null,
+      }));
+      await page.addInitScript(books => {
+        if (!sessionStorage.getItem("mock-library")) sessionStorage.setItem("mock-library", JSON.stringify(books));
+      }, initial);
+      const h = await setup(page, { open: false });
+      await page.keyboard.press(`${MOD}+Shift+L`);
+      await expect(panel(page).getByTitle(p)).toBeVisible();
+      // 只在首次移出进入宿主前暂停。放行后仍由原 IPC 记录参数、写入并返回。
+      await page.evaluate(() => {
+        const host = window as unknown as { chimeraInvoke(command: string, args?: unknown): Promise<unknown> };
+        const invoke = host.chimeraInvoke;
+        host.chimeraInvoke = async (command, args) => {
+          if (command === "library_remove") {
+            host.chimeraInvoke = invoke;
+            await new Promise(resolve => window.addEventListener("release-remove", resolve, { once: true }));
+          }
+          return invoke(command, args);
+        };
+      });
+      const remove = panel(page).getByRole("button", { name: "从书库移出《Signal Station》" });
+      await remove.click();
+      await pick(page, q);
+      await panel(page).getByRole("button", { name: source === "打开" ? "打开 CHM 文件…" : "添加书籍…" }).click();
+      await pick(page, r);
+      if (last === "移出") await remove.click();
+      else await panel(page).getByRole("button", { name: /重新定位.*Signal Station/ }).click();
+      const writes = async () => (await h.ipc()).filter(c => ["library_remove", "library_add", "open_book"].includes(c.command));
+      expect(await writes()).toEqual([]);
+      await page.evaluate(() => window.dispatchEvent(new Event("release-remove")));
+      const removal = { command: "library_remove", args: { book: signal.id } };
+      const expectedWrites = [
+        removal,
+        { command: source === "打开" ? "open_book" : "library_add", args: { path: q } },
+        last === "移出" ? removal : { command: "library_add", args: { path: r, expectedBook: signal.id } },
+      ];
+      await expect.poll(writes).toEqual(expectedWrites);
+      await expect(page.locator(".toast")).toHaveText(last === "移出" ? "已移出书库" : "已重新定位");
+      if (last === "移出") await expect(panel(page).getByPlaceholder("筛选书名")).toBeFocused();
+      expect((await h.ipc()).filter(c => c.command === "close_session").map(c => c.args))
+        .toEqual(source === "打开" ? [{ session: "S1" }] : []);
+      await expect.poll(() => h.active.size).toBe(0);
+      const verify = async () => {
+        const paths = await page.evaluate(() => {
+          const books: { book: string; file: string }[] = JSON.parse(sessionStorage.getItem("mock-library")!);
+          return books.map(b => [b.book, b.file]).sort();
+        });
+        const expected = [[anchors.id, anchors.file]];
+        if (last === "重新定位") expected.push([signal.id, r]);
+        expect(paths).toEqual(expected.sort());
+        await expect(panel(page).getByTitle(anchors.file)).toBeVisible();
+        await expect(panel(page).locator(".book-name")).toHaveCount(paths.length);
+        if (last === "重新定位") await expect(panel(page).getByTitle(r)).toBeVisible();
+        await expect(page.getByRole("tab")).toHaveCount(0);
+      };
+      await verify();
+      await page.keyboard.press(`${MOD}+Shift+F`);
+      await expect(search(page)).toBeVisible();
+      await page.keyboard.press(`${MOD}+Shift+L`);
+      await verify();
+      expect(await writes()).toEqual(expectedWrites);
+      await page.reload();
+      await expect(page.getByRole("button", { name: "打开文件…", exact: true })).toBeVisible();
+      await page.keyboard.press(`${MOD}+Shift+L`);
+      await verify();
+      expect(await writes()).toEqual([]);
+    });
+  }
+}
+
 test("独立添加、取消、错书与重新定位都不打开标签，打开文件仍可用", async ({ page }) => {
   const h = await setup(page, { open: false, emptyLibrary: true, settings: { "onboarding.v1Import": "dismissed" } });
   await page.keyboard.press(`${MOD}+Shift+L`);

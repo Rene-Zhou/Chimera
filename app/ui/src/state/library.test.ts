@@ -55,6 +55,80 @@ beforeEach(() => {
 });
 
 describe("按 BookId 协调书库写入", () => {
+  it.each([
+    ["open", "remove"], ["open", "relocate"], ["add", "remove"], ["add", "relocate"],
+  ])("移出后从 Q %s，末次 %s 与刷新都失败时仍保留 Q 的登记和错误", async (source, next) => {
+    const slow = gate();
+    const lib = useLibrary.getState();
+    ipc.handlers.library_remove = async () => {
+      await slow.wait;
+      if (stored.get(a.book) !== a) throw { code: "storage" };
+      stored.delete(a.book);
+    };
+    ipc.handlers.open_book = () => { stored.set(a.book, moved); return opened(moved); };
+    ipc.handlers.library_add = args => {
+      if ((args as { path: string }).path !== moved.file) throw { code: "invalid_input" };
+      stored.set(a.book, moved);
+      return moved;
+    };
+    const first = lib.remove(a.book);
+    const middle = source === "open" ? openBookFile(moved.file) : lib.pick();
+    await lib.refresh();
+    ipc.handlers.pick_book = () => relocated.file;
+    const last = next === "remove" ? lib.remove(a.book) : lib.pick(a.book);
+    await lib.refresh();
+    ipc.handlers.library_list = () => { throw { code: "storage" }; };
+    slow.release();
+    await Promise.all([first, middle, last]);
+    expect(calls("library_remove")).toHaveLength(next === "remove" ? 2 : 1);
+    expect(calls("library_add")).toEqual([
+      ...(source === "add" ? [{ path: moved.file }] : []),
+      ...(next === "relocate" ? [{ path: relocated.file, expectedBook: a.book }] : []),
+    ]);
+    expect(calls("close_session")).toEqual(source === "open" ? [{ session: "new" }] : []);
+    expect(useUi.getState().toast).toBeNull();
+    expect(activeTab()).toBeNull();
+    expect(useLibrary.getState().books.find(x => x.book === a.book)?.file).toBe(moved.file);
+    expect(useLibrary.getState().issue).toEqual({ book: a.book, text: i18n.t(next === "remove" ? "library.removeFailed" : "library.wrongBook") });
+    expect(stored.get(a.book)).toBe(moved);
+    expect(stored.get(b.book)).toBe(b);
+  });
+
+  it("按 ID 打开已写库，响应前刷新确认换址，旧会话不覆盖新路径", async () => {
+    const started = gate();
+    const slow = gate();
+    ipc.handlers.open_book = async () => { started.release(); await slow.wait; return opened(a); };
+    const opening = openLibraryBook(a);
+    await started.wait;
+    stored.set(a.book, moved);
+    await useLibrary.getState().refresh();
+    slow.release();
+    expect(await opening).toBe(false);
+    expect(calls("close_session")).toEqual([{ session: "new" }]);
+    expect(useLibrary.getState().books).toContainEqual(moved);
+    expect(activeTab()).toBeNull();
+  });
+
+  it("移出后添加 Q 失败，不能按旧行再次移出或恢复隐藏书", async () => {
+    const slow = gate();
+    const lib = useLibrary.getState();
+    ipc.handlers.library_remove = async () => { await slow.wait; stored.delete(a.book); };
+    ipc.handlers.library_add = () => { throw { code: "io" }; };
+    const first = lib.remove(a.book);
+    const adding = lib.pick();
+    await lib.refresh();
+    const last = lib.remove(a.book);
+    slow.release();
+    await Promise.all([first, adding, last]);
+    expect(calls("library_add")).toEqual([{ path: moved.file }]);
+    expect(calls("library_remove")).toEqual([{ book: a.book }]);
+    expect(useLibrary.getState().issue?.text).toBe(i18n.t("library.addFailed"));
+    await lib.refresh();
+    expect(useLibrary.getState().books).toEqual([b]);
+    expect(await restoreTabs()).toBe(0);
+    expect(calls("open_book")).toEqual([]);
+  });
+
   it.each(["open", "add"].flatMap(source => ["remove", "relocate"].map(next => ({ source, next }))))(
     "未登记路径上的 $source 在宿主写库前被 $next 取代，最后只提交一次新操作", async ({ source, next }) => {
       const started = gate();
