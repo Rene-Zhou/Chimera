@@ -244,3 +244,37 @@ fn gate_rejects_wrong_book_or_query_count() {
     }
     assert!(validate_manifest(&expected[..1], &expected).is_err());
 }
+
+#[test]
+fn uses_actual_toc_for_nested_and_fallback_scopes() -> Result<()> {
+    for (name, scope, word, expected) in [
+        (
+            "basic-utf8",
+            "/Signal Station/Beacon",
+            "hilltop",
+            "/beacon.htm",
+        ),
+        ("no-hhc", "/Measuring", "measuring", "/measure.htm"),
+    ] {
+        let fixture = built_fixtures("chmcmd")?
+            .into_iter()
+            .find(|f| f.case() == name)
+            .unwrap();
+        let tmp = tempfile::tempdir()?;
+        let (index, toc) = build(
+            fixture.chm_path(),
+            &tmp.path().join("index"),
+            BookId::from_content(&fs::read(fixture.chm_path())?),
+        )?;
+        let result = index.search(&SearchQuery {
+            text: word.into(),
+            mode: MatchMode::Relevance,
+            scope: Scope::TocSubtree(toc.scope(scope)?),
+            limit: 10,
+        })?;
+        assert_eq!(result.total_pages, 1);
+        assert_eq!(result.hits[0].path, expected);
+        assert_eq!(result.hits[0].section_path.join("/"), scope[1..]);
+    }
+    Ok(())
+}

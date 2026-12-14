@@ -663,3 +663,84 @@ fn literal_hash_filename_is_skipped_without_failing_the_book() {
     let paths: Vec<_> = results.hits.iter().map(|hit| hit.path.as_str()).collect();
     assert_eq!(paths, ["/guide/other.htm"]);
 }
+
+#[test]
+fn single_han_details_include_contextual_and_direct_forms_once() {
+    let (_tmp, index) = build(vec![page("mixed", "🎲乾坤 干 乾坤")]);
+    for text in ["干", "乾"] {
+        for mode in [MatchMode::Relevance, MatchMode::ExactPhrase] {
+            let results = index
+                .search(&SearchQuery {
+                    mode,
+                    ..query(text)
+                })
+                .unwrap();
+            let hit = &results.hits[0];
+            assert_eq!(hit.matches_total, 3);
+            let quotes: Vec<_> = hit
+                .matches
+                .iter()
+                .map(|m| m.locator.quote.as_ref().unwrap().exact.as_str())
+                .collect();
+            assert_eq!(quotes, ["乾", "干", "乾"]);
+            for (m, expected) in hit.matches.iter().zip([(2, 3), (5, 6), (7, 8)]) {
+                let [(a, b)] = m.snippet.highlights[..] else {
+                    panic!()
+                };
+                let utf16 = |i| m.snippet.text[..i].encode_utf16().count();
+                assert_eq!((utf16(a), utf16(b)), expected);
+                m.locator.validate().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn dotted_initials_are_one_bounded_abbreviation() {
+    let (_tmp, index) = build(vec![
+        page("good", "中文Ａ．Ｃ．与 A.C. 兼容"),
+        page("apart", "C and A. A C"),
+        page("inside", "XA.C. A.Cat"),
+        page("plain", "AC 和ＡＣ。trace ac2"),
+    ]);
+    let r = index.search(&query("A.C.")).unwrap();
+    assert_eq!(r.total_pages, 1);
+    assert_eq!(r.hits[0].matches_total, 2);
+    assert_eq!(r.hits[0].locator.quote.as_ref().unwrap().exact, "Ａ．Ｃ．");
+    let plain = index.search(&query("AC")).unwrap();
+    assert_eq!(plain.total_pages, 1);
+    assert_eq!(plain.hits[0].matches_total, 2);
+}
+
+#[test]
+fn repeated_subtree_references_count_each_page_once_before_truncation() {
+    let pages = (0..203)
+        .map(|i| PageInput {
+            toc_ancestors: vec![0, 1, 1, 10, 11],
+            section_path: vec!["第一章".into(), "详情".into()],
+            ..page(&format!("{i:03}"), &"甲".repeat(23))
+        })
+        .chain([page("outside", "甲甲")])
+        .collect();
+    let (_tmp, index) = build(pages);
+    for (node, limit) in [(0, 0), (1, 1), (10, 200), (11, 20)] {
+        let results = index
+            .search(&SearchQuery {
+                scope: Scope::TocSubtree(node),
+                mode: MatchMode::ExactPhrase,
+                limit,
+                ..query("甲甲")
+            })
+            .unwrap();
+        assert_eq!((results.total_pages, results.hits.len()), (203, limit));
+        for (i, hit) in results.hits.iter().enumerate() {
+            assert_eq!(hit.path, format!("/{i:03}.htm"));
+            assert_eq!(hit.section_path, ["第一章", "详情"]);
+            assert_eq!((hit.matches_total, hit.matches.len()), (22, 20));
+            assert_eq!(
+                hit.matches[19].locator.quote.as_ref().unwrap().prefix,
+                "甲".repeat(19)
+            );
+        }
+    }
+}
