@@ -18,6 +18,7 @@ import { notify } from "../state/ui";
 
 const SAVE_DEBOUNCE_MS = 800;
 let restoring = false;
+let waitingForLibrary = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSaved = "";
 
@@ -48,6 +49,8 @@ export function saveTabsNow() {
   if (timer) clearTimeout(timer);
   timer = null;
   if (restoring || !useSettings.getState().loaded) return;
+  // 启动时无法判定可见性，不能把尚未恢复的快照覆盖成空列表。
+  if ((!lastSaved || waitingForLibrary) && !useTabs.getState().tabs.length) return;
   const snap = snapshotTabs();
   const key = JSON.stringify(snap);
   if (key === lastSaved) return;
@@ -62,9 +65,11 @@ export function watchTabsForRestore(): () => void {
     timer = setTimeout(saveTabsNow, SAVE_DEBOUNCE_MS);
   };
   const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.tabs.length) waitingForLibrary = false;
     if (s.tabs !== prev.tabs || s.activeId !== prev.activeId) schedule();
   });
   const offLibrary = useLibrary.subscribe((s, prev) => {
+    if (waitingForLibrary && s.status === "ready") void restoreTabs();
     if (s.revision !== prev.revision && useTabs.getState().tabs.length) schedule();
   });
   return () => { offTabs(); offLibrary(); };
@@ -74,6 +79,8 @@ export function watchTabsForRestore(): () => void {
  * 重新打开上次的标签。已经有标签（例如系统打开请求先到）时什么也不做。返回恢复的标签数。
  */
 export async function restoreTabs(): Promise<number> {
+  if (restoring) return 0;
+  waitingForLibrary = false;
   const saved = useSettings.getState().sessionTabs;
   lastSaved = JSON.stringify(saved);
   if (!saved || saved.tabs.length === 0 || useTabs.getState().tabs.length > 0) return 0;
@@ -82,6 +89,12 @@ export async function restoreTabs(): Promise<number> {
   let restored = 0;
   let activeId: string | null = null;
   try {
+    const library = useLibrary.getState();
+    if (library.status !== "ready" && !await library.refresh()) {
+      waitingForLibrary = !useTabs.getState().tabs.length;
+      return 0;
+    }
+    if (useTabs.getState().tabs.length) return 0;
     for (const [i, entry] of saved.tabs.entries()) {
       try {
         const tab = await restoreBookTab(entry);

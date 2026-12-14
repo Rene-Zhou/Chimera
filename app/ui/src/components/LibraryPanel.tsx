@@ -74,7 +74,7 @@ export function LibraryPanel() {
                     <span className="t">{b.title}</span>
                     <span className="m">{missing ? t("library.unavailable") : b.last_opened_at
                       ? t("library.lastOpened", { when: relativeTime(b.last_opened_at, i18n.language) })
-                      : t("library.added", { when: relativeTime(b.added_at, i18n.language) })}</span>
+                      : b.added_at == null ? b.file : t("library.added", { when: relativeTime(b.added_at, i18n.language) })}</span>
                   </button>
                   <div className="book-actions">
                     <Relocate book={b.book} title={b.title} missing={missing} />

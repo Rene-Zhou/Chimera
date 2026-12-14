@@ -2,10 +2,10 @@
  * 搜索面板（DESIGN §4.5，F5、S-4、S-5、C10）：范围（本书 / 目录子树 / 书库）、精确短语、进度、
  * 按书与章节分组的结果；点击一条结果跳到**这一处**命中并高亮（bridge `reveal`）。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, FileText, Quote, Search, SearchX, X } from "lucide-react";
-import type { SearchHit } from "../ipc/client";
+import type { SearchHit, SearchReport } from "../ipc/client";
 import { chapterOf } from "../lib/sitemap";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
@@ -294,7 +294,18 @@ export const MATCHES_SHOWN = 3;
 function HitButton({ hit }: { hit: SearchHit }) {
   const { t } = useTranslation();
   const selected = useSearch((s) => s.selected);
-  const [expanded, setExpanded] = useState(false);
+  const [expandedHit, setExpandedHit] = useState<SearchHit | null>(null);
+  const expanded = expandedHit === hit;
+  const firstExtra = useRef<HTMLButtonElement>(null);
+  const focusRequest = useRef<{ from: Element | null; report: SearchReport } | null>(null);
+  // 仅在本次展开提交 DOM 时交接一次焦点。下一帧用户可能已经选中了别处。
+  useLayoutEffect(() => {
+    const request = focusRequest.current;
+    focusRequest.current = null;
+    if (expanded && request && useSearch.getState().report === request.report && document.activeElement === request.from) {
+      firstExtra.current?.focus();
+    }
+  }, [expanded, hit]);
   const pageKey = hit.book + "\u0001" + hit.path;
   const open = (locator: SearchHit["locator"], key: string, newTab: boolean) => {
     // 目录条目是原始路径，定位中的字面 %23、%25 已转义，以本页 Locator 为准。
@@ -336,7 +347,7 @@ function HitButton({ hit }: { hit: SearchHit }) {
       {shown.map((m, i) => {
         const key = pageKey + "\u0001" + i;
         return (
-          <button key={i} className="hit match" aria-current={selected === key} aria-label={t("search.matchLabel", { n: i + 1, title: hit.title })} {...handlers(m.locator, key)}>
+          <button key={i} ref={i === MATCHES_SHOWN ? firstExtra : undefined} className="hit match" aria-current={selected === key} aria-label={t("search.matchLabel", { n: i + 1, title: hit.title })} {...handlers(m.locator, key)}>
             <span className="sn">
               <Snippet text={m.snippet.text} highlights={m.snippet.highlights} />
             </span>
@@ -345,10 +356,12 @@ function HitButton({ hit }: { hit: SearchHit }) {
       })}
       {more > 0 && (
         <button className="hit-more link-btn" onClick={e => {
-          const button = e.currentTarget;
-          const page = button.parentElement;
-          setExpanded(true);
-          requestAnimationFrame(() => page?.querySelectorAll<HTMLButtonElement>(".match")[MATCHES_SHOWN]?.focus());
+          const { report } = useSearch.getState();
+          if (!report) return;
+          // 键盘激活后原按钮将卸载，浏览器会先把焦点退回 body。
+          const from = document.activeElement === e.currentTarget ? document.body : document.activeElement;
+          focusRequest.current = { from, report };
+          setExpandedHit(hit);
         }}>
           {t("search.moreMatches", { count: more })}
         </button>

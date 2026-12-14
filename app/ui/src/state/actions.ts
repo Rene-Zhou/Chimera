@@ -20,7 +20,7 @@ import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
 import { makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
-import { bookAt, libraryFile, unavailableFile, useLibrary, withBookOperation } from "./library";
+import { libraryFile, unavailableFile, useLibrary, withBookOperation } from "./library";
 import type { SavedTab } from "./settings";
 import { useLayout, leftVisible } from "./layout";
 import i18n from "../i18n";
@@ -161,19 +161,33 @@ async function resumeFile(opened: OpenedBook, valid: () => boolean): Promise<Ope
     path: saved.path, fragment: saved.fragment ?? null, reveal: { locator: stripBook(saved), highlight: false },
   }, true);
   if (!resolved?.exists || !resolved.url.startsWith(opened.content_base)) return opened;
-  return { ...opened, url: resolved.url, locator: { ...saved, path: resolved.path } };
+  const resumed = { ...opened, url: resolved.url, locator: { ...saved, path: resolved.path } };
+  return validOpened(resumed, opened.info.book, false) ? resumed : opened;
 }
 
 /** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。 */
 async function openById(path: string, expectedBook: string, locator: Locator | null, exact: boolean, valid: () => boolean) {
   const args = { path, expectedBook };
-  if (!locator) return invokeCommand("open_book", args);
+  const request = async (target?: Locator) => {
+    try {
+      return await invokeCommand("open_book", target ? { ...args, locator: target } : args);
+    } catch (e) {
+      // 宿主也用 not_found 拒绝已过期的登记。先核对当前书库，不能让旧路径
+      // 的错误触发默认页重试，或将新路径标为不可用。
+      if (errorCode(e) === "not_found" && valid()) {
+        const refreshed = await useLibrary.getState().refresh();
+        if (!refreshed || !valid()) return null;
+      }
+      throw e;
+    }
+  };
+  if (!locator) return request();
   if (locator.book !== expectedBook) throw { code: "invalid_input" };
   try {
-    return await invokeCommand("open_book", { ...args, locator });
+    return await request(locator);
   } catch (e) {
     if (exact || !valid() || !["not_found", "invalid_input"].includes(errorCode(e))) throw e;
-    return invokeCommand("open_book", args);
+    return request();
   }
 }
 
@@ -189,7 +203,7 @@ function validOpened(opened: OpenedBook, expectedBook: string | undefined, exact
 function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promise<Tab | null> {
   const expectedBook = target.expectedBook ?? target.locator?.book;
   const exact = Boolean(target.locator);
-  return withBookOperation(expectedBook ?? bookAt(path), expectedBook ? "open" : "file", async (current, confirm) => {
+  return withBookOperation(expectedBook, expectedBook ? "open" : "file", async (current, finishWrite) => {
     const valid = () => current() && (!expectedBook || libraryFile(expectedBook) === path) && (!target.valid || target.valid());
     if (!valid()) return null;
     try {
@@ -197,17 +211,13 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       if (expectedBook) {
         const locator = target.locator ?? (restore ? restore.locator : await hooksOpenLocator(expectedBook));
         if (!valid()) return null;
-        opened = await openById(path, expectedBook, locator, exact, valid);
+        const result = await openById(path, expectedBook, locator, exact, valid);
+        if (!result) return null;
+        opened = result;
       } else {
         opened = await invokeCommand("open_book", { path });
-        try {
-          if (confirm) await confirm(opened.info.book, opened.info.file);
-          if (valid()) opened = await resumeFile(opened, valid);
-        } catch (e) {
-          await closeSession(opened.session);
-          throw e;
-        }
       }
+      finishWrite(opened.info.book);
       if (!valid()) {
         await closeSession(opened.session);
         return null;
@@ -215,6 +225,22 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       if (!validOpened(opened, expectedBook, exact)) {
         await closeSession(opened.session);
         throw { code: "invalid_input" };
+      }
+      const { book, file, title } = opened.info;
+      useLibrary.getState().registered({ book, file, title });
+      if (!expectedBook) {
+        // 未绑定打开已取得实际身份。读取位置时该路径仍可能被另一书占用。
+        const stillRegistered = () => valid() && libraryFile(book) === file;
+        try {
+          opened = await resumeFile(opened, stillRegistered);
+        } catch (e) {
+          await closeSession(opened.session);
+          throw e;
+        }
+        if (!stillRegistered()) {
+          await closeSession(opened.session);
+          return null;
+        }
       }
       // 只在定位成功时恢复原始查询串，默认页不继承失效位置的参数。
       const query = restore?.query ?? target.query;
@@ -230,11 +256,15 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       const tab = adoptOpened(opened, restore
         ? { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: restore.kind === "home" }
         : { newTab: true, highlight: exact });
-      useLibrary.getState().mark(opened.info.book, false);
       if (!restore) void useLibrary.getState().refresh();
       return tab;
     } catch (e) {
+      finishWrite();
       if (!valid()) return null;
+      if (!expectedBook && errorCode(e) === "not_found") {
+        await useLibrary.getState().refresh();
+        if (!valid()) return null;
+      }
       const missing = expectedBook && unavailableFile(e, exact);
       if (missing) useLibrary.getState().mark(expectedBook, true);
       if (restore) throw e;
@@ -306,7 +336,7 @@ export async function pickAndOpen(): Promise<boolean> {
 }
 
 /** 从书库、最近阅读和书切换器按身份打开。 */
-export function openLibraryBook(book: LibraryBook) {
+export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">) {
   return openBookFile(book.file, { expectedBook: book.book });
 }
 

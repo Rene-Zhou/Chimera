@@ -116,6 +116,26 @@ test("移出后可继续阅读和派生标签，重启不重新登记，显式�
   await expect(panel(page).getByTitle(signal.file)).toBeVisible();
 });
 
+test("新书登记后的列表仍挂起，移出旧书后立即重启只恢复新书", async ({ page }) => {
+  const h = await setup(page, { emptyLibrary: true, settings: { "onboarding.v1Import": "dismissed" } });
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  await expect(panel(page).getByTitle(signal.file)).toBeVisible();
+  await page.evaluate(() => { Object.assign(window, { __holdList: new Promise(() => {}) }); });
+  await pick(page, anchors.file);
+  await panel(page).getByRole("button", { name: "打开 CHM 文件…" }).click();
+  await expect(h.frame().locator("h1")).toHaveText("Anchors");
+  await panel(page).getByRole("button", { name: "从书库移出《Signal Station》" }).click();
+  await expect(panel(page).getByTitle(signal.file)).toHaveCount(0);
+  await expect(panel(page).getByTitle(anchors.file)).toBeVisible();
+  await expect(page.getByRole("tab")).toHaveCount(2);
+  await page.reload();
+  await expect(h.frame().locator("h1")).toHaveText("Anchors");
+  await expect(page.getByRole("tab")).toHaveCount(1);
+  expect((await h.ipc()).filter(c => c.command === "open_book").map(c => c.args)).toMatchObject([
+    { path: anchors.file, expectedBook: anchors.id },
+  ]);
+});
+
 test("精确短语、零号节点和任意深度目录，方向键选择与跳转", async ({ page }) => {
   const h = await setup(page, { metadata: { index: [], toc: [
     { title: "Root", path: "/index.htm", children: [
@@ -204,12 +224,42 @@ test("展开后的第 4 处使用该处引用，采用宿主返回的规范路�
   await page.keyboard.press(`${MOD}+Shift+F`);
   await search(page).fill("End");
   await panel(page).getByRole("button", { name: "还有 17 处" }).click();
-  await page.getByRole("button", { name: "Notes 第 4 处命中" }).press("Enter");
+  await expect(page.getByRole("button", { name: "Notes 第 4 处命中" })).toBeFocused();
+  await page.keyboard.press("Enter");
   await expect(h.frame().locator("[data-chimera-flash]")).toContainText("Photo notes");
   expect((await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({
     path: anchors.file, expectedBook: anchors.id, locator: { book: anchors.id, path: "/CHAPTER.htm", quote: { exact: "Photo notes" } },
   });
   await expect(page.getByTestId("content-frame")).toHaveAttribute("src", /\/chapter\.htm$/);
+});
+
+test("展开后在下一帧前选中第 20 处，Enter 保留该处焦点与原文引用", async ({ page }) => {
+  const h = await setup(page, { open: false });
+  await page.evaluate((__report) => { Object.assign(window, { __report }); }, report());
+  await page.keyboard.press(`${MOD}+Shift+F`);
+  await search(page).fill("End");
+  const more = panel(page).getByRole("button", { name: "还有 17 处" });
+  await more.evaluate(button => {
+    const group = button.parentElement!;
+    const observer = new MutationObserver(() => {
+      const last = group.querySelector<HTMLButtonElement>('[aria-label="Notes 第 20 处命中"]');
+      if (!last) return;
+      observer.disconnect();
+      last.focus();
+    });
+    observer.observe(group, { childList: true });
+  });
+  await more.press("Enter");
+  const last = page.getByRole("button", { name: "Notes 第 20 处命中" });
+  const focused = await last.evaluate(el => new Promise<boolean>(resolve => {
+    requestAnimationFrame(() => resolve(document.activeElement === el));
+  }));
+  expect(focused).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(h.frame().locator("[data-chimera-flash]")).toContainText("End of the chapter.");
+  expect((await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({
+    path: anchors.file, expectedBook: anchors.id, locator: { book: anchors.id, path: "/CHAPTER.htm", quote: { exact: "End of the chapter." } },
+  });
 });
 
 test("全库打开途中移出，旧会话释放，刷新和重启后仍隐藏，显式添加才恢复", async ({ page }) => {

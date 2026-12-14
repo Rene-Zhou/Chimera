@@ -436,6 +436,8 @@ function mockIpc(data: {
     const wait = pending;
     pending = [];
     await Promise.all(wait);
+    // 保留读取时的快照，允许后续写入在响应送达前完成。
+    if (command === "library_list" && w.__holdList) await w.__holdList;
     return result;
   };
 }

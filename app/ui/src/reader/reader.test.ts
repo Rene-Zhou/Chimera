@@ -389,6 +389,8 @@ describe("标签恢复（F11）", () => {
     const file = "/b/a.chm";
     const book = replaced ? "b".repeat(64) : BOOK;
     const locator = { book: BOOK, path: "/old.htm" };
+    // 保存位置已失效，但书库中原书仍可见，允许校验同一 ID 的默认页回退。
+    const visible = useLibrary.getState().books;
     useSettings.setState({ sessionTabs: { active: 0, tabs: [{ file, book: BOOK, kind: "page", locator, query: "old=1" }] } });
     const ipc = installIpc({
       open_book: (args) => {
@@ -396,7 +398,7 @@ describe("标签恢复（F11）", () => {
         return { info: { book, file, title: "New" }, session: "new", content_base: "chm://localhost/new/", url: "chm://localhost/new/new.htm", locator: null };
       },
       book_toc: () => ({ book, nodes: [] }),
-      library_list: () => ({ books: [] }),
+      library_list: () => ({ books: visible }),
     });
     expect(await restoreTabs()).toBe(replaced ? 0 : 1);
     expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
