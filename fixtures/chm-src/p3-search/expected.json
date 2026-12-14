@@ -1,0 +1,50 @@
+{
+  "entries_min": 7,
+  "system": {
+    "title": "Hilltop Signals",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Signal Station",
+      "local": "/index.htm",
+      "children": [
+        {
+          "title": "Beacon",
+          "local": "/beacon.htm",
+          "children": [
+            { "title": "SOS", "local": "/sos.htm", "children": [] }
+          ]
+        },
+        {
+          "title": "Logbook",
+          "local": "/log.htm",
+          "children": [
+            { "title": "Relay", "local": "/beacon.htm", "children": [] },
+            { "title": "Lamp", "local": "/lamp.htm", "children": [] }
+          ]
+        }
+      ]
+    }
+  ],
+  "resolve": {},
+  "links": [],
+  "anchors": [],
+  "search": [
+    { "q": "hilltop", "expect_paths": ["/index.htm", "/beacon.htm"] },
+    { "q": "航标", "expect_paths": ["/index.htm", "/beacon.htm", "/sos.htm", "/log.htm", "/lamp.htm", "/noise.htm"] },
+    { "q": "SOS", "expect_paths": ["/index.htm", "/beacon.htm", "/sos.htm", "/log.htm", "/lamp.htm"] },
+    { "q": "灯", "expect_paths": ["/beacon.htm", "/lamp.htm", "/noise.htm"] },
+    { "q": "星图 SOS", "expect_paths": ["/index.htm", "/beacon.htm", "/sos.htm", "/log.htm", "/lamp.htm"] }
+  ],
+  "files": {
+    "/contents.hhc": "contents.hhc",
+    "/index.htm": "index.htm",
+    "/beacon.htm": "beacon.htm",
+    "/sos.htm": "sos.htm",
+    "/log.htm": "log.htm",
+    "/lamp.htm": "lamp.htm",
+    "/noise.htm": "noise.htm"
+  }
+}
