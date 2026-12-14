@@ -2,7 +2,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chimera_index::{BookIndex, PageInput};
+use chimera_index::{BookIndex, CacheEntry, PageInput};
 use chimera_locator::BookId;
 use tempfile::tempdir;
 
@@ -127,6 +127,11 @@ fn cleanup_refuses_links_at_every_controlled_level() {
         fs::rename(&path, &outside).unwrap();
         symlink(&outside, &path).unwrap();
         assert!(BookIndex::remove_cached(root, &id).is_err(), "{path:?}");
+        assert!(BookIndex::open(&dir).is_err(), "{path:?}");
+        assert!(
+            BookIndex::lookup_cached(&dir, id.clone()).is_err(),
+            "{path:?}"
+        );
         assert!(outside.exists() && path.is_symlink());
         fs::remove_file(path.clone()).unwrap();
         fs::rename(&outside, &path).unwrap();
@@ -231,4 +236,234 @@ fn missing_lock_does_not_discard_retry_for_unpublished_owned_data() {
     fs::File::create(dir.join("LOCK")).unwrap();
     BookIndex::remove_cached(root, &id).unwrap();
     assert!(!generation.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_pins_the_configured_root_but_refuses_redirects_below_it() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().join("configured");
+    let real = tmp.path().join("cache");
+    let other = tmp.path().join("other");
+    fs::create_dir(&real).unwrap();
+    fs::create_dir(&other).unwrap();
+    symlink(&real, &root).unwrap();
+    let id = BookId::from_content(b"root");
+    let dir = directory(&root, &id);
+    let built = BookIndex::create(&dir, id.clone(), [Ok(page())], 1, &|_, _| {
+        fs::remove_file(&root).unwrap();
+        symlink(&other, &root).unwrap();
+    })
+    .unwrap();
+    assert!(directory(&real, &id).join("CURRENT").exists());
+    assert!(!other.join("indexes").exists());
+    fs::remove_file(&root).unwrap();
+    symlink(&real, &root).unwrap();
+    assert!(BookIndex::remove_cached(&root, &id).is_err());
+    drop(built);
+    assert_eq!(BookIndex::open(&dir).unwrap().unwrap().book(), &id);
+    let saved = dir.join("source.chm");
+    fs::write(&saved, "keep").unwrap();
+    for path in [root.join("indexes"), dir.clone()] {
+        let target = real.join("redirect");
+        fs::rename(&path, &target).unwrap();
+        symlink(&target, &path).unwrap();
+        assert!(BookIndex::open(&dir).is_err());
+        assert!(BookIndex::remove_cached(&root, &id).is_err());
+        assert!(BookIndex::create(&dir, id.clone(), [], 0, &|_, _| {}).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(target, &path).unwrap();
+    }
+    BookIndex::remove_cached(&root, &id).unwrap();
+    assert!(!dir.join("CURRENT").exists());
+    assert_eq!(fs::read(saved).unwrap(), b"keep");
+    fs::remove_file(&root).unwrap();
+    symlink(tmp.path().join("unavailable"), &root).unwrap();
+    assert!(BookIndex::remove_cached(&root, &id).is_err());
+    assert!(BookIndex::open(&dir).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn miss_rechecks_controlled_directories_before_build_and_publication() {
+    use std::os::unix::fs::symlink;
+
+    for before_build in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let id = BookId::from_content(b"switch");
+        let dir = directory(&root, &id);
+        let CacheEntry::Miss(miss) = BookIndex::lookup_cached(&dir, id.clone()).unwrap() else {
+            panic!("预期未命中");
+        };
+        let switch = || {
+            fs::rename(&dir, root.join("moved")).unwrap();
+            symlink(&outside, &dir).unwrap();
+        };
+        if before_build {
+            switch();
+        }
+        let result = miss.create([Ok(page())], 1, &|_, _| {
+            assert!(!before_build);
+            switch();
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn miss_rejects_changed_or_unusable_publications_and_releases_usage() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"invalid");
+    let dir = directory(root, &id);
+    let current = dir.join("CURRENT");
+    let CacheEntry::Miss(miss) = BookIndex::lookup_cached(&dir, id.clone()).unwrap() else {
+        panic!("预期未命中");
+    };
+    let winner = publish(&dir, &id);
+    let before = fs::read(&current).unwrap();
+    fs::remove_file(winner.join("data/meta.json")).unwrap();
+    assert!(
+        miss.create([Ok(page())], 1, &|_, _| panic!("不应重建"))
+            .is_err()
+    );
+    assert_eq!(fs::read(&current).unwrap(), before);
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!winner.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cleanup_rejects_hard_links_and_retries_after_unlink() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"hard-link");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let source = root.join("source.chm");
+    fs::write(&source, "keep").unwrap();
+    let linked = generation.join("data/meta.json");
+    fs::remove_file(&linked).unwrap();
+    fs::hard_link(&source, &linked).unwrap();
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert!(dir.join("CURRENT").exists() && linked.exists());
+    fs::remove_file(linked).unwrap();
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!generation.exists());
+    assert_eq!(fs::read(source).unwrap(), b"keep");
+}
+
+#[test]
+fn interrupted_after_manifest_unlink_finishes_without_touching_other_files() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"partial");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    fs::remove_file(dir.join("CURRENT")).unwrap();
+    let data = generation.join("data");
+    for entry in fs::read_dir(&data).unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let saved = data.join("book.chm");
+    fs::write(&saved, "keep").unwrap();
+    for _ in 0..2 {
+        BookIndex::remove_cached(root, &id).unwrap();
+        assert!(!generation.join("COMPLETE").exists());
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
+    }
+}
+
+#[test]
+fn missing_or_broken_manifest_never_authorizes_deleting_possible_index_data() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"unknown");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let data = generation.join("data");
+    let manifest = data.join(".managed.json");
+    let original = fs::read(&manifest).unwrap();
+    let saved = data.join("book.chm");
+    fs::write(&saved, "keep").unwrap();
+    for active in [true, false] {
+        if !active {
+            fs::remove_file(dir.join("CURRENT")).unwrap();
+        }
+        for broken in [b"{".as_slice(), b"[]"] {
+            fs::write(&manifest, broken).unwrap();
+            assert!(BookIndex::remove_cached(root, &id).is_err());
+            assert!(data.join("meta.json").exists() && generation.join("COMPLETE").exists());
+            assert_eq!(dir.join("CURRENT").exists(), active);
+        }
+        fs::remove_file(&manifest).unwrap();
+        assert!(BookIndex::remove_cached(root, &id).is_err());
+        assert!(data.join("meta.json").exists() && generation.join("COMPLETE").exists());
+    }
+    fs::write(manifest, original).unwrap();
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert_eq!(fs::read(saved).unwrap(), b"keep");
+    assert!(!generation.join("COMPLETE").exists());
+}
+
+#[test]
+fn cleanup_resumes_on_either_side_of_the_last_manifest_unlink() {
+    for manifest_present in [true, false] {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let id = BookId::from_content(b"retired");
+        let dir = directory(root, &id);
+        let generation = publish(&dir, &id);
+        let data = generation.join("data");
+        fs::remove_file(dir.join("CURRENT")).unwrap();
+        for entry in fs::read_dir(&data).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.ends_with(".managed.json") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let saved = data.join("0123456789abcdef0123456789abcdef.idx");
+        fs::write(&saved, "keep").unwrap();
+        let cleaned = generation.join("CLEANED");
+        fs::rename(generation.join("COMPLETE"), &cleaned).unwrap();
+        let manifest = data.join(".managed.json");
+        if !manifest_present {
+            fs::remove_file(&manifest).unwrap();
+        }
+        BookIndex::remove_cached(root, &id).unwrap();
+        assert!(!cleaned.exists() && !manifest.exists());
+        assert_eq!(fs::read(&saved).unwrap(), b"keep");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn busy_manifest_defers_final_removal_until_windows_handle_closes() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let id = BookId::from_content(b"busy");
+    let dir = directory(root, &id);
+    let generation = publish(&dir, &id);
+    let manifest = generation.join("data/.managed.json");
+    let saved = generation.join("data/source.chm");
+    fs::write(&saved, "keep").unwrap();
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ，不允许删除
+        .open(&manifest)
+        .unwrap();
+    assert!(BookIndex::remove_cached(root, &id).is_err());
+    assert!(manifest.exists() && generation.join("CLEANED").exists());
+    drop(held);
+    BookIndex::remove_cached(root, &id).unwrap();
+    assert!(!manifest.exists() && !generation.join("CLEANED").exists());
+    assert_eq!(fs::read(saved).unwrap(), b"keep");
 }

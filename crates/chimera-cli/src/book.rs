@@ -174,6 +174,7 @@ pub(crate) struct Book {
     pub(crate) chm: Chm,
     pub(crate) id: BookId,
     pub(crate) file: PathBuf,
+    source: Arc<FileSource>,
     paths: PathIndex,
     path_encoding: &'static Encoding,
     document_encoding: &'static Encoding,
@@ -252,12 +253,25 @@ impl Book {
                 chm,
                 id,
                 file,
+                source,
                 paths,
                 path_encoding,
                 document_encoding,
             })
         };
         open().with_context(context).map_err(Failure::Book)
+    }
+
+    // 只在建索引读完全部页面后复核。路径可能已被替换，必须与解析器共用打开的句柄。
+    pub(crate) fn verify_source(&self) -> anyhow::Result<()> {
+        let id = hash_source(self.source.as_ref()).context("Cannot verify the index source")?;
+        anyhow::ensure!(id == self.id, "The source changed while building the index");
+        // FileSource 的长度固定在打开时。截短会让哈希读取失败，追加需单独确认原末尾。
+        match self.source.read_at(self.source.len(), &mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+            Err(e) => Err(e).context("Cannot verify the index source length"),
+            Ok(()) => anyhow::bail!("The source grew while building the index"),
+        }
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<&Entry> {
