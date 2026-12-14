@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use chimera_locator::{BookId, Locator};
-use chimera_store::{Book, Store, StoreError};
+use chimera_store::{Book, BookLocation, Store, StoreError};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::tempdir;
@@ -365,6 +365,10 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     let reader = Store::open_read_only(&db).unwrap();
     let expected = [opened.clone(), retained.clone(), unread.clone()];
     assert_eq!(reader.books().unwrap(), expected);
+    assert_eq!(
+        reader.book_location(&opened.id).unwrap(),
+        BookLocation::Visible(opened.path.clone())
+    );
     assert_eq!(
         reader.position(&opened.id).unwrap(),
         Some(positions.clone())
@@ -988,6 +992,7 @@ fn v6_upgrade_preserves_old_hidden_records_and_queues_only_new_transitions() {
     let reader = Store::open_read_only(&db).unwrap();
     assert!(reader.pending_index_cleanup().unwrap().is_empty());
     assert!(reader.books().unwrap().is_empty());
+    assert_eq!(reader.book_location(&old.id).unwrap(), BookLocation::Hidden);
     assert_eq!(
         sql.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))
             .unwrap(),
@@ -995,6 +1000,12 @@ fn v6_upgrade_preserves_old_hidden_records_and_queues_only_new_transitions() {
     );
     let store = Store::open(&db).unwrap();
     let remove = || store.remove_from_library(&old.id).unwrap();
+    assert!(
+        store
+            .register_book_if_current(&old, None)
+            .unwrap()
+            .is_none()
+    );
     remove();
     assert!(store.pending_index_cleanup().unwrap().is_empty());
     store.register_book(&old).unwrap();
@@ -1015,4 +1026,82 @@ fn v6_upgrade_preserves_old_hidden_records_and_queues_only_new_transitions() {
     );
     store.upsert_book(&old).unwrap();
     assert!(store.pending_index_cleanup().unwrap().is_empty());
+}
+
+#[test]
+fn conditional_open_rechecks_visibility_path_and_owner_in_the_write_transaction() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let reader = Store::open(&db).unwrap();
+    let writer = Store::open(&db).unwrap();
+    let a = book("a", Some(12));
+    let b = Book {
+        path: a.path.clone(),
+        ..book("b", None)
+    };
+    assert_eq!(
+        reader.book_location(&a.id).unwrap(),
+        BookLocation::Unregistered
+    );
+    assert_eq!(
+        reader
+            .register_book_if_current(&a, None)
+            .unwrap()
+            .unwrap()
+            .book,
+        a
+    );
+    let location = reader.book_location(&a.id).unwrap();
+    assert_eq!(location, BookLocation::Visible(a.path.clone()));
+
+    let moved = Book {
+        path: "moved.chm".into(),
+        ..a.clone()
+    };
+    writer.register_book(&moved).unwrap();
+    assert!(
+        reader
+            .register_book_if_current(&a, Some(&a.path))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(reader.books().unwrap(), [moved.clone()]);
+    writer.remove_from_library(&a.id).unwrap();
+    for _ in 0..2 {
+        assert_eq!(reader.book_location(&a.id).unwrap(), BookLocation::Hidden);
+        let pending = reader.pending_index_cleanup().unwrap();
+        assert!(
+            reader
+                .register_book_if_current(&moved, Some(&moved.path))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(reader.pending_index_cleanup().unwrap(), pending);
+        writer.finish_index_cleanup(&a.id).unwrap();
+    }
+    writer.register_book(&a).unwrap();
+    assert!(reader.register_book_if_current(&b, None).unwrap().is_none());
+    assert_eq!(reader.books().unwrap(), [a.clone()]);
+    assert!(reader.pending_index_cleanup().unwrap().is_empty());
+    let canonical = Book {
+        path: "canonical.chm".into(),
+        ..a.clone()
+    };
+    assert_eq!(
+        reader
+            .register_book_if_current(&canonical, Some(&a.path))
+            .unwrap()
+            .unwrap()
+            .book,
+        canonical
+    );
+    let readonly = Store::open_read_only(&db).unwrap();
+    assert_eq!(
+        readonly.book_location(&a.id).unwrap(),
+        BookLocation::Visible(canonical.path)
+    );
+    assert!(matches!(
+        readonly.register_book_if_current(&a, None),
+        Err(StoreError::ReadOnly)
+    ));
 }

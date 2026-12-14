@@ -58,6 +58,18 @@ pub struct BookRegistration {
     pub replaced: BTreeSet<BookId>,
 }
 
+/// 按内容 ID 查询到的书库状态，与索引清理进度无关。
+#[derive(Debug, Default, PartialEq, Eq)]
+pub enum BookLocation {
+    /// 从未登记过，可以首次按 ID 打开。
+    #[default]
+    Unregistered,
+    /// 已移出或被同路径的新书替代，需要用户主动重新添加。
+    Hidden,
+    /// 仍在书库中，路径可能是旧版导入时保存的非规范路径。
+    Visible(PathBuf),
+}
+
 /// 书签。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bookmark {
@@ -195,24 +207,83 @@ impl Store {
     /// 按内容 ID 登记调用方验证过的规范路径，原子隐藏同路径旧书并排队清理其索引。
     /// 重新加入时恢复历史时间；仅打开书时传入新的最近打开时间。
     pub fn register_book(&self, book: &Book) -> Result<BookRegistration> {
+        self.write(|tx| Self::register(tx, book))
+    }
+
+    /// 按内容 ID 区分未登记、隐藏和可见的书。旧版只读库中的书默认可见。
+    pub fn book_location(&self, id: &BookId) -> Result<BookLocation> {
+        self.read(|connection| {
+            let sql = if check_supported_version(connection)? >= 3 {
+                "SELECT in_library, path FROM books WHERE id = ?1"
+            } else {
+                "SELECT 1, path FROM books WHERE id = ?1"
+            };
+            let row: Option<(bool, Vec<u8>)> = connection
+                .query_row(sql, [id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()
+                .map_err(database_error)?;
+            Ok(match row {
+                None => BookLocation::Unregistered,
+                Some((false, _)) => BookLocation::Hidden,
+                Some((true, path)) => BookLocation::Visible(decode_path(path)?.into()),
+            })
+        })
+    }
+
+    /// 按身份打开时，在登记事务中复核可见性、当前路径和目标路径归属。
+    /// `verified_path` 是调用方已确认与规范路径等价的原库路径，首次打开传 `None`。
+    /// 接受并发标签已登记的同一规范路径。冲突返回 `None`，不改变书库和清理队列。
+    pub fn register_book_if_current(
+        &self,
+        book: &Book,
+        verified_path: Option<&Path>,
+    ) -> Result<Option<BookRegistration>> {
         self.write(|tx| {
-            let replaced = query_ids(
-                tx,
-                "UPDATE books SET in_library = 0, cleanup_pending = 1
-                 WHERE path = ?1 AND id <> ?2 AND in_library = 1 RETURNING id",
-                params![encode_path(&book.path), book.id.as_str()],
-            )?;
-            let mut statement = tx.prepare(
+            let allowed: bool = tx
+                .query_row(
+                    "SELECT COALESCE(
+                        (SELECT in_library = 1 AND (path = ?2 OR path IS ?3)
+                         FROM books WHERE id = ?1), ?3 IS NULL)
+                     AND NOT EXISTS (
+                        SELECT 1 FROM books WHERE path = ?2 AND id <> ?1 AND in_library = 1
+                     )",
+                    params![
+                        book.id.as_str(),
+                        encode_path(&book.path),
+                        verified_path.map(encode_path)
+                    ],
+                    |row| row.get(0),
+                )
+                .map_err(database_error)?;
+            allowed.then(|| Self::register(tx, book)).transpose()
+        })
+    }
+
+    fn register(tx: &Transaction<'_>, book: &Book) -> Result<BookRegistration> {
+        let replaced = query_ids(
+            tx,
+            "UPDATE books SET in_library = 0, cleanup_pending = 1
+             WHERE path = ?1 AND id <> ?2 AND in_library = 1 RETURNING id",
+            params![encode_path(&book.path), book.id.as_str()],
+        )?;
+        let mut statement = tx
+            .prepare(
                 "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
                      size = excluded.size, mtime = excluded.mtime, in_library = 1, cleanup_pending = 0,
                      last_opened_at = COALESCE(excluded.last_opened_at, books.last_opened_at)
-                 RETURNING id, path, title, size, mtime, added_at, last_opened_at"
-            ).map_err(database_error)?;
-            let mut rows = statement.query(book_params(book)).map_err(database_error)?;
-            let row = rows.next().map_err(database_error)?.ok_or_else(|| format_error("登记未返回书籍"))?;
-            Ok(BookRegistration { book: read_book(row)?, replaced })
+                 RETURNING id, path, title, size, mtime, added_at, last_opened_at",
+            )
+            .map_err(database_error)?;
+        let mut rows = statement.query(book_params(book)).map_err(database_error)?;
+        let row = rows
+            .next()
+            .map_err(database_error)?
+            .ok_or_else(|| format_error("登记未返回书籍"))?;
+        Ok(BookRegistration {
+            book: read_book(row)?,
+            replaced,
         })
     }
 
