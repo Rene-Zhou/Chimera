@@ -606,6 +606,15 @@ fn normalizing_a_legacy_alias_by_path_keeps_a_parallel_identity_open_valid() {
     );
 }
 
+fn book_alias(temp: &tempfile::TempDir, canonical: &Path) -> PathBuf {
+    // 从原始临时目录拼接，避免 Windows 的 verbatim 路径提前消去 “sub/..”。
+    fs::create_dir(temp.path().join("sub")).unwrap();
+    let alias = temp.path().join("sub/../book.chm");
+    assert_ne!(alias.as_os_str(), canonical.as_os_str());
+    assert_eq!(alias.canonicalize().unwrap(), canonical);
+    alias
+}
+
 // 已算出 A@P 的哈希，另一连接随后把原登记的 B 从 P 移出或迁走。
 // 即使 P 上再无登记、源文件已消失，也必须记住离开的规范位置。
 #[test]
@@ -620,13 +629,12 @@ fn departure_invalidates_six_operations_per_path_spelling() {
             let writer = restart(&root);
             let p = root.join("book.chm");
             let q = root.join("moved.chm");
-            fs::create_dir(root.join("sub")).unwrap();
             fs::copy(&b.file, &p).unwrap();
             writer
                 .store
                 .upsert_book(&chimera_store::Book {
                     path: if alias {
-                        root.join("sub/../book.chm")
+                        book_alias(&temp, &p)
                     } else {
                         p.clone()
                     },
@@ -666,7 +674,6 @@ fn another_connection_upserting_an_alias_invalidates_the_pending_session() {
     let a = sample("basic-utf8.chm");
     let b = sample("anchors.chm");
     let file = root.join("book.chm");
-    fs::create_dir(root.join("sub")).unwrap();
     fs::copy(&a.file, &file).unwrap();
     let open = pending_open(&state, &file, None);
     let replacement = root.join("new.chm");
@@ -675,7 +682,7 @@ fn another_connection_upserting_an_alias_invalidates_the_pending_session() {
     writer
         .store
         .upsert_book(&chimera_store::Book {
-            path: root.join("sub/../book.chm"),
+            path: book_alias(&temp, &file),
             ..b.saved(false).unwrap()
         })
         .unwrap();

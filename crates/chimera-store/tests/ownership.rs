@@ -10,7 +10,7 @@ use chimera_store::{Book, BookLocation, RegistrationKind, Store};
 use common::{bytes, insert_legacy_book};
 use rusqlite::{Connection, params};
 use serde_json::json;
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 fn legacy(db: &Path, version: u32) -> Connection {
     let connection = Connection::open(db).unwrap();
@@ -49,9 +49,16 @@ fn book(name: &str, path: &Path) -> Book {
     }
 }
 
-fn paths(root: &Path) -> (PathBuf, PathBuf) {
+fn paths(tmp: &TempDir) -> (PathBuf, PathBuf, PathBuf) {
+    // Windows 在 canonicalize 返回的 verbatim 路径上 join 会消去 “sub/..”。
+    // 从原始临时目录拼旧版别名，另用规范路径模拟新版打开的文件。
+    let root = tmp.path().canonicalize().unwrap();
     fs::create_dir(root.join("sub")).unwrap();
-    (root.join("book.chm"), root.join("sub/../book.chm"))
+    let p = root.join("book.chm");
+    let alias = tmp.path().join("sub/../book.chm");
+    assert_ne!(bytes(&alias), bytes(&p));
+    assert_eq!(alias.parent().unwrap().canonicalize().unwrap(), root);
+    (root, p, alias)
 }
 
 fn hash(path: &Path) -> std::io::Result<BookId> {
@@ -62,8 +69,7 @@ fn hash(path: &Path) -> std::io::Result<BookId> {
 fn import_replaces_all_legacy_spellings_and_invalidates_departed_ids() {
     for version in [6, 7] {
         let tmp = tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        let (p, alias) = paths(&root);
+        let (root, p, alias) = paths(&tmp);
         let db = root.join("library.db");
         let old = legacy(&db, version);
         let a = book("A", &alias);
@@ -114,9 +120,8 @@ fn import_replaces_all_legacy_spellings_and_invalidates_departed_ids() {
 fn missing_legacy_file_still_invalidates_requests_at_the_original_location() {
     for remove in [true, false] {
         let tmp = tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let (root, p, alias) = paths(&tmp);
         let db = root.join("library.db");
-        let (p, alias) = paths(&root);
         let old = legacy(&db, 7);
         let b = book("B", &alias);
         insert_legacy_book(&old, &b);
@@ -143,9 +148,8 @@ fn missing_legacy_file_still_invalidates_requests_at_the_original_location() {
 #[test]
 fn visible_legacy_alias_blocks_an_identity_claim_and_allows_same_book_tabs() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     fs::write(&p, "A").unwrap();
     let old = legacy(&db, 7);
     insert_legacy_book(&old, &book("A", &alias));
@@ -189,9 +193,8 @@ fn visible_legacy_alias_blocks_an_identity_claim_and_allows_same_book_tabs() {
 #[test]
 fn concurrent_upserts_have_one_canonical_owner_and_queue_every_loser() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     fs::write(&p, "A").unwrap();
     let store = Store::open(&db).unwrap();
     let start = store.library_revision().unwrap();
@@ -232,8 +235,7 @@ fn concurrent_upserts_have_one_canonical_owner_and_queue_every_loser() {
 #[test]
 fn live_v7_writer_invalidates_in_flight_requests_across_upgrade() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let (p, alias) = paths(&root);
+    let (root, p, alias) = paths(&tmp);
     fs::write(&p, "B").unwrap();
     let db = root.join("library.db");
     let old = legacy(&db, 7);
@@ -317,9 +319,8 @@ fn external_conflict_on_a_second_copy_is_not_bypassed_by_a_batch_insert() {
 #[test]
 fn early_v8_reopens_without_losing_revisions_and_late_old_writes_roll_back() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     let mut old = legacy(&db, 7);
     fs::write(&p, "A").unwrap();
     let a = book("A", &p);
@@ -424,9 +425,8 @@ fn batch_does_not_override_a_concurrent_move_or_relocate_unrelated_existing_copi
 #[test]
 fn unavailable_legacy_alias_cannot_lose_a_departure_when_the_parent_disappears() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     let old = legacy(&db, 7);
     let a = book("A", &alias);
     insert_legacy_book(&old, &a);
@@ -461,9 +461,8 @@ fn dangling_legacy_link_does_not_let_an_old_open_claim_its_target() {
 #[test]
 fn direct_registration_uses_the_same_owner_and_change_key_as_upsert() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     fs::write(&p, "A").unwrap();
     let store = Store::open(&db).unwrap();
     let writer = Store::open(&db).unwrap();
@@ -484,9 +483,8 @@ fn old_departures_reject_all_three_intents_but_leave_unrelated_opens_valid() {
     for alias in [false, true] {
         for remove in [false, true] {
             let tmp = tempdir().unwrap();
-            let root = tmp.path().canonicalize().unwrap();
+            let (root, p, old_path) = paths(&tmp);
             let db = root.join("library.db");
-            let (p, old_path) = paths(&root);
             let old = legacy(&db, 7);
             let b = book("B", if alias { &old_path } else { &p });
             insert_legacy_book(&old, &b);
@@ -585,9 +583,23 @@ fn old_register(old: &mut Connection, item: &Book) {
     tx.commit().unwrap();
 }
 
-fn cross_version(root: &Path, alias: bool) -> (Store, Book, Book) {
+// 新版首次读取会修复冲突，先在旧连接确认同一文件有几条可见登记、几种路径字节。
+fn assert_old_claims(old: &Connection, a: &Book, b: &Book, alias: bool) {
+    assert_eq!(a.path.canonicalize().unwrap(), b.path);
+    let claims: (u32, u32, bool) = old
+        .query_row(
+            "SELECT COUNT(*), COUNT(DISTINCT path), EXISTS (SELECT 1 FROM library_recheck)
+             FROM books WHERE in_library = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(claims, if alias { (2, 2, true) } else { (1, 1, true) });
+}
+
+fn cross_version(tmp: &TempDir, alias: bool) -> (Store, Book, Book) {
+    let (root, p, spelling) = paths(tmp);
     let db = root.join("library.db");
-    let (p, spelling) = paths(root);
     let q = root.join("moved.chm");
     let mut old = early_v8(&db);
     fs::write(
@@ -616,6 +628,7 @@ fn cross_version(root: &Path, alias: bool) -> (Store, Book, Book) {
     b.id = hash(&p).unwrap();
     b.size = fs::metadata(&p).unwrap().len();
     old_register(&mut old, &b);
+    assert_old_claims(&old, &a, &b, alias);
     assert!(
         store
             .register_book_since(
@@ -637,7 +650,7 @@ fn cross_version(root: &Path, alias: bool) -> (Store, Book, Book) {
 #[test]
 fn cross_version_canonical_control() {
     let tmp = tempdir().unwrap();
-    let (store, a, b) = cross_version(&tmp.path().canonicalize().unwrap(), false);
+    let (store, a, b) = cross_version(&tmp, false);
     assert_eq!(store.books().unwrap(), [b]);
     assert_eq!(store.pending_index_cleanup().unwrap(), [a.id].into());
 }
@@ -645,7 +658,7 @@ fn cross_version_canonical_control() {
 #[test]
 fn cross_version_live_alias_has_one_owner_and_allows_identity_opens() {
     let tmp = tempdir().unwrap();
-    let (store, a, b) = cross_version(&tmp.path().canonicalize().unwrap(), true);
+    let (store, a, b) = cross_version(&tmp, true);
     assert_eq!(store.books().unwrap(), std::slice::from_ref(&b));
     assert_eq!(store.pending_index_cleanup().unwrap(), [a.id].into());
     let start = store.library_revision().unwrap();
@@ -661,7 +674,7 @@ fn cross_version_live_alias_has_one_owner_and_allows_identity_opens() {
 fn cross_version_reopen_repairs_existing_aliases() {
     let tmp = tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
-    let (store, a, b) = cross_version(&root, true);
+    let (store, a, b) = cross_version(&tmp, true);
     drop(store);
     let writer = Store::open(&root.join("library.db")).unwrap();
     assert_eq!(writer.pending_index_cleanup().unwrap(), [a.id].into());
@@ -689,7 +702,7 @@ fn cross_version_import_recovers_both_existing_ids_in_either_order() {
         for restart in [false, true] {
             let tmp = tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
-            let (mut store, a, b) = cross_version(&root, true);
+            let (mut store, a, b) = cross_version(&tmp, true);
             let marks = store.bookmarks(&a.id).unwrap();
             if restart {
                 store = Store::open(&root.join("library.db")).unwrap();
@@ -735,9 +748,8 @@ fn duplicate_owners_preexisting_at_upgrade_require_content_evidence() {
     for version in [6, 7, 8] {
         for marked in [false, true] {
             let tmp = tempdir().unwrap();
-            let root = tmp.path().canonicalize().unwrap();
+            let (root, p, alias) = paths(&tmp);
             let db = root.join("library.db");
-            let (p, alias) = paths(&root);
             let old = if version == 8 {
                 early_v8(&db)
             } else {
@@ -779,9 +791,8 @@ fn duplicate_owners_preexisting_at_upgrade_require_content_evidence() {
 fn unverified_conflict_defers_until_an_import_can_prove_both_paths() {
     for missing in [true, false] {
         let tmp = tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
+        let (root, p, alias) = paths(&tmp);
         let db = root.join("library.db");
-        let (p, alias) = paths(&root);
         let old = early_v8(&db);
         let mut a = book("A", &alias);
         let b = book("B", &p);
@@ -812,9 +823,8 @@ fn unverified_conflict_defers_until_an_import_can_prove_both_paths() {
 #[test]
 fn repair_rolls_back_with_cleanup_and_retries_on_the_next_read() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     let mut old = early_v8(&db);
     let a = book("A", &alias);
     let b = book("B", &p);
@@ -824,6 +834,7 @@ fn repair_rolls_back_with_cleanup_and_retries_on_the_next_read() {
     let reader = Store::open_read_only(&db).unwrap();
     fs::write(&p, "B").unwrap();
     old_register(&mut old, &b);
+    assert_old_claims(&old, &a, &b, true);
     old.execute_batch(
         "CREATE TRIGGER reject_repair BEFORE INSERT ON library_displaced
          BEGIN SELECT RAISE(ABORT, 'stop'); END;",
@@ -843,7 +854,7 @@ fn cross_version_recovery_respects_user_removal_and_newer_registrations() {
     for action in ["remove", "relocate", "occupied", "reopen", "partial"] {
         let tmp = tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        let (store, a, b) = cross_version(&root, true);
+        let (store, a, b) = cross_version(&tmp, true);
         let r = root.join("newer.chm");
         match action {
             "remove" => store.remove_from_library(&a.id).unwrap(),
@@ -887,9 +898,8 @@ fn cross_version_recovery_respects_user_removal_and_newer_registrations() {
 #[test]
 fn identity_open_after_reconnection_can_only_confirm_an_existing_owner() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
+    let (root, p, alias) = paths(&tmp);
     let db = root.join("library.db");
-    let (p, alias) = paths(&root);
     let old = early_v8(&db);
     let mut a = book("A", &alias);
     let b = book("B", &p);
@@ -930,8 +940,7 @@ fn identity_open_after_reconnection_can_only_confirm_an_existing_owner() {
 #[test]
 fn explicit_removal_during_automatic_displacement_rejects_delayed_readdition() {
     let tmp = tempdir().unwrap();
-    let root = tmp.path().canonicalize().unwrap();
-    let (store, a, b) = cross_version(&root, true);
+    let (store, a, b) = cross_version(&tmp, true);
     let start = store.library_revision().unwrap();
     store.remove_from_library(&a.id).unwrap();
     assert!(
