@@ -129,24 +129,44 @@ pub(crate) async fn open_book(
     state: State<'_, AppState>,
     path: PathBuf,
     locator: Option<Locator>,
+    expected_book: Option<BookId>,
 ) -> ApiResult<OpenedBook> {
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
     if !crate::CONTENT_ENABLED {
         return Err(ApiError::ContentUnavailable);
     }
+    blocking(move || open_file(&state, &path, expected_book.as_ref(), locator, generation)).await
+}
+
+fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
+    // 比对本次打开的文件句柄计算出的哈希，验证后继续使用同一个 Book。
+    let book = Book::open(path)?;
+    if expected_book.is_some_and(|id| id != &book.id) {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(book)
+}
+
+fn open_file(
+    state: &AppState,
+    path: &Path,
+    expected_book: Option<&BookId>,
+    locator: Option<Locator>,
+    generation: u64,
+) -> ApiResult<OpenedBook> {
     if let Some(locator) = &locator {
         validate_locator(locator)?;
+        if expected_book.is_some_and(|id| id != &locator.book) {
+            return Err(ApiError::InvalidInput);
+        }
     }
-    blocking(move || {
-        let book = Book::open(&path)?;
-        let page = match &locator {
-            Some(locator) => book.locator_page(locator)?,
-            None => book.default_page()?,
-        };
-        activate(&state, book, page, locator, generation, None)
-    })
-    .await
+    let book = checked_book(path, expected_book)?;
+    let page = match &locator {
+        Some(locator) => book.locator_page(locator)?,
+        None => book.default_page()?,
+    };
+    activate(state, book, page, locator, generation, None)
 }
 
 fn activate(
@@ -261,13 +281,19 @@ pub(crate) async fn library_list(state: State<'_, AppState>) -> ApiResult<Librar
 pub(crate) async fn library_add(
     state: State<'_, AppState>,
     path: PathBuf,
+    expected_book: Option<BookId>,
 ) -> ApiResult<LibraryBook> {
     let state = state.inner().clone();
-    blocking(move || {
-        let book = Book::open(&path)?;
-        Ok(state.save_book(book.saved(false)?)?.into())
-    })
-    .await
+    blocking(move || add_file(&state, &path, expected_book.as_ref())).await
+}
+
+fn add_file(
+    state: &AppState,
+    path: &Path,
+    expected_book: Option<&BookId>,
+) -> ApiResult<LibraryBook> {
+    let book = checked_book(path, expected_book)?;
+    Ok(state.save_book(book.saved(false)?)?.into())
 }
 
 #[tauri::command]
@@ -1031,6 +1057,92 @@ mod smoke_commands {
 mod tests {
     use super::*;
 
+    fn library_state() -> AppState {
+        AppState {
+            store: Arc::new(chimera_store::Store::open(Path::new(":memory:")).unwrap()),
+            library_writes: Default::default(),
+            index_root: PathBuf::new(),
+            warmup: None,
+            v1_dir: None,
+            sessions: Default::default(),
+            jobs: Default::default(),
+            pending: Default::default(),
+            external: Default::default(),
+            #[cfg(feature = "smoke")]
+            smoke: None,
+        }
+    }
+
+    #[test]
+    fn expected_book_relocates_without_opening_and_guards_default_page_retry() {
+        let state = library_state();
+        let original = crate::tests::sample("basic-utf8.chm");
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("moved.chm");
+        std::fs::copy(&original.file, &moved).unwrap();
+        let first = add_file(&state, &original.file, None).unwrap();
+        let relocated = add_file(&state, &moved, Some(&first.book)).unwrap();
+        assert_eq!(relocated.book, first.book);
+        assert_eq!(relocated.added_at, first.added_at);
+        assert_eq!(relocated.last_opened_at, None);
+        let saved = state.store.books().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, moved.canonicalize().unwrap());
+        assert!(state.sessions.book(&first.book).unwrap().is_none());
+
+        let missing = Locator::page(first.book.clone(), "/missing.htm");
+        let open = |locator| open_file(&state, &moved, Some(&first.book), locator, 0);
+        assert!(matches!(open(Some(missing)), Err(ApiError::NotFound)));
+        // 位置失效后到重试前，原路径可能已换成另一本书。
+        let other = crate::tests::sample("cross-book-b.chm");
+        std::fs::copy(&other.file, &moved).unwrap();
+        assert!(matches!(open(None), Err(ApiError::InvalidInput)));
+        assert_eq!(state.store.books().unwrap(), saved);
+        assert!(state.sessions.book(&other.id).unwrap().is_none());
+        std::fs::copy(&original.file, &moved).unwrap();
+        let opened = open(None).unwrap();
+        assert_eq!(opened.info.book, first.book);
+        assert!(state.sessions.get(&opened.session).is_ok());
+        assert!(state.store.books().unwrap()[0].last_opened_at.is_some());
+    }
+
+    #[test]
+    fn expected_book_mismatch_never_registers_or_creates_a_session() {
+        let state = library_state();
+        let a = crate::tests::sample("cross-book-a.chm");
+        let b = crate::tests::sample("cross-book-b.chm");
+        add_file(&state, &a.file, None).unwrap();
+        let before = state.store.books().unwrap();
+        assert!(matches!(
+            add_file(&state, &b.file, Some(&a.id)),
+            Err(ApiError::InvalidInput)
+        ));
+        let locator = Locator::page(b.id.clone(), "/index.htm");
+        for (file, position) in [
+            (&b.file, None),
+            (&b.file, Some(locator.clone())),
+            (&a.file, Some(locator)),
+        ] {
+            assert!(matches!(
+                open_file(&state, file, Some(&a.id), position, 0),
+                Err(ApiError::InvalidInput)
+            ));
+        }
+        assert_eq!(state.store.books().unwrap(), before);
+        assert!(state.sessions.book(&a.id).unwrap().is_none());
+        assert!(state.sessions.book(&b.id).unwrap().is_none());
+        // 旧调用仍可按路径打开，并保留原有的 Locator 身份检查。
+        let wrong_book = Locator::page(a.id.clone(), "/index.htm");
+        assert!(matches!(
+            open_file(&state, &b.file, None, Some(wrong_book), 0),
+            Err(ApiError::NotFound)
+        ));
+        assert_eq!(
+            open_file(&state, &b.file, None, None, 0).unwrap().info.book,
+            b.id
+        );
+    }
+
     #[test]
     fn legacy_expansion_maps_sibling_paths_to_preorder_parents() {
         // 根 0 的子项 0.1 有一个子项。根 1 是叶子，根 2 的序号为 5。
@@ -1264,7 +1376,7 @@ mod tests {
             },
             chimera_store::Bookmark {
                 id: 5,
-                locator,
+                locator: locator.clone(),
                 title: "Plain".into(),
                 query: None,
                 created_at: 2,
@@ -1294,6 +1406,16 @@ mod tests {
             },
         ];
         let actual = json!({
+            "library_add": [
+                { "path": "sample.chm" },
+                { "path": "moved.chm", "expectedBook": book },
+            ],
+            "open_book": [
+                { "path": "sample.chm" },
+                { "path": "sample.chm", "locator": locator },
+                { "path": "moved.chm", "expectedBook": book, "locator": locator },
+                { "path": "moved.chm", "expectedBook": book },
+            ],
             "opened": opened,
             "forked": forked,
             "page_target": crate::protocol::PageTarget {

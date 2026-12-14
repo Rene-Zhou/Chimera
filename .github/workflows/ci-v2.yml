@@ -2,7 +2,7 @@ name: v2 CI
 
 on:
   push:
-    branches: [main, v2, 'phase-*']
+    branches: [main, v2, v3, 'phase-*']
     paths:
       - 'crates/**'
       - 'Cargo.toml'

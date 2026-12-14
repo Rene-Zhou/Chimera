@@ -30,6 +30,35 @@ test("production TypeScript types agree with Rust serialization and CLI field na
   ]);
 });
 
+test("relocation and default-page retry forward the original BookId", async () => {
+  const calls = [];
+  globalThis.window = {
+    chimeraInvoke(command, args) {
+      calls.push([command, args]);
+      if (command === "pick_book") return "moved.chm";
+      if (command === "library_add") return { book: args.expectedBook };
+      if (args.locator) throw { code: "not_found" };
+      throw { code: "invalid_input" };
+    },
+  };
+  try {
+    const path = await invokeCommand("pick_book");
+    const expectedBook = wire.opened.info.book;
+    await invokeCommand("library_add", { path, expectedBook });
+    const locator = wire.open_book[2].locator;
+    await assert.rejects(invokeCommand("open_book", { path, expectedBook, locator }), { code: "not_found" });
+    await assert.rejects(invokeCommand("open_book", { path, expectedBook }), { code: "invalid_input" });
+    assert.deepEqual(calls, [
+      ["pick_book", undefined],
+      ["library_add", wire.library_add[1]],
+      ["open_book", wire.open_book[2]],
+      ["open_book", wire.open_book[3]],
+    ]);
+  } finally {
+    delete globalThis.window;
+  }
+});
+
 test("invokeCommand normalizes Tauri ACL, argument and transport failures", async () => {
   const examples = [
     [{ code: "session_closed" }, "session_closed"],

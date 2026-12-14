@@ -24,7 +24,7 @@
 1. **契约先行**：每个阶段开始前，由编排者把跨工作包的接口（Rust trait/类型、JSON Schema、postMessage 协议、IPC commands）合入集成分支 `v2`，工作包只能实现契约，不得擅自修改。需要改契约时，先回报编排者。
 2. **文件独占**：每个工作包列出自己独占的目录或文件，不得修改范围之外的文件。根目录 `Cargo.toml` 由编排者统一修改（已预先登记 lzxd、lol_html、tantivy、zhconv、rusqlite、cc）。工作包需要新依赖时，可以直接在**自己 crate 的** `Cargo.toml` 中添加（固定精确版本），并在交付报告中说明；`Cargo.lock` 的合并冲突由编排者重新生成解决。
 3. **隔离与分支**（2026-12-12 起，第 1 阶段开始执行）：**任何开发都不直接提交到 `main`**。
-   - **每个阶段一个分支**，通常从集成分支 `v2` 拉出 `phase-N`，不再为每个工作包开 PR。第 3 阶段按首要用户指定改用 `v3`。当前 [v2 CI](../.github/workflows/ci-v2.yml) 的 push 分支列表未包含 `v3`，阶段 PR 仍按路径触发。
+   - **每个阶段一个分支**，通常从集成分支 `v2` 拉出 `phase-N`，不再为每个工作包开 PR。第 3 阶段按首要用户指定改用 `v3`，集成目标仍为 `v2`。[v2 CI](../.github/workflows/ci-v2.yml) 对 `v3` 的 push 和阶段 PR 均按原有路径过滤。
    - 需要并行时，用 **worktree 隔离开发环境**：每个 worktree 使用一个本地临时分支（如 `wp/1.1-container`，不能用 `v2/` 前缀），只提交、不推送、不开 PR；交叉评审通过后，由编排者在本地合并进阶段分支并推送，然后删除临时分支。串行或互不冲突的小改动可以直接在阶段分支上提交。
    - 阶段结束时，阶段分支以**一个 PR** 合入 `v2`（三平台 CI 加 Codex 自动审查），经首要用户在关卡确认后合并。`v2` 在阶段关卡（最迟 G2 桌面版达到对等时）经首要用户确认后，再以 PR 合入 `main`。
    - `main` 只接收纯文档 PR 和 v1 的维护修复（同样走 PR）。v2 代码都在新目录中，不影响 v1 的构建和发布流水线。
@@ -133,6 +133,22 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | 3.1 | 书籍重定位、跨书索引管理和缓存清理（L1、L3） | Sol / medium | 移动后能重新定位，删除或替换后清理旧索引 |
 | 3.2 | 验证跨书查询、目录子树、章节分组和精确短语（S-4、S-5）。改进英文缩写与单字查询（盲测各 2/5）。改动排序前将已用的 `gold/test` 并入开发集，重建盲测集 | Astra / high | 评测集的跨书查询达标 |
 | 3.3 | 完善书库界面和搜索面板 | Opus / high | 👤 首要用户验收 |
+
+#### WP3.0 共享契约
+
+**书库与打开（WP3.3 接入）**。以 [IPC 类型](../app/ipc/commands.ts) 和[跨语言样例](../app/ipc/wire-samples.json)为准。宿主已接入两个可选参数，省略时保留旧调用行为。
+
+- 重新定位由主界面调用 `pick_book`。取消即结束，选定后调用 `library_add({ path, expectedBook })`，传入原书 BookId。成功后刷新书库，不打开标签、不创建会话、不更新最近打开时间。主动添加新书可只传路径。
+- 书库按 ID 打开、恢复标签及跨书搜索结果回跳均用目标书的 `open_book({ path, expectedBook, locator? })`。保存的位置失效时，回退默认页只去掉 `locator`，保留同一 `expectedBook`。不可降级为只传路径。主界面主动按路径打开新文件仍可不绑定 ID。
+- 宿主按本次打开文件的内容哈希校验。文件或所传 `locator.book` 与 `expectedBook` 不同，均在写库和创建会话前返回 `invalid_input`。不得把书页消息转成上述命令。书页发起的跨书链接仍走 `resolve_open_book`。
+
+**生命周期（WP3.1 实现，以下为建议 Rust 签名）**。现有 `books` 加 `upsert_book` 无法在同一事务中返回被替代的书，`BookIndex` 只有打开和构建接口。以下变更限于 Rust 内部，保留已有调用方兼容性。
+
+- `chimera-store` 提供 `Store::register_book(&self, book: &Book) -> Result<BookRegistration>`，返回 `BookRegistration { book: Book, replaced: BTreeSet<BookId> }`。在单个写事务内按 ID 登记规范路径与元数据，保留原加入时间，未打开时保留原最近打开时间。隐藏同一路径下其他可见 ID，返回实际保存的书和本次隐藏的全部 ID。移位不清理本书，同路径多条历史冲突须一次处理，事务失败不产生清理请求。沿用 `remove_from_library` 隐藏被移出的书，保留书签、位置、目录展开状态。
+- `chimera-index` 提供 `BookIndex::remove_cached(cache_root: &Path, book: &BookId) -> Result<(), IndexError>`。只清理可信缓存根下 `indexes/<BookId>` 的自有索引文件，在既有发布锁下协调读写，核对归属，拒绝链接和越界路径。目录缺失视为成功，不删除其他书、无关文件或源 CHM。
+- 宿主在登记或移出成功后按 ID 调度清理，协调预建、查询、活动会话与重新登记，清理前复核书库状态，避免误删新索引或旧任务重新发布。占用或清理失败时可重试，不回滚已提交的书库变更。UI 不传缓存路径。
+
+**检索（WP3.2 验证、WP3.3 展示）**。沿用 `search_start`、`search_status`、`search_cancel`。范围 `session` 可带从 0 开始的 `toc_node` 限定该节点及其子树；`library` 使用启动时的可见书库快照，可选 `session` 仅绑定来源。逐书核验 ID，不可用书列入 `unavailable_books`。每书独立排序、截断，按 `section_path` 分章，分数不跨书比较。`limit` 为每书 0–200 页，0 只计数，`total_pages` 为截断前匹配页数。IPC 摘要高亮使用 UTF-16 半开区间。每页 `matches` 按正文顺序至多 20 处，逐处回跳用各自的 Locator；`matches_total` 为该页全部命中数，含重叠与截断部分。沿用 `exact`、排序和 CLI JSON。
 
 ### 第 4 阶段：移动端（iPad、Android 平板与折叠屏、手机）
 

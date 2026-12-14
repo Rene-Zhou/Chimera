@@ -1,4 +1,4 @@
-/** WP2.2 IPC 契约。只在 Chimera 的顶层应用文档中导入。 */
+/** Chimera IPC 契约。只在顶层应用文档中导入。 */
 import type { Locator } from "../bridge/protocol";
 
 /** 文件内容的 SHA-256，小写十六进制。 */
@@ -78,8 +78,9 @@ export interface Sitemap {
 
 export interface SearchInput {
   scope:
+    /** 省略 toc_node 搜本书，指定时搜该先序节点及其子树（0 是有效节点）。 */
     | { type: "session"; session: SessionId; toc_node?: number }
-    /** 从标签发起时可绑定来源，省略时归主窗口。 */
+    /** 搜启动时的可见书库。session 仅绑定来源标签，省略时归主窗口。 */
     | { type: "library"; session?: SessionId };
   query: string;
   exact: boolean;
@@ -116,6 +117,7 @@ export interface SearchHit {
 
 export interface BookSearchHits {
   book: BookId;
+  /** 截断前的匹配页数，非逐处命中数。 */
   total_pages: number;
   /** 只按本书的相关性排序、截断。不同组的分数不可比较。 */
   hits: SearchHit[];
@@ -205,14 +207,18 @@ export interface Commands {
   /** 仅桌面壳调用。窗口操作不接受 URL、脚本或目标窗口标识。 */
   desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "keys" | "close" | "import" }; result: null };
   pick_book: { args: undefined; result: string | null };
-  /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
-  open_book: { args: { path: string; locator?: Locator }; result: OpenedBook };
+  /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。
+   * 按 ID 打开时传 expectedBook，位置失效回退默认页时也须保留。文件或 locator.book
+   * 与 expectedBook 不符时，在创建会话、登记书籍前返回 invalid_input。 */
+  open_book: { args: { path: string; locator?: Locator; expectedBook?: BookId }; result: OpenedBook };
   close_session: { args: { session: SessionId }; result: null };
   /** 只能由主界面根据已授权的同书 navigate（newTab）调用，返回新标签独立会话。 */
   fork_session: { args: { session: SessionId }; result: OpenedBook };
   library_list: { args: undefined; result: Library };
-  /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
-  library_add: { args: { path: string }; result: LibraryBook };
+  /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。
+   * 重新定位用 pick_book 选路径并传原书 expectedBook。失配时写入前返回 invalid_input。
+   * 只登记，不创建会话，不更新最近打开时间。 */
+  library_add: { args: { path: string; expectedBook?: BookId }; result: LibraryBook };
   /** 仅由主界面的用户操作触发。 */
   library_remove: { args: { book: BookId }; result: null };
   book_toc: { args: { session: SessionId }; result: Sitemap };
