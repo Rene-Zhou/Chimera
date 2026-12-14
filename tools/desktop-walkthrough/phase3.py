@@ -116,6 +116,8 @@ def launch(binary, root, expected):
         while time.monotonic() < deadline:
             require_running(child)
             status = poll(root / "state/store.sqlite", root, expected == "prepared" and last is None)
+            if time.monotonic() >= deadline:
+                break
             if status == expected:
                 stop_at_checkpoint(child)
                 return

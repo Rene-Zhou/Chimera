@@ -103,6 +103,19 @@ class LaunchTests(unittest.TestCase):
         self.child.kill.assert_called_once()
         self.child.wait.assert_called_once()
 
+    def test_checkpoint_read_crossing_deadline_fails(self):
+        for expected in ("prepared", "passed"):
+            for completed in (120.0, 120.5):
+                with self.subTest(expected=expected, completed=completed):
+                    self.child.reset_mock()
+                    self.status.return_value = expected
+                    with patch.object(phase3.time, "monotonic", side_effect=[0, 119.9, completed]):
+                        with self.assertRaisesRegex(RuntimeError, f"等待 {expected} 超时"):
+                            self.launch(expected)
+                    self.child.terminate.assert_not_called()
+                    self.child.kill.assert_called_once()
+                    self.child.wait.assert_called_once()
+
     def test_ui_failure_reaps_child(self):
         self.status.return_value = "FAIL 第 4 处未按引用定位"
         with self.assertRaisesRegex(RuntimeError, "FAIL 第 4 处"):
