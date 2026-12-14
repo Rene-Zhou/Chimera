@@ -1,5 +1,14 @@
 # Chimera v2 桌面打包与发布
 
+## G2 发布清单
+
+截至 2026-12-14，打包配置、工作流和 Cask 模板已就位，beta 尚未发布。下表列出目标产物和待验证的系统基线。发布前还需完成以下事项。
+
+- [ ] 首要用户日常使用一周，确认 [F1–F12 和 C1–C10](PRD.md) 验收结果。
+- [ ] 确认最低系统版本、WebView2 引导方式、Apple 签名与公证、Windows 签名及 beta 渠道，按决定配置凭证并批准三平台打包演练。
+- [ ] 在 macOS、Windows、Linux 真机安装并启动演练包，验证文件关联、基准书和深链接。另测 Windows 覆盖安装、Linux 各包格式、macOS 从 v1 Cask 升级与重复导入。
+- [ ] 核对候选版本的校验和与签名状态，验收 Release 草稿后公开，再核对对应的 Homebrew 渠道。
+
 ## 安装包
 
 | 平台 | 产物 | 验收基线 |
@@ -23,7 +32,7 @@ Linux 应分别实测包管理器安装、AppImage 启动及 `.chm` 文件打开
 当默认分支包含该工作流后，打开 GitHub **Actions → Release v2 → Run workflow**，选择包含待验收代码的分支，输入版本号，例如 `2.0.0-beta.1`。也可以执行：
 
 ```sh
-gh workflow run release-v2.yml --ref phase-2 -f version=2.0.0-beta.1
+gh workflow run release-v2.yml --ref "${RELEASE_REF:?请先设置待验收分支}" -f version=2.0.0-beta.1
 ```
 
 演练只生成三个 `installers-*` Actions artifacts，使用无发布凭证的签名分支。下载后分别在 Sonoma、Windows 10 1809/11、Ubuntu 22.04 及 Fedora 上安装并启动。Windows 验收需覆盖有、无 WebView2 的环境以及 MSI 从 beta 覆盖到正式版的路径。Linux 验收需检查 deb/rpm 的运行时依赖及文件关联。

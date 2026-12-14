@@ -12,7 +12,7 @@ pnpm --filter @chimera/ui typecheck
 
 先 `pnpm --filter @chimera/bridge exec playwright install chromium webkit`（与 bridge 共用同一版本的浏览器）。
 
-**在应用中运行**：`pnpm --filter @chimera/ui build && cargo run -p chimera-app`；调试构建也可以用 `cargo tauri dev`
+**在应用中运行**：在仓库根目录执行 `pnpm build && cargo run -p chimera-app`；调试构建也可以在 `app/src-tauri` 用 `cargo tauri dev`
 （只接受与 devUrl 完全一致的 origin）。屏幕锁定时的开发走查见 `src/dev/walkthrough.ts`（`VITE_CHIMERA_WALKTHROUGH=1`）。
 
 ## 桌面阅读
@@ -21,7 +21,7 @@ pnpm --filter @chimera/ui typecheck
 - macOS 顶栏与系统窗口按钮共用一行。设置使用独立窗口，侧栏上部给原生按钮留出空间。其他桌面平台在主窗口内打开设置，右上角关闭。
 - 跨文档导航先关闭旧端口并禁用交互。新页完成首轮配色、定位和绘制后再显示。前台标签可保留上一份含 500 个及以上正文元素的文档。仅在同一会话、前进后退且目标地址完全一致时复用，重新握手失败则新建 iframe。切到其他标签、备用页重载或换书会释放备用页。
 - 待显示的 iframe 排在阅读区外，切换时移入，确保 WebKit 更新滚轮命中区域。历史切换后，焦点从标签或导航按钮回到可交互的正文，输入框和对话框保留焦点。
-- 外壳与正文共用 `src/styles/scrollbars.css`。正文通过主题消息获取样式，滑块颜色随书页的墨色变化。
+- 外壳与正文共用 `src/styles/scrollbars.css`。正文通过主题消息获取样式，滑块跟随墨色，WebKit 外层 iframe 的滚动条轨道跟随书页纸色。
 - 触控板横滑达到阈值立即前进或后退。外壳消除跨文档的惯性滚轮事件，触摸屏仍在松手时确认。
 - macOS 两个窗口串行提交各自的改动，`reading.defaults` 按子字段同步。设置窗口不参与书库、标签和阅读器的启动流程。
 
@@ -59,7 +59,7 @@ pnpm --filter @chimera/ui typecheck
 | 文件 | 内容 |
 |---|---|
 | `history.ts` | 每标签历史（F8）按路径、查询串与锚点区分，导航确认后才移动指针。每项保存离开时的 Locator，换书时清空 |
-| `swipe.ts`、`SwipeIndicator.tsx` | bridge `swipe`：负值后退、正值前进，累计 140px 越过阈值，松手翻页；该方向无历史时不反馈 |
+| `swipe.ts`、`SwipeIndicator.tsx` | bridge `swipe`：负值后退、正值前进，阈值为 140px，触控板达到阈值即翻页，触摸屏松手时确认。该方向无历史时不反馈 |
 | `zoom.ts` | ⌘+/⌘-/⌘0 调整正文字号（50–200%）。主界面保存全局 `reading.zoom`，书页转发的按键只改变当前会话的倍率，换书或重启后失效 |
 | `theme.ts` | `buildThemePayload()` + 缩放 → bridge `theme`：每次 `ready` 与设置、方案、明暗、系统明暗变化时下发；`.doc` 上的 `--ch-page-*`、`--ch-frame-paper`（iframe 底色跟随书页，“书的原样”为白纸） |
 | `tocSync.ts` | C8：激活标签的页面（`entryPath` 还原后与目录项精确比较）高亮；`autoReveal` 时展开祖先（不写回存储） |

@@ -1,8 +1,8 @@
 # WP2.2 Tauri 外壳
 
-在仓库根目录运行 `pnpm --filter @chimera/bridge build` 生成桥接脚本，再运行 `cargo run -p chimera-app`。主界面可以用「打开 CHM」选择本地文件，也可以把文件路径作为参数传入。目录链接在书页 iframe 中打开。再次运行时，单实例插件把文件参数和调用者的工作目录转交给当前窗口。macOS 已运行的应用也会接收系统的打开事件。主界面从 `take_open_requests` 读取文件或 Locator，窗口位置和大小由窗口状态插件保存。
+在仓库根目录运行 `pnpm build` 生成桥接脚本和主界面，再运行 `cargo run -p chimera-app`。主界面可以用「打开 CHM」选择本地文件，也可以把文件路径作为参数传入。目录链接在书页 iframe 中打开。再次运行时，单实例插件把文件参数和调用者的工作目录转交给当前窗口。macOS 已运行的应用也会接收系统的打开事件。主界面从 `take_open_requests` 读取文件或 Locator，窗口位置和大小由窗口状态插件保存。
 
-默认配置是调试包 `io.github.rene.chimera.debug`。正式打包时，在本目录运行 `cargo tauri build --config tauri.release.conf.json`。该覆盖配置使用 `io.github.rene.chimera`，声明 CHM 文件关联与 `chimera://` 协议。不要给调试构建传正式覆盖配置。使用 Vite 时，先将开发服务器启动在 `http://localhost:5173`，再在本目录运行 `cargo tauri dev`。应用的打包资源路径由 `build.frontendDist` 指定。[tauri.conf.json](tauri.conf.json)
+默认配置是调试包 `io.github.rene.chimera.debug`。在本目录运行 `cargo tauri dev` 时，[开发配置](tauri.conf.json)会构建 bridge 并启动 Vite。`tauri.release.conf.json` 仅用于[正式打包](../../docs/RELEASE_V2.md)，使用 `io.github.rene.chimera` 并声明 CHM 文件关联与 `chimera://` 协议。
 
 正式版复用 CLI 所在平台的 `store.sqlite` 与 `indexes/<BookId>`。调试版有独立的默认目录。可用 `CHIMERA_STATE_DIR` 和 `CHIMERA_CACHE_DIR` 指定状态与缓存目录。
 
@@ -14,7 +14,7 @@
 
 `alink_lookup` 按名称精确查询本书的 `$WWAssociativeLinks/BTree` X44 叶块。无可用数据时返回 `{ available: false, pages: [] }`，前端可回退到关键词索引。当前范围是本书的直接主题记录。独立 `#ALINKS`、See Also 跳转和合并书索引暂未解析。
 
-跨书解析只接受当前会话发出的 `_chimera/open-book` 地址，目标必须在当前书的同目录或已登记书库中。Rust 用目标书的编码解码内部路径和片段，然后登记新会话。鉴权以 [SECURITY.md](SECURITY.md) 为准。占位页使用 bridge 握手显示正文并处理目录点选和跳转。Locator 段落定位、页内查找和主题界面由 WP2.4/2.5 接入。
+跨书解析只接受当前会话发出的 `_chimera/open-book` 地址，目标必须在当前书的同目录或已登记书库中。Rust 用目标书的编码解码内部路径和片段，然后登记新会话。鉴权以 [SECURITY.md](SECURITY.md) 为准。[主界面](../ui/README.md)已接入 Locator 段落定位、页内查找和主题。冒烟使用独立的占位页。
 
 深链接沿用 CLI 的 `chimera://open?loc=<base64url(JSON)>`，通过书库按 BookId 找书并保留完整 Locator。base64url 每 3 个原始字节约占 4 个字符，中文上下文每个字通常占 3 个原始字节。建议先在常见引用上比较 `prefix` / `suffix` 截到 12–16 个字符前后的重定位成功率，再明确版本并支持更紧凑的键和二进制 BookId。设备内短 ID 可作为额外选项，需要可携带引用时保留独立可解码的链接。另建议 Locator 的 `path` 接受文件名中的字面 `#`，由 URL 生成端编码为 `%23`，变更 JSON Schema 和 bridge 前须统一评审。
 

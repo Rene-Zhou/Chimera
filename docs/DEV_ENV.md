@@ -8,7 +8,7 @@
 |---|---|---|
 | rustup / rustc / cargo 1.98.1 | Rust workspace | ✅ 已安装 |
 | Node 26 + pnpm 11 | 前端 `app/ui`、bridge | ✅ 已安装 |
-| Tauri CLI(`cargo install tauri-cli` 或 `pnpm tauri`) | 桌面/移动构建 | ⏳ WP0.1 时安装 |
+| Tauri CLI | 桌面构建 | 打包版本及参数见[发布说明](RELEASE_V2.md) |
 | fpc(含 `chmcmd`、`chmls`) | 编译和检查 A 层样本 | ✅ 已安装(Homebrew) |
 | `7zz` | 解包 CHM(排查问题、构建金标时查看内容) | ✅ 已安装 |
 | HTML Help Workshop `hhc.exe` | 另一种样本编译器 | 仅在 CI Windows runner 上使用 |
@@ -16,13 +16,19 @@
 | JDK 17+、Android SDK/NDK | Android 构建 | ❌ 缺失,第 4 阶段前安装 |
 | cargo-fuzz(nightly) | 解析器模糊测试 | ⏳ WP1.1 时安装 |
 
-常用命令(WP0.1 落成后以 README/脚本为准):
+在仓库根目录安装依赖、验收并运行桌面调试版。真实 WebView 冒烟步骤见[桌面外壳说明](../app/src-tauri/README.md)。
 
 ```bash
-cargo test --workspace            # 全部 Rust 测试(基准书测试按文件存在门控)
+pnpm install --frozen-lockfile
+pnpm --filter @chimera/bridge exec playwright install chromium webkit
+cargo fmt --check
 cargo clippy --workspace -- -D warnings
-pnpm -C app/ui test               # 前端测试
-pnpm -C app tauri dev             # 桌面开发运行
+cargo test --workspace            # 基准书测试按文件存在门控
+pnpm lint
+pnpm typecheck
+pnpm test                         # bridge 和 UI 的 Vitest 与 Playwright
+pnpm build                        # 生成 bridge 和 UI 资源
+cargo run -p chimera-app
 ```
 
 环境变量:

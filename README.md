@@ -16,7 +16,7 @@
 
 ---
 
-> **v2 规划中**:Chimera v2 将以 Rust + Tauri v2 重写,覆盖 macOS / Windows / Linux / iOS / Android,并加入更完整的 CHM 兼容性、更好的检索、书库与 AI(CLI/MCP + 内置 agent,默认离线、自带 API Key)。见 [`docs/PRD.md`](docs/PRD.md) 与 [`docs/DEV_PLAN.md`](docs/DEV_PLAN.md)。下文描述的是当前发布的 v1(macOS)。
+> **v2 桌面版待验收**。Rust 核心、CLI/MCP 和 Tauri 桌面阅读器已实现，尚未发布 beta。第 3 阶段将在 `v3` 分支完善书库与检索。见[开发计划](docs/DEV_PLAN.md)和[桌面发布条件](docs/RELEASE_V2.md)。下文介绍已发布的 v1（macOS）。
 
 ## 功能亮点 / Features
 

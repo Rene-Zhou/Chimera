@@ -107,7 +107,7 @@ pub struct Locator {
 
 ### 3.3 chimera-content（内容服务管线）
 
-协议地址：`chm://<book-id>/<path>`。Windows 和 Android 上 Tauri 会把它映射成 `http://chm.localhost/<book-id>/<path>`，管线不应依赖具体的 scheme。
+桌面内容地址为 `chm://localhost/<BookId>/<会话凭证>/<path>`，Windows 使用 `http://chm.localhost/<BookId>/<会话凭证>/<path>`。会话凭证不持久化。标签快照和书签将原始查询串与 Locator 分开保存，区分空查询与无查询。
 
 ```
 请求 → 路径规范化（C3：大小写/反斜杠/%xx/GBK）→ entry 查找（大小写不敏感的索引）
@@ -129,25 +129,18 @@ pub struct Locator {
 
 | 方向 | 消息 | 用途 |
 |---|---|---|
-| 内容 → 主 | `ready{path,title,headings}` | 页面加载完成，同步标签标题和目录高亮（C8） |
-| 内容 → 主 | `navigate{href,newTab}` | 拦截链接点击（含 ⌘/Ctrl+点击）；外部链接交给主界面确认后用系统浏览器打开 |
+| 内容 → 主 | `ready{path,query?,title,headings}` | 页面加载完成，同步标签标题和目录高亮（C8） |
+| 内容 → 主 | `navigate{href,newTab}` | 拦截链接点击（含 ⌘/Ctrl+点击）；外部链接经原生对话框确认后用系统浏览器打开 |
 | 内容 → 主 | `position{locator}` | 节流上报阅读位置（C9）；内容侧的 Locator 不含 book，由主界面按会话补全 |
 | 内容 → 主 | `selection{text,locator}` | 选中文字，供书签、引用、发给 agent 使用 |
-| 主 → 内容 | `reveal{locator,highlight?}` | 定位并高亮（C1、C10、AI 引用回跳） |
-| 主 → 内容 | `find{query,dir}` / `findResult{index,total}` | 页内查找（F6） |
-| 主 → 内容 | `theme{css}` | 主题和排版（U3） |
+| 主 → 内容 | `reveal{requestId,locator,highlight}` | 定位并高亮（C1、C10、AI 引用回跳） |
+| 主 ⇄ 内容 | `find` / `findResult` | 按请求编号匹配页内查找结果（F6） |
+| 主 ⇄ 内容 | `theme` / `themeApplied` | 下发样式和颜色映射，按请求编号确认首轮配色完成（U3） |
 
 ### 3.5 安全模型
 
-- 主 WebView 只加载应用自身的资源；Tauri capabilities 只把 IPC 授权给主窗口的应用 origin，**内容 origin 不能调用任何 IPC**。
-- 内容页的 http(s) 子资源一律拦截（CSP 加协议层双重保证），沿用 v1 的离线策略。
-- **书与书之间隔离**：在 Windows/Android 上所有书共享 `http://chm.localhost`，CSP 的 `'self'` 无法区分书。
-  内容管线（WP1.3）在改写时删除 HTML 属性与静态 CSS 中指向其他 BookId 的直接引用——这只是**尽力而为的纵深防御，不是安全边界**
-  （HTML/SVG/CSS 的写法组合无穷，静态改写不可能穷尽；评审中发现的遗漏按普通缺陷处理，不阻断合并）。页面脚本还能动态构造请求，因此
-  **安全边界只在请求层：WP2.2 必须在请求层强制隔离**
-  （例如：内容 iframe 使用不含 `allow-same-origin` 的 `sandbox` 以获得不透明 origin，阻止跨书 DOM 与存储访问；协议处理器只为
-  该 iframe 当前会话的书提供内容，依据由主界面登记的会话而非页面可控的请求头）。具体方案在 WP2.2 设计时确定，并由 Astra 做安全评审；
-  验收需包含"书 A 的页面无法加载、嵌入或脚本访问书 B 的内容"的自动化测试。
+- 本地主窗口和 macOS 设置窗口分别授权。设置窗口只开放窗口操作与偏好读写。书页 iframe 使用 `sandbox="allow-scripts"`，没有 IPC 权限。站外子资源受 CSP 和内容管线限制，打开外链须经原生对话框确认。
+- 每个标签持有独立的内容会话。协议层在读取和交付时校验窗口、BookId 与会话凭证。关闭会话或重载主界面会撤销授权。跨书导航由 Rust 解析目标并登记新会话。移动端内容协议暂时禁用，待 WP4.1 安全评审。各平台差异和冒烟用例见[桌面安全设计](../app/src-tauri/SECURITY.md)。
 - 页面内的跨书锚点（`ms-its:b.chm::/p.htm#frag`）的 `#frag` 按**目标书**的编码解码（与跨书路径相同）。
 - CHM 是不可信输入：解析器 `forbid(unsafe_code)`，加模糊测试，所有长度做上限检查。
 - AI 工具只读；书的内容进入提示词时做隔离标注（PRD §7）。
@@ -217,7 +210,7 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
 | 兼容性 | `tools/linkcheck` 在 A、B、C 三层测试集上统计链接可解析率和 C 系列通过率 |
 | 检索 | `tools/search-eval` |
 | 前端 | Vitest 单元测试；Playwright 测前端（模拟 IPC）；bridge.js 用 Playwright 跑真实页面测试 |
-| 端到端 | Windows/Linux 用 tauri-driver（WebDriver）；macOS 没有 WKWebView 驱动，改用应用内的 `CHIMERA_SMOKE` 状态机（沿用 v1 的冒烟思路） |
+| 端到端 | 桌面三平台使用 `CHIMERA_SMOKE` 验证真实 WebView 中的隔离和导航，基准书渲染按本机文件门控 |
 | 性能 | criterion 基准测试（打开、建索引、搜索）；基准书相关测试按文件是否存在门控 |
 
-CI 矩阵：macOS、Windows、Ubuntu 三平台运行 `cargo test` 和 `clippy -D warnings`；前端跑 lint、typecheck 和 Vitest；Windows job 用 hhc.exe 编译样本。
+[v2 CI](../.github/workflows/ci-v2.yml) 在 macOS、Windows、Ubuntu 上运行 Rust 测试、Clippy 和 WebView 冒烟。Ubuntu 另跑格式检查、正式配置测试、IPC 契约检查及前端 lint、类型检查、Vitest 和 Playwright。
