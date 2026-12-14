@@ -1,6 +1,12 @@
 use super::*;
 use chimera_testkit::built_fixtures;
 
+fn build(path: &Path, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
+    let chm = Chm::open_path(path)?;
+    let paths = PathIndex::build(chm.container().as_ref());
+    build_chm(&chm, &paths, dir, book)
+}
+
 #[test]
 fn fixture_search_expectations() -> anyhow::Result<()> {
     let mut checked = 0;

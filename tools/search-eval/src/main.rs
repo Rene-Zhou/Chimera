@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use chimera_chm::encoding::{decode, detect_page_encoding};
 use chimera_chm::{Chm, Entry};
+use chimera_content::path::PathIndex;
 use chimera_content::text::extract_text;
 use chimera_index::{BookIndex, MatchMode, PageInput, PageSourceError, Scope, SearchQuery};
 use chimera_locator::BookId;
@@ -46,11 +47,6 @@ struct Relevant {
     grade: u8,
 }
 
-fn build(path: &Path, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
-    let chm = Chm::open_path(path).map_err(|_| anyhow::anyhow!("打开 CHM 失败"))?;
-    build_chm(&chm, dir, book)
-}
-
 fn html_entry(e: &Entry) -> bool {
     !e.is_system()
         && !e.is_dir()
@@ -70,11 +66,11 @@ fn read_page(chm: &Chm, entry: &Entry) -> Result<Vec<u8>, PageSourceError> {
         })
 }
 
-fn build_chm(chm: &Chm, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
+fn build_chm(chm: &Chm, paths: &PathIndex, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
     let encoding = chm
         .default_encoding()
         .map_err(|_| anyhow::anyhow!("读取编码失败"))?;
-    let toc = Toc::read(chm)?;
+    let toc = Toc::read(chm, paths)?;
     let reader = chm.container();
     // 与桌面宿主使用相同的页面范围、读取上限和目录来源。
     let mut entries = reader
@@ -210,7 +206,10 @@ impl Report {
         ensure!(gold.book_sha256 == book, "书与金标的 SHA-256 不符");
         let tmp = tempfile::tempdir()?;
         let start = Instant::now();
-        let (index, toc) = build(book_path, &tmp.path().join("index"), book)?;
+        let chm = Chm::open_path(book_path).map_err(|_| anyhow::anyhow!("打开 CHM 失败"))?;
+        let reader = chm.container();
+        let paths = PathIndex::build(reader.as_ref());
+        let (index, toc) = build_chm(&chm, &paths, &tmp.path().join("index"), book)?;
         let duration = start.elapsed();
         self.books += 1;
         self.build += duration;
@@ -239,11 +238,22 @@ impl Report {
                 scope,
                 limit: 10,
             };
-            let relevant = case
-                .relevant
-                .iter()
-                .map(|r| (r.path.to_lowercase(), r.grade))
-                .collect::<HashMap<_, _>>();
+            let mut relevant = HashMap::new();
+            for page in &case.relevant {
+                let path = match paths.lookup_unique(&page.path) {
+                    Some(id) => &reader.entries()[id].path,
+                    None => {
+                        // 逐书开发集仍将缺页计作未命中，但不能按条目顺序消歧。
+                        ensure!(
+                            paths.lookup(&page.path).is_none(),
+                            "{} 目标页有歧义",
+                            case.id
+                        );
+                        &page.path
+                    }
+                };
+                relevant.insert(path, page.grade);
+            }
             ensure!(
                 relevant.values().any(|g| *g == 2) && relevant.values().all(|g| matches!(g, 1 | 2)),
                 "{} 等级错误",
@@ -258,7 +268,7 @@ impl Report {
             let grades = hits
                 .hits
                 .iter()
-                .map(|h| relevant.get(&h.path.to_lowercase()).copied().unwrap_or(0))
+                .map(|h| relevant.get(&h.path).copied().unwrap_or(0))
                 .collect::<Vec<_>>();
             if case.kind == "variant" {
                 let simplified = zhconv::zhconv(&case.q, zhconv::Variant::ZhHans);

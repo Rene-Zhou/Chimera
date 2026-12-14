@@ -28,11 +28,10 @@ impl Toc {
             .ok_or_else(|| anyhow::anyhow!("目录范围不存在或不唯一"))
     }
 
-    pub fn read(chm: &Chm) -> Result<Self> {
+    pub fn read(chm: &Chm, paths: &PathIndex) -> Result<Self> {
         let sitemap = chm.toc().map_err(|_| anyhow::anyhow!("读取目录失败"))?;
         let base = sitemap.source.as_deref().unwrap_or("/");
         let reader = chm.container();
-        let paths = PathIndex::build(reader.as_ref());
         let encoding = encoding_for_lcid(reader.header_lcid());
         Self::from_items(&sitemap.items, |href| {
             [base, "/"].into_iter().find_map(|base| {

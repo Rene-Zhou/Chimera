@@ -234,8 +234,14 @@ pub fn resolve_other_book_path(raw_path: &str, path_encoding: &'static Encoding)
 /// 大小写不敏感、容错的路径索引。由书的非目录条目构建一次，之后只读。
 #[derive(Debug, Default)]
 pub struct PathIndex {
-    exact: HashMap<String, usize>,
-    folded: HashMap<String, usize>,
+    exact: HashMap<String, Matches>,
+    folded: HashMap<String, Matches>,
+}
+
+#[derive(Debug)]
+struct Matches {
+    first: usize,
+    ambiguous: bool,
 }
 
 impl PathIndex {
@@ -247,19 +253,41 @@ impl PathIndex {
             if entry.is_dir() {
                 continue;
             }
-            result.exact.entry(entry.path.clone()).or_insert(i);
-            result.folded.entry(fold(&entry.path)).or_insert(i);
+            result.insert(&entry.path, i);
         }
         result
+    }
+
+    fn insert(&mut self, path: &str, first: usize) {
+        for (map, key) in [
+            (&mut self.exact, path.to_owned()),
+            (&mut self.folded, fold(path)),
+        ] {
+            map.entry(key)
+                .and_modify(|m| m.ambiguous = true)
+                .or_insert(Matches {
+                    first,
+                    ambiguous: false,
+                });
+        }
+    }
+
+    fn matches(&self, path: &str) -> Option<&Matches> {
+        self.exact
+            .get(path)
+            .or_else(|| self.folded.get(&fold(path)))
     }
 
     /// 查找 [`LinkTarget::Internal`] 的 `path` 对应的条目下标。先精确匹配，再做大小写不敏感匹配
     /// （Unicode 简单大小写折叠）。
     pub fn lookup(&self, path: &str) -> Option<usize> {
-        self.exact
-            .get(path)
-            .or_else(|| self.folded.get(&fold(path)))
-            .copied()
+        self.matches(path).map(|m| m.first)
+    }
+
+    /// 与 [`Self::lookup`] 一样先精确匹配，只有无精确条目时才做 Unicode 简单大小写折叠。
+    /// 返回该优先级下唯一条目的下标。缺失或有多个候选时返回 `None`。
+    pub fn lookup_unique(&self, path: &str) -> Option<usize> {
+        self.matches(path).filter(|m| !m.ambiguous).map(|m| m.first)
     }
 }
 
@@ -274,4 +302,30 @@ fn fold(path: &str) -> String {
                 .unwrap_or(c)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_lookup_checks_only_the_best_matching_key() {
+        let mut index = PathIndex::default();
+        for (i, path) in ["/ςa", "/σa", "/Σa", "/Σa", "/ß", "/aa", "/Aa"]
+            .iter()
+            .enumerate()
+        {
+            index.insert(path, i);
+        }
+        assert_eq!(index.lookup_unique("/ςa"), Some(0));
+        assert_eq!(index.lookup_unique("/σa"), Some(1));
+        assert_eq!(index.lookup_unique("/Σa"), None); // 精确键也重复
+        assert_eq!(index.lookup_unique("/ΣA"), None);
+        assert_eq!(index.lookup_unique("/AA"), None);
+        assert_eq!(index.lookup_unique("/Aa"), Some(6));
+        assert_eq!(index.lookup_unique("/ẞ"), Some(4));
+        assert_eq!(index.lookup_unique("/ss"), None);
+        assert_eq!(index.lookup("/Σa"), Some(2));
+        assert_eq!(index.lookup("/ΣA"), Some(0));
+    }
 }

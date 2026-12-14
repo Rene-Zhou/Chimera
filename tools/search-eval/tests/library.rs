@@ -58,6 +58,7 @@ fn invoke(root: &Path, args: &[&str], ok: bool) -> String {
             "44f1b5a8",
             "3f76b6ef",
             "brass shutter",
+            "xsos",
             "port",
             "beacon",
             "chapter",
@@ -238,7 +239,8 @@ fn rejects_duplicate_identity_labels_and_ambiguous_entries() -> Result<()> {
     let original =
         fs::read(chimera_testkit::fixtures_dir().join("chm-built/chmcmd/p3-search.chm"))?;
     for (renamed, target) in [
-        ("/LOG.htm", "/log.htm"),
+        ("/LOG.htm", "/Log.htm"),
+        ("/log.htm", "/log.htm"),
         ("/a#b.htm", "/a#b.htm"),
         ("/sos.htm", "/sos.htm"),
     ] {
@@ -259,6 +261,108 @@ fn rejects_duplicate_identity_labels_and_ambiguous_entries() -> Result<()> {
         invoke(root, &[CHECK, MANIFEST], true);
         fs::write(root.join(MANIFEST), bad.to_string())?;
         invoke(root, &[CHECK, MANIFEST], false);
+    }
+    Ok(())
+}
+
+// 只替换 A 层 PMGL 中的等长路径。XSOS 只出现在 /log.htm 正文。
+fn renamed_pages(root: &Path, log: &str, sos: &str) -> Result<Value> {
+    let mut data = sample(root)?;
+    let mut bytes =
+        fs::read(chimera_testkit::fixtures_dir().join("chm-built/chmcmd/p3-search.chm"))?;
+    for (old, new) in [("/log.htm", log), ("/sos.htm", sos)] {
+        let start = bytes
+            .windows(old.len())
+            .position(|s| s == old.as_bytes())
+            .unwrap();
+        bytes[start..start + old.len()].copy_from_slice(new.as_bytes());
+    }
+    data["books"][A] = json!(BookId::from_content(&bytes));
+    fs::write(root.join(A), bytes)?;
+    data["queries"] = json!([{"q":"XSOS","relevant":{(A):[{"path":"/ΣA.htm","grade":2}]}}]);
+    Ok(data)
+}
+
+#[test]
+fn ambiguous_sigma_is_rejected_before_scoring_in_either_order() -> Result<()> {
+    for (log, sos) in [("/ςa.htm", "/σa.htm"), ("/σa.htm", "/ςa.htm")] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = renamed_pages(root, log, sos)?;
+        let raw = data.to_string().replace('Σ', r"\u03a3");
+        fs::write(root.join(MANIFEST), &raw)?;
+        invoke(root, &[DEV, MANIFEST], false);
+        invoke(root, &[CHECK, MANIFEST], false);
+        invoke(root, &[SAVE, MANIFEST, FREEZE], false);
+        assert!(!root.join(FREEZE).exists());
+        // 匹配的旧冻结记录也不能绕过目标页校验。
+        let frozen = json!({"manifest_sha256":BookId::from_content(raw.as_bytes()),
+                            "books":2,"queries":1,"pairs":1});
+        fs::write(root.join(FREEZE), frozen.to_string())?;
+        invoke(root, &[CHECK, MANIFEST, FREEZE], false);
+        invoke(root, &[RUN, MANIFEST, FREEZE], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_path_wins_and_unique_fold_resolves_to_the_actual_page() -> Result<()> {
+    for (log, sos, target, score) in [
+        ("/ςa.htm", "/sos.htm", "/ΣA.htm", "1/1"),
+        ("/σa.htm", "/ςa.htm", "/σa.htm", "1/1"),
+        ("/σa.htm", "/ςa.htm", "/ςa.htm", "0/1"),
+        ("/log.htm", "/LOG.htm", "/log.htm", "1/1"),
+        ("/log.htm", "/LOG.htm", "/LOG.htm", "0/1"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut data = renamed_pages(root, log, sos)?;
+        data["queries"][0]["relevant"][A][0]["path"] = target.into();
+        fs::write(root.join(MANIFEST), data.to_string())?;
+        invoke(root, &[CHECK, MANIFEST], true);
+        invoke(root, &[SAVE, MANIFEST, FREEZE], true);
+        for output in [
+            invoke(root, &[DEV, MANIFEST], true),
+            invoke(root, &[RUN, MANIFEST, FREEZE], true),
+        ] {
+            assert!(
+                output.contains(&format!("查询与目标书配对 Top-3 {score}")),
+                "{output}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_book_grades_use_the_same_path_identity() -> Result<()> {
+    for (log, sos, target, score) in [
+        ("/ςa.htm", "/σa.htm", "/ΣA.htm", None),
+        ("/ςa.htm", "/sos.htm", "/ΣA.htm", Some("100.00%")),
+        ("/log.htm", "/LOG.htm", "/LOG.htm", Some("0.00%")),
+        ("/log.htm", "/LOG.htm", "/log.htm", Some("100.00%")),
+        ("/log.htm", "/sos.htm", "/absent.htm", Some("0.00%")),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = renamed_pages(root, log, sos)?;
+        let gold = json!({
+            "schema_version":1,"book":A,"book_sha256":data["books"][A],
+            "queries":[{"id":"case-1","kind":"latin","q":"XSOS",
+                        "relevant":[{"path":target,"grade":2}]}]
+        });
+        fs::write(root.join(format!("{A}.gold.json")), gold.to_string())?;
+        let output = Command::new(env!("CARGO_BIN_EXE_chimera-search-eval"))
+            .env("CHIMERA_CORPUS_C", root)
+            .current_dir(root)
+            .args(["--gold-dir", "."])
+            .output()?;
+        assert_eq!(output.status.success(), score.is_some());
+        if let Some(score) = score {
+            assert!(String::from_utf8(output.stdout)?.contains(&format!("非question 1 {score}")));
+        } else {
+            assert!(!String::from_utf8(output.stderr)?.contains(target));
+        }
     }
     Ok(())
 }

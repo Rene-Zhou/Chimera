@@ -1,6 +1,6 @@
 //! 跨书清单 v1。先验证原始输入和分母，逐书检查可索引页面，不调用检索。
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -135,11 +135,6 @@ impl Manifest {
             let chm = Chm::open(Arc::new(BytesSource::new(bytes)))?;
             let reader = chm.container();
             let paths = PathIndex::build(reader.as_ref());
-            // 路径索引在大小写冲突时会选一个条目。评测不能凭这个顺序消歧。
-            let mut counts = HashMap::new();
-            for entry in reader.entries().iter().filter(|e| html_entry(e)) {
-                *counts.entry(entry.path.to_lowercase()).or_insert(0usize) += 1;
-            }
             let mut checked = HashSet::new();
             for pages in self
                 .queries
@@ -148,12 +143,11 @@ impl Manifest {
             {
                 let mut seen = HashSet::new();
                 for page in pages {
-                    let id = paths.lookup(&page.path).context("目标页不存在")?;
+                    let id = paths
+                        .lookup_unique(&page.path)
+                        .context("目标页不存在或有歧义")?;
                     let entry = &reader.entries()[id];
-                    ensure!(
-                        counts.get(&entry.path.to_lowercase()) == Some(&1) && seen.insert(id),
-                        "目标页重复、有歧义或不可索引"
-                    );
+                    ensure!(html_entry(entry) && seen.insert(id), "目标页重复或不可索引");
                     Locator::page(book.clone(), &entry.path).validate()?;
                     // 预检只读目标页。实际评测由建索引路径读取全部页面。
                     if dir.is_none() && checked.insert(id) {
@@ -163,7 +157,7 @@ impl Manifest {
                 }
             }
             if let Some(dir) = dir {
-                let (index, _) = build_chm(&chm, &dir.join(book.as_str()), book.clone())?;
+                let (index, _) = build_chm(&chm, &paths, &dir.join(book.as_str()), book.clone())?;
                 indexes.insert(book.clone(), index);
             }
         }
