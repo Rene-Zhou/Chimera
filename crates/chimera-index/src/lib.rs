@@ -171,6 +171,7 @@ pub struct BookIndex {
     book: BookId,
     fields: storage::Fields,
     searcher: tantivy::Searcher,
+    _usage: std::sync::Arc<std::fs::File>,
 }
 
 impl BookIndex {
@@ -192,6 +193,12 @@ impl BookIndex {
     /// 打开已有索引。目录不存在或 schema 版本不一致时返回 `Ok(None)`。
     pub fn open(dir: &Path) -> Result<Option<Self>, IndexError> {
         storage::open(dir)
+    }
+
+    /// 在发布锁内清理可信缓存根下 `indexes/<BookId>` 的自有索引文件。
+    /// 目录不存在时成功；索引在用、无法核实归属或遇到链接时返回错误，可稍后重试。
+    pub fn remove_cached(cache_root: &Path, book: &BookId) -> Result<(), IndexError> {
+        storage::remove_cached(cache_root, book)
     }
 
     /// 索引所属的书。
