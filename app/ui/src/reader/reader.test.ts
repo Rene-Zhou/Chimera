@@ -12,7 +12,7 @@ import { makeTab, tabById, useTabs } from "../state/tabs";
 import { closeFind, findStep, onFindPageReady, onFindResult, openFind, pauseFind, setFindQuery, useFind, watchFindSource } from "./find";
 import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
-import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
+import { flushPositions, rememberPosition, resetPositions, savedPosition } from "./positions";
 import { restoreTabs, snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
@@ -358,12 +358,13 @@ describe("阅读位置（F11）", () => {
       vi.useRealTimers();
     }
   });
-  it("尚未写入的位置优先；打开文件时按书库找到 BookId 再取位置", async () => {
+  it("尚未写入的位置优先，位置只按宿主确认的 BookId 读取", async () => {
     rememberPosition({ book: BOOK, path: "/pending.htm", progress: 0.7 });
     expect((await savedPosition(BOOK))?.path).toBe("/pending.htm");
     resetPositions();
-    expect((await positionForFile("/b/a.chm"))?.path).toBe("/saved.htm");
-    expect(await positionForFile("/b/other.chm")).toBeNull();
+    expect((await savedPosition(BOOK))?.path).toBe("/saved.htm");
+    expect(await savedPosition("b".repeat(64))).toBeNull();
+    expect(ipc.calls.map(c => c.command)).toEqual(["position_get", "position_get"]);
   });
 });
 
@@ -384,9 +385,9 @@ describe("标签恢复（F11）", () => {
       expect(snapshotTabs().tabs[0]).not.toHaveProperty("query");
     }
   });
-  it("文件已替换，Rust 拒绝旧位置时用同一路径打开新书，不沿用旧书的位置", async () => {
+  it.each([true, false])("失效位置回退时保留原书身份，拒绝错误会话，文件替换 %s", async (replaced) => {
     const file = "/b/a.chm";
-    const book = "b".repeat(64);
+    const book = replaced ? "b".repeat(64) : BOOK;
     const locator = { book: BOOK, path: "/old.htm" };
     useSettings.setState({ sessionTabs: { active: 0, tabs: [{ file, book: BOOK, kind: "page", locator, query: "old=1" }] } });
     const ipc = installIpc({
@@ -397,8 +398,15 @@ describe("标签恢复（F11）", () => {
       book_toc: () => ({ book, nodes: [] }),
       library_list: () => ({ books: [] }),
     });
-    expect(await restoreTabs()).toBe(1);
-    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([{ path: file, locator }, { path: file }]);
+    expect(await restoreTabs()).toBe(replaced ? 0 : 1);
+    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
+      { path: file, locator, expectedBook: BOOK }, { path: file, expectedBook: BOOK },
+    ]);
+    if (replaced) {
+      expect(useTabs.getState().tabs).toHaveLength(0);
+      expect(ipc.calls).toContainEqual({ command: "close_session", args: { session: "new" } });
+      return;
+    }
     expect(useTabs.getState().tabs[0]).toMatchObject({ bookId: book, pendingReveal: null, url: "chm://localhost/new/new.htm" });
   });
   beforeEach(() => {

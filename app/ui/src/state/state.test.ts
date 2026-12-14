@@ -80,6 +80,7 @@ describe("parseSettings", () => {
 
 describe("search 辅助", () => {
   it("searchInput 按范围构造契约输入", () => {
+    expect(searchInput("  A A ", "chapter", true, { session: "s", chapterNode: 0, countOnly: true })).toEqual({ scope: { type: "session", session: "s", toc_node: 0 }, query: "  A A ", exact: true, limit: 0 });
     expect(searchInput("  ", "book", false, { session: "s", chapterNode: null })).toBeNull();
     expect(searchInput("火球", "book", true, { session: "s", chapterNode: 3 })).toEqual({ scope: { type: "session", session: "s" }, query: "火球", exact: true, limit: 200 });
     expect(searchInput("火球", "chapter", false, { session: "s", chapterNode: 3 })).toEqual({ scope: { type: "session", session: "s", toc_node: 3 }, query: "火球", exact: false, limit: 200 });
@@ -111,7 +112,7 @@ describe("书库与书签辅助", () => {
   });
   it("搜索概况：用 total_pages 展示页数并判断是否截断", async () => {
     const { summarize } = await import("./search");
-    const hit = { match_count: 3 } as never;
+    const hit = { match_count: 56, matches_total: 3 } as never;
     expect(summarize({ schema_version: 1, unavailable_books: [], groups: [{ book: "b", total_pages: 250, hits: [hit, hit] }] })).toEqual({ matches: 6, shown: 2, pages: 250, truncated: true });
   });
 });
