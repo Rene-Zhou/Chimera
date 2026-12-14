@@ -3,16 +3,15 @@
  * 及其阅读位置）记入设置 `session.tabs`，重启后按顺序重新打开并激活原来的标签。
  *
  * - 保存文件路径、BookId、Locator 和独立的查询串，不保存会话凭证或内容地址；
- * - 每个标签各自 `open_book` 取得独立会话（与新建标签相同的隔离规则）；文件已移动或校验失败的标签跳过，
- *   结束时提示一次；文件内容变了（BookId 不同）时拒绝打开；
+ * - 只恢复当前书库中可见的书，以最新路径按 BookId 校验并为每个标签取得独立会话。
+ *   已移出书库的标签静默跳过，文件不可用或校验失败时在结束后提示一次；
  * - 恢复期间不保存，避免把部分结果写回；用户关闭全部标签后保存空列表，下次启动不再恢复。
  */
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { documentQuery, entryPath, pageUrl, queryContainsSession } from "../lib/paths";
-import { adoptOpened, openSavedBook } from "../state/actions";
-import { useBooks } from "../state/books";
-import { useLibrary, unavailableFile } from "../state/library";
+import { documentQuery, queryContainsSession } from "../lib/paths";
+import { restoreBookTab } from "../state/actions";
+import { libraryFile, useLibrary } from "../state/library";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
 import { useTabs } from "../state/tabs";
 import { notify } from "../state/ui";
@@ -22,10 +21,6 @@ let restoring = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSaved = "";
 
-function fileFor(book: string, session: string): string | null {
-  return useLibrary.getState().books.find((b) => b.book === book)?.file ?? useBooks.getState().sessions[session]?.info.file ?? null;
-}
-
 /** 当前标签的快照。 */
 export function snapshotTabs(): SavedTabs {
   const { tabs, activeId } = useTabs.getState();
@@ -33,7 +28,7 @@ export function snapshotTabs(): SavedTabs {
   let active = 0;
   for (const tab of tabs) {
     if (out.length >= MAX_SAVED_TABS) break;
-    const file = fileFor(tab.bookId, tab.session);
+    const file = libraryFile(tab.bookId);
     if (!file) continue;
     if (tab.id === activeId) active = out.length;
     let locator: Locator | null = null;
@@ -60,13 +55,19 @@ export function saveTabsNow() {
   useSettings.getState().set("sessionTabs", snap);
 }
 
-/** 订阅标签变化（防抖保存），返回注销函数。 */
+/** 移出或重新定位不会关闭现有标签，也需要更新重启快照。 */
 export function watchTabsForRestore(): () => void {
-  return useTabs.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs && s.activeId === prev.activeId) return;
+  const schedule = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(saveTabsNow, SAVE_DEBOUNCE_MS);
+  };
+  const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.tabs !== prev.tabs || s.activeId !== prev.activeId) schedule();
   });
+  const offLibrary = useLibrary.subscribe((s, prev) => {
+    if (s.revision !== prev.revision && useTabs.getState().tabs.length) schedule();
+  });
+  return () => { offTabs(); offLibrary(); };
 }
 
 /**
@@ -82,25 +83,14 @@ export async function restoreTabs(): Promise<number> {
   let activeId: string | null = null;
   try {
     for (const [i, entry] of saved.tabs.entries()) {
-      let opened;
-      const path = useLibrary.getState().books.find(b => b.book === entry.book)?.file ?? entry.file;
       try {
-        opened = await openSavedBook(path, entry.book, entry.locator);
-      } catch (e) {
-        if (unavailableFile(e)) {
-          useLibrary.getState().mark(entry.book, true);
-        }
+        const tab = await restoreBookTab(entry);
+        if (!tab) continue;
+        restored += 1;
+        if (i === saved.active) activeId = tab.id;
+      } catch {
         failed += 1;
-        continue;
       }
-      // 只在 Rust 校验并返回原书的定位时恢复查询，回退到默认页时丢弃旧参数。
-      if (opened.locator && entry.query !== undefined && !queryContainsSession(entry.query, opened.session)) {
-        const url = pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, entry.query);
-        if (url) opened = { ...opened, url };
-      }
-      const tab = adoptOpened(opened, { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: entry.kind === "home" });
-      restored += 1;
-      if (i === saved.active) activeId = tab.id;
     }
   } finally {
     restoring = false;

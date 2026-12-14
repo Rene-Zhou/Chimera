@@ -40,7 +40,7 @@ export interface ReaderHooks {
   /** 后退 / 前进是否可用（页面工具栏按钮状态）。 */
   canGo?(tab: Tab, direction: -1 | 1): boolean;
   /** 用户打开一本书（未指定位置）时要恢复的阅读位置（F11）。 */
-  resolveOpenLocator?(file: string): Promise<Locator | null>;
+  resolveOpenLocator?(book: string): Promise<Locator | null>;
 }
 
 const registered: ReaderHooks[] = [];
@@ -67,12 +67,12 @@ export function hooksCanGo(tab: Tab, direction: -1 | 1): boolean {
 }
 
 /** 第一个给出结果的 `resolveOpenLocator`。 */
-export async function hooksOpenLocator(file: string): Promise<Locator | null> {
+export async function hooksOpenLocator(book: string): Promise<Locator | null> {
   for (const h of registered) {
     if (!h.resolveOpenLocator) continue;
     try {
-      const locator = await h.resolveOpenLocator(file);
-      if (locator) return locator;
+      const locator = await h.resolveOpenLocator(book);
+      if (locator?.book === book) return locator;
     } catch {
       // 位置读取失败时按默认页打开。
     }

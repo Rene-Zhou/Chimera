@@ -195,7 +195,21 @@ function mockIpc(data: {
   const tokens = new Map<string, string>();
   // 登记先于命令返回完成，避免 iframe 请求先于注册表更新到达。
   let pending: Promise<void>[] = [];
-  const open = (book: Book, locator: unknown = null) => {
+  const byFile = (path: unknown) => {
+    const book = data.books.find(b => b.file === path || b.file.replace("/books/", "/moved/") === path);
+    return book ? { ...book, file: String(path) } : fail("not_found");
+  };
+  const canonicalPath = (book: Book, path: string) =>
+    book.pages.find(p => p === path) ?? book.pages.find(p => p.toLowerCase() === path.toLowerCase());
+  function register(book: Book, reading: boolean) {
+    const old = library.find(b => b.book === book.id) ?? allBooks.find(b => b.book === book.id)!;
+    const updated = { ...old, file: book.file, last_opened_at: reading ? 1_800_000_000 + seq : old.last_opened_at };
+    const keep = library.filter(b => b.book !== book.id && b.file !== book.file);
+    library.splice(0, library.length, ...keep, updated);
+    save("mock-library", library);
+    return updated;
+  }
+  const open = (book: Book, locator: Mark["locator"] | null = null, fork = false) => {
     seq += 1;
     sessionStorage.setItem("mock-seq", String(seq));
     const token = `TOKEN${seq}`.padEnd(43, "x");
@@ -204,19 +218,14 @@ function mockIpc(data: {
     sessions.set(session, { book, base });
     tokens.set(session, token);
     pending.push(registry("open", token, book.id));
-    let lib = library.find((l) => l.book === book.id);
-    if (!lib) {
-      lib = { ...allBooks.find((l) => l.book === book.id)! };
-      library.push(lib);
-    }
-    lib.last_opened_at = 1_800_000_000 + seq;
-    save("mock-library", library);
+    // open_book 在返回前提交路径和阅读时间。fork 和关闭只操作会话，不会重新登记或撤销登记。
+    if (!fork) register(book, true);
     return {
       info: { schema_version: 1, book: book.id, file: book.file, title: book.title, default_topic: book.defaultPage, lcid: 1033, encoding: "utf-8", entry_count: 10, keyword_count: book.index.length },
       session,
       content_base: base,
       // 与 Rust 一致：带 Locator 打开时直接在该页打开。
-      url: base + ((locator as { path?: string } | null)?.path ?? book.defaultPage).slice(1).split("/").map(encodeURIComponent).join("/"),
+      url: base + (locator?.path ?? book.defaultPage).slice(1).split("/").map(encodeURIComponent).join("/"),
       locator,
     };
   };
@@ -267,7 +276,7 @@ function mockIpc(data: {
       sessionStorage.setItem("mock-settings", JSON.stringify(settings));
       return null;
     },
-    library_list: () => ({ schema_version: 1, books: library }),
+    library_list: () => ({ schema_version: 1, books: structuredClone(library) }),
     library_remove: (a) => {
       const i = library.findIndex((l) => l.book === a.book);
       if (i >= 0) library.splice(i, 1);
@@ -276,23 +285,19 @@ function mockIpc(data: {
     },
     pick_book: () => "__pick" in w ? w.__pick : data.pick,
     library_add: (a) => {
-      const file = String(a.path);
-      const entry = allBooks.find((b) => b.file === file || b.file.replace("/books/", "/moved/") === file);
-      if (!entry) return fail("not_found");
-      if (a.expectedBook && entry.book !== a.expectedBook) return fail("invalid_input");
-      const old = library.find((b) => b.book === entry.book);
-      const updated = { ...(old ?? entry), file };
-      if (old) Object.assign(old, updated);
-      else library.push(updated);
-      save("mock-library", library);
-      return updated;
+      const book = byFile(a.path);
+      if (a.expectedBook && book.id !== a.expectedBook) return fail("invalid_input");
+      return register(book, false);
     },
     open_book: (a) => {
-      const book = data.books.find((b) => b.file === a.path || b.file.replace("/books/", "/moved/") === a.path);
-      if (!book) return fail("not_found");
+      const locator = a.locator as Mark["locator"] | undefined;
+      if (a.expectedBook && locator && locator.book !== a.expectedBook) return fail("invalid_input");
+      const book = byFile(a.path);
       if (a.expectedBook && a.expectedBook !== book.id) return fail("invalid_input");
-      if (a.locator && !book.pages.includes((a.locator as { path: string }).path)) return fail("not_found");
-      return open(book, a.locator ?? null);
+      if (!locator) return open(book);
+      const path = canonicalPath(book, locator.path);
+      if (!path || locator.book !== book.id) return fail("not_found");
+      return open(book, { ...locator, path });
     },
     close_session: (a) => {
       if (!sessions.delete(a.session as string)) fail("session_closed");
@@ -301,7 +306,7 @@ function mockIpc(data: {
     },
     fork_session: (a) => {
       const source = sessions.get(a.session as string) ?? fail("session_closed");
-      return open((source as { book: Book }).book);
+      return open((source as { book: Book }).book, null, true);
     },
     book_toc: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.toc }),
     book_index: (a) => ({ schema_version: 1, book: sessions.get(a.session as string)?.book.id ?? fail("session_closed"), nodes: sessions.get(a.session as string)!.book.index }),
@@ -340,7 +345,7 @@ function mockIpc(data: {
         return fail("invalid_input");
       }
       if (decoded.includes("\\") || /\/\.\.?(\/|$)/.test(decoded) || /^\/_chimera\//i.test(decoded)) fail("invalid_input");
-      const canonical = book.pages.find((p) => p === decoded) ?? book.pages.find((p) => p.toLowerCase() === decoded.toLowerCase()) ?? null;
+      const canonical = canonicalPath(book, decoded) ?? null;
       const entry = canonical ?? decoded;
       // Locator 写法：字面 # 写作 %23，字面 %23 / %25 写作 %2523 / %2525（与 Rust 一致）。
       const path = entry.replaceAll("%25", "%2525").replaceAll("%23", "%2523").replaceAll("#", "%23");
@@ -422,6 +427,7 @@ function mockIpc(data: {
     if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
     const h = handlers[command];
     if (!h) throw { code: "internal" };
+    if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
     const delay = delays()[command];
     if (delay) await new Promise((r) => setTimeout(r, delay));
     const failure = failures()[command];

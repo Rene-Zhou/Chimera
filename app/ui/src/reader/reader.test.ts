@@ -12,7 +12,7 @@ import { makeTab, tabById, useTabs } from "../state/tabs";
 import { closeFind, findStep, onFindPageReady, onFindResult, openFind, pauseFind, setFindQuery, useFind, watchFindSource } from "./find";
 import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
-import { flushPositions, positionForFile, rememberPosition, resetPositions, savedPosition } from "./positions";
+import { flushPositions, rememberPosition, resetPositions, savedPosition } from "./positions";
 import { restoreTabs, snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
@@ -358,12 +358,13 @@ describe("阅读位置（F11）", () => {
       vi.useRealTimers();
     }
   });
-  it("尚未写入的位置优先；打开文件时按书库找到 BookId 再取位置", async () => {
+  it("尚未写入的位置优先，位置只按宿主确认的 BookId 读取", async () => {
     rememberPosition({ book: BOOK, path: "/pending.htm", progress: 0.7 });
     expect((await savedPosition(BOOK))?.path).toBe("/pending.htm");
     resetPositions();
-    expect((await positionForFile("/b/a.chm"))?.path).toBe("/saved.htm");
-    expect(await positionForFile("/b/other.chm")).toBeNull();
+    expect((await savedPosition(BOOK))?.path).toBe("/saved.htm");
+    expect(await savedPosition("b".repeat(64))).toBeNull();
+    expect(ipc.calls.map(c => c.command)).toEqual(["position_get", "position_get"]);
   });
 });
 

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { BOOKS, MOD, setup } from "./harness";
+import { BOOKS, MOD, openToc, setup } from "./harness";
 
 const signal = BOOKS[0]!;
 const anchors = BOOKS[1]!;
@@ -37,18 +37,83 @@ test("独立添加、取消、错书与重新定位都不打开标签，打开�
   expect((await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({ path });
 });
 
-test("书库身份打开失败可重新定位，恢复标签不误开同路径新书", async ({ page }) => {
+test("书库身份打开失败可重新定位，恢复标签跳过已隐藏的书", async ({ page }) => {
   const removed = "4".repeat(64);
   const tabs = [{ file: anchors.file, book: removed, kind: "home", locator: null }];
   const h = await setup(page, { open: false, settings: { "session.tabs": { active: 0, tabs } } });
-  await expect.poll(async () => (await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({ path: anchors.file, expectedBook: removed });
   await page.keyboard.press(`${MOD}+Shift+L`);
   await page.evaluate(() => { Object.assign(window, { __failures: { open_book: "io" } }); });
   await panel(page).locator(".book").filter({ hasText: "Anchors" }).getByRole("button", { name: /^Anchors/ }).click();
   await expect(panel(page).getByText("文件不可用").first()).toBeVisible();
-  expect((await h.ipc()).filter(c => c.command === "open_book").at(-1)?.args).toEqual({ path: anchors.file, expectedBook: anchors.id });
+  expect((await h.ipc()).filter(c => c.command === "open_book").map(c => c.args)).toEqual([{ path: anchors.file, expectedBook: anchors.id }]);
   await expect(page.getByRole("tab")).toHaveCount(0);
   await expect(panel(page).getByRole("button", { name: /重新定位.*Anchors/ })).toBeVisible();
+});
+
+test("仍可见的原书已被替换，恢复和书库回退始终绑定原身份，不登记替换书", async ({ page }) => {
+  const stale = { book: anchors.id, file: signal.file, title: anchors.title, size: 1, mtime: 1, added_at: 1, last_opened_at: 2 };
+  const locator = { book: stale.book, path: "/index.htm" };
+  await page.addInitScript(({ stale, locator }) => {
+    sessionStorage.setItem("mock-library", JSON.stringify([stale]));
+    sessionStorage.setItem("mock-positions", JSON.stringify({ [stale.book]: locator }));
+  }, { stale, locator });
+  const saved = { book: stale.book, file: stale.file, locator, kind: "page" };
+  const h = await setup(page, { open: false, settings: { "session.tabs": { active: 0, tabs: [saved] } } });
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  const args = { path: signal.file, expectedBook: anchors.id };
+  const opens = async () => (await h.ipc()).filter(c => c.command === "open_book").map(c => c.args);
+  await expect.poll(opens).toEqual([{ ...args, locator }, args]);
+  await panel(page).getByRole("button", { name: /^Anchors/ }).click();
+  await expect.poll(opens).toEqual([{ ...args, locator }, args, { ...args, locator }, args]);
+  await expect(panel(page).getByText("文件不可用")).toBeVisible();
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-library")!))).toEqual([stale]);
+  expect(h.active.size).toBe(0);
+});
+
+for (const source of ["文件选择器", "系统关联"]) {
+  test(`${source} 按路径打开替换书，不传旧书位置或原文`, async ({ page }) => {
+    const stale = { book: anchors.id, file: signal.file, title: anchors.title, size: 1, mtime: 1, added_at: 1, last_opened_at: 2 };
+    const saved = { book: anchors.id, path: "/index.htm", quote: { exact: "old book only" } };
+    await page.addInitScript(({ stale, saved }) => {
+      sessionStorage.setItem("mock-library", JSON.stringify([stale]));
+      sessionStorage.setItem("mock-positions", JSON.stringify({ [saved.book]: saved }));
+    }, { stale, saved });
+    const h = await setup(page, { open: source === "系统关联" });
+    if (source === "文件选择器") {
+      await page.getByRole("button", { name: "打开文件…", exact: true }).click();
+      await expect(h.frame().locator("h1")).toHaveText(signal.title);
+    }
+    const calls = await h.ipc();
+    expect(calls.filter(c => c.command === "open_book").map(c => c.args)).toEqual([{ path: signal.file }]);
+    expect(calls.filter(c => c.command === "position_get").map(c => c.args)).toEqual([{ book: signal.id }]);
+    expect(JSON.stringify(calls)).not.toContain(saved.quote.exact);
+    expect([...h.active.values()]).toEqual([signal.id]);
+    await page.keyboard.press(`${MOD}+Shift+L`);
+    await expect(panel(page).locator(".book-name")).toHaveText([/Signal Station/]);
+  });
+}
+
+test("移出后可继续阅读和派生标签，重启不重新登记，显式打开文件恢复原位置", async ({ page }) => {
+  const h = await setup(page);
+  await openToc(page, "Signal Station", "Beacon");
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  await panel(page).getByRole("button", { name: "从书库移出《Signal Station》" }).click();
+  await expect(panel(page).getByTitle(signal.file)).toHaveCount(0);
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect.poll(() => page.evaluate(book => JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[book]?.path, signal.id)).toBe("/beacon.htm");
+  await page.getByRole("button", { name: "新建标签" }).click();
+  await expect(page.getByRole("button", { name: "搜本书" })).toBeVisible();
+  expect(h.active.size).toBe(2);
+  await page.reload();
+  await expect(page.getByRole("button", { name: "打开文件…", exact: true })).toBeVisible();
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  await expect(panel(page).getByTitle(anchors.file)).toBeVisible();
+  await expect(panel(page).getByTitle(signal.file)).toHaveCount(0);
+  expect((await h.ipc()).filter(c => c.command === "open_book")).toEqual([]);
+  await page.getByRole("button", { name: "打开文件…", exact: true }).click();
+  await expect(h.frame().locator("h1")).toHaveText("Beacon");
+  await expect(panel(page).getByTitle(signal.file)).toBeVisible();
 });
 
 test("精确短语、零号节点和任意深度目录，方向键选择与跳转", async ({ page }) => {
@@ -85,10 +150,13 @@ test("精确短语、零号节点和任意深度目录，方向键选择与跳�
 });
 
 function report() {
-  const locator = { book: anchors.id, path: "/chapter.htm", quote: { exact: "End of the chapter." } };
+  const locator = { book: anchors.id, path: "/CHAPTER.htm", quote: { exact: "Chapter" } };
   const snippet = { text: "中😀End of the chapter.", highlights: [[3, 6]] };
   const hit = { book: anchors.id, path: locator.path, title: "Notes", locator, snippet, score: 0, section_path: ["Part", "Notes"],
-    match_count: 77, matches_total: 23, matches: Array.from({ length: 20 }, () => ({ locator, snippet })) };
+    match_count: 77, matches_total: 23, matches: Array.from({ length: 20 }, (_, i) => ({
+      locator: { ...locator, quote: { exact: i === 3 ? "Photo notes" : i === 19 ? "End of the chapter." : "Legacy target" } },
+      snippet: i === 3 ? { text: "Photo notes", highlights: [[0, 5]] } : i === 19 ? snippet : { text: "Legacy target", highlights: [[0, 6]] },
+    })) };
   const other = { book: signal.id, path: "/beacon.htm" };
   return { schema_version: 1, unavailable_books: [BOOKS[2]!.id], groups: [
     { book: anchors.id, total_pages: 201, hits: [hit] },
@@ -120,7 +188,7 @@ test("无标签全库计数、按书和章节分组、逐页截断、不可用�
   await last.press("Enter");
   await expect(h.frame().locator("[data-chimera-flash]")).toContainText("End of the chapter.");
   expect((await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({
-    path: anchors.file, expectedBook: anchors.id, locator: report().groups[0]!.hits[0]!.locator,
+    path: anchors.file, expectedBook: anchors.id, locator: { book: anchors.id, path: "/CHAPTER.htm", quote: { exact: "End of the chapter." } },
   });
   await page.getByRole("button", { name: "Beacon 第 1 处命中" }).click();
   await expect(h.frame().locator("h1")).toContainText("Beacon");
@@ -128,6 +196,51 @@ test("无标签全库计数、按书和章节分组、逐页截断、不可用�
   await expect(page.getByRole("tab")).toHaveCount(3);
   expect((await h.ipc()).filter(c => c.command === "fork_session").map(c => c.args)).toEqual([{ session: "S1" }]);
   expect([...h.active.values()]).toEqual([anchors.id, signal.id, anchors.id]);
+});
+
+test("展开后的第 4 处使用该处引用，采用宿主返回的规范路径", async ({ page }) => {
+  const h = await setup(page, { open: false });
+  await page.evaluate((__report) => { Object.assign(window, { __report }); }, report());
+  await page.keyboard.press(`${MOD}+Shift+F`);
+  await search(page).fill("End");
+  await panel(page).getByRole("button", { name: "还有 17 处" }).click();
+  await page.getByRole("button", { name: "Notes 第 4 处命中" }).press("Enter");
+  await expect(h.frame().locator("[data-chimera-flash]")).toContainText("Photo notes");
+  expect((await h.ipc()).find(c => c.command === "open_book")?.args).toEqual({
+    path: anchors.file, expectedBook: anchors.id, locator: { book: anchors.id, path: "/CHAPTER.htm", quote: { exact: "Photo notes" } },
+  });
+  await expect(page.getByTestId("content-frame")).toHaveAttribute("src", /\/chapter\.htm$/);
+});
+
+test("全库打开途中移出，旧会话释放，刷新和重启后仍隐藏，显式添加才恢复", async ({ page }) => {
+  const h = await setup(page);
+  await page.evaluate((__report) => {
+    const __holdOpen = new Promise(resolve => window.addEventListener("release-open", resolve, { once: true }));
+    Object.assign(window, { __report, __holdOpen });
+  }, report());
+  await page.keyboard.press(`${MOD}+Shift+F`);
+  await panel(page).getByRole("button", { name: "书库", exact: true }).click();
+  await search(page).fill("End");
+  await page.getByRole("button", { name: "Notes 第 1 处命中" }).click();
+  await expect.poll(async () => (await h.ipc()).filter(c => c.command === "open_book").length).toBe(2);
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  await panel(page).getByRole("button", { name: "从书库移出《Anchors》" }).click();
+  await page.evaluate(() => window.dispatchEvent(new Event("release-open")));
+  await expect(panel(page).getByTitle(anchors.file)).toHaveCount(0);
+  await expect.poll(async () => (await h.ipc()).filter(c => c.command === "close_session").length).toBe(1);
+  expect([...h.active.values()]).toEqual([signal.id]);
+  const visible = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-library") ?? "[]").map((b: { book: string }) => b.book));
+  expect(await visible()).toEqual(expect.arrayContaining([signal.id, BOOKS[2]!.id]));
+  expect(await visible()).not.toContain(anchors.id);
+  await page.reload();
+  await expect(page.getByTestId("left-panel")).toBeVisible();
+  await page.keyboard.press(`${MOD}+Shift+L`);
+  await expect(panel(page).getByTitle(signal.file)).toBeVisible();
+  await expect(panel(page).getByTitle(anchors.file)).toHaveCount(0);
+  await pick(page, anchors.file);
+  await panel(page).getByRole("button", { name: "添加书籍…" }).click();
+  await expect(panel(page).getByTitle(anchors.file)).toBeVisible();
+  expect(await visible()).toContain(anchors.id);
 });
 
 for (const mode of ["light", "dark"]) {

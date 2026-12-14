@@ -12,6 +12,7 @@
  */
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
+import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
 import { treeFrom, useBooks, type OpenSession } from "./books";
@@ -19,7 +20,8 @@ import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
 import { makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
-import { useLibrary, unavailableFile } from "./library";
+import { bookAt, libraryFile, unavailableFile, useLibrary, withBookOperation } from "./library";
+import type { SavedTab } from "./settings";
 import { useLayout, leftVisible } from "./layout";
 import i18n from "../i18n";
 
@@ -142,76 +144,122 @@ function pageTabFor(s: OpenSession, opts: { url?: string; path?: string | null; 
   });
 }
 
-/** 按身份恢复。只有保存的位置允许回退到默认页，重试始终校验同一本书。 */
-export async function openSavedBook(path: string, expectedBook: string, locator?: Locator | null): Promise<OpenedBook> {
-  const args = { path, expectedBook };
-  let opened: OpenedBook;
-  try {
-    opened = await invokeCommand("open_book", locator ? { ...args, locator } : args);
-  } catch (e) {
-    if (!locator || !["not_found", "invalid_input"].includes(errorCode(e))) throw e;
-    opened = await invokeCommand("open_book", args);
-  }
-  if (opened.info.book !== expectedBook || (opened.locator && opened.locator.book !== expectedBook)) {
-    await closeSession(opened.session);
-    throw { code: "invalid_input" };
-  }
-  return opened;
-}
-
 interface BookTarget {
   expectedBook?: string;
+  /** 用户指定的精确目标。只有阅读位置和标签快照才允许回退。 */
   locator?: Locator;
   query?: string | null;
   valid?: () => boolean;
 }
 
-/** 直接选文件可只传路径。书库、搜索、深链接及保存的位置都绑定书籍身份。 */
-export async function openBookFile(path: string, target: BookTarget = {}): Promise<boolean> {
-  const { locator, query, valid } = target;
-  let expectedBook = target.expectedBook ?? locator?.book;
+/** 用户主动选文件：先绑定实际文件，再在同一会话内解析该书的位置。失效位置保留默认页。 */
+async function resumeFile(opened: OpenedBook, valid: () => boolean): Promise<OpenedBook> {
+  const saved = await hooksOpenLocator(opened.info.book);
+  if (!saved || !valid()) return opened;
+  const session = { session: opened.session, contentBase: opened.content_base };
+  const resolved = await resolveTarget(session, {
+    path: saved.path, fragment: saved.fragment ?? null, reveal: { locator: stripBook(saved), highlight: false },
+  }, true);
+  if (!resolved?.exists || !resolved.url.startsWith(opened.content_base)) return opened;
+  return { ...opened, url: resolved.url, locator: { ...saved, path: resolved.path } };
+}
+
+/** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。 */
+async function openById(path: string, expectedBook: string, locator: Locator | null, exact: boolean, valid: () => boolean) {
+  const args = { path, expectedBook };
+  if (!locator) return invokeCommand("open_book", args);
+  if (locator.book !== expectedBook) throw { code: "invalid_input" };
   try {
-    let opened: OpenedBook;
-    if (locator) {
-      // 精确目标失效时不能改跳默认页。
-      opened = await invokeCommand("open_book", { path, locator, expectedBook: expectedBook ?? locator.book });
-    } else {
-      const saved = await hooksOpenLocator(path);
-      expectedBook ??= saved?.book;
-      opened = expectedBook
-        ? await openSavedBook(path, expectedBook, saved?.book === expectedBook ? saved : null)
-        : await invokeCommand("open_book", { path });
-    }
-    if ((valid && !valid()) || (locator && (opened.info.book !== expectedBook || opened.locator?.book !== expectedBook || opened.locator?.path !== locator.path))) {
-      await closeSession(opened.session);
-      return false;
-    }
-    if (query != null) {
-      const url = opened.locator && opened.info.book === locator?.book && opened.locator.book === locator.book &&
-        isDocumentQuery(query) && !queryContainsSession(query, opened.session) &&
-        pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, query);
-      if (!url) {
-        await closeSession(opened.session);
-        notify(i18n.t("errors.page.invalid_input"));
-        return false;
-      }
-      opened = { ...opened, url };
-    }
-    adoptOpened(opened, { newTab: true, highlight: Boolean(locator) });
-    useLibrary.getState().mark(opened.info.book, false);
-    void useLibrary.getState().refresh();
-    return true;
+    return await invokeCommand("open_book", { ...args, locator });
   } catch (e) {
-    if (valid && !valid()) return false;
-    if (expectedBook && unavailableFile(e)) {
-      useLibrary.getState().mark(expectedBook, true);
-      const layout = useLayout.getState();
-      if (!leftVisible(layout) || layout.leftView !== "library") notify(i18n.t("library.locateHint"), "warning");
-      return false;
-    }
-    notify(i18n.t(`errors.open.${errorCode(e)}`, { defaultValue: i18n.t("errors.open.default") }), "danger");
-    return false;
+    if (exact || !valid() || !["not_found", "invalid_input"].includes(errorCode(e))) throw e;
+    return invokeCommand("open_book", args);
   }
+}
+
+/** 宿主可返回容错解析后的规范路径。核对书籍身份及会话内地址，不在界面猜测条目大小写。 */
+function validOpened(opened: OpenedBook, expectedBook: string | undefined, exact: boolean): boolean {
+  const { locator, info, url, content_base: base } = opened;
+  if ((expectedBook && info.book !== expectedBook) || !url.startsWith(base)) return false;
+  if (!locator) return !exact;
+  return locator.book === info.book && isBookPath(locator.path) &&
+    pageUrl(base, entryPath(locator.path)) === documentUrl(url).split("?", 1)[0];
+}
+
+function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promise<Tab | null> {
+  const expectedBook = target.expectedBook ?? target.locator?.book;
+  const exact = Boolean(target.locator);
+  return withBookOperation(expectedBook ?? bookAt(path), expectedBook ? "open" : "file", async (current, confirm) => {
+    const valid = () => current() && (!expectedBook || libraryFile(expectedBook) === path) && (!target.valid || target.valid());
+    if (!valid()) return null;
+    try {
+      let opened: OpenedBook;
+      if (expectedBook) {
+        const locator = target.locator ?? (restore ? restore.locator : await hooksOpenLocator(expectedBook));
+        if (!valid()) return null;
+        opened = await openById(path, expectedBook, locator, exact, valid);
+      } else {
+        opened = await invokeCommand("open_book", { path });
+        try {
+          if (confirm) await confirm(opened.info.book, opened.info.file);
+          if (valid()) opened = await resumeFile(opened, valid);
+        } catch (e) {
+          await closeSession(opened.session);
+          throw e;
+        }
+      }
+      if (!valid()) {
+        await closeSession(opened.session);
+        return null;
+      }
+      if (!validOpened(opened, expectedBook, exact)) {
+        await closeSession(opened.session);
+        throw { code: "invalid_input" };
+      }
+      // 只在定位成功时恢复原始查询串，默认页不继承失效位置的参数。
+      const query = restore?.query ?? target.query;
+      if (query != null && opened.locator) {
+        const url = isDocumentQuery(query) && !queryContainsSession(query, opened.session) &&
+          pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, query);
+        if (url) opened = { ...opened, url };
+        else if (exact) {
+          await closeSession(opened.session);
+          throw { code: "invalid_input" };
+        }
+      }
+      const tab = adoptOpened(opened, restore
+        ? { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: restore.kind === "home" }
+        : { newTab: true, highlight: exact });
+      useLibrary.getState().mark(opened.info.book, false);
+      if (!restore) void useLibrary.getState().refresh();
+      return tab;
+    } catch (e) {
+      if (!valid()) return null;
+      const missing = expectedBook && unavailableFile(e, exact);
+      if (missing) useLibrary.getState().mark(expectedBook, true);
+      if (restore) throw e;
+      if (missing) {
+        const layout = useLayout.getState();
+        if (!leftVisible(layout) || layout.leftView !== "library") notify(i18n.t("library.locateHint"), "warning");
+      } else if (exact && ["not_found", "invalid_input"].includes(errorCode(e))) {
+        notify(i18n.t("errors.page.default"));
+      } else {
+        notify(i18n.t(`errors.open.${errorCode(e)}`, { defaultValue: i18n.t("errors.open.default") }), "danger");
+      }
+      return null;
+    }
+  });
+}
+
+/** 主动按路径打开不绑定旧身份。书库、书签、搜索和深链接明确指定 BookId。 */
+export async function openBookFile(path: string, target: BookTarget = {}): Promise<boolean> {
+  return (await openForTab(path, target)) !== null;
+}
+
+/** 只从当前可见书库恢复，不用旧快照里的路径重新登记已隐藏的书。 */
+export async function restoreBookTab(entry: SavedTab): Promise<Tab | null> {
+  const path = libraryFile(entry.book);
+  return path ? openForTab(path, { expectedBook: entry.book }, entry) : null;
 }
 
 /** 登记新会话并在新标签中显示，或替换指定标签（换书：旧会话随即关闭）。 */
@@ -359,12 +407,12 @@ export type OpenTarget = PageAddress & {
   historyDirection?: -1 | 1;
 };
 
-async function resolveTarget(session: OpenSession, target: OpenTarget) {
+async function resolveTarget(session: Pick<OpenSession, "session" | "contentBase">, target: OpenTarget, silent = false) {
   const href = "href" in target ? target.href : pageUrl(
     session.contentBase, target.reveal ? entryPath(target.path) : target.path, target.fragment, target.query,
   );
   if (!href) {
-    notify(i18n.t("errors.linkTooLong"));
+    if (!silent) notify(i18n.t("errors.linkTooLong"));
     return null;
   }
   try {
@@ -379,7 +427,7 @@ async function resolveTarget(session: OpenSession, target: OpenTarget) {
     }
     return result;
   } catch (e) {
-    if (!("href" in target) && errorCode(e) === "invalid_input") notify(i18n.t("errors.linkTooLong"));
+    if (!silent && !("href" in target) && errorCode(e) === "invalid_input") notify(i18n.t("errors.linkTooLong"));
     return null;
   }
 }
@@ -399,20 +447,25 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   if (!s) return null;
   // 前进、后退的目标来自本标签历史。并行取回当前位置与解析目标，慢页沿用最近上报的位置。
   const leaving = target.historyDirection ? capturePosition(tab, 24) : null;
-  const resolved = await resolveTarget(s, target);
-  if (!resolved || !resolved.url.startsWith(s.contentBase)) return null;
-  const { path, fragment, url } = resolved;
+  const exact = Boolean(target.reveal && !target.historyDirection);
+  const resolved = await resolveTarget(s, target, exact);
   const navigationCurrent = () => {
     const current = tabById(tab.id);
     return current?.session === tab.session && current.nav === tab.nav && current.fragment === tab.fragment && !current.closing &&
       (!target.valid || target.valid()) && (!target.binding || bindingCurrent(target.binding) !== null);
   };
   if (!navigationCurrent()) return null;
-  if (target.newTab) {
-    return forkTab(tab, { kind: "page", path, fragment, url, reveal: target.reveal ?? null }, { ...(target.binding && { binding: target.binding }), ...(target.valid && { valid: target.valid }) });
+  if (!resolved || !resolved.url.startsWith(s.contentBase) || (exact && !resolved.exists)) {
+    if (exact) notify(i18n.t("errors.page.default"));
+    return null;
   }
-  const locator: PageLocator = target.reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
-  const highlight = target.reveal?.highlight ?? false;
+  const { path, fragment, url } = resolved;
+  const reveal = target.reveal ? { ...target.reveal, locator: { ...target.reveal.locator, path } } : null;
+  if (target.newTab) {
+    return forkTab(tab, { kind: "page", path, fragment, url, reveal }, { ...(target.binding && { binding: target.binding }), ...(target.valid && { valid: target.valid }) });
+  }
+  const locator: PageLocator = reveal?.locator ?? { path, ...(fragment ? { fragment } : {}) };
+  const highlight = reveal?.highlight ?? false;
   // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
   await (leaving ?? capturePosition(tab));
   if (!navigationCurrent()) return null;
@@ -576,8 +629,8 @@ export async function handleOpenRequests() {
     } else if (r.type === "file") {
       await openBookFile(r.path);
     } else {
-      const library = await invokeCommand("library_list");
-      const book = library.books.find((b) => b.book === r.locator.book);
+      await useLibrary.getState().refresh();
+      const book = useLibrary.getState().books.find((b) => b.book === r.locator.book);
       if (book) await openBookFile(book.file, { expectedBook: book.book, locator: r.locator });
       else notify(i18n.t("errors.deepLinkMissing"));
     }

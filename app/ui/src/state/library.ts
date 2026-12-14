@@ -23,12 +23,78 @@ export function sortLibrary(books: readonly LibraryBook[]): LibraryBook[] {
   return [...books].sort((a, b) => (b.last_opened_at ?? -1) - (a.last_opened_at ?? -1) || b.added_at - a.added_at);
 }
 
-/** 书文件无法使用或身份不匹配；存储故障和繁忙不改变书籍可用性。 */
-export function unavailableFile(error: unknown): boolean {
-  return ["not_found", "invalid_input", "io", "book", "content_unavailable"].includes(errorCode(error));
+/** 精确跳转时 not_found / invalid_input 也可能指页面。平台未启用内容显示与文件无关。 */
+export function unavailableFile(error: unknown, exact = false): boolean {
+  const code = errorCode(error);
+  return code === "io" || code === "book" || (!exact && (code === "not_found" || code === "invalid_input"));
 }
 
 let refreshId = 0;
+
+const operations = new Map<string, Promise<void>>();
+const changedAt = new Map<string, number>();
+let sequence = 0;
+let inFlight = 0;
+type ConfirmRegistration = (book: string, file: string) => Promise<LibraryBook | undefined>;
+
+/** 同一书的 IPC 依次提交。前项失败不阻塞后项，最后一项结束时释放队列。 */
+function enqueue<T>(book: string, run: () => Promise<T>): Promise<T> {
+  const result = (operations.get(book) ?? Promise.resolve()).then(run);
+  const done = () => { if (operations.get(book) === tail) operations.delete(book); };
+  const tail = result.then(done, done);
+  operations.set(book, tail);
+  return result;
+}
+
+/**
+ * open_book 也会写库，移出和改址须等同书在途写入结束。登记变更在排队时就作废旧打开，
+ * 旧请求只能释放自己的会话。文件路径仅提示排队身份，实际身份由宿主确认。
+ */
+export async function withBookOperation<T>(
+  book: string | undefined, kind: "open" | "change" | "file",
+  run: (current: () => boolean, confirm?: ConfirmRegistration) => Promise<T>,
+): Promise<T> {
+  const order = ++sequence;
+  const earlier = kind === "file" ? new Map(operations) : null;
+  if (book && kind !== "open") changedAt.set(book, order);
+  let actual = book;
+  const current = () => !actual || (changedAt.get(actual) ?? 0) <= order;
+  const confirm = async (id: string, file: string) => {
+    actual = id;
+    if (id === book || !current()) return;
+    changedAt.set(id, order);
+    // 在新路径认出同一本书时，之前的移出或打开可能仍在写库。只等发起前已在途的同书操作，
+    // 避免两个换书请求互等。核对后仅在登记已被覆盖时按实际身份补登记，不重复打开或移出。
+    const prior = earlier?.get(id);
+    if (!prior) return;
+    await prior;
+    if (!current()) return;
+    return enqueue(id, async () => {
+      if (!current()) return;
+      const { books } = await invokeCommand("library_list");
+      const saved = books.find(b => b.book === id);
+      if (!current() || saved?.file === file) return saved;
+      return invokeCommand("library_add", { path: file, expectedBook: id });
+    });
+  };
+  const start = () => run(current, earlier ? confirm : undefined);
+  inFlight++;
+  try {
+    return await (book ? enqueue(book, start) : start());
+  } finally {
+    if (--inFlight === 0) changedAt.clear();
+  }
+}
+
+/** 书库按身份打开前后都核对路径，避免旧文件的错误作用到新文件上。 */
+export function libraryFile(book: string): string | undefined {
+  return useLibrary.getState().books.find(b => b.book === book)?.file;
+}
+
+/** 仅用于把已知路径的显式打开和添加排在同一本书的移出之后。 */
+export function bookAt(file: string): string | undefined {
+  return useLibrary.getState().books.find(b => b.file === file)?.book;
+}
 
 export const useLibrary = create<LibraryState>((set, get) => ({
   books: [],
@@ -65,42 +131,56 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   },
   async pick(expectedBook) {
     if (get().picking) return;
+    const previous = expectedBook && libraryFile(expectedBook);
+    if (expectedBook && !previous) return;
     set({ picking: true });
+    let path;
     try {
-      const path = await invokeCommand("pick_book");
-      if (!path) return;
-      const added = await invokeCommand("library_add", expectedBook ? { path, expectedBook } : { path });
-      if (expectedBook && added.book !== expectedBook) throw { code: "invalid_input" };
-      // 先应用已提交的变化，刷新再核对完整列表。原路径重新登记也可能恢复可用性。
-      const prev = get();
-      const books = prev.books.filter(b => b.book !== added.book && b.file !== added.file);
-      const unavailable = new Set(prev.unavailable);
-      unavailable.delete(added.book);
-      set({ books: sortLibrary([...books, added]), unavailable, revision: prev.revision + 1, issue: null });
-      toast(i18n.t(expectedBook ? "library.relocated" : "library.addedBook"));
-      await get().refresh();
+      path = await invokeCommand("pick_book");
     } catch (e) {
-      const code = errorCode(e);
-      if (code !== "cancelled") {
-        const text = i18n.t(expectedBook && code === "invalid_input" ? "library.wrongBook" : "library.addFailed");
-        set({ issue: { book: expectedBook ?? null, text } });
-      }
+      if (errorCode(e) !== "cancelled") set({ issue: { book: expectedBook ?? null, text: i18n.t("library.addFailed") } });
+      return;
     } finally {
       set({ picking: false });
     }
+    if (!path) return;
+    await withBookOperation(expectedBook ?? bookAt(path), expectedBook ? "change" : "file", async (current, confirm) => {
+      const valid = () => current() && (!expectedBook || previous === libraryFile(expectedBook));
+      if (!valid()) return;
+      try {
+        let added = await invokeCommand("library_add", expectedBook ? { path, expectedBook } : { path });
+        if (confirm) added = await confirm(added.book, added.file) ?? added;
+        if (!valid()) return;
+        if (expectedBook && added.book !== expectedBook) throw { code: "invalid_input" };
+        const prev = get();
+        const books = prev.books.filter(b => b.book !== added.book && b.file !== added.file);
+        const unavailable = new Set(prev.unavailable);
+        unavailable.delete(added.book);
+        set({ books: sortLibrary([...books, added]), unavailable, revision: prev.revision + 1, issue: null });
+        toast(i18n.t(expectedBook ? "library.relocated" : "library.addedBook"));
+        await get().refresh();
+      } catch (e) {
+        if (!valid() || errorCode(e) === "cancelled") return;
+        const text = i18n.t(expectedBook && errorCode(e) === "invalid_input" ? "library.wrongBook" : "library.addFailed");
+        set({ issue: { book: expectedBook ?? null, text } });
+      }
+    });
   },
-  async remove(book) {
-    try {
-      await invokeCommand("library_remove", { book });
-      ++refreshId;
-      const prev = get();
-      const books = prev.books.filter(b => b.book !== book);
-      set({ books, revision: prev.revision + 1, issue: null });
-      get().mark(book, false);
-      return true;
-    } catch {
-      set({ issue: { book, text: i18n.t("library.removeFailed") } });
-      return false;
-    }
+  remove(book) {
+    return withBookOperation(book, "change", async current => {
+      if (!libraryFile(book)) return false;
+      try {
+        await invokeCommand("library_remove", { book });
+        ++refreshId;
+        const prev = get();
+        const books = prev.books.filter(b => b.book !== book);
+        set({ books, revision: prev.revision + 1, issue: null });
+        get().mark(book, false);
+        return current();
+      } catch {
+        if (current()) set({ issue: { book, text: i18n.t("library.removeFailed") } });
+        return false;
+      }
+    });
   },
 }));
