@@ -31,6 +31,14 @@ fn wait_for(path: &Path) {
 }
 
 pub(super) fn pause_after_miss() {
+    if let Some(dir) = std::env::var_os(REWRITE_DIR)
+        && Path::new(&dir).join("before-copy").exists()
+    {
+        let mut changed = editable_sample();
+        let start = changed.len() - 13;
+        changed[start..].copy_from_slice(b"steel shutter");
+        fs::write(Path::new(&dir).join("book.chm"), changed).unwrap();
+    }
     if let Some(dir) = std::env::var_os(PAUSE_DIR) {
         fs::write(Path::new(&dir).join("miss"), []).unwrap();
         wait_for(&Path::new(&dir).join("resume"));
@@ -91,7 +99,8 @@ pub(super) fn after_page(done: usize, total: usize) {
     if let Some(dir) = std::env::var_os(REWRITE_DIR) {
         let dir = Path::new(&dir);
         let source = dir.join("book.chm");
-        if done == 1 && (dir.join("rewrite").exists() || dir.join("replace").exists()) {
+        let restore = dir.join("restore").exists();
+        if done == 1 && (restore || dir.join("rewrite").exists() || dir.join("replace").exists()) {
             use std::io::{Seek, SeekFrom};
             let before = fs::metadata(&source).unwrap();
             let mut file = fs::File::options().write(true).open(&source).unwrap();
@@ -108,6 +117,11 @@ pub(super) fn after_page(done: usize, total: usize) {
                 fs::write(&source, editable_sample()).unwrap();
             }
         }
+        if done == total && restore {
+            assert!(done > 1);
+            assert!(fs::read(&source).unwrap().ends_with(b"steel shutter"));
+            fs::write(&source, editable_sample()).unwrap();
+        }
         if done == total && dir.join("truncate").exists() {
             fs::File::create(&source).unwrap();
         }
@@ -120,6 +134,52 @@ pub(super) fn after_page(done: usize, total: usize) {
                 .unwrap();
         }
     }
+}
+
+#[test]
+fn restored_source_cannot_mix_versions_in_the_published_index() {
+    let Some(tmp) = std::env::var_os(REWRITE_DIR) else {
+        let tmp = tempfile::tempdir().unwrap();
+        let output = isolated_test(tmp.path(), REWRITE_DIR).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(tmp.path().join("verified").exists());
+        return;
+    };
+    let tmp = Path::new(&tmp);
+    let source = tmp.join("book.chm");
+    let original = editable_sample();
+    fs::write(&source, &original).unwrap();
+    let id = BookId::from_content(&original);
+    let expected: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/chm-src/basic-utf8/expected.json"
+    ))
+    .unwrap();
+    let query = |term: &str| {
+        search(SearchArgs {
+            book: source.to_str().unwrap().into(),
+            query: term.into(),
+            scope: Some("/Signal Station/Beacon".into()),
+            exact: true,
+            limit: 1,
+        })
+        .unwrap()
+        .data
+    };
+    // 首次读取和最终校验都看到 A，处理 beacon 页期间原句柄指向 B。
+    fs::write(tmp.join("restore"), []).unwrap();
+    let result = query(expected["search"][0]["q"].as_str().unwrap());
+    assert_eq!(fs::read(&source).unwrap(), original);
+    assert_eq!(result["book"], id.as_str());
+    assert_eq!(
+        result["hits"][0]["path"],
+        expected["search"][0]["expect_paths"][0]
+    );
+    assert_eq!(
+        result["hits"][0]["section_path"],
+        json!(["Signal Station", "Beacon"])
+    );
+    assert_eq!(query("steel shutter")["total_pages"], 0);
+    fs::write(tmp.join("verified"), []).unwrap();
 }
 
 // 只在临时副本中将 beacon 页移至第 0 节末尾，使其在首个页面处理完后仍未读取。
@@ -181,6 +241,7 @@ fn cli_never_publishes_changed_pages_under_the_original_id() {
         })
     };
     for (selector, fault, stale) in [
+        (id.as_str(), "before-copy", true),
         (path.to_str().unwrap(), "rewrite", false),
         (id.as_str(), "rewrite", false),
         (id.as_str(), "rewrite", true),
@@ -210,6 +271,10 @@ fn cli_never_publishes_changed_pages_under_the_original_id() {
         let err = result.err().unwrap();
         assert_eq!(err.code(), 5);
         assert!(err.to_string().contains("source"), "{err}");
+        if fault == "before-copy" {
+            assert!(err.to_string().contains("copying"), "{err}");
+        }
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1, "临时副本未释放");
         assert_eq!(fs::read(&current).ok(), before);
         for entry in fs::read_dir(root.join("indexes")).unwrap() {
             assert_eq!(entry.unwrap().file_name(), id.as_str());
