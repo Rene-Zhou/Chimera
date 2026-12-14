@@ -4,6 +4,7 @@ mod book;
 mod commands;
 #[cfg(target_os = "macos")]
 mod desktop;
+mod library;
 mod open_requests;
 mod protocol;
 mod search;
@@ -14,11 +15,10 @@ include!("command_names.rs");
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use chimera_locator::BookId;
 use chimera_store::Store;
 use serde::Serialize;
 use tauri::http::HeaderMap;
@@ -99,8 +99,7 @@ impl From<chimera_store::StoreError> for ApiError {
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
-    library_writes: Arc<Mutex<()>>,
-    index_root: PathBuf,
+    library: library::Library,
     warmup: Option<search::Warmup>,
     v1_dir: Option<PathBuf>,
     sessions: Arc<Sessions>,
@@ -142,14 +141,19 @@ impl AppState {
         } else {
             None
         };
+        let store = Arc::new(store);
+        let library = if smoke.is_some() {
+            library::Library::new(store.clone(), sessions.clone(), index_root)
+        } else {
+            library::Library::start(store.clone(), sessions.clone(), index_root)?
+        };
         Ok(Self {
-            store: Arc::new(store),
+            store,
             warmup: smoke
                 .is_none()
-                .then(|| search::Warmup::new(index_root.clone()).ok())
+                .then(|| search::Warmup::new(library.clone()).ok())
                 .flatten(),
-            library_writes: Arc::new(Mutex::new(())),
-            index_root,
+            library,
             v1_dir,
             sessions,
             jobs: Arc::new(search::Jobs::default()),
@@ -160,29 +164,10 @@ impl AppState {
         })
     }
 
-    fn save_book(&self, mut book: chimera_store::Book) -> ApiResult<chimera_store::Book> {
-        let _guard = self.library_writes.lock().map_err(|_| ApiError::Internal)?;
-        if let Some(saved) = self
-            .store
-            .books()?
-            .into_iter()
-            .find(|saved| saved.id == book.id)
-        {
-            book.added_at = saved.added_at;
-            book.last_opened_at = book.last_opened_at.or(saved.last_opened_at);
-        }
-        self.store.upsert_book(&book)?;
-        Ok(book)
-    }
-
-    fn remove_book(&self, book: &BookId) -> ApiResult<()> {
-        let _guard = self.library_writes.lock().map_err(|_| ApiError::Internal)?;
-        Ok(self.store.remove_from_library(book)?)
-    }
-
     fn reset_window(&self) {
         if let Some(generation) = self.sessions.clear() {
             self.jobs.cancel_window(generation);
+            self.library.retry();
             self.external.clear(generation);
         }
     }

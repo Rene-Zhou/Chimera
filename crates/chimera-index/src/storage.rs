@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::io::{ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chimera_locator::BookId;
 use serde::{Deserialize, Serialize};
@@ -132,20 +134,238 @@ struct Current {
     book: BookId,
 }
 
-fn current(dir: &Path) -> Result<Option<Current>, IndexError> {
-    let bytes = match fs::read(dir.join("CURRENT")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+// 逐层检查受控路径。Win32 的 junction 等重解析点也不能跟随。
+fn checked(path: &Path, directory: bool) -> Result<bool, IndexError> {
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
     };
-    let meta: Current = serde_json::from_slice(&bytes).map_err(corrupt)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(corrupt("索引路径包含重解析点"));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !directory && metadata.nlink() != 1 {
+            return Err(corrupt("索引文件含硬链接"));
+        }
+    }
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(corrupt("索引路径包含链接或类型错误"));
+    }
+    Ok(true)
+}
+
+fn lock_file(dir: &Path, name: &str) -> Result<File, IndexError> {
+    let path = dir.join(name);
+    checked(&path, false)?;
+    Ok(File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+// 发布锁只保护指针切换。额外的共享锁从构建开始一直覆盖到最后一个查询快照释放，
+// 让清理能识别其他进程的在途构建与映射，又不阻止在旧代可读时发布新代。
+fn use_index(dir: &Path) -> Result<Arc<File>, IndexError> {
+    let path = dir.join("USERS");
+    let usage = if checked(&path, false)? {
+        File::open(path)?
+    } else {
+        // 旧版只有 LOCK。调用方此时持有发布锁，清理不会错过首次登记。
+        lock_file(dir, "USERS")?
+    };
+    usage.lock_shared()?;
+    Ok(Arc::new(usage))
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: u64) -> Result<T, IndexError> {
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(corrupt("索引元数据过大"));
+    }
+    serde_json::from_slice(&bytes).map_err(corrupt)
+}
+
+fn read_marker(path: &Path) -> Result<Option<Current>, IndexError> {
+    if !checked(path, false)? {
+        return Ok(None);
+    }
+    let meta: Current = read_json(path, 4096)?;
     if !is_generation(&meta.generation) {
         return Err(corrupt("无效的索引目录名"));
     }
     Ok(Some(meta))
 }
 
-fn load(dir: &Path, book: BookId) -> Result<BookIndex, IndexError> {
+fn segment_file(name: &str) -> bool {
+    name.split_once('.').is_some_and(|(id, extension)| {
+        id.len() == 32
+            && id.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(
+                extension,
+                "fast" | "fieldnorm" | "idx" | "pos" | "store" | "term"
+            )
+    })
+}
+
+struct GenerationFiles {
+    path: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+impl GenerationFiles {
+    // COMPLETE 证明这一代属于目标书；Tantivy 清单和文件名格式必须同时匹配。
+    // 不把清单条目直接拼进路径，也不对索引树递归删除。
+    fn inspect(
+        path: &Path,
+        owner: &BookId,
+        active: Option<&Current>,
+    ) -> Result<Option<Self>, IndexError> {
+        if !checked(path, true)? {
+            return Ok(None);
+        }
+        let Some(marker) = read_marker(&path.join("COMPLETE"))? else {
+            if active.is_some() {
+                return Err(corrupt("当前代缺少完成标记"));
+            }
+            return Ok(None);
+        };
+        if marker.book != *owner
+            || path.file_name().and_then(|n| n.to_str()) != Some(&marker.generation)
+            || active.is_some_and(|meta| meta != &marker)
+        {
+            return Err(corrupt("索引归属或完成标记不符"));
+        }
+        let mut files = Vec::new();
+        let data = path.join("data");
+        if checked(&data, true)? {
+            let manifest = data.join(".managed.json");
+            if checked(&manifest, false)? {
+                let managed: BTreeSet<String> = read_json(&manifest, 8 * 1024 * 1024)?;
+                for entry in fs::read_dir(&data)? {
+                    let entry = entry?;
+                    let file = entry.path();
+                    checked(&file, false)?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str() else { continue };
+                    if matches!(name, ".tantivy-meta.lock" | ".tantivy-writer.lock")
+                        || (managed.contains(name) && (name == "meta.json" || segment_file(name)))
+                    {
+                        files.push(file);
+                    }
+                }
+                // 部分失败时保留清单和所有权凭据，下一轮可继续核验。
+                files.push(manifest);
+            } else if fs::read_dir(&data)?.next().is_some() {
+                return Err(corrupt("索引缺少文件清单"));
+            }
+        }
+        Ok(Some(Self {
+            path: path.to_owned(),
+            files,
+        }))
+    }
+
+    fn remove(self) -> Result<(), IndexError> {
+        for path in self.files {
+            fs::remove_file(path)?;
+        }
+        remove_empty(&self.path.join("data"))?;
+        fs::remove_file(self.path.join("COMPLETE"))?;
+        remove_empty(&self.path)?;
+        Ok(())
+    }
+}
+
+fn remove_empty(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir(path) {
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Ok(()),
+        result => result,
+    }
+}
+
+pub(super) fn remove_cached(root: &Path, book: &BookId) -> Result<(), IndexError> {
+    if !checked(root, true)? {
+        return Ok(());
+    }
+    let parent = root.canonicalize()?.join("indexes");
+    let dir = parent.join(book.as_str());
+    for path in [&parent, &dir] {
+        if !checked(path, true)? {
+            return Ok(());
+        }
+        if path.canonicalize()? != *path {
+            return Err(corrupt("索引路径越界"));
+        }
+    }
+    // 不删除锁文件或其父目录，避免排队中的发布者与新进程锁住不同 inode。
+    let lock = dir.join("LOCK");
+    if !checked(&lock, false)? {
+        if checked(&dir.join("CURRENT"), false)? {
+            return Err(corrupt("索引缺少发布锁"));
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_name().to_str().is_some_and(is_generation)
+                && checked(&entry.path(), true)?
+                && checked(&entry.path().join("COMPLETE"), false)?
+            {
+                return Err(corrupt("残留索引缺少发布锁"));
+            }
+        }
+        return Ok(());
+    }
+    let lock = File::options().read(true).write(true).open(lock)?;
+    lock.try_lock().map_err(std::io::Error::from)?;
+    let users = dir.join("USERS");
+    let _users = if checked(&users, false)? {
+        let file = File::options().read(true).write(true).open(users)?;
+        file.try_lock().map_err(std::io::Error::from)?;
+        Some(file)
+    } else {
+        None
+    };
+    let current = current(&dir)?;
+    if current.as_ref().is_some_and(|meta| &meta.book != book) {
+        return Err(corrupt("索引指针属于其他书"));
+    }
+    let mut generations = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| is_generation(name)) else {
+            continue;
+        };
+        let active = current.as_ref().filter(|meta| meta.generation == name);
+        if let Some(files) = GenerationFiles::inspect(&entry.path(), book, active)? {
+            generations.push(files);
+        }
+    }
+    // 先撤销可见性，再删除各代。中途失败后即使 CURRENT 已消失，也会重试余下的完整代。
+    if current.is_some() {
+        fs::remove_file(dir.join("CURRENT"))?;
+    }
+    for generation in generations {
+        generation.remove()?;
+    }
+    sync_dir(&dir)?;
+    Ok(())
+}
+
+fn current(dir: &Path) -> Result<Option<Current>, IndexError> {
+    read_marker(&dir.join("CURRENT"))
+}
+
+fn load(dir: &Path, book: BookId, usage: &Arc<File>) -> Result<BookIndex, IndexError> {
     let index = Index::open_in_dir(dir).map_err(corrupt)?;
     let (expected, fields) = schema();
     if index.schema() != expected {
@@ -161,10 +381,14 @@ fn load(dir: &Path, book: BookId) -> Result<BookIndex, IndexError> {
         book,
         fields,
         searcher: reader.searcher(),
+        _usage: usage.clone(),
     })
 }
 
 pub(super) fn open(dir: &Path) -> Result<Option<BookIndex>, IndexError> {
+    if !checked(dir, true)? || !checked(&dir.join("LOCK"), false)? {
+        return Ok(None);
+    }
     let lock = match File::open(dir.join("LOCK")) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -177,11 +401,15 @@ pub(super) fn open(dir: &Path) -> Result<Option<BookIndex>, IndexError> {
     if meta.version != INDEX_SCHEMA_VERSION {
         return Ok(None);
     }
-    resolve(dir, meta).map(|(_, index)| Some(index))
+    let usage = use_index(dir)?;
+    resolve(dir, meta, &usage).map(|(_, index)| Some(index))
 }
 
 fn completed(path: &Path) -> Option<Current> {
-    let marker: Current = serde_json::from_slice(&fs::read(path.join("COMPLETE")).ok()?).ok()?;
+    if !checked(path, true).ok()? || !checked(&path.join("data"), true).ok()? {
+        return None;
+    }
+    let marker = read_marker(&path.join("COMPLETE")).ok()??;
     (marker.version == INDEX_SCHEMA_VERSION
         && path.file_name()?.to_str()? == marker.generation
         && is_generation(&marker.generation))
@@ -190,10 +418,14 @@ fn completed(path: &Path) -> Option<Current> {
 
 // 先信任已发布的指针。只有当前代缺失、标记不一致或数据无法打开时才扫描旧代。
 // 排除尚未发布的更高序号，回退时使用被恢复代自己的书标识。
-fn resolve(dir: &Path, meta: Current) -> Result<(Current, BookIndex), IndexError> {
+fn resolve(
+    dir: &Path,
+    meta: Current,
+    usage: &Arc<File>,
+) -> Result<(Current, BookIndex), IndexError> {
     let path = dir.join(&meta.generation);
     if completed(&path).as_ref() == Some(&meta)
-        && let Ok(index) = load(&path.join("data"), meta.book.clone())
+        && let Ok(index) = load(&path.join("data"), meta.book.clone(), usage)
     {
         return Ok((meta, index));
     }
@@ -214,6 +446,7 @@ fn resolve(dir: &Path, meta: Current) -> Result<(Current, BookIndex), IndexError
         if let Ok(index) = load(
             &dir.join(&marker.generation).join("data"),
             marker.book.clone(),
+            usage,
         ) {
             return Ok((marker, index));
         }
@@ -286,8 +519,11 @@ pub(super) fn create(
     total: usize,
     progress: Progress<'_>,
 ) -> Result<BookIndex, IndexError> {
-    create_with_cleanup(dir, book, pages, total, progress, |path| {
-        fs::remove_dir_all(path)
+    create_with_cleanup(dir, book.clone(), pages, total, progress, |path| {
+        if let Ok(Some(files)) = GenerationFiles::inspect(path, &book, None) {
+            files.remove().map_err(std::io::Error::other)?;
+        }
+        Ok(())
     })
 }
 
@@ -303,7 +539,24 @@ fn create_with_cleanup(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    fs::create_dir_all(dir)?;
+    checked(dir, true)?;
+    let lock = lock_file(dir, "LOCK")?;
+    lock.lock_shared()?;
+    let usage = use_index(dir)?;
+    // CLI 与宿主可以同时遇到缓存未命中。只对共享缓存比较开始时的指针；
+    // 调用方指定的一般索引目录仍可用于显式覆盖不同的书。
+    let shared = parent.ends_with("indexes") && dir.ends_with(book.as_str());
+    let observed = if shared {
+        let pointer = current(dir)?;
+        if pointer.as_ref().is_some_and(|meta| meta.book != book) {
+            return Err(corrupt("共享索引指针属于其他书"));
+        }
+        pointer
+    } else {
+        None
+    };
+    lock.unlock()?;
     let tmp = TempDir::with_prefix_in(".chimera-", parent)?;
     let (schema, fields) = schema();
     {
@@ -337,25 +590,32 @@ fn create_with_cleanup(
     }
     // 各平台均不能用 rename 覆盖非空目录。以 CURRENT 的原子替换作为唯一发布点，
     // 读者持共享锁直到取得完整快照。新一代在发布前的任何错误都由 TempDir 回收。
-    fs::create_dir_all(dir)?;
-    let lock = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("LOCK"))?;
     lock.lock()?;
     // 若上次发布中断，保留实际可打开的那一代，不保留损坏的指针目标。
-    let previous = match current(dir) {
-        Ok(Some(meta)) if meta.version == INDEX_SCHEMA_VERSION => match resolve(dir, meta) {
+    let pointer = match current(dir) {
+        Err(IndexError::Corrupt(_)) if !shared => None,
+        result => result?,
+    };
+    if shared && pointer != observed {
+        // 另一构建者已发布，迟到的任务只能复用该版本，不能再写 CURRENT。
+        let meta = pointer.ok_or_else(|| corrupt("索引已被清理"))?;
+        if meta.book != book || meta.version != INDEX_SCHEMA_VERSION {
+            return Err(corrupt("共享索引已改变"));
+        }
+        let (_, index) = resolve(dir, meta, &usage)?;
+        if index.book != book {
+            return Err(corrupt("共享索引回退代属于其他书"));
+        }
+        return Ok(index);
+    }
+    let previous = match pointer {
+        Some(meta) if meta.version == INDEX_SCHEMA_VERSION => match resolve(dir, meta, &usage) {
             Ok((marker, _)) => Some(marker),
             Err(IndexError::Corrupt(_)) => None,
             Err(e) => return Err(e),
         },
         // 即使升级索引版本，首次发布时也保留旧版本指针所引用的目录。
-        Ok(meta) => meta,
-        Err(IndexError::Corrupt(_)) => None,
-        Err(e) => return Err(e),
+        meta => meta,
     };
     let generation = tempfile::Builder::new()
         .prefix("gen-")
@@ -364,7 +624,7 @@ fn create_with_cleanup(
     let dest = generation.path().join("data");
     fs::rename(tmp.path(), &dest)?;
     let _ = tmp.keep();
-    let index = load(&dest, book.clone())?;
+    let index = load(&dest, book.clone(), &usage)?;
     let meta = Current {
         sequence: previous
             .as_ref()
