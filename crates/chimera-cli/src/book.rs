@@ -4,7 +4,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use anyhow::{Context, anyhow};
@@ -185,12 +184,12 @@ impl Book {
         check_book_path(selector)?;
         let path = Path::new(selector);
         match path.metadata() {
-            Ok(_) => Self::from_path(path, open_store().ok().as_ref()),
+            Ok(_) => Self::from_path(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let store = open_store()?;
                 let books = store.books().context("Cannot list library books")?;
                 if let Some(book) = select_saved(&books, selector)? {
-                    Self::from_saved(book, &store)
+                    Self::from_saved(book)
                 } else if path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("chm"))
@@ -218,11 +217,11 @@ impl Book {
             .iter()
             .find(|book| &book.id == id)
             .ok_or_else(|| Failure::MissingBook(format!("No library book has BookId {id}")))?;
-        Self::from_saved(book, &store)
+        Self::from_saved(book)
     }
 
-    fn from_saved(book: &SavedBook, store: &Store) -> Result<Self> {
-        let opened = Self::from_path(&book.path, Some(store))?;
+    fn from_saved(book: &SavedBook) -> Result<Self> {
+        let opened = Self::from_path(&book.path)?;
         if opened.id != book.id {
             return Err(Failure::MissingBook(
                 "The registered file's BookId has changed".into(),
@@ -231,7 +230,7 @@ impl Book {
         Ok(opened)
     }
 
-    fn from_path(path: &Path, store: Option<&Store>) -> Result<Self> {
+    fn from_path(path: &Path) -> Result<Self> {
         check_book_path(&path.to_string_lossy())?;
         let context = || format!("Cannot open {}", path.display());
         let file = path
@@ -246,12 +245,8 @@ impl Book {
             let chm = Chm::open(source.clone())?;
             let document_encoding = chm.default_encoding()?;
             let path_encoding = encoding_for_lcid(chm.container().header_lcid());
-            let cached = cached_id(store, &file, &metadata).or_else(|| {
-                (file != path)
-                    .then(|| cached_id(store, path, &metadata))
-                    .flatten()
-            });
-            let id = cached.map_or_else(|| hash_source(source.as_ref()), Ok)?;
+            // 同路径、同长度、同修改时间仍可能换书，只信任解析所用句柄的内容。
+            let id = hash_source(source.as_ref())?;
             let paths = PathIndex::build(chm.container().as_ref());
             Ok(Self {
                 chm,
@@ -335,25 +330,6 @@ fn select_saved<'a>(books: &'a [SavedBook], selector: &str) -> Result<Option<&'a
         ));
     }
     Ok(matched)
-}
-
-fn cached_id(store: Option<&Store>, path: &Path, metadata: &std::fs::Metadata) -> Option<BookId> {
-    let mtime = unix_seconds(metadata.modified().ok()?);
-    store?
-        .cached_book_id(path, metadata.len(), mtime)
-        .ok()
-        .flatten()
-}
-
-fn unix_seconds(time: SystemTime) -> i64 {
-    let seconds = match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i128::from(duration.as_secs()),
-        Err(error) => {
-            let duration = error.duration();
-            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
-        }
-    };
-    seconds.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
 }
 
 fn hash_source(source: &dyn RandomAccess) -> io::Result<BookId> {
