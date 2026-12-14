@@ -521,3 +521,74 @@ fn search_uses_the_canonical_cache_root() {
             .is_file()
     );
 }
+
+#[test]
+fn same_size_and_mtime_replacement_cannot_reuse_the_registered_id_or_index() {
+    use std::fs;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let cli = Cli::new();
+    let state = cli.tmp.path().join("state");
+    fs::create_dir(&state).unwrap();
+    let db = state.join("store.sqlite");
+    let path = cli.tmp.path().join("copy.chm");
+    let mut replacement = fs::read(fixture("cross-book-b")).unwrap();
+    let original = fs::read(fixture("basic-utf8")).unwrap();
+    // 补齐合成副本，并同步 chmcmd 的 ITSF 文件长度字段。
+    replacement.resize(original.len(), 0);
+    replacement[104..112].copy_from_slice(&(original.len() as u64).to_le_bytes());
+    let write = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        path.metadata().unwrap()
+    };
+    let first = write(&original);
+    let book = Book {
+        id: BookId::from_content(&original),
+        path: path.canonicalize().unwrap(),
+        title: "Original sample".into(),
+        size: first.len(),
+        mtime: 1_700_000_000,
+        added_at: 1,
+        last_opened_at: None,
+    };
+    Store::open(&db).unwrap().upsert_book(&book).unwrap();
+    let before = fs::read(&db).unwrap();
+    let query = "brass shutter";
+    assert_eq!(cli.json(&["search", &book.title, query])["total_pages"], 1);
+    let current = cli
+        .tmp
+        .path()
+        .join("cache/indexes")
+        .join(book.id.as_str())
+        .join("CURRENT");
+    let pointer = fs::read(&current).unwrap();
+    let second = write(&replacement);
+    assert_eq!(first.len(), second.len());
+    assert_eq!(first.modified().unwrap(), second.modified().unwrap());
+    let locator = Locator::page(book.id.clone(), "/index.htm")
+        .to_deep_link()
+        .unwrap();
+    for args in [
+        vec!["info", &book.title],
+        vec!["search", book.id.as_str(), query],
+        vec!["read", "--locator", &locator],
+    ] {
+        let out = cli.run(&args);
+        assert_eq!(out.status.code(), Some(4), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+    let file = path.to_str().unwrap();
+    assert_eq!(
+        cli.json(&["info", file])["book"],
+        BookId::from_content(&replacement).as_str()
+    );
+    assert_eq!(cli.json(&["search", file, query])["total_pages"], 0);
+    assert_eq!(fs::read(current).unwrap(), pointer);
+    assert_eq!(fs::read(db).unwrap(), before);
+}

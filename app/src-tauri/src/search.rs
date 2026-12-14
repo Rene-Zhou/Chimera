@@ -17,7 +17,8 @@ use chimera_locator::BookId;
 use serde::{Deserialize, Serialize};
 
 use crate::book::{Book, is_page, locator_path, validate_locator};
-use crate::protocol::{Session, Sessions, random_token};
+use crate::library::Library;
+use crate::protocol::{Sessions, random_token};
 use crate::{ApiError, ApiResult, SCHEMA_VERSION};
 
 const MAX_LIMIT: usize = 200;
@@ -216,8 +217,7 @@ impl Jobs {
         self: &Arc<Self>,
         request: SearchInput,
         sessions: &Sessions,
-        store: &chimera_store::Store,
-        index_root: PathBuf,
+        library: &Library,
         generation: u64,
     ) -> ApiResult<String> {
         if request.query.trim().is_empty()
@@ -227,22 +227,28 @@ impl Jobs {
         {
             return Err(ApiError::InvalidInput);
         }
-        let (target, owner): (Target, Option<Arc<Session>>) = match &request.scope {
+        let (target, owner, usage) = match &request.scope {
             SearchScope::Session { session, toc_node } => {
-                let source = sessions.get(session)?;
+                let (source, usage) = library.session(session)?;
                 (
                     Target::Session(source.book.clone(), *toc_node),
                     Some(source),
+                    usage,
                 )
             }
-            SearchScope::Library { session } => (
-                Target::Library(store.books()?),
-                session
-                    .as_deref()
-                    .map(|token| sessions.get(token))
-                    .transpose()?,
-            ),
+            SearchScope::Library { session } => {
+                let (books, usage) = library.snapshot()?;
+                (
+                    Target::Library(books),
+                    session
+                        .as_deref()
+                        .map(|token| sessions.get(token))
+                        .transpose()?,
+                    usage,
+                )
+            }
         };
+        let index_root = library.root().to_owned();
         let progress = Progress {
             books_done: 0,
             books_total: match &target {
@@ -281,6 +287,7 @@ impl Jobs {
             let jobs = jobs.clone();
             let job_id = job_id.clone();
             tauri::async_runtime::spawn_blocking(move || {
+                let _usage = usage;
                 run_search(
                     &target,
                     request,
@@ -470,7 +477,7 @@ enum WarmRequest {
 }
 
 impl Warmup {
-    pub fn new(root: PathBuf) -> io::Result<Self> {
+    pub fn new(library: Library) -> io::Result<Self> {
         let (tx, rx) = mpsc::sync_channel(64);
         std::thread::Builder::new()
             .name("chimera-index".into())
@@ -478,10 +485,12 @@ impl Warmup {
                 for request in rx {
                     match request {
                         WarmRequest::Book(weak) => {
-                            if let Some(book) = weak.upgrade() {
+                            if let Some(book) = weak.upgrade()
+                                && let Ok(Some(_usage)) = library.warming(&book.id)
+                            {
                                 // 预建失败不妨碍阅读，实际搜索时重试并显示错误。
                                 let cancelled = AtomicBool::new(false);
-                                let _ = index_for(&book, &root, &cancelled, &|_, _| {
+                                let _ = index_for(&book, library.root(), &cancelled, &|_, _| {
                                     // 预建线程是最后一个持有者时，该打开实例的全部标签都已关闭。
                                     if Arc::strong_count(&book) == 1 {
                                         cancelled.store(true, Ordering::Relaxed);
@@ -667,7 +676,22 @@ fn build(
             section_path,
         })
     });
-    let result = BookIndex::create(dir, book.id.clone(), pages, count, progress);
+    // 在最后一次读取之后复核原句柄。用来源错误中止临时构建，不覆盖已发布的快照。
+    let verify = std::iter::once_with(|| {
+        (cancelled.load(Ordering::Relaxed) || !book.source_unchanged()).then(|| {
+            Err(PageSourceError {
+                path: String::new(),
+                message: "构建已取消或源文件已更改".into(),
+            })
+        })
+    });
+    let result = BookIndex::create(
+        dir,
+        book.id.clone(),
+        pages.chain(verify.flatten()),
+        count,
+        progress,
+    );
     check_cancelled(cancelled)?;
     result.map_err(|_| ApiError::Search)
 }
@@ -806,7 +830,12 @@ mod tests {
     fn opening_a_book_builds_the_index_before_the_first_query() {
         let cache = tempfile::tempdir().unwrap();
         let book = crate::tests::sample("basic-utf8.chm");
-        let warmup = Warmup::new(cache.path().to_owned()).unwrap();
+        let sessions = Arc::new(Sessions::default());
+        sessions.open(book.clone(), 0, None).unwrap();
+        let store = Arc::new(chimera_store::Store::open(Path::new(":memory:")).unwrap());
+        let library = Library::new(store, sessions, cache.path().to_owned());
+        library.register(book.saved(true).unwrap()).unwrap();
+        let warmup = Warmup::new(library).unwrap();
         warmup.enqueue(&book);
         warmup.enqueue(&book);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -925,7 +954,8 @@ mod tests {
             ids.push(book.id);
         }
 
-        let sessions = Sessions::new(false);
+        let sessions = Arc::new(Sessions::new(false));
+        let library = Library::new(Arc::new(store), sessions.clone(), cache.path().to_owned());
         let generation = sessions.generation().unwrap();
         let jobs = Arc::new(Jobs::default());
         let search = |limit| {
@@ -938,8 +968,7 @@ mod tests {
                         limit,
                     },
                     &sessions,
-                    &store,
-                    cache.path().to_owned(),
+                    &library,
                     generation,
                 )
                 .unwrap();
@@ -1018,5 +1047,92 @@ mod tests {
         jobs.update("job", |job| job.updated -= RESULT_TTL);
         assert!(matches!(jobs.status("job", 7), Err(ApiError::NotFound)));
         assert!(jobs.0.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn in_place_edits_during_build_cannot_publish_under_the_previous_hash() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source.chm");
+        let original = crate::tests::sample("basic-utf8.chm");
+        std::fs::copy(&original.file, &source).unwrap();
+        let book = Book::open(&source).unwrap();
+        let dir = index_directory(temp.path(), &book.id).unwrap();
+        let result = build(&book, &dir, &AtomicBool::new(false), &|done, total| {
+            if done == total {
+                // 页已读完，原地修改 ITSF 时间戳，文件长度不变。
+                let mut bytes = std::fs::read(&source).unwrap();
+                bytes[16] ^= 1;
+                std::fs::write(&source, bytes).unwrap();
+            }
+        });
+        assert!(result.is_err());
+        assert!(BookIndex::open(&dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn pending_search_and_queued_warmup_cannot_resurrect_removed_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(chimera_store::Store::open(Path::new(":memory:")).unwrap());
+        let sessions = Arc::new(Sessions::default());
+        let library =
+            Library::start(store.clone(), sessions.clone(), tmp.path().to_owned()).unwrap();
+        let book = crate::tests::sample("basic-utf8.chm");
+        let session = sessions.open(book.clone(), 0, None).unwrap();
+        library.register(book.saved(true).unwrap()).unwrap();
+        let dir = index_directory(tmp.path(), &book.id).unwrap();
+        let guard = BuildGuard::acquire(&dir, &AtomicBool::new(false), &|_, _| {}).unwrap();
+        let jobs = Arc::new(Jobs::default());
+        let id = jobs
+            .start(
+                SearchInput {
+                    scope: SearchScope::Library { session: None },
+                    query: "brass shutter".into(),
+                    exact: true,
+                    limit: 1,
+                },
+                &sessions,
+                &library,
+                0,
+            )
+            .unwrap();
+        let warmup = Warmup::new(library.clone()).unwrap();
+        warmup.enqueue(&book);
+        library.remove(&book.id).unwrap();
+        sessions.close(&session.token).unwrap();
+        library.retry();
+        assert_eq!(
+            store.pending_index_cleanup().unwrap(),
+            [book.id.clone()].into()
+        );
+        drop(guard);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match jobs.status(&id, 0).unwrap() {
+                Status::Finished { result } => {
+                    assert_eq!(result.groups[0].book, book.id);
+                    assert_eq!(result.groups[0].total_pages, 1);
+                    break;
+                }
+                Status::Running { .. } if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                _ => panic!("书库快照检索未完成"),
+            }
+        }
+        while !store.pending_index_cleanup().unwrap().is_empty() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // 此时旧会话仍有强引用，预建线程不能只凭 Weak::upgrade 复活已删索引。
+        warmup.enqueue(&book);
+        let (tx, rx) = mpsc::channel();
+        warmup.0.send(WarmRequest::Barrier(tx)).unwrap();
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(BookIndex::open(&dir).unwrap().is_none());
     }
 }

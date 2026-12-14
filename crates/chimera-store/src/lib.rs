@@ -6,6 +6,7 @@
 
 mod v1;
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -26,6 +27,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (4, include_str!("migrations/004_visible_recents.sql")),
     (5, include_str!("migrations/005_bookmark_notes.sql")),
     (6, include_str!("migrations/006_bookmark_query.sql")),
+    (7, include_str!("migrations/007_index_cleanup.sql")),
 ];
 
 /// 书库中的一本书。
@@ -45,6 +47,15 @@ pub struct Book {
     pub added_at: i64,
     /// 最近打开时间（Unix 秒）；从未打开为 `None`。
     pub last_opened_at: Option<i64>,
+}
+
+/// 一次书库登记的提交结果。
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookRegistration {
+    /// 实际保存的书，含保留的原加入和最近打开时间。
+    pub book: Book,
+    /// 此次因同路径替换而隐藏的全部书。
+    pub replaced: BTreeSet<BookId>,
 }
 
 /// 书签。
@@ -173,7 +184,7 @@ impl Store {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
                      size = excluded.size, mtime = excluded.mtime, added_at = excluded.added_at,
-                     last_opened_at = excluded.last_opened_at, in_library = 1",
+                     last_opened_at = excluded.last_opened_at, in_library = 1, cleanup_pending = 0",
                 book_params(book),
             )
             .map_err(database_error)?;
@@ -181,11 +192,35 @@ impl Store {
         })
     }
 
+    /// 按内容 ID 登记调用方验证过的规范路径，原子隐藏同路径旧书并排队清理其索引。
+    /// 重新加入时恢复历史时间；仅打开书时传入新的最近打开时间。
+    pub fn register_book(&self, book: &Book) -> Result<BookRegistration> {
+        self.write(|tx| {
+            let replaced = query_ids(
+                tx,
+                "UPDATE books SET in_library = 0, cleanup_pending = 1
+                 WHERE path = ?1 AND id <> ?2 AND in_library = 1 RETURNING id",
+                params![encode_path(&book.path), book.id.as_str()],
+            )?;
+            let mut statement = tx.prepare(
+                "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT (id) DO UPDATE SET path = excluded.path, title = excluded.title,
+                     size = excluded.size, mtime = excluded.mtime, in_library = 1, cleanup_pending = 0,
+                     last_opened_at = COALESCE(excluded.last_opened_at, books.last_opened_at)
+                 RETURNING id, path, title, size, mtime, added_at, last_opened_at"
+            ).map_err(database_error)?;
+            let mut rows = statement.query(book_params(book)).map_err(database_error)?;
+            let row = rows.next().map_err(database_error)?.ok_or_else(|| format_error("登记未返回书籍"))?;
+            Ok(BookRegistration { book: read_book(row)?, replaced })
+        })
+    }
+
     /// 从书库隐藏该书，保留书签、阅读位置和目录展开状态。再次登记即恢复显示。
     pub fn remove_from_library(&self, book: &BookId) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE books SET in_library = 0 WHERE id = ?1",
+                "UPDATE books SET in_library = 0, cleanup_pending = 1 WHERE id = ?1 AND in_library = 1",
                 [book.as_str()],
             )
             .map_err(database_error)?;
@@ -193,7 +228,33 @@ impl Store {
         })
     }
 
-    /// 按 `(路径, 大小, 修改时间)` 查找已缓存的 BookId，避免重复哈希。
+    /// 返回仍然隐藏且有未完成索引清理请求的书。旧版只读数据库没有此队列。
+    pub fn pending_index_cleanup(&self) -> Result<BTreeSet<BookId>> {
+        self.read(|connection| {
+            if check_supported_version(connection)? < 7 {
+                return Ok(BTreeSet::new());
+            }
+            query_ids(
+                connection,
+                "SELECT id FROM books WHERE in_library = 0 AND cleanup_pending = 1",
+                [],
+            )
+        })
+    }
+
+    /// 确认已清理某本隐藏书的索引。调用方须将复核、清理和确认与该书的重新登记串行化。
+    pub fn finish_index_cleanup(&self, book: &BookId) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE books SET cleanup_pending = 0 WHERE id = ?1 AND in_library = 0",
+                [book.as_str()],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    /// 按 `(路径, 大小, 修改时间)` 查找候选 BookId。等长替换可保留时间，身份校验须读取内容。
     pub fn cached_book_id(&self, path: &Path, size: u64, mtime: i64) -> Result<Option<BookId>> {
         self.read(|connection| {
             // 同一 (路径, 大小, 修改时间) 对应多个不同 BookId 时（例如同路径的文件被等大小的
@@ -532,6 +593,17 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     }
     tx.commit().map_err(database_error)?;
     Ok(())
+}
+
+fn query_ids(connection: &Connection, sql: &str, params: impl Params) -> Result<BTreeSet<BookId>> {
+    let mut statement = connection.prepare(sql).map_err(database_error)?;
+    let mut rows = statement.query(params).map_err(database_error)?;
+    let mut ids = BTreeSet::new();
+    while let Some(row) = rows.next().map_err(database_error)? {
+        let id: String = row.get(0).map_err(database_error)?;
+        ids.insert(id.parse().map_err(format_error)?);
+    }
+    Ok(ids)
 }
 
 fn book_params(book: &Book) -> impl Params + '_ {

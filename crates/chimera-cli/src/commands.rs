@@ -8,7 +8,8 @@ use anyhow::Context;
 use chimera_chm::Entry;
 use chimera_content::path::LinkTarget;
 use chimera_index::{
-    BookIndex, IndexError, MatchMode, PageInput, PageSourceError, Scope, SearchQuery,
+    BookIndex, CacheEntry, CacheMiss, IndexError, MatchMode, PageInput, PageSourceError, Scope,
+    SearchQuery,
 };
 use chimera_locator::{DEEP_LINK_PREFIX, Locator, TextQuote};
 use clap::Args;
@@ -17,6 +18,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::book::{Book, Toc, index_path, is_page, open_store};
+
+#[cfg(test)]
+mod cache_tests;
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 const DEFAULT_LIMIT: usize = 20;
@@ -286,6 +290,13 @@ pub(crate) fn search(args: SearchArgs) -> Result<Report> {
         MAX_ARG_CHARS,
     )?;
     let book = Book::open(&args.book)?;
+    let directory = index_path(&book.id).map_err(Failure::Index)?;
+    let cache = BookIndex::lookup_cached(&directory, book.id.clone())
+        .map_err(|e| Failure::Index(e.into()))?;
+    #[cfg(test)]
+    if matches!(cache, CacheEntry::Miss(_)) {
+        cache_tests::pause_after_miss();
+    }
     let mut toc = None;
     let scope = if let Some(scope) = args.scope.as_deref() {
         let directory = Toc::load(&book)?;
@@ -295,12 +306,11 @@ pub(crate) fn search(args: SearchArgs) -> Result<Report> {
     } else {
         Scope::Book
     };
-    let directory = index_path(&book.id).map_err(Failure::Index)?;
-    let index = match BookIndex::open(&directory).map_err(|e| Failure::Index(e.into()))? {
-        Some(index) if index.book() == &book.id => index,
-        _ => {
+    let index = match cache {
+        CacheEntry::Hit(index) => index,
+        CacheEntry::Miss(miss) => {
             let toc = toc.map_or_else(|| Toc::load(&book), Ok)?;
-            build_index(&book, &toc, &directory)?
+            build_index(&book, &toc, miss)?
         }
     };
     let mode = if args.exact {
@@ -333,7 +343,7 @@ pub(crate) fn search(args: SearchArgs) -> Result<Report> {
     ))
 }
 
-fn build_index(book: &Book, toc: &Toc, directory: &std::path::Path) -> Result<BookIndex> {
+fn build_index(book: &Book, toc: &Toc, miss: CacheMiss) -> Result<BookIndex> {
     let mut entries: Vec<_> = book
         .chm
         .container()
@@ -364,7 +374,18 @@ fn build_index(book: &Book, toc: &Toc, directory: &std::path::Path) -> Result<Bo
             section_path,
         })
     });
-    BookIndex::create(directory, book.id.clone(), pages, count, &|done, total| {
+    // 末尾只产出错误，不增加页面计数。复核失败时仍处于临时目录，不能发布。
+    let verify = std::iter::once_with(|| {
+        book.verify_source().err().map(|error| {
+            Err(PageSourceError {
+                path: String::new(),
+                message: format!("{error:#}"),
+            })
+        })
+    });
+    miss.create(pages.chain(verify.flatten()), count, &|done, total| {
+        #[cfg(test)]
+        cache_tests::after_page(done, total);
         if done != 0 && (done == total || done.is_multiple_of(250)) {
             let _ = writeln!(io::stderr().lock(), "Index: {done}/{total} pages");
         }
