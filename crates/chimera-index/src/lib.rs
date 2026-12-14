@@ -16,6 +16,7 @@ use std::path::Path;
 
 use chimera_locator::{BookId, Locator};
 use serde::{Deserialize, Serialize};
+pub use storage::{CacheEntry, CacheMiss};
 
 /// 索引 schema 版本。磁盘上的索引版本不一致时 [`BookIndex::open`] 返回 `None`，由调用方重建。
 pub const INDEX_SCHEMA_VERSION: u32 = 3;
@@ -193,6 +194,12 @@ impl BookIndex {
     /// 打开已有索引。目录不存在或 schema 版本不一致时返回 `Ok(None)`。
     pub fn open(dir: &Path) -> Result<Option<Self>, IndexError> {
         storage::open(dir)
+    }
+
+    /// 查找共享目录 `indexes/<BookId>`。未命中时须用返回的凭据继续构建，
+    /// 使清理能识别正在读取目录或构建的使用者，直到索引快照释放。
+    pub fn lookup_cached(dir: &Path, book: BookId) -> Result<CacheEntry, IndexError> {
+        storage::lookup_cached(dir, book)
     }
 
     /// 在发布锁内清理可信缓存根下 `indexes/<BookId>` 的自有索引文件。
