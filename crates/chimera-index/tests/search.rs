@@ -721,6 +721,103 @@ fn dotted_initials_are_one_bounded_abbreviation() {
 }
 
 #[test]
+fn dotted_initials_reject_attached_components_only_in_relevance_mode() {
+    let cases = [
+        "A.C.D.",
+        "B.A.C.",
+        "A.C.2",
+        "A.C.Xray",
+        "２．ａ．Ｃ．",
+        "Ａ．Ｃ．Ｄ",
+        "prefix.A.C.",
+        "XA.C. A C",
+        "A.C.β",
+        "A.C.９",
+    ];
+    let (_tmp, index) = build(
+        cases
+            .iter()
+            .enumerate()
+            .map(|(i, text)| page(&i.to_string(), text))
+            .collect(),
+    );
+    for term in ["A.C.", "a.C", "Ａ．ｃ．", "ａ．Ｃ"] {
+        let mut q = query(term);
+        let relevant = index.search(&q).unwrap();
+        assert_eq!(
+            relevant.total_pages,
+            0,
+            "{term}: {:?}",
+            relevant.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        q.mode = MatchMode::ExactPhrase;
+        let exact = index.search(&q).unwrap();
+        assert_eq!(exact.total_pages, cases.len(), "{term}");
+        for hit in exact.hits {
+            assert_eq!((hit.match_count, hit.matches_total), (1, 1));
+            let text = &hit.locator.quote.as_ref().unwrap().exact;
+            assert_eq!(text.chars().count(), term.chars().count());
+        }
+    }
+}
+
+#[test]
+fn standalone_initials_preserve_punctuation_context_and_original_ranges() {
+    let (_tmp, index) = build(vec![
+        page(
+            "mixed",
+            "🎲B.A.C.中Ａ．ｃ．文（a.C.）A.C.D. B. A.c. Next A.Cat",
+        ),
+        page("end", "A.C"),
+        page("punctuation", "A.C.，见 A.C.。 A.C."),
+        page("plain", "Star.Map.Next"),
+    ]);
+    for (term, expected) in [
+        ("Ａ．C．", ["Ａ．ｃ．", "a.C.", "A.c."]),
+        ("a.c", ["Ａ．ｃ", "a.C", "A.c"]),
+    ] {
+        let result = index.search(&query(term)).unwrap();
+        assert_eq!(result.total_pages, if term == "a.c" { 3 } else { 2 });
+        let punctuation = result
+            .hits
+            .iter()
+            .find(|h| h.path == "/punctuation.htm")
+            .unwrap();
+        assert_eq!((punctuation.match_count, punctuation.matches_total), (3, 3));
+        let hit = result.hits.iter().find(|h| h.path == "/mixed.htm").unwrap();
+        assert_eq!(
+            (hit.match_count, hit.matches_total, hit.matches.len()),
+            (3, 3, 3)
+        );
+        assert_eq!(hit.locator.quote.as_ref().unwrap().exact, expected[0]);
+        let highlights: Vec<_> = hit
+            .snippet
+            .highlights
+            .iter()
+            .map(|&(a, b)| &hit.snippet.text[a..b])
+            .collect();
+        assert_eq!(highlights, expected);
+        for (item, text) in hit.matches.iter().zip(expected) {
+            assert_eq!(item.locator.quote.as_ref().unwrap().exact, text);
+            let [(a, b)] = item.snippet.highlights[..] else {
+                panic!()
+            };
+            assert_eq!(&item.snippet.text[a..b], text);
+        }
+        let first = &hit.matches[0].snippet;
+        let (a, b) = first.highlights[0];
+        assert_eq!(first.text[..a].encode_utf16().count(), 9);
+        assert_eq!(
+            first.text[..b].encode_utf16().count(),
+            9 + expected[0].chars().count()
+        );
+    }
+    let plain = index.search(&query("Map")).unwrap();
+    assert_eq!(plain.total_pages, 1);
+    assert_eq!(plain.hits[0].locator.quote.as_ref().unwrap().exact, "Map");
+}
+
+#[test]
 fn repeated_subtree_references_count_each_page_once_before_truncation() {
     let pages = (0..203)
         .map(|i| PageInput {

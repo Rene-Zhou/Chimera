@@ -14,6 +14,78 @@ use super::{
     SearchResults, Snippet,
 };
 
+// 无重叠时用 memmem 跳过无关正文。需要重试长候选时，用 KMP 的最长相同前后缀
+// 继续匹配，前缀长度回到零后再交给 memmem。两条路径都只读游标以后的字节。
+struct Candidates<'a> {
+    text: &'a [u8],
+    finder: memchr::memmem::Finder<'a>,
+    cursor: usize,
+    prefix: Vec<usize>,
+    matched: usize,
+}
+
+impl<'a> Candidates<'a> {
+    fn new(text: &'a str, term: &'a str) -> Self {
+        Self {
+            text: text.as_bytes(),
+            finder: memchr::memmem::Finder::new(term),
+            cursor: 0,
+            prefix: Vec::new(),
+            matched: 0,
+        }
+    }
+
+    fn advance(&self, mut len: usize, byte: u8) -> usize {
+        let term = self.finder.needle();
+        while len != 0 && term[len] != byte {
+            len = self.prefix[len - 1];
+        }
+        len + usize::from(term[len] == byte)
+    }
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        let len = self.finder.needle().len();
+        while self.matched != 0 {
+            self.matched = self.advance(self.matched, *self.text.get(self.cursor)?);
+            self.cursor += 1;
+            if self.matched == len {
+                self.matched = 0;
+                return Some(self.cursor - len..self.cursor);
+            }
+        }
+        let start = self.cursor + self.finder.find(&self.text[self.cursor..])?;
+        self.cursor = start + len;
+        Some(start..self.cursor)
+    }
+
+    fn retry(&mut self, skip: usize) {
+        let term = self.finder.needle();
+        if skip == term.len() || self.cursor == self.text.len() {
+            return;
+        }
+        // 短词直接重试，至多回看 15 字节，不分配前缀表。
+        if term.len() <= 16 {
+            self.cursor -= term.len() - skip;
+            return;
+        }
+        if self.prefix.is_empty() {
+            self.prefix.reserve_exact(term.len());
+            self.prefix.push(0);
+            for (i, &byte) in term.iter().enumerate().skip(1) {
+                self.prefix.push(self.advance(self.prefix[i - 1], byte));
+            }
+        }
+        self.matched = self.prefix[term.len() - 1];
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundaries {
+    Words,
+    Initials,
+    Exact,
+}
+
 #[derive(Clone, Copy)]
 struct Body<'a> {
     text: &'a str,
@@ -45,19 +117,26 @@ impl<'a> Body<'a> {
     }
 
     // 原文校验、计数与高亮共用相同的词界。精确短语允许单词内部的子串。
-    fn occurrences(self, term: &'a str, exact: bool) -> impl Iterator<Item = Range<usize>> + 'a {
-        self.find(term, exact, false)
+    fn occurrences(
+        self,
+        term: &'a str,
+        boundaries: Boundaries,
+    ) -> impl Iterator<Item = Range<usize>> + 'a {
+        self.find(term, boundaries, false)
     }
 
     fn find(
         self,
         term: &'a str,
-        exact: bool,
+        boundaries: Boundaries,
         overlaps: bool,
     ) -> impl Iterator<Item = Range<usize>> + 'a {
         let latin = |c: char| c.is_alphanumeric() && !is_cjk(c);
-        let left = !exact && term.starts_with(latin);
-        let right = !exact && term.ends_with(latin);
+        let (left, right) = match boundaries {
+            Boundaries::Words => (term.starts_with(latin), term.ends_with(latin)),
+            Boundaries::Initials => (true, true),
+            Boundaries::Exact => (false, false),
+        };
         // 词界不合格时，后面的词仍可能是另一处合法起点（XSOS SOS SOS）。
         // 拉丁首词内部没有左词界，可整词跳过，避免长连续串逐字节重试。
         let retry = if left {
@@ -65,25 +144,34 @@ impl<'a> Body<'a> {
         } else {
             1
         };
-        let finder = memchr::memmem::Finder::new(term);
-        let mut cursor = 0;
+        let mut candidates = Candidates::new(self.text, term);
         std::iter::from_fn(move || {
             loop {
-                let i = cursor + finder.find(&self.text.as_bytes()[cursor..])?;
-                let end = i + term.len();
+                let range = candidates.next()?;
+                let (i, end) = (range.start, range.end);
                 if !self.boundary(i) || !self.boundary(end) {
                     // 例如 sß 中第一个 ss 截断了 ß，仍须检查从第二个 s 开始的匹配。
-                    cursor = i + 1;
+                    candidates.retry(1);
                     continue;
                 }
-                if left && self.text[..i].ends_with(latin)
-                    || right && self.text[end..].starts_with(latin)
-                {
-                    cursor = i + retry;
+                let mut before = &self.text[..i];
+                let mut after = &self.text[end..];
+                // 缩写两侧紧接的字母或数字也是组成部分，隔一个点亦然。
+                // 查询已含末点时只看点后紧邻的字符。空白、中文及句末标点仍能断开。
+                if boundaries == Boundaries::Initials {
+                    before = before.strip_suffix('.').unwrap_or(before);
+                    if !term.ends_with('.') {
+                        after = after.strip_prefix('.').unwrap_or(after);
+                    }
+                }
+                if left && before.ends_with(latin) || right && after.starts_with(latin) {
+                    candidates.retry(retry);
                     continue;
                 }
-                cursor = if overlaps { i + 1 } else { end };
-                return Some(i..end);
+                if overlaps {
+                    candidates.retry(1);
+                }
+                return Some(range);
             }
         })
     }
@@ -116,8 +204,7 @@ struct Request {
     phrase: String,
     parts: Vec<String>,
     aliases: Option<[String; 2]>,
-    exact: bool,
-    initials: bool,
+    boundaries: Boundaries,
 }
 
 impl Request {
@@ -147,13 +234,19 @@ impl Request {
             }
         }
         // 独立输入的带点缩写保留标点和字母次序，倒排仍按各字母召回。
-        let initials = !exact
-            && parts.len() > 1
+        let boundaries = if exact {
+            Boundaries::Exact
+        } else if parts.len() > 1
             && phrase
                 .strip_suffix('.')
                 .unwrap_or(&phrase)
                 .split('.')
-                .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic());
+                .all(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_alphabetic())
+        {
+            Boundaries::Initials
+        } else {
+            Boundaries::Words
+        };
         let aliases = if exact { None } else { bilingual(&parts) };
         parts.sort();
         parts.dedup();
@@ -166,8 +259,7 @@ impl Request {
             phrase,
             parts,
             aliases,
-            exact,
-            initials,
+            boundaries,
         })
     }
 
@@ -226,7 +318,7 @@ impl Request {
                 ))
             };
             // 短语的拉丁首尾可能落在一个更长的词中，最终由子串验证判定。
-            let occur = if self.exact && !cjk {
+            let occur = if self.boundaries == Boundaries::Exact && !cjk {
                 Occur::Should
             } else {
                 Occur::Must
@@ -234,7 +326,7 @@ impl Request {
             clauses.push((occur, term(primary)));
             // 短语的部分二元组出现在标题中并不能说明短语命中标题。
             // 精确模式只在下方按完整短语加权。
-            if self.exact || alternate {
+            if self.boundaries == Boundaries::Exact || alternate {
                 continue;
             }
             for (field, weight) in [
@@ -255,7 +347,7 @@ impl Request {
     }
 
     fn terms(&self) -> &[String] {
-        if self.exact || self.initials {
+        if self.boundaries != Boundaries::Words {
             std::slice::from_ref(&self.phrase)
         } else if let Some(names) = &self.aliases {
             names
@@ -301,7 +393,7 @@ impl Request {
         for term in self.terms() {
             let before = evidence.count;
             let cjk = term.starts_with(is_cjk);
-            for range in body.occurrences(term, self.exact) {
+            for range in body.occurrences(term, self.boundaries) {
                 evidence.count += 1;
                 if cjk && evidence.entry < ranking::ENTRY {
                     evidence.entry = evidence.entry.max(self.entry_score(body.text, range));
@@ -332,7 +424,7 @@ impl Request {
                 let s = field.text;
                 if s == term {
                     ranking::WHOLE
-                } else if let Some(first) = field.occurrences(term, self.exact).next() {
+                } else if let Some(first) = field.occurrences(term, self.boundaries).next() {
                     if (term.starts_with(is_cjk)
                         && !s[..first.start].ends_with(is_cjk)
                         && !s[first.end..].starts_with(is_cjk))
@@ -389,7 +481,10 @@ impl Request {
         };
         let phrase = if self.aliases.is_none()
             && self.parts.len() > 1
-            && body.occurrences(&self.phrase, self.exact).next().is_some()
+            && body
+                .occurrences(&self.phrase, self.boundaries)
+                .next()
+                .is_some()
         {
             ranking::PHRASE
         } else {
@@ -435,8 +530,12 @@ impl Request {
 
     fn locations(&self, body: Body<'_>) -> (u32, Vec<Range<usize>>) {
         // 短语优先。多词散布在正文中时分别高亮，引用只截取实际存在的连续文本。
-        let parts = if self.exact
-            || (self.parts.len() > 1 && body.occurrences(&self.phrase, false).next().is_some())
+        let parts = if self.boundaries != Boundaries::Words
+            || (self.parts.len() > 1
+                && body
+                    .occurrences(&self.phrase, self.boundaries)
+                    .next()
+                    .is_some())
         {
             std::slice::from_ref(&self.phrase)
         } else {
@@ -445,7 +544,7 @@ impl Request {
         let mut count = 0u32;
         let mut ranges = Vec::new();
         for part in parts {
-            for (i, range) in body.occurrences(part, self.exact).enumerate() {
+            for (i, range) in body.occurrences(part, self.boundaries).enumerate() {
                 count = count.saturating_add(1);
                 if i < 128 {
                     ranges.push(range);
@@ -469,7 +568,7 @@ impl Request {
         let mut count = 0u32;
         let mut ranges = Vec::new();
         for term in self.terms() {
-            for (i, range) in body.find(term, self.exact, true).enumerate() {
+            for (i, range) in body.find(term, self.boundaries, true).enumerate() {
                 count = count.saturating_add(1);
                 if i < MAX_PAGE_MATCHES {
                     ranges.push(range);
@@ -673,7 +772,7 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
     // 单查原字可能被简化，而它在一个有上下文的词中会保留原形。
     let raw = query.text.trim();
     let literal = (single_cjk(raw).is_some() && raw != request.phrase)
-        .then(|| Request::from_phrase(raw.to_owned(), request.exact))
+        .then(|| Request::from_phrase(raw.to_owned(), request.boundaries == Boundaries::Exact))
         .transpose()?;
     let different = request.phrase != stable.phrase;
     let mut alternatives: Vec<Box<dyn Query>> = vec![Box::new(request.recall(fields, false))];
@@ -774,4 +873,157 @@ pub(super) fn search(index: &BookIndex, query: &SearchQuery) -> Result<SearchRes
         .map(|(score, addr, _, req, by_char)| hit(index, req, by_char, single, score, addr))
         .collect::<Result<_, _>>()?;
     Ok(SearchResults { total_pages, hits })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use chimera_locator::BookId;
+
+    use super::*;
+    use crate::PageInput;
+
+    #[test]
+    fn overlapping_candidates_do_not_rescan_long_matches() {
+        for repeats in [66, 660] {
+            let term = format!("a{}", " aa".repeat(repeats));
+            let text = format!("求救 {}a", "aa ".repeat(10_000));
+            let body = Body {
+                text: &text,
+                interior: &[],
+            };
+            for overlaps in [false, true] {
+                assert_eq!(body.find(&term, Boundaries::Words, overlaps).count(), 0);
+            }
+            // 每一处候选都被左词界拒绝。累计从重试游标到下一个候选末尾的字节数，
+            // 即便查询变长，仍应只扫一遍正文。
+            let mut candidates = Candidates::new(&text, &term);
+            let mut bytes = 0;
+            let mut count = 0;
+            loop {
+                let start = candidates.cursor;
+                let Some(range) = candidates.next() else {
+                    break;
+                };
+                bytes += range.end - start;
+                count += 1;
+                candidates.retry(1);
+            }
+            assert_eq!(count, 10_000 - repeats);
+            assert!(bytes <= text.len(), "{bytes} bytes in {} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn long_overlaps_preserve_expansion_boundaries_and_nonoverlapping_counts() {
+        // 开头的 s + 63 个 s 会切开 ß，第二个 s 才是合法起点。
+        let normalized =
+            Normalized::new(&format!("🎲s{}中{}", "ß".repeat(40), "s".repeat(65)), false);
+        let body = Body::normalized(&normalized);
+        let term = "s".repeat(64);
+        assert_eq!(
+            body.occurrences(&term, Boundaries::Exact)
+                .collect::<Vec<_>>(),
+            [5..69, 88..152]
+        );
+        let mut expected = (5..=21).step_by(2).map(|i| i..i + 64).collect::<Vec<_>>();
+        expected.extend([88..152, 89..153]);
+        assert_eq!(
+            body.find(&term, Boundaries::Exact, true)
+                .collect::<Vec<_>>(),
+            expected
+        );
+
+        // 多字节字符中间不能成为下一处命中的起点。
+        let normalized = Normalized::new(&"星图".repeat(30), false);
+        let body = Body::normalized(&normalized);
+        let term = "星图".repeat(15);
+        assert_eq!(body.occurrences(&term, Boundaries::Words).count(), 2);
+        assert_eq!(body.find(&term, Boundaries::Words, true).count(), 16);
+    }
+
+    #[test]
+    fn a_long_rejected_name_can_overlap_the_only_valid_name() {
+        let term = format!("{}sos", "sos ".repeat(12));
+        let text = format!("🎲xsos {term}");
+        let body = Body {
+            text: &text,
+            interior: &[],
+        };
+        for overlaps in [false, true] {
+            let mut hits = body.find(&term, Boundaries::Words, overlaps);
+            assert_eq!(hits.next(), Some("🎲xsos ".len()..text.len()));
+            assert_eq!(hits.next(), None);
+        }
+    }
+
+    #[test]
+    #[ignore = "合成单页基准，使用 --release --ignored --nocapture"]
+    fn repeated_phrase_benchmark() {
+        fn median(mut run: impl FnMut()) -> Duration {
+            run();
+            let mut times = [Duration::ZERO; 5];
+            for elapsed in &mut times {
+                let start = Instant::now();
+                run();
+                *elapsed = start.elapsed();
+            }
+            times.sort_unstable();
+            times[2]
+        }
+
+        for size in [100_000, 1_000_000] {
+            let text = format!("求救 {}A", "AA ".repeat(size));
+            let normalized = Normalized::new(&text, false);
+            let body = Body::normalized(&normalized);
+            let dir = tempfile::tempdir().unwrap();
+            let page = PageInput {
+                path: "/test.htm".into(),
+                text,
+                ..PageInput::default()
+            };
+            let index = BookIndex::create(
+                &dir.path().join("index"),
+                BookId::from_content(b"synthetic"),
+                [Ok(page)],
+                1,
+                &|_, _| {},
+            )
+            .unwrap();
+            for repeats in [0, 66, 660] {
+                let query = SearchQuery {
+                    text: if repeats == 0 {
+                        "求救".into()
+                    } else {
+                        format!("求救 A{}", " AA".repeat(repeats))
+                    },
+                    mode: MatchMode::Relevance,
+                    scope: Scope::Book,
+                    limit: 20,
+                };
+                let request = Request::parse(&query, false).unwrap();
+                let term = request.terms().last().unwrap();
+                let scan = median(|| {
+                    assert_eq!(
+                        body.occurrences(term, request.boundaries).count(),
+                        usize::from(repeats == 0)
+                    );
+                });
+                let search = median(|| {
+                    let result = index.search(&query).unwrap();
+                    assert_eq!(result.total_pages, 1);
+                    let hit = &result.hits[0];
+                    assert_eq!((hit.match_count, hit.matches_total), (1, 1));
+                    assert_eq!(hit.locator.quote.as_ref().unwrap().exact, "求救");
+                });
+                eprintln!(
+                    "text={} query={} term={} scan={scan:?} search={search:?}",
+                    body.text.len(),
+                    query.text.len(),
+                    term.len()
+                );
+            }
+        }
+    }
 }
