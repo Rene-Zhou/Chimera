@@ -218,10 +218,13 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
         opened = await invokeCommand("open_book", { path });
       }
       const { book, file, title } = opened.info;
-      // 按 ID 打开不会改址。若刷新已确认移出或换址，旧响应不能恢复旧路径。
-      const matches = !expectedBook || (book === expectedBook && libraryFile(book) === path);
-      finishWrite(matches ? { book, file, title } : undefined);
-      if (!valid()) {
+      // 旧库可能保存路径别名。刷新时只接受原路径或宿主为同一本书确认的规范路径。
+      const registered = expectedBook && libraryFile(expectedBook);
+      const pathCurrent = !expectedBook || registered === path || (book === expectedBook && registered === file);
+      // 登记规范路径会同步清空全库搜索结果，先核对触发打开的那次选择。
+      const requested = pathCurrent && (!target.valid || target.valid());
+      finishWrite(pathCurrent && (!expectedBook || book === expectedBook) ? { book, file, title } : undefined);
+      if (!requested || !current() || (book === expectedBook && libraryFile(book) !== file)) {
         await closeSession(opened.session);
         return null;
       }

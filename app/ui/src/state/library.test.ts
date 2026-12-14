@@ -10,12 +10,14 @@ import { useBooks } from "./books";
 import { useLibrary } from "./library";
 import { openLocator } from "./openHit";
 import { registerReaderHooks } from "./readerHooks";
+import { contextOf, useSearch, watchSearchContext } from "./search";
 import { useSettings } from "./settings";
 import { activeTab, useTabs } from "./tabs";
 import { useUi } from "./ui";
 
 const a = { book: "a".repeat(64), file: "/books/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
 const b = { ...a, book: "b".repeat(64), file: "/books/b.chm", title: "B" };
+const alias = { ...a, file: "/books/sub/../a.chm" };
 const moved = { ...a, file: "/moved/a.chm" };
 const relocated = { ...a, file: "/third/a.chm" };
 const hit = { book: a.book, path: "/PAGE.htm", quote: { exact: "fourth" } };
@@ -55,6 +57,60 @@ beforeEach(() => {
 });
 
 describe("按 BookId 协调书库写入", () => {
+  it.each(["open", "restore", "search"])("从旧库别名 %s 时接纳宿主返回的规范文件路径", async source => {
+    useLibrary.setState({ books: [alias, b] });
+    stored.set(a.book, alias);
+    ipc.handlers.open_book = args => {
+      stored.set(a.book, a);
+      return opened(a, (args as { locator?: Locator }).locator ?? null);
+    };
+    if (source === "open") expect(await openLibraryBook(alias)).toBe(true);
+    else if (source === "restore") expect(await restoreTabs()).toBe(1);
+    else {
+      const ran = contextOf({ scope: { type: "library" }, query: "fourth", exact: false, limit: 200 }, null);
+      const off = watchSearchContext();
+      try {
+        useSearch.setState({ ran, selected: "fourth" });
+        await openLocator(hit, { ...options, valid: () => useSearch.getState().selected === "fourth" });
+      } finally {
+        off();
+        useSearch.setState({ ran: null, selected: null });
+      }
+    }
+    expect(calls("open_book")).toEqual([{ path: alias.file, expectedBook: a.book, ...(source !== "open" && { locator: hit }) }]);
+    expect(activeTab()).toMatchObject({ bookId: a.book, session: "new" });
+    expect(snapshotTabs().tabs[0]?.file).toBe(a.file);
+    expect(calls("close_session")).toEqual([]);
+  });
+
+  it.each(["remove", "relocate", "canonical"])("规范路径响应到达前先刷新书库：%s", async change => {
+    useLibrary.setState({ books: [alias, b] });
+    ipc.handlers.open_book = async () => {
+      if (change === "remove") stored.delete(a.book);
+      else if (change === "relocate") stored.set(a.book, moved);
+      await useLibrary.getState().refresh();
+      return opened(a);
+    };
+    const accepted = change === "canonical";
+    expect(await openLibraryBook(alias)).toBe(accepted);
+    expect(useLibrary.getState().books.find(x => x.book === a.book)?.file).toBe(stored.get(a.book)?.file);
+    expect(calls("close_session")).toEqual(accepted ? [] : [{ session: "new" }]);
+    expect(activeTab()?.session).toBe(accepted ? "new" : undefined);
+  });
+
+  it("规范化路径仍提交登记，但不采纳已失效的搜索选择", async () => {
+    useLibrary.setState({ books: [alias, b] });
+    let selected = true;
+    ipc.handlers.open_book = () => {
+      selected = false;
+      return opened(a, hit);
+    };
+    await openLocator(hit, { ...options, valid: () => selected });
+    expect(useLibrary.getState().books.find(x => x.book === a.book)?.file).toBe(a.file);
+    expect(calls("close_session")).toEqual([{ session: "new" }]);
+    expect(activeTab()).toBeNull();
+  });
+
   it.each([
     ["open", "remove"], ["open", "relocate"], ["add", "remove"], ["add", "relocate"],
   ])("移出后从 Q %s，末次 %s 与刷新都失败时仍保留 Q 的登记和错误", async (source, next) => {
