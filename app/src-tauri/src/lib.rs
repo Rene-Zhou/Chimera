@@ -177,6 +177,10 @@ impl AppState {
 }
 
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    // 移动端只用 Tauri 在应用沙盒内解析的数据与缓存目录。
+    if cfg!(mobile) {
+        return None;
+    }
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -248,12 +252,35 @@ fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) ->
     )
 }
 
+#[cfg(desktop)]
 fn focus_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
+fn mobile_main() {
+    run().expect("Chimera 移动宿主启动失败");
+}
+
+#[cfg(any(mobile, test))]
+fn configure_mobile_window(config: &mut tauri::Config) -> anyhow::Result<()> {
+    let main = config
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == MAIN)
+        .context("缺少主窗口配置")?;
+    // 主窗口必须在 setup 中安装导航与初始化脚本后创建。Wry 在移动端
+    // 已忽略初始宽高，但仍会把桌面最小尺寸传给系统窗口。
+    main.create = false;
+    main.min_width = None;
+    main.min_height = None;
+    Ok(())
 }
 
 /// 启动应用及其本地协议工作线程。
@@ -268,6 +295,8 @@ pub fn run() -> anyhow::Result<()> {
 
 fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let mut context = tauri::generate_context!();
+    #[cfg(mobile)]
+    configure_mobile_window(context.config_mut())?;
     let dev_origin = configure_dev_origin(context.config_mut(), tauri::is_dev() && smoke.is_none());
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
@@ -302,7 +331,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     "#,
     );
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(desktop)]
     let builder = if smoke.is_some() {
         builder
     } else {
@@ -373,8 +402,10 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     return Err("Tauri channel plugin registration changed".into());
                 }
                 let state = AppState::setup(app, sessions.clone(), pending.clone(), smoke.clone())?;
-                let cwd = std::env::current_dir()?;
-                state.pending.args(std::env::args_os().skip(1), &cwd);
+                #[cfg(desktop)]
+                state
+                    .pending
+                    .args(std::env::args_os().skip(1), &std::env::current_dir()?);
                 app.manage(state);
                 let config = app
                     .config()
@@ -449,6 +480,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     state.pending.url(url.as_str());
                 }
             }
+            #[cfg(desktop)]
             focus_main(app);
         }
         #[cfg(target_os = "macos")]
