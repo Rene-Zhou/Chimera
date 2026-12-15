@@ -1320,7 +1320,7 @@ fn first_read_rolls_back_time_on_position_error_and_allows_retry() {
     let commit = || store.set_first_read_position(revision, &saved.path, &new);
     assert!(commit().is_err());
     let reader = Store::open_read_only(&db).unwrap();
-    assert_eq!(reader.books().unwrap(), [saved.clone()]);
+    assert_eq!(reader.books().unwrap(), std::slice::from_ref(&saved));
     assert_eq!(reader.position(&saved.id).unwrap(), Some(old));
     sql.execute_batch("DROP TRIGGER reject_position").unwrap();
     assert!(commit().unwrap());
