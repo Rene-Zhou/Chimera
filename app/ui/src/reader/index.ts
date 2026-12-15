@@ -16,7 +16,7 @@ import { useRecent } from "../state/recent";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
 import { isPreviewTab, tabById, useTabs, type Tab } from "../state/tabs";
-import { useReadingSurface } from "./surface";
+import { nativeReader, surfaceShowing, useReadingSurface } from "./surface";
 import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
@@ -41,7 +41,7 @@ function hasMatchingPosition(tab: Tab): tab is Tab & { position: NonNullable<Tab
 
 function isSurfaceShowing(tabId: string): boolean {
   const s = useReadingSurface.getState();
-  return s.visible && s.tabId === tabId && useTabs.getState().activeId === tabId;
+  return surfaceShowing(s) && s.tabId === tabId && useTabs.getState().activeId === tabId;
 }
 
 /**
@@ -138,7 +138,7 @@ export function installReader(): () => void {
       if (revealSent) pauseFind(tab);
       else onFindPageReady(tab);
       // 短页可能始终没有滚动事件。定位和排版消息之后采集初始位置，避免继续阅读退回上一页。
-      sendToTab(tab.id, { type: "requestPosition", payload: {} });
+      if (!nativeReader) sendToTab(tab.id, { type: "requestPosition", payload: {} });
       notifyReaderChanged();
     },
     onPosition(tab) {
@@ -196,7 +196,7 @@ export function installReader(): () => void {
     }
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {
-    if (s.visible && s.tabId && (s.visible !== prev.visible || s.tabId !== prev.tabId)) {
+    if (surfaceShowing(s) && s.tabId && (!surfaceShowing(prev) || s.tabId !== prev.tabId)) {
       const active = tabById(s.tabId);
       if (active && useTabs.getState().activeId === active.id) {
         // 正文真正显示（含展开到宽屏）才把临时上下文变为阅读选择。
@@ -204,7 +204,7 @@ export function installReader(): () => void {
         if (isPreviewTab(active)) {
           // 首次真正进入阅读容器（含预览后切宽屏）：由 positions.ts 按书串行提交首次阅读，
           // 成功前保持预载标记、排除出快照/最近页/普通写；短页未上报位置时主动采集。
-          tryCommitFirstRead(active, true);
+          tryCommitFirstRead(active, !nativeReader);
         } else if (hasMatchingPosition(active)) {
           rememberPosition(active.position);
           if (prev.tabId && prev.tabId !== active.id) void flushPositions();

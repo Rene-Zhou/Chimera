@@ -12,6 +12,7 @@ import { useTranslation } from "react-i18next";
 import { X } from "lucide-react";
 import { Icon } from "../components/Icon";
 import { ReadingSurface, useOverlayRect } from "../components/ReadingSurface";
+import { nativeReader, useCanCover } from "../reader/surface";
 import { setSwipeOverride } from "../reader/swipe";
 import { setThemeLayout, usePageVars } from "../reader/theme";
 import { onExternalOpen } from "../state/actions";
@@ -58,7 +59,7 @@ function useStackPresence(stack: StackEntry[]): Item[] {
     if (before === stack) return;
     const ids = new Set(stack.map((e) => e.id));
     const old = new Set(before.map((e) => e.id));
-    const instant = reducedMotion() || !stack.some((e) => old.has(e.id));
+    const instant = nativeReader || reducedMotion() || !stack.some((e) => old.has(e.id));
     const leaving = instant ? [] : before.filter((e) => !ids.has(e.id));
     setItems((cur) => {
       const phase = new Map(cur.map((i) => [i.entry.id, i.phase]));
@@ -181,7 +182,7 @@ export function PhoneShell() {
 
   // 阅读容器固定在第一个位置（移动 iframe 会让书页重新加载），用层级把它放在阅读页之下、更低的整页之上。
   return (
-    <div className="phone" data-testid="phone-shell">
+    <div className="phone" data-native={nativeReader || undefined} data-testid="phone-shell">
       <div
         className="ph-surface"
         data-pos={readerPos}
@@ -205,11 +206,13 @@ function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; 
   const saved = useRef<HTMLElement | null>(null);
   const was = useRef<Pos | null>(null);
   const s = entry.screen;
+  const canCover = useCanCover();
+  const waiting = !canCover && s.kind !== "reader" && (pos === "top" || pos === "enter");
   useLayoutEffect(() => {
     const el = ref.current;
     const prev = was.current;
     was.current = pos;
-    if (!el) return;
+    if (!el || waiting) return;
     if ((pos === "under" || pos === "under-modal") && prev !== "under" && prev !== "under-modal") {
       const active = document.activeElement;
       saved.current = active instanceof HTMLElement && el.contains(active) ? active : null;
@@ -225,7 +228,7 @@ function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; 
       if (back?.isConnected) back.focus({ preventScroll: true });
       else el.focus({ preventScroll: true });
     }
-  }, [pos]);
+  }, [pos, waiting]);
   const live = pos === "top" || pos === "enter";
   return (
     <section
@@ -234,13 +237,13 @@ function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; 
       data-kind={s.kind}
       data-pos={pos}
       data-modal={MODAL_SCREENS.has(s.kind) || undefined}
-      inert={!live || occluded}
+      inert={!live || occluded || waiting}
       tabIndex={-1}
       aria-modal={MODAL_SCREENS.has(s.kind) && live ? true : undefined}
       role={MODAL_SCREENS.has(s.kind) ? "dialog" : undefined}
       aria-labelledby={s.kind === "recent" ? "ph-recent-title" : undefined}
       data-testid={`phone-${s.kind}`}
-      style={{ zIndex: z }}
+      style={{ zIndex: z, visibility: waiting ? "hidden" : undefined }}
     >
       {s.kind === "library" && <LibraryScreen entry={entry} />}
       {s.kind === "book" && <BookScreen entry={entry} book={s.book} />}

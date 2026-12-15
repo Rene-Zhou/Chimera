@@ -11,7 +11,7 @@
  * - 书页发起的请求返回时来源已转到后台：新标签在后台打开，不抢占前台，也不弹出窗口。
  */
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
-import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
+import { type ContentConnection, requestId, type FrameBinding } from "../bridge/connection";
 import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
@@ -29,20 +29,28 @@ import i18n from "../i18n";
 
 // ───────────── 每个标签的 bridge 连接 ─────────────
 
-const connections = new Map<string, FrameConnection>();
+/** 宿主释放视图后再关闭逻辑会话，换书和关闭标签共用这一顺序。 */
+let releaseReader: ((session: string) => Promise<void>) | null = null;
 
-export function registerConnection(tabId: string, connection: FrameConnection) {
+/** 主窗口安装或移除原生阅读视图的收尾钩子。 */
+export function setReaderRelease(release: typeof releaseReader) {
+  releaseReader = release;
+}
+
+const connections = new Map<string, ContentConnection>();
+
+export function registerConnection(tabId: string, connection: ContentConnection) {
   const old = connections.get(tabId);
   if (old && old !== connection) old.close();
   connections.set(tabId, connection);
 }
 
-export function unregisterConnection(tabId: string, connection: FrameConnection) {
+export function unregisterConnection(tabId: string, connection: ContentConnection) {
   connection.close();
   if (connections.get(tabId) === connection) connections.delete(tabId);
 }
 
-export function connectionFor(tabId: string): FrameConnection | null {
+export function connectionFor(tabId: string): ContentConnection | null {
   return connections.get(tabId) ?? null;
 }
 
@@ -87,6 +95,7 @@ export function isActiveTab(tabId: string): boolean {
  * 过期的 fork、跨书结果（从未交给任何标签的会话）也经这里释放，失败时同样提示。
  */
 export async function closeSession(session: string): Promise<void> {
+  if (releaseReader) await releaseReader(session);
   forgetPositionSession(session);
   useBooks.getState().removeSession(session);
   try {
@@ -601,7 +610,8 @@ export async function closeTab(id: string): Promise<void> {
   const tab = tabById(id);
   if (!tab || tab.closing) return;
   useTabs.getState().update(id, { closing: true });
-  await capturePosition(tab);
+  if (releaseReader) await releaseReader(tab.session);
+  else await capturePosition(tab);
   const final = tabById(id);
   if (!final) return;
   await waitForSessionPosition(final.bookId, final.session);

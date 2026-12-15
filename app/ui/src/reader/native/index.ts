@@ -1,0 +1,422 @@
+import type { ReaderChange, ReaderId, ReaderLayout, ReaderPage, ReaderUnload } from "../../../../ipc/mobile-reader";
+import { parsePageLocator } from "../../bridge/validate";
+import { errorCode, invokeCommand } from "../../ipc/client";
+import { recordPosition, setReaderRelease } from "../../state/actions";
+import { flushRecent } from "../../state/recent";
+import { flushSettings } from "../../state/settings";
+import { activeTab, isPreviewTab, tabById, useTabs, type Tab } from "../../state/tabs";
+import { flushTocExpansion } from "../../state/toc";
+import { flushPositions, rememberPosition, updateFirstReadPosition } from "../positions";
+import { canSaveTabs, saveTabsNow } from "../restore";
+import { nativeReader, surfaceShowing, useReadingSurface } from "../surface";
+import { NativeDocument, resolvePage } from "./document";
+import { measure, viewport } from "./layout";
+import { startPolling, type ViewEvent } from "./poll";
+
+const surface = useReadingSurface.getState;
+
+/** 宿主也有独立期限。IPC 本身没有结算时，不能把串行队列一直挂起。 */
+function bounded<T>(task: Promise<T>, ms: number, late?: (result: T) => void): Promise<T> {
+  return new Promise((resolve, reject) => {
+    let expired = false;
+    const timer = setTimeout(() => {
+      expired = true;
+      reject({ code: "content_unavailable" });
+    }, ms);
+    task.then(value => {
+      clearTimeout(timer);
+      if (expired) late?.(value);
+      else resolve(value);
+    }, error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+}
+
+function samePage(a: Tab, b: Tab | null) {
+  return b?.id === a.id && b.session === a.session && b.bookId === a.bookId && b.nav === a.nav && b.docUrl === a.docUrl;
+}
+
+function sameId(a: ReaderId, b: ReaderId) {
+  return a.bind === b.bind && a.doc === b.doc && a.load === b.load;
+}
+
+function desired(): Tab | null {
+  const s = surface(), tab = activeTab();
+  return s.visible && s.tabId === tab?.id && tab.kind === "page" && !tab.closing && !tab.error ? tab : null;
+}
+
+function pending() {
+  if (surface().presentation === "shown") useReadingSurface.setState({ presentation: "pending" });
+}
+
+function markFailed(tab: Tab) {
+  if (samePage(tab, tabById(tab.id))) {
+    useTabs.getState().update(tab.id, { ready: false, error: { kind: "open", code: "native" } });
+  }
+}
+
+interface View {
+  id: ReaderId;
+  seq: number;
+  received: number;
+  doc: NativeDocument;
+  changes: ReaderChange[];
+  layout: { seq: number; key: string; visible: boolean } | null;
+  deadline?: ReturnType<typeof setTimeout> | undefined;
+  removing: boolean;
+  /** 已派发的注销被同文档重载抢先。等 loading 后以新身份重试。 */
+  staleRemoval?: boolean;
+  dispose?: boolean;
+}
+
+/** 一个 main 只有一个视图。操作串行，事件可在命令返回之前到达。 */
+class ReaderWindow {
+  private view: View | null = null;
+  private running: Promise<void> | null = null;
+  private dirty = false;
+  private stopped = false;
+  private focused = true;
+  private frame = 0;
+  private mounting: Tab | null = null;
+
+  private layout(view: View): ReaderLayout | null {
+    if (!this.focused || document.hidden || !samePage(view.doc.tab, desired())) return null;
+    return measure(surface(), viewport(), view.doc.canShow);
+  }
+
+  // 普通测量每帧合并。意图改变即撤销可见资格，失焦和遮挡不等下一帧。
+  readonly measure = () => {
+    const v = this.view;
+    if (!v || v.removing || this.stopped) return;
+    const layout = this.layout(v);
+    if (v.layout?.key === JSON.stringify(layout)) return;
+    pending();
+    v.layout = null;
+    if (!layout) this.request();
+    else if (!this.frame) this.frame = requestAnimationFrame(() => {
+      this.frame = 0;
+      this.request();
+    });
+  };
+
+  readonly visibility = () => this.measure();
+  readonly blur = () => { this.focused = false; this.measure(); };
+  readonly focus = () => { this.focused = true; this.measure(); };
+
+  readonly request = () => {
+    if (this.stopped) return;
+    if (this.view && !samePage(this.view.doc.tab, desired())) pending();
+    this.dirty = true;
+    if (!this.running) {
+      this.running = Promise.resolve().then(async () => {
+        while (this.dirty && !this.stopped) {
+          this.dirty = false;
+          await this.step();
+        }
+      }).finally(() => {
+        this.running = null;
+        if (this.dirty && !this.stopped) this.request();
+      });
+    }
+  };
+
+  // close_session 可能来自关闭标签、跨书替换或书库撤销。等待当前串行操作收尾。
+  readonly release = async (session: string) => {
+    if (this.view?.doc.tab.session !== session && this.mounting?.session !== session) return;
+    this.request();
+    await this.running;
+  };
+
+  private attach(id: ReaderId, tab: Tab, page: ReaderPage, previous: View | null, reload = false) {
+    clearTimeout(previous?.deadline);
+    const doc = new NativeDocument(tab, page, reload, change => {
+      if (this.view !== v || v.doc !== doc || v.removing) return;
+      if (v.changes.length >= 128) return this.fail(v);
+      v.changes.push(change);
+      this.request();
+    }, this.measure, () => this.fail(v));
+    const v: View = {
+      id, doc, seq: previous?.seq ?? 0, received: previous?.received ?? 0,
+      layout: null, changes: [], removing: false,
+    };
+    this.view = v;
+    this.measure();
+    return v;
+  }
+
+  private async open(tab: Tab, v: View | null) {
+    this.mounting = tab;
+    try {
+      const page = await bounded(resolvePage(tab), 10_000);
+      if (this.stopped || !samePage(tab, desired()) || this.view !== v) return;
+      let id: ReaderId;
+      if (v) {
+        const before = v.id;
+        id = await this.update(v, { kind: "load", page });
+        if (this.stopped || this.view !== v || before !== v.id) return;
+        if (id.bind !== before.bind || id.doc !== before.doc + 1 || id.load !== 1) throw new Error();
+        v.id = id;
+        v.doc.detach();
+      } else {
+        const mount = invokeCommand("reader_mount", { request: { session: tab.session, page } });
+        id = await bounded(mount, 10_500, current => {
+          if (!this.stopped) void invokeCommand("reader_unmount", { request: { current, capture: false } }).catch(() => {});
+        });
+        if (this.stopped) return;
+        if (!/^[A-Za-z0-9_-]{43}$/.test(id.bind) || id.doc !== 1 || id.load !== 1) throw new Error();
+      }
+      if (!samePage(tab, desired())) {
+        // 挂载在途时已切书。新身份只用于注销，不能注册到复用该标签的另一会话。
+        await bounded(invokeCommand("reader_unmount", { request: { current: id, capture: false } }), 1200);
+        if (v) this.removed(v);
+        return;
+      }
+      useReadingSurface.setState({ presentation: "hidden" });
+      this.attach(id, tab, page, v);
+    } catch {
+      if (!this.stopped) {
+        markFailed(tab);
+        if (v && this.view === v) this.request();
+      }
+    } finally {
+      this.mounting = null;
+    }
+  }
+
+  private update(v: View, change: ReaderChange) {
+    const update = invokeCommand("reader_update", { request: { current: v.id, seq: ++v.seq, change } });
+    return bounded(update, 1000, id => {
+      // 仅换页会推进 doc。已超时的预留若迟到，只能以新身份清理。
+      if (this.stopped || this.view !== v || change.kind !== "load" || id.bind !== v.id.bind || id.doc !== v.id.doc + 1) return;
+      v.id = id;
+      v.dispose = true;
+      v.removing = false;
+      this.request();
+    });
+  }
+
+  private async step() {
+    const tab = desired(), v = this.view;
+    if (v?.removing) return;
+    if (!v) {
+      if (tab) await this.open(tab, null);
+      return;
+    }
+    if (!tab || v.dispose || (v.doc.isClosed && samePage(v.doc.tab, tab)) || v.doc.tab.session !== tab.session || v.doc.tab.id !== tab.id || v.seq >= 0x7fff_fffe ||
+        (!samePage(v.doc.tab, tab) && !v.doc.loading)) {
+      return this.unmount(v);
+    }
+    if (!samePage(v.doc.tab, tab)) return this.open(tab, v);
+
+    const layout = this.layout(v);
+    const key = JSON.stringify(layout);
+    // 保证隐藏优先。同一加载的 confirm、theme、content 按产生顺序交付。
+    let change: ReaderChange | undefined;
+    if (v.layout?.key !== key && (!layout || (!this.frame && !v.changes.length))) {
+      const visible = layout?.visible ?? false;
+      v.layout = { seq: v.seq + 1, key, visible };
+      if (visible || surface().presentation !== "hidden") useReadingSurface.setState({ presentation: "pending" });
+      v.deadline ??= setTimeout(() => this.fail(v), 1000);
+      change = { kind: "layout", layout };
+    } else change = v.changes.shift();
+    if (!change) return;
+    const before = v.id;
+    try {
+      const accepted = await this.update(v, change);
+      if (this.view === v && v.id === before && !sameId(before, accepted)) this.fail(v);
+    } catch {
+      if (this.view === v && v.id === before) this.fail(v);
+    }
+    this.request();
+  }
+
+  private fail(v: View) {
+    if (this.stopped || this.view !== v || v.removing) return;
+    pending();
+    v.doc.close();
+    markFailed(v.doc.tab);
+    this.request();
+  }
+
+  readonly lost = () => {
+    if (this.view) this.fail(this.view);
+    if (this.mounting) markFailed(this.mounting);
+  };
+
+  private removed(v: View) {
+    if (this.view !== v) return;
+    clearTimeout(v.deadline);
+    v.doc.detach();
+    this.view = null;
+    useReadingSurface.setState({ presentation: "hidden" });
+    this.request();
+  }
+
+  private async unmount(v: View) {
+    pending();
+    v.dispose = v.removing = true;
+    clearTimeout(v.deadline);
+    const doc = v.doc, tab = doc.tab;
+    const capture = doc.viewed && doc.isReady;
+    doc.detach();
+    const current = v.id;
+    try {
+      const unloading = invokeCommand("reader_unmount", { request: { current, capture } });
+      const result = await bounded(unloading, 1200, () => this.removed(v));
+      if (this.stopped || this.view !== v) return;
+      if (capture && v.id === current) this.captured(tab, result);
+      this.removed(v);
+    } catch (e) {
+      if (this.stopped || this.view !== v) return;
+      // 同目标重载先行，旧身份不能撤销新加载。等紧邻的 loading 后用新身份收尾。
+      if (errorCode(e) === "session_closed") {
+        if (v.id === current) v.staleRemoval = true;
+        else {
+          v.removing = false;
+          this.request();
+        }
+      } else {
+        // 宿主超时并不表示真正移除。只能等 closed 解除占用。
+        markFailed(tab);
+      }
+    }
+  }
+
+  private captured(tab: Tab, result: ReaderUnload) {
+    const current = tabById(tab.id);
+    const locator = result.position === "captured" && parsePageLocator(result.locator);
+    if (!current || !samePage(tab, current) || !locator || current.path !== locator.path || !current.ready) return;
+    recordPosition(tab.id, locator);
+    const full = { ...locator, book: tab.bookId };
+    if (isPreviewTab(current)) return updateFirstReadPosition(tab.session, full);
+    rememberPosition(full);
+    void flushPositions();
+    saveTabsNow();
+  }
+
+  readonly event = (event: ViewEvent) => {
+    let v = this.view;
+    if (!v || event.current.bind !== v.id.bind || event.current.doc !== v.id.doc) return;
+    if (event.kind === "closed") {
+      if (!sameId(v.id, event.current)) return;
+      if (!v.removing) markFailed(v.doc.tab);
+      this.removed(v);
+      return;
+    }
+    if (!Number.isInteger(event.seq) || event.seq <= 0 || event.seq > 0x7fff_ffff) return;
+    if (event.kind === "layout") {
+      const layout = v.layout;
+      if (!sameId(event.current, v.id) || v.removing || !layout || event.seq !== layout.seq ||
+          layout.key !== JSON.stringify(this.layout(v))) return;
+      if (layout.visible !== event.visible) return this.fail(v);
+      if (!v.deadline) return;
+      clearTimeout(v.deadline);
+      v.deadline = undefined;
+      if (layout.key !== "null") v.doc.delivered();
+      if (layout.visible) {
+        v.doc.viewed = true;
+        useReadingSurface.setState({ presentation: "shown" });
+        v.doc.send({ type: "requestPosition", payload: {} });
+      } else useReadingSurface.setState({ presentation: "hidden" });
+      return;
+    }
+    if (event.seq <= v.received || event.current.load < v.id.load) return;
+    if (event.current.load !== v.id.load) {
+      if (event.kind !== "state" || event.state.phase !== "loading" || !v.doc.loading ||
+          event.current.load !== v.id.load + 1) return this.fail(v);
+      pending();
+      v.id = event.current;
+      if (v.removing) {
+        v.received = event.seq;
+        if (v.staleRemoval) {
+          v.staleRemoval = v.removing = false;
+          this.request();
+        }
+        return;
+      }
+      const { tab, page } = v.doc;
+      v.doc.detach();
+      if (!samePage(tab, desired())) return this.request();
+      v = this.attach(v.id, tab, page, v, true);
+    }
+    if (v.removing || v.doc.isClosed || !samePage(v.doc.tab, desired())) return;
+    v.received = event.seq;
+    if (event.kind === "state") v.doc.state(event.state);
+    else v.doc.content(event.message, surfaceShowing(surface()));
+  };
+
+  readonly save = async () => {
+    const v = this.view;
+    if (v?.doc.viewed && v.doc.isReady && samePage(v.doc.tab, desired())) {
+      const doc = v.doc;
+      const pos = await doc.requestPosition(200);
+      const tab = tabById(doc.tab.id);
+      if (pos && tab && !doc.isClosed && samePage(doc.tab, tab)) {
+        const full = { ...pos, book: tab.bookId };
+        if (isPreviewTab(tab)) updateFirstReadPosition(tab.session, full);
+        else rememberPosition(full);
+      }
+    }
+    if (this.stopped) return false;
+    if (this.view?.removing) await this.running;
+    const saved = await flushPositions();
+    if (this.stopped || !canSaveTabs()) return false;
+    saveTabsNow();
+    flushRecent();
+    flushTocExpansion();
+    return await flushSettings() && saved && !this.view?.removing;
+  };
+
+  stop() {
+    this.stopped = true;
+    cancelAnimationFrame(this.frame);
+    clearTimeout(this.view?.deadline);
+    this.view?.doc.detach();
+    this.view = null;
+  }
+}
+
+/** 主窗口挂载时启动一次，书库、搜索和卸载期间继续接收系统事件。 */
+export function installNativeReader() {
+  if (!nativeReader) return;
+  const reader = new ReaderWindow();
+  setReaderRelease(reader.release);
+  const offPoll = startPolling({
+    event: reader.event, lost: reader.lost, save: reader.save,
+    back: () => !window.dispatchEvent(new Event("chimera-back", { cancelable: true })),
+  });
+  const offSurface = useReadingSurface.subscribe((s, prev) => {
+    if (s.tabId !== prev.tabId || s.visible !== prev.visible) reader.request();
+    if (s.rect !== prev.rect || s.occluders !== prev.occluders || s.overlays !== prev.overlays || s.shell !== prev.shell) reader.measure();
+  });
+  const offTabs = useTabs.subscribe((s, prev) => {
+    const tab = activeTab();
+    const before = prev.tabs.find(t => t.id === prev.activeId);
+    if (s.activeId !== prev.activeId || tab?.session !== before?.session || tab?.nav !== before?.nav ||
+        tab?.closing !== before?.closing || tab?.error !== before?.error) reader.request();
+  });
+  document.addEventListener("visibilitychange", reader.visibility);
+  window.addEventListener("blur", reader.blur);
+  window.addEventListener("focus", reader.focus);
+  window.visualViewport?.addEventListener("scroll", reader.measure);
+  window.visualViewport?.addEventListener("resize", reader.measure);
+  reader.request();
+  const stop = () => {
+    offPoll();
+    offSurface();
+    offTabs();
+    setReaderRelease(null);
+    document.removeEventListener("visibilitychange", reader.visibility);
+    window.removeEventListener("blur", reader.blur);
+    window.removeEventListener("focus", reader.focus);
+    window.visualViewport?.removeEventListener("scroll", reader.measure);
+    window.visualViewport?.removeEventListener("resize", reader.measure);
+    window.removeEventListener("pagehide", hide);
+    reader.stop();
+  };
+  const hide = (e: PageTransitionEvent) => { if (!e.persisted) stop(); };
+  window.addEventListener("pagehide", hide);
+  return stop;
+}

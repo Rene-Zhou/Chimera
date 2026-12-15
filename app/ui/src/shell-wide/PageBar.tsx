@@ -4,6 +4,7 @@
  */
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
+import { useReaderPopup } from "../components/ReadingSurface";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
 import { citationLink } from "../lib/citation";
@@ -33,6 +34,7 @@ export { citationLink } from "../lib/citation";
 
 export function PageBar({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
+  const [menu, setMenu] = useReaderPopup("wide.PageBar");
   const toc = useBooks((s) => s.data[tab.bookId]?.toc);
   const model = toc?.status === "ready" ? toc.value : null;
   const bookmarks = useBookmarks((s) => s.byBook[tab.bookId]);
@@ -100,7 +102,7 @@ export function PageBar({ tab }: { tab: Tab }) {
         <Icon icon={Bookmark} />
       </button>
       <ReadingButton />
-      <Menu.Root>
+      <Menu.Root open={menu} onOpenChange={setMenu}>
         <Menu.Trigger className="ibtn" aria-label={t("pagebar.more")}>
           <Icon icon={Ellipsis} />
         </Menu.Trigger>

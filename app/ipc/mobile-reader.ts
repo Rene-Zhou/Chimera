@@ -1,5 +1,5 @@
 /**
- * WP4.1p 移动阅读视图线格式。仅供后续接入，未加入 Commands 或 window.chimeraInvoke。
+ * WP4.1p 移动阅读视图线格式。仅扩展主窗口调用类型，未加入通用 Commands。
  * 生命周期、复核与上限见 docs/WP4_READER.md。书页不能调用下列操作。
  */
 import type { ContentToHost, HostToContent, Locator, PageLocator } from "../bridge/protocol";

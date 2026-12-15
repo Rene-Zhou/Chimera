@@ -323,13 +323,19 @@ let saving: Promise<void> | null = null;
 let queuedTabs: Json | undefined;
 const tabWrites = new Set<Promise<void>>();
 
+// 即使合并已在 save 到达前完成，也不能把尚未写入的快照报告为成功。
+const failedKeys = new Set<string>();
+let latestTabs: Promise<void> | null = null;
+
 function sendTabs() {
   if (queuedTabs === undefined) return;
   const patch = { [SETTING_KEYS.sessionTabs]: queuedTabs };
   queuedTabs = undefined;
-  const write = invokeCommand("settings_merge", { patch }).catch(() => {
-    // 存储失败保留本地选择，后续快照仍可提交。
-  }).then(() => { tabWrites.delete(write); });
+  const write: Promise<void> = invokeCommand("settings_merge", { patch }).then(
+    () => { if (latestTabs === write) failedKeys.delete(SETTING_KEYS.sessionTabs); },
+    () => { if (latestTabs === write) failedKeys.add(SETTING_KEYS.sessionTabs); },
+  ).finally(() => { tabWrites.delete(write); });
+  latestTabs = write;
   tabWrites.add(write);
 }
 
@@ -339,7 +345,7 @@ export function persistRaw(key: string, value: Json) {
 }
 
 /** 等待本窗口的偏好与标签快照提交。 */
-export async function flushSettings(): Promise<void> {
+export async function flushSettings(): Promise<boolean> {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   while (saving || pending.size || queuedTabs !== undefined || tabWrites.size) {
@@ -347,12 +353,14 @@ export async function flushSettings(): Promise<void> {
     if (!saving && pending.size) {
       const patch: JsonObject = Object.fromEntries(pending);
       pending.clear();
-      saving = invokeCommand("settings_merge", { patch }).catch(() => {
-        // 存储失败保留当前窗口的本地选择。
-      }).then(() => { saving = null; });
+      saving = invokeCommand("settings_merge", { patch }).then(
+        () => { for (const key of Object.keys(patch)) failedKeys.delete(key); },
+        () => { for (const key of Object.keys(patch)) failedKeys.add(key); },
+      ).finally(() => { saving = null; });
     }
     await Promise.all([saving, ...tabWrites]);
   }
+  return failedKeys.size === 0;
 }
 
 function macWindow() {

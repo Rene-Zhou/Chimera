@@ -14,7 +14,7 @@ import type { Locator } from "../../../bridge/protocol";
 import { layout } from "../design";
 import { documentQuery, isDocumentQuery, queryContainsSession } from "../lib/paths";
 import { sectionPath } from "../lib/sitemap";
-import { useReadingSurface } from "../reader/surface";
+import { surfaceShowing, useReadingSurface } from "../reader/surface";
 import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
 import { flushSettings, useSettings, type SavedRecentPage } from "./settings";
@@ -253,7 +253,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
     const key = keyOf(page);
     const surface = useReadingSurface.getState();
     const pages = useRecent.getState().pages;
-    if (surface.visible && surface.tabId === active.id && (!pages[0] || keyOf(pages[0]) !== key)) {
+    if (surfaceShowing(surface) && surface.tabId === active.id && (!pages[0] || keyOf(pages[0]) !== key)) {
       useRecent.setState({ pages: touchRecent(pages, page) });
       schedulePersist();
       return;
@@ -288,7 +288,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
         if (before && isPreviewTab(before) && !isPreviewTab(t) && (nextUnviewed ?? curUnviewed).has(t.id)) {
           nextUnviewed ??= new Set(curUnviewed);
           nextUnviewed.delete(t.id);
-        } else if (!before && currentShell() === "phone" && !(surface.visible && surface.tabId === t.id && !isPreviewTab(t))) {
+        } else if (!before && currentShell() === "phone" && !(surfaceShowing(surface) && surface.tabId === t.id && !isPreviewTab(t))) {
           nextUnviewed ??= new Set(curUnviewed);
           nextUnviewed.add(t.id);
         }
@@ -300,7 +300,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
     if (s.tabs !== prev.tabs || changed) check();
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {
-    if (s.visible && s.tabId) {
+    if (surfaceShowing(s) && s.tabId) {
       const tab = useTabs.getState().tabs.find((t) => t.id === s.tabId);
       if (tab && !isPreviewTab(tab) && useRecent.getState().unviewed.has(s.tabId)) {
         const next = new Set(useRecent.getState().unviewed);
@@ -308,7 +308,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
         useRecent.setState({ unviewed: next });
       }
     }
-    if (s.visible !== prev.visible || s.tabId !== prev.tabId) check();
+    if (surfaceShowing(s) !== surfaceShowing(prev) || s.tabId !== prev.tabId) check();
   });
   const offHide = () => {
     // 最近页先写入设置队列再提交。App 的 pagehide 监听可能已先行清空上一批设置。

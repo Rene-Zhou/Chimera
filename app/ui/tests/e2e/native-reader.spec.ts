@@ -1,0 +1,416 @@
+import { expect, test, type Page } from "@playwright/test";
+import type { MobileReaderCommands, ReaderEvent, ReaderId, ReaderPage, WindowReply } from "../../../ipc/mobile-reader";
+import { BOOKS, MOD, ORIGIN, setup } from "./harness";
+
+type Update = MobileReaderCommands["reader_update"]["args"]["request"];
+type Mount = MobileReaderCommands["reader_mount"]["args"]["request"];
+type Unmount = MobileReaderCommands["reader_unmount"]["args"]["request"];
+type Content = Extract<ReaderEvent, { kind: "content" }>["message"];
+
+interface Controls {
+  events: ReaderEvent[];
+  held: ReaderEvent[];
+  mounts: Mount[];
+  updates: Update[];
+  unmounts: Unmount[];
+  replies: WindowReply[];
+  visible: string | null;
+  current: ReaderId | null;
+  hold: "show" | "hide" | "position" | null;
+  holdRemoval: boolean;
+  raceRemoval: boolean;
+  failReady: boolean;
+  progress: number;
+  errors: string[];
+  content(message: Content): void;
+  reload(): void;
+  release(): void;
+}
+
+declare global {
+  interface Window {
+    reader: Controls;
+  }
+}
+
+/** 模拟单一宿主。只接受四个操作，记录实际布局应答、代次、遮挡和系统回执。 */
+function nativeHost() {
+  Object.defineProperty(window, "chimeraNativeReader", { value: 1 });
+  let seq = 0, received = 0, polling = false, loaded = false;
+  let page: ReaderPage;
+  const r: Controls = window.reader = {
+    events: [], held: [], mounts: [], updates: [], unmounts: [], replies: [], visible: null,
+    current: null, hold: null, holdRemoval: false, raceRemoval: false, failReady: false, progress: 0.24, errors: [],
+    content(message) {
+      const event: ReaderEvent = { kind: "content", current: r.current!, seq: ++received, message };
+      if (r.hold === "position" && message.type === "position") r.held.push(event);
+      else r.events.push(event);
+    },
+    reload() {
+      r.current = { ...r.current!, load: r.current!.load + 1 };
+      r.visible = null;
+      ready(false);
+    },
+    release() {
+      r.hold = null;
+      r.events.push(...r.held.splice(0));
+    },
+  };
+  new MutationObserver(records => {
+    for (const record of records) for (const node of record.addedNodes) {
+      if (node instanceof Element && (node.matches("iframe") || node.querySelector("iframe"))) r.errors.push("iframe");
+    }
+  }).observe(document, { childList: true, subtree: true });
+
+  function position() {
+    r.content({ type: "position", payload: { locator: { path: page.locator.path, progress: r.progress } } });
+  }
+  function state(state: Extract<ReaderEvent, { kind: "state" }>["state"]) {
+    r.events.push({ kind: "state", current: r.current!, seq: ++received, state });
+  }
+  function shown(first: boolean) {
+    const reveal = first && page.reveal;
+    if (reveal) r.content({ type: "revealResult", payload: { requestId: reveal.requestId, found: true, resolvedBy: "quote" } });
+    state({ phase: "shown", via: first ? "target" : "confirm", reveal: reveal ? "found" : "none" });
+    r.content({ type: "scroll", payload: { atTop: true, atEnd: true, direction: null } });
+    position();
+  }
+  function ready(first: boolean) {
+    const path = page.locator.path;
+    state({ phase: "loading" });
+    r.content({ type: "ready", payload: { title: path, path, query: r.failReady ? "" : page.query, headings: [] } });
+    state({ phase: "ready", match: first });
+    r.content({ type: "themeApplied", payload: { requestId: page.theme.requestId, large: false } });
+    if (first) shown(true);
+  }
+  function check(condition: boolean, name: string) {
+    if (!condition) {
+      r.errors.push(name);
+      throw { code: "invalid_input" };
+    }
+  }
+  Object.assign(window, {
+    async __nativeInvoke(command: string, request: Update & Mount & Unmount & { reply: WindowReply | null }) {
+      if (command === "reader_poll") {
+        check(!polling, "poll");
+        polling = true;
+        if (request.reply) r.replies.push(request.reply);
+        await new Promise(resolve => setTimeout(resolve, 3));
+        polling = false;
+        const batch = r.events.splice(0, 32);
+        for (const e of batch) if (e.kind === "layout" && e.current === r.current) r.visible = e.visible ? page.locator.path : null;
+        return structuredClone(batch);
+      }
+      if (command === "reader_mount") {
+        check(!r.current, "busy");
+        r.mounts.push(request);
+        page = request.page;
+        seq = received = 0;
+        loaded = false;
+        r.current = { bind: String(r.mounts.length).padStart(43, "a"), doc: 1, load: 1 };
+        return structuredClone(r.current);
+      }
+      check(JSON.stringify(request.current) === JSON.stringify(r.current), "identity");
+      if (command === "reader_unmount") {
+        r.unmounts.push(request);
+        if (r.raceRemoval) {
+          r.raceRemoval = false;
+          r.reload();
+          throw { code: "session_closed" };
+        }
+        while (r.holdRemoval) await new Promise(resolve => setTimeout(resolve, 5));
+        r.current = null;
+        r.visible = null;
+        return request.capture ? { position: "captured", locator: { path: page.locator.path, progress: r.progress } } : { position: "none" };
+      }
+      check(command === "reader_update" && request.seq > seq, "sequence");
+      seq = request.seq;
+      r.updates.push(request);
+      const c = request.change;
+      if (c.kind === "load") {
+        check(loaded && c.page.theme.requestId > page.theme.requestId, "load");
+        loaded = false;
+        page = c.page;
+        r.current = { ...r.current!, doc: r.current!.doc + 1, load: 1 };
+        r.visible = null;
+      } else if (c.kind === "layout") {
+        const visible = !!c.layout?.visible;
+        check(!visible || loaded, "hidden first");
+        const held = visible ? r.hold === "show" : r.hold === "hide" && !c.layout;
+        (held ? r.held : r.events).push({ kind: "layout", current: r.current!, seq, visible });
+        if (!loaded && c.layout) {
+          loaded = true;
+          ready(true);
+        }
+      } else if (c.kind === "confirm") shown(false);
+      else if (c.kind === "theme") {
+        page = { ...page, theme: c.theme };
+        r.content({ type: "themeApplied", payload: { requestId: c.theme.requestId, large: false } });
+      } else if (c.message.type === "requestPosition") position();
+      else if (c.message.type === "find") {
+        r.content({ type: "findResult", payload: { requestId: c.message.payload.requestId, index: 1, total: 3 } });
+      }
+      return structuredClone(r.current);
+    },
+  });
+}
+
+async function launch(page: Page) {
+  await page.addInitScript(nativeHost);
+  const h = await setup(page, { open: false });
+  const library = page.getByTestId("phone-library");
+  await library.getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+  const resume = page.getByTestId("phone-book").getByRole("button", { name: /继续阅读|开始阅读/ });
+  await expect(resume).toBeEnabled();
+  return { h, resume };
+}
+
+async function visible(page: Page, path = "/index.htm") {
+  await expect.poll(() => page.evaluate(() => window.reader.visible)).toBe(path);
+  await expect(page.locator("iframe")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
+}
+
+const toolbar = (page: Page) => page.getByRole("navigation", { name: "阅读工具" });
+
+test.describe.configure({ mode: "parallel" });
+test.use({ viewport: { width: 390, height: 844 } });
+
+test("预载不写入，真实显示后首次提交，翻页、搜索定位、取位退出并重启恢复", async ({ page }) => {
+  const { h, resume } = await launch(page);
+  const writes = async () => (await h.ipc()).filter(c => c.command === "position_set");
+  expect((await h.ipc()).find(c => c.command === "open_book")?.args).toMatchObject({ recordOpen: false, expectedBook: BOOKS[0]!.id });
+  expect(await page.evaluate(() => window.reader.mounts)).toEqual([]);
+  await page.evaluate(() => { window.reader.hold = "show"; });
+  await resume.click();
+  await expect.poll(() => page.evaluate(() => window.reader.held.length)).toBeGreaterThan(0);
+  expect(await writes()).toEqual([]);
+  expect(await page.evaluate(() => window.reader.updates[0]?.change)).toMatchObject({ kind: "layout", layout: { visible: false } });
+  await page.evaluate(() => window.reader.release());
+  await visible(page);
+  await expect.poll(writes).toContainEqual({ command: "position_set", args: { firstReadSession: "S1", locator: { book: BOOKS[0]!.id, path: "/index.htm", progress: 0.24 } } });
+  await page.getByTestId("phone-endnav").getByRole("button", { name: /下一篇.*Beacon/ }).click();
+  await visible(page, "/beacon.htm");
+  expect(await page.evaluate(() => window.reader.current?.doc)).toBe(2);
+  await toolbar(page).getByRole("button", { name: "搜索" }).click();
+  const search = page.getByTestId("phone-search");
+  await search.getByRole("searchbox").fill("shutter");
+  await search.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
+  await visible(page, "/many.htm");
+  expect(await page.evaluate(() => window.reader.mounts.at(-1)?.page)).toMatchObject({
+    locator: { path: "/many.htm", css: "body>p:nth-of-type(2)" }, reveal: { highlight: true },
+  });
+  expect(await page.evaluate(() => window.reader.updates.some(u => u.change.kind === "content" && u.change.message.type === "reveal"))).toBe(false);
+  await page.evaluate(() => { window.reader.progress = 0.82; });
+  await page.getByRole("button", { name: /^返回/ }).first().click();
+  await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings")!)["session.tabs"]?.tabs[0]?.locator?.progress)).toBe(0.82);
+  expect(await page.evaluate(() => window.reader.unmounts.at(-1)?.capture)).toBe(true);
+  expect((await writes()).filter(c => "firstReadSession" in (c.args as object))).toHaveLength(1);
+  expect(h.served).toEqual([]);
+  await page.reload();
+  await page.getByTestId("phone-resume").click();
+  await visible(page, "/many.htm");
+  expect(await page.evaluate(() => window.reader.mounts[0]?.page)).toMatchObject({
+    locator: { path: "/many.htm", progress: 0.82 }, reveal: { highlight: false },
+  });
+});
+
+test("遮罩等待当前隐藏确认，系统返回去重，书库也能轮询和保存", async ({ page }) => {
+  const { resume } = await launch(page);
+  await page.evaluate(() => { window.reader.hold = "position"; });
+  await resume.click();
+  await visible(page);
+  await expect.poll(() => page.evaluate(() => window.reader.held.length)).toBeGreaterThan(1);
+  expect(await page.evaluate(() => sessionStorage.getItem("mock-positions"))).toBeNull();
+  await page.evaluate(() => window.reader.release());
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("mock-positions"))).not.toBeNull();
+  await page.evaluate(() => { window.reader.hold = "hide"; });
+  await toolbar(page).getByRole("button", { name: "更多" }).click();
+  await expect.poll(() => page.evaluate(() => window.reader.held.length)).toBeGreaterThan(0);
+  const sheet = page.getByTestId("phone-sheet");
+  await expect(sheet).toHaveCount(0);
+  await page.evaluate(() => window.reader.release());
+  await expect(sheet).toBeVisible();
+  await sheet.getByRole("slider").first().fill("22");
+  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u => u.change.kind === "theme"))).toBe(true);
+  await page.evaluate(() => {
+    const event = { kind: "back" as const, id: "b".repeat(43) };
+    window.reader.events.push(event, event);
+  });
+  await expect(sheet).toHaveCount(0);
+  await visible(page);
+  await page.evaluate(() => {
+    window.reader.progress = 0.68;
+    window.reader.events.push({ kind: "save", id: "s".repeat(43) });
+  });
+  await expect.poll(() => page.evaluate(() => window.reader.replies)).toEqual([
+    { kind: "back", id: "b".repeat(43), handled: true }, { kind: "save", id: "s".repeat(43), saved: true },
+  ]);
+  expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings")!)["session.tabs"].tabs[0].locator.progress)).toBe(0.68);
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await page.getByTestId("phone-book").getByRole("button", { name: /^返回/ }).click();
+  await expect(page.getByTestId("phone-library")).toBeVisible();
+  await page.evaluate(() => window.reader.events.push({ kind: "save", id: "u".repeat(43) }, { kind: "back", id: "c".repeat(43) }));
+  await expect.poll(() => page.evaluate(() => window.reader.replies.slice(-2))).toEqual([
+    { kind: "back", id: "c".repeat(43), handled: false }, { kind: "save", id: "u".repeat(43), saved: true },
+  ]);
+});
+
+test("错误查询与可见确认超时关闭，重新挂载成功前不写首次位置", async ({ page }) => {
+  const { h, resume } = await launch(page);
+  await page.evaluate(() => { window.reader.failReady = true; });
+  await resume.click();
+  const retry = page.getByRole("button", { name: "重试" });
+  await expect(retry).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  await page.evaluate(() => { window.reader.failReady = false; window.reader.hold = "show"; });
+  await retry.click();
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(2);
+  expect((await h.ipc()).some(c => c.command === "position_set")).toBe(false);
+  await page.evaluate(() => window.reader.release());
+  await retry.click();
+  await visible(page);
+  expect(await page.evaluate(() => new Set(window.reader.updates.map(u => u.current.bind)).size)).toBe(3);
+});
+
+test("折叠展开后重载确认、查找、书签和系统保存失败回执", async ({ page }) => {
+  const { h, resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.setViewportSize({ width: 1120, height: 820 });
+  await expect(page.getByTestId("app")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u =>
+    u.change.kind === "layout" && (u.change.layout?.rect.width ?? 0) > 420 && u.change.layout?.visible))).toBe(true);
+  await page.evaluate(() => {
+    const r = window.reader;
+    const old = r.current!;
+    r.reload();
+    r.events.push({ kind: "closed", current: old });
+  });
+  await visible(page);
+  expect(await page.evaluate(() => window.reader.updates.filter(u => u.change.kind === "confirm"))).toHaveLength(1);
+  await page.getByRole("button", { name: "添加书签", exact: true }).first().click();
+  await expect.poll(async () => (await h.ipc()).some(c => c.command === "bookmark_add")).toBe(true);
+  await page.keyboard.press(MOD + "+f");
+  await page.locator(".findbar input").fill("shutter");
+  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u => u.change.kind === "content" && u.change.message.type === "find"))).toBe(true);
+  await page.evaluate(() => {
+    Object.assign(window, { __failPositionQueue: ["storage"] });
+    window.reader.progress = 0.51;
+    window.reader.events.push({ kind: "save", id: "z".repeat(43) });
+  });
+  await expect.poll(() => page.evaluate(() => window.reader.replies.at(-1))).toMatchObject({ kind: "save", saved: false });
+  expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
+});
+
+test("同书双开，快速切换时等待移除，丢弃旧绑定并保留空查询和原始转义", async ({ page }) => {
+  const { h, resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.setViewportSize({ width: 1220, height: 850 });
+  await expect(page.getByTestId("app")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u =>
+    u.change.kind === "layout" && (u.change.layout?.rect.width ?? 0) > 420 && u.change.layout?.visible))).toBe(true);
+  const base = ORIGIN + BOOKS[0]!.id + "/" + [...h.active.keys()][0] + "/";
+  await page.evaluate(href => {
+    window.reader.holdRemoval = true;
+    window.reader.content({ type: "navigate", payload: { href, newTab: true } });
+  }, base + "beacon.htm?a=+%2B&b=%2523");
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  const tabs = page.getByRole("tab");
+  await expect(tabs).toHaveCount(2);
+  await tabs.nth(0).click();
+  await tabs.nth(1).click();
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(1);
+  await page.evaluate(() => { window.reader.holdRemoval = false; });
+  await visible(page, "/beacon.htm");
+  const sessions = await page.evaluate(() => window.reader.mounts.map(m => m.session));
+  expect(new Set(sessions).size).toBe(2);
+  expect(await page.evaluate(() => window.reader.mounts.at(-1)?.page.query)).toBe("a=+%2B&b=%2523");
+  await tabs.nth(0).click();
+  await visible(page);
+  await page.evaluate(href => {
+    const r = window.reader;
+    r.events.push({ kind: "closed", current: r.unmounts[0]!.current });
+    r.content({ type: "navigate", payload: { href, newTab: false } });
+  }, base + "links.htm?");
+  await visible(page, "/links.htm");
+  expect(await page.evaluate(() => window.reader.updates.find(u => u.change.kind === "load")?.change)).toMatchObject({
+    kind: "load", page: { query: "" },
+  });
+  await page.evaluate(() => {
+    window.reader.events.push({ kind: "back", id: "h".repeat(43) });
+  });
+  await visible(page);
+  await tabs.nth(0).getByRole("button", { name: /关闭标签/ }).click({ force: true });
+  await visible(page, "/beacon.htm");
+  expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
+  await expect.poll(async () => (await h.ipc()).filter(c => c.command === "close_session")).toHaveLength(1);
+});
+
+test("失焦撤销可见资格，晚到的显示确认和错误页位置均不能触发首次提交", async ({ page }) => {
+  const { h, resume } = await launch(page);
+  await page.evaluate(() => { window.reader.hold = "show"; });
+  await resume.click();
+  await expect.poll(() => page.evaluate(() => window.reader.held.length)).toBeGreaterThan(0);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.reader.release();
+    window.reader.content({ type: "position", payload: { locator: { path: "/other.htm", progress: 0.97 } } });
+    window.reader.events.push({ kind: "save", id: "x".repeat(43) });
+  });
+  await expect.poll(() => page.evaluate(() => window.reader.replies.at(-1))).toMatchObject({ saved: true });
+  expect((await h.ipc()).filter(c => c.command === "position_set")).toEqual([]);
+  expect(await page.evaluate(() => window.reader.updates.at(-1)?.change)).toEqual({ kind: "layout", layout: null });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await visible(page);
+  await expect.poll(async () => (await h.ipc()).find(c => c.command === "position_set")?.args).toMatchObject({
+    firstReadSession: "S1", locator: { path: "/index.htm", progress: 0.24 },
+  });
+});
+
+test("注销与同页重载交错，只用紧邻的新身份收尾，不采纳旧回执也不重新揭页", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => {
+    window.reader.raceRemoval = true;
+    window.reader.progress = 0.95;
+  });
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  expect(await page.evaluate(() => window.reader.unmounts.map(u => [u.current.load, u.capture]))).toEqual([[1, true], [2, false]]);
+  expect(await page.evaluate(() => window.reader.updates.some(u => u.change.kind === "confirm"))).toBe(false);
+  await resume.click();
+  await visible(page);
+  expect(await page.evaluate(() => window.reader.mounts.at(-1)?.page.locator.progress)).toBe(0.24);
+});
+
+test("目录晚到仍让出页末导航，首读写入未结束时退出保留最后取位", async ({ page }) => {
+  await page.addInitScript(() => Object.assign(window, { __delays: { book_toc: 1200 } }));
+  const { h, resume } = await launch(page);
+  await page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__holdPosition = new Promise<void>(resolve => { w.__releasePosition = resolve; });
+  });
+  await resume.click();
+  await visible(page);
+  const end = page.getByTestId("phone-endnav");
+  await expect(end).toBeVisible();
+  const nav = await end.boundingBox();
+  await expect.poll(() => page.evaluate(y => window.reader.updates.some(u =>
+    u.change.kind === "layout" && u.change.layout?.visible && u.change.layout.overlays.some(o => Math.abs(o.y - y) <= 1)), nav!.y)).toBe(true);
+  await page.evaluate(() => { window.reader.progress = 0.79; });
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  expect((await h.ipc()).filter(c => c.command === "position_set")).toHaveLength(1);
+  await page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__holdPosition = null;
+    (w.__releasePosition as () => void)();
+  });
+  await expect.poll(async () => (await h.ipc()).filter(c => c.command === "position_set").map(c => c.args)).toEqual([
+    { firstReadSession: "S1", locator: { book: BOOKS[0]!.id, path: "/index.htm", progress: 0.24 } },
+    { locator: { book: BOOKS[0]!.id, path: "/index.htm", progress: 0.79 } },
+  ]);
+});

@@ -1,10 +1,11 @@
 /** 文档区：提示、标签栏、页面工具栏、阅读容器（书页 iframe，每个书页标签一个）、书籍首页或空状态。 */
+import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { Scan, X } from "lucide-react";
 import { BookHome } from "../components/BookHome";
 import { EmptyState } from "../components/EmptyState";
 import { Icon } from "../components/Icon";
-import { ReadingSurface } from "../components/ReadingSurface";
+import { ReadingSurface, useOverlayRect } from "../components/ReadingSurface";
 import { setFocus, useLayout } from "../state/layout";
 import { useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
@@ -18,6 +19,8 @@ export function DocumentArea() {
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
   const focus = useLayout((s) => s.focus);
+  const exit = useRef<HTMLButtonElement>(null);
+  useOverlayRect(exit, "wide.focus", focus);
   const notice = useUi((s) => s.notice);
   const active = tabs.find((x) => x.id === activeId) ?? null;
 
@@ -48,7 +51,7 @@ export function DocumentArea() {
         )}
       </ReadingSurface>
       {focus && (
-        <button className="btn focus-exit" onClick={() => setFocus(false)} title={t("focus.exitHint")}>
+        <button ref={exit} className="btn focus-exit" onClick={() => setFocus(false)} title={t("focus.exitHint")}>
           <Icon icon={Scan} size="sm" />
           {t("focus.exit")}
         </button>

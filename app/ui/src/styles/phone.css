@@ -61,6 +61,8 @@
     transform: translateY(var(--ph-shift, var(--ph-rtop-h)));
     transition: transform var(--ch-dur-base) var(--ch-ease-standard);
   }
+  /* 原生视图按布局回执切换，避免过渡中的矩形留在旧位置。 */
+  .phone[data-native] :is(.ph-screen, .ph-surface, .ph-surface > .doc, .ph-rtop, .ph-rbar, .ph-endnav) { transition: none; }
   .ph-surface[data-chrome="false"] > .doc { --ph-shift: 0px; }
 
   @media (prefers-reduced-motion: reduce) {

@@ -3,10 +3,11 @@
  *
  * 默认渲染为现有的 `ContentFrame`（每个书页标签一个 iframe，后台标签隐藏），DOM 与宽屏外壳原来的 `.doc`
  * 完全相同；容器把可见性、当前标签与矩形发布给 `useReadingSurface`，外壳用 {@link useOccluder} 与
- * {@link useOverlayRect} 登记覆盖或压在正文上的界面，供以后的原生阅读视图按同一来源摆放、裁切或隐藏。
+ * {@link useOverlayRect} 登记覆盖或压在正文上的界面，供原生阅读视图按同一来源摆放、裁切或隐藏。
  */
-import { useEffect, useLayoutEffect, useRef, type CSSProperties, type ReactNode, type RefObject } from "react";
-import { publishSurface, rectOf, setOccluder, setOverlay, type Occluder } from "../reader/surface";
+import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+import { useTranslation } from "react-i18next";
+import { nativeReader, useCanCover, publishSurface, rectOf, setOccluder, setOverlay, type Occluder } from "../reader/surface";
 import { usePageVars } from "../reader/theme";
 import { useBooks } from "../state/books";
 import { useTabs } from "../state/tabs";
@@ -20,6 +21,7 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
   style?: CSSProperties;
   children?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
   const sessions = useBooks((s) => s.sessions);
@@ -29,6 +31,9 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
   const showing = visible && active?.kind === "page" ? active.id : null;
 
   useLayoutEffect(() => {
+    if (nativeReader && showing && ref.current) publishSurface({ rect: rectOf(ref.current) });
+  });
+  useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     const publish = () => publishSurface({ shell, visible: showing !== null, tabId: showing, rect: showing !== null ? rectOf(el) : null });
@@ -37,11 +42,11 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
     ro?.observe(el);
     // 位移动画（手机沉浸模式）不触发 ResizeObserver，动画结束后再取一次。
     el.addEventListener("transitionend", publish);
-    window.addEventListener("resize", publish);
+    const off = watchViewport(publish);
     return () => {
       ro?.disconnect();
       el.removeEventListener("transitionend", publish);
-      window.removeEventListener("resize", publish);
+      off();
     };
   }, [shell, showing]);
 
@@ -49,7 +54,15 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
 
   return (
     <div ref={ref} className={className} style={{ ...pageVars, ...style }} data-surface={shell}>
-      {tabs
+      {nativeReader && showing && active?.error?.code === "native" && (
+        <div className="native-error" role="alert">
+          {t("nativeReader.failed")}
+          <button className="btn" onClick={() => useTabs.getState().update(active.id, { error: null })}>
+            {t("nativeReader.retry")}
+          </button>
+        </div>
+      )}
+      {!nativeReader && tabs
         .filter((x) => x.kind === "page")
         .map((x) => (
           <ContentFrame key={`${x.id}:${x.session}`} tab={x} active={x.id === activeId} lang={langForLcid(sessions[x.session]?.info.lcid)} />
@@ -61,14 +74,52 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
 
 /** 登记覆盖阅读区域的界面（打开期间）。 */
 export function useOccluder(key: string, kind: Occluder | null) {
-  useEffect(() => {
+  useLayoutEffect(() => {
     setOccluder(key, kind);
     return () => setOccluder(key, null);
   }, [key, kind]);
 }
 
+/** 平板的菜单和弹层先申请遮挡，等宿主停用正文输入后才打开。 */
+export function useReaderPopup(key: string) {
+  const [requested, setRequested] = useState(false);
+  const canCover = useCanCover();
+  useOccluder(key, requested ? "popover" : null);
+  useLayoutEffect(() => {
+    if (!nativeReader || !requested) return;
+    const dismiss = (event: Event) => {
+      if (event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setRequested(false);
+    };
+    window.addEventListener("chimera-back", dismiss, true);
+    return () => window.removeEventListener("chimera-back", dismiss, true);
+  }, [requested]);
+  return [requested && canCover, setRequested] as const;
+}
+
+function watchViewport(publish: () => void) {
+  window.addEventListener("resize", publish);
+  if (nativeReader) {
+    window.addEventListener("scroll", publish, true);
+    window.visualViewport?.addEventListener("resize", publish);
+    window.visualViewport?.addEventListener("scroll", publish);
+  }
+  return () => {
+    window.removeEventListener("resize", publish);
+    window.removeEventListener("scroll", publish, true);
+    window.visualViewport?.removeEventListener("resize", publish);
+    window.visualViewport?.removeEventListener("scroll", publish);
+  };
+}
+
 /** 登记压在正文上的外壳元素矩形（元素存在且 `active` 时），尺寸或位置变化后更新。 */
 export function useOverlayRect(ref: RefObject<HTMLElement | null>, key: string, active = true) {
+  // 例如页末卡片切换沉浸模式时只改变 bottom，ResizeObserver 不一定收到通知。
+  useLayoutEffect(() => {
+    if (nativeReader && active && ref.current) setOverlay(key, rectOf(ref.current));
+  });
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || !active) {
@@ -80,11 +131,11 @@ export function useOverlayRect(ref: RefObject<HTMLElement | null>, key: string, 
     const ro = typeof ResizeObserver === "function" ? new ResizeObserver(publish) : null;
     ro?.observe(el);
     el.addEventListener("transitionend", publish);
-    window.addEventListener("resize", publish);
+    const off = watchViewport(publish);
     return () => {
       ro?.disconnect();
       el.removeEventListener("transitionend", publish);
-      window.removeEventListener("resize", publish);
+      off();
       setOverlay(key, null);
     };
   }, [ref, key, active]);

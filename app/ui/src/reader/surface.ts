@@ -9,7 +9,7 @@
  * - `overlays`：压在正文边缘的外壳元素（顶栏、底部工具栏、页末导航卡、滑动提示等）的矩形，原生视图需裁切或让位。
  *
  * 浏览器与桌面（默认 `web` 渲染）仍是现有的 `ContentFrame`（sandbox iframe + bridge），行为不变。原生阅读视图
- * （WP4.1a 待审方案）以后只需登记 `native` 渲染并订阅本状态，不需要改动外壳页面。本模块不提供任何 IPC，
+ * 在窗口启动时选择，按实际布局确认可见性。本模块不提供任何 IPC，
  * 原生视图的消息仍须经主界面的授权规则处理。
  */
 import { create } from "zustand";
@@ -26,7 +26,18 @@ export type SurfaceRenderer = "web" | "native";
 /** 覆盖阅读区域的界面类型。 */
 export type Occluder = "sheet" | "modal" | "page" | "dialog" | "palette" | "panel" | "popover";
 
+/** 启动时只读取一次主窗口的自有数据属性，不求值 getter。 */
+export function nativeMarker(host: Window): boolean {
+  if (host !== host.top) return false;
+  const marker = Object.getOwnPropertyDescriptor(host, "chimeraNativeReader");
+  return marker?.value === 1 && marker.writable === false && marker.configurable === false;
+}
+
+export const nativeReader = typeof window !== "undefined" && nativeMarker(window);
+
 export interface ReadingSurfaceState {
+  /** 原生视图的实际呈现状态。pending 期间既不能提交阅读也不能展示遮罩。 */
+  presentation: "hidden" | "pending" | "shown";
   /** 书页区域在外壳中处于显示状态（被整页列表覆盖时为 false）。 */
   visible: boolean;
   /** 正在显示的标签（书页标签）。 */
@@ -48,7 +59,8 @@ export const useReadingSurface = create<ReadingSurfaceState>(() => ({
   tabId: null,
   rect: null,
   shell: null,
-  renderer: "web",
+  renderer: nativeReader ? "native" : "web",
+  presentation: "hidden",
   occluders: {},
   overlays: {},
 }));
@@ -88,6 +100,16 @@ export function setOverlay(key: string, rect: SurfaceRect | null) {
   if (rect) next[key] = rect;
   else delete next[key];
   useReadingSurface.setState({ overlays: next });
+}
+
+/** 可以计入阅读的实际可见状态。 */
+export function surfaceShowing(s: ReadingSurfaceState): boolean {
+  return s.visible && (s.renderer === "web" || (s.presentation === "shown" && surfaceInteractive(s)));
+}
+
+/** 遮罩只能在宿主确认隐藏或移除后呈现。 */
+export function useCanCover() {
+  return useReadingSurface(s => s.presentation === "hidden");
 }
 
 /** 书页是否完全可交互：显示中且没有覆盖它的界面。 */

@@ -3,6 +3,7 @@
  */
 import { dragTitle } from "../app/desktop";
 import { useTranslation } from "react-i18next";
+import { useReaderPopup } from "../components/ReadingSurface";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ChevronDown, LibraryBig, Monitor, Moon, PanelLeft, PanelRight, Scan, Search, Sun } from "lucide-react";
 import { formatShortcut } from "../lib/platform";
@@ -29,6 +30,7 @@ export function cycleTheme() {
 
 export function TitleBar() {
   const { t } = useTranslation();
+  const [menu, setMenu] = useReaderPopup("wide.TitleBar");
   const layout = useLayout();
   const mode = useSettings((s) => s.mode);
   const tabs = useTabs((s) => s.tabs);
@@ -45,7 +47,7 @@ export function TitleBar() {
   return (
     <header className="titlebar" data-mac={window.chimeraMacWindow === "main" || undefined} onMouseDown={dragTitle}>
       <div className="tb-left">
-        <Menu.Root>
+        <Menu.Root open={menu} onOpenChange={setMenu}>
           <Menu.Trigger className="book-switch" aria-label={t("titlebar.switchBook")}>
             {activeBook && <SpineDot book={activeBook.bookId} />}
             <span className="t">{activeBook?.info.title ?? "Chimera"}</span>
