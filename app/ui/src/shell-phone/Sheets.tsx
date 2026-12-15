@@ -26,6 +26,15 @@ import { goHistory } from "../reader";
 import { useBookTitle } from "./parts";
 
 const SHEET_DISMISS_DY = 70;
+const TABBABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+
+function tabbableIn(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(TABBABLE)].filter((el) => {
+    if (el.closest("[inert],[hidden]")) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 || rect.height > 0;
+  });
+}
 
 export function SheetLayer() {
   const sheet = usePhoneNav((s) => s.sheet);
@@ -50,10 +59,14 @@ export function SheetLayer() {
     setDragY(0);
     drag.current = null;
     const timer = setTimeout(() => {
+      const el = panel.current;
+      const active = document.activeElement;
+      // 若关闭动作已将焦点显式交接给其他交互控件（如切至页内查找框），不得再把焦点抢回原触发按钮。
+      const shouldRestore = !active || active === document.body || (el ? el.contains(active) : false);
       setShown(null);
       const back = trigger.current;
       trigger.current = null;
-      if (back?.isConnected) back.focus({ preventScroll: true });
+      if (shouldRestore && back?.isConnected) back.focus({ preventScroll: true });
     }, 240);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,6 +126,18 @@ export function SheetLayer() {
             e.preventDefault();
             e.stopPropagation();
             openSheet(null);
+            return;
+          }
+          if (e.key === "Tab" && panel.current) {
+            e.preventDefault();
+            const list = tabbableIn(panel.current);
+            if (!list.length) return;
+            const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            const idx = cur ? list.indexOf(cur) : -1;
+            const next = idx < 0
+              ? (e.shiftKey ? list[list.length - 1]! : list[0]!)
+              : list[(idx + (e.shiftKey ? -1 : 1) + list.length) % list.length]!;
+            next.focus({ preventScroll: true });
           }
         }}
       >

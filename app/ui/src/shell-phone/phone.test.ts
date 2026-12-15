@@ -11,7 +11,7 @@ import { prepareFramesForRemount } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { liveTabPages, mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, useRecent, watchRecent, type RecentPage } from "../state/recent";
+import { clearBookPreloaded, liveTabPages, markBookPreloaded, mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, useRecent, watchRecent, type RecentPage } from "../state/recent";
 import { clearResults, runSearch, useSearch, watchSearchContext } from "../state/search";
 import { parseRecentPages } from "../state/settings";
 import { nextShell, useShell } from "../state/shell";
@@ -19,7 +19,7 @@ import { handleKeydown, setShortcutRouter } from "../state/shortcuts";
 import { makeTab, useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { installIpc } from "../test/ipc";
-import { handlePhoneCrossBook, openBookHome, relocateBook } from "./flows";
+import { capturePhoneCrossBookGuard, enterPhone, handlePhoneCrossBook, leavePhone, openBookHome, relocateBook, resetPhoneFlows } from "./flows";
 import { backDecision, beginReading, canReaderForward, captureOrigin, contextBase, entry, inReaderContext, navUp, openSheet, phoneBack, push, readerIndex, resetPhoneNav, resetStack, topScreen, usePhoneNav } from "./nav";
 
 const BOOK_A = "a".repeat(64);
@@ -535,5 +535,86 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
       g.HTMLInputElement = saved.HTMLInputElement;
       g.HTMLTextAreaElement = saved.HTMLTextAreaElement;
     }
+  });
+
+  it("二轮 1：延迟跨书期间退出阅读再重进同一标签，发起期阅读代次校验失效", () => {
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "Links", path: "/links.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }, { kind: "toc", book: BOOK_A, node: 3 }, { kind: "reader" }]);
+    beginReading();
+    const valid = capturePhoneCrossBookGuard();
+    expect(valid()).toBe(true);
+    // 退出阅读至目录 → 主页，再重进阅读页（仍为同一标签 tabA）。
+    navUp();
+    navUp();
+    push({ kind: "reader" });
+    beginReading();
+    expect(valid()).toBe(false);
+  });
+
+  it("二轮 2：手机退至书籍主页后，宽屏在同书同会话导航至新页，折回手机重建阅读栈不复用旧栈", () => {
+    resetPhoneFlows();
+    const tabA = makeTab({
+      kind: "page",
+      session: "SA",
+      bookId: BOOK_A,
+      title: "Signal Station",
+      path: "/index.htm",
+      docUrl: `https://chm.test/${BOOK_A}/SA/index.htm`,
+      ready: true,
+      nav: 1,
+    });
+    useTabs.getState().add(tabA);
+    historyFor(tabA.id, "SA").ready("/index.htm", null, null);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }]);
+    leavePhone();
+    // 宽屏未导航直接折回：保留书籍主页栈。
+    enterPhone();
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("book");
+    leavePhone();
+    // 宽屏在同书同会话导航到 Beacon：折回手机必须显示新阅读页。
+    useTabs.getState().update(tabA.id, {
+      nav: 2,
+      path: "/beacon.htm",
+      docUrl: `https://chm.test/${BOOK_A}/SA/beacon.htm`,
+      title: "Beacon",
+    });
+    historyFor(tabA.id, "SA").push("/beacon.htm", null, null);
+    enterPhone();
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("reader");
+    resetPhoneFlows();
+  });
+
+  it("二轮 4：退出阅读页时截断残留前进分支，后续经最近页面切回 A 不得恢复旧前进", () => {
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/index.htm", ready: true, nav: 1 });
+    const tabB = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", path: "/index.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    useTabs.getState().add(tabB, { activate: false });
+    const hA = historyFor(tabA.id, "SA");
+    hA.ready("/index.htm", null);
+    hA.push("/beacon.htm", null);
+    hA.go(-1);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }, { kind: "reader" }]);
+    beginReading(true);
+    expect(canReaderForward()).toBe(true);
+    // 离开阅读页回到书籍主页：旧前进分支立刻截断。
+    navUp();
+    expect(hA.canGo(1)).toBe(false);
+    // 进入 B 阅读再切回 A：A 前进仍禁用。
+    useTabs.getState().activate(tabB.id);
+    push({ kind: "reader" });
+    beginReading();
+    useTabs.getState().activate(tabA.id);
+    expect(canReaderForward()).toBe(false);
+  });
+
+  it("二轮 6：主页预加载登记旧 last_opened_at，真正阅读后解除标记", () => {
+    markBookPreloaded(BOOK_B, null);
+    expect(useRecent.getState().preloadedOpenedAt.get(BOOK_B)).toBeNull();
+    // 再次进入预加载保留最初的 null，不被宿主写入的新时间覆盖。
+    markBookPreloaded(BOOK_B, 1700000999);
+    expect(useRecent.getState().preloadedOpenedAt.get(BOOK_B)).toBeNull();
+    clearBookPreloaded(BOOK_B);
+    expect(useRecent.getState().preloadedOpenedAt.has(BOOK_B)).toBe(false);
   });
 });

@@ -78,6 +78,30 @@ describe("历史（F8）", () => {
     expect(h.current?.path).toBe(`/p${HISTORY_LIMIT + 9}.htm`);
     expect(h.index).toBe(HISTORY_LIMIT - 1);
   });
+  it("同页显式定位（不同搜索命中）建立历史步，重复同一命中与日常滚动不制造历史", () => {
+    const h = new TabHistory("S1");
+    h.ready("/index.htm", null);
+    const hit1 = { path: "/many.htm", css: "body>p:nth-of-type(1)", quote: { prefix: "first ", exact: "shutter", suffix: "" } };
+    const hit2 = { path: "/many.htm", css: "body>p:nth-of-type(2)", quote: { prefix: "second ", exact: "shutter", suffix: "" } };
+    h.push("/many.htm", null, null, hit1);
+    // 日常滚动只更新当前项位置，不新增历史。
+    h.recordPosition({ path: "/many.htm", progress: 0.08 });
+    h.recordPosition({ path: "/many.htm", progress: 0.12 });
+    expect(h.entries).toHaveLength(2);
+    // 重复点同一命中不新增历史。
+    h.push("/many.htm", null, null, hit1);
+    expect(h.entries).toHaveLength(2);
+    // 同页不同命中建一项历史，并保留离开第 1 处时的实际位置。
+    h.push("/many.htm", null, null, hit2);
+    expect(h.entries).toHaveLength(3);
+    expect(h.entries[1]?.locator).toEqual({ path: "/many.htm", progress: 0.12 });
+    expect(h.entries[2]?.locator).toEqual(hit2);
+    // 后退先回第 1 处，再退回首页；普通无 reveal 同页导航不重复入栈。
+    expect(h.go(-1)?.locator).toEqual({ path: "/many.htm", progress: 0.12 });
+    h.push("/many.htm", null, null);
+    expect(h.entries).toHaveLength(3);
+    expect(h.go(-1)?.path).toBe("/index.htm");
+  });
 });
 
 describe("横滑（F8）", () => {

@@ -45,10 +45,12 @@ export type CrossBookHandler = (
 ) => boolean;
 
 let crossBookHandler: CrossBookHandler | null = null;
+let crossBookGuard: (() => () => boolean) | null = null;
 
-/** 登记或撤销外壳的跨书处理。宽屏外壳不登记，沿用原标签替换/新标签规则。 */
-export function setCrossBookHandler(fn: CrossBookHandler | null) {
+/** 登记或撤销外壳的跨书处理与发起期代次校验。宽屏外壳不登记，沿用原标签替换/新标签规则。 */
+export function setCrossBookHandler(fn: CrossBookHandler | null, guard: (() => () => boolean) | null = null) {
   crossBookHandler = fn;
+  crossBookGuard = fn ? guard : null;
 }
 
 /** 后台标签（非当前激活标签）不得发起新标签和弹窗类动作（外链确认、klink 列表）。 */
@@ -185,8 +187,9 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
  * 来源标签已关闭、已导航到别的页面或换了书时，结果一律丢弃，并关闭为它创建的目标会话。
  */
 async function crossBook(tab: Tab, href: string, newTab: boolean, binding: FrameBinding) {
+  const shellValid = crossBookGuard ? crossBookGuard() : () => true;
   return withBookOperation(undefined, "file", async (valid, finishWrite) => {
-    if (!bindingCurrent(binding)) return;
+    if (!bindingCurrent(binding) || !shellValid()) return;
     let opened;
     try {
       opened = await invokeCommand("resolve_open_book", { session: tab.session, href });
@@ -205,8 +208,8 @@ async function crossBook(tab: Tab, href: string, newTab: boolean, binding: Frame
       await capturePositionOf(current);
       current = bindingCurrent(binding);
     }
-    if (!current || !valid() || libraryFile(book) !== file) {
-      // 来源已失效，或目标已移出或改址。释放从未交给任何标签的会话。
+    if (!current || !valid() || !shellValid() || libraryFile(book) !== file) {
+      // 来源已失效、发起时的阅读代次已过期，或目标已移出/改址。释放从未交给任何标签的会话。
       void closeSession(opened.session);
       return;
     }

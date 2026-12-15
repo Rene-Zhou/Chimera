@@ -12,9 +12,11 @@ import type { JsonObject } from "../ipc/client";
 import { openPage, sendToTab } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
 import { useLibrary } from "../state/library";
+import { useRecent } from "../state/recent";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
 import { tabById, useTabs, type Tab } from "../state/tabs";
+import { useReadingSurface } from "./surface";
 import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
@@ -93,15 +95,15 @@ export function installReader(): () => void {
       if (!pos) return;
       const { book: _book, ...page } = pos;
       peekHistory(tab.id)?.recordPosition(page);
-      // 后台标签只更新自己的历史和快照，不覆盖书库的“继续阅读”。
-      if (useTabs.getState().activeId === tab.id) rememberPosition(pos);
+      // 后台标签与手机书籍主页预加载（尚未在阅读容器可见）只更新历史，不覆盖书库的“继续阅读”。
+      if (useTabs.getState().activeId === tab.id && !useRecent.getState().unviewed.has(tab.id)) rememberPosition(pos);
     },
     beforeNavigate(tab, target) {
       // 同文档跳转不触发 ready，也要取消尚未发送的查找，避免覆盖定位。
       pauseFind(tab);
       const history = historyFor(tab.id, tab.session);
       if (target.historyDirection) history.go(target.historyDirection);
-      else history.push(target.path, target.fragment, target.query);
+      else history.push(target.path, target.fragment, target.query, target.reveal ?? null);
       notifyReaderChanged();
     },
     onSwipe(tab, payload) {
@@ -126,7 +128,12 @@ export function installReader(): () => void {
   const offTabs = useTabs.subscribe((s, prev) => {
     if (s.activeId !== prev.activeId) {
       const active = s.tabs.find((t) => t.id === s.activeId);
-      if (active?.ready && active.position?.book === active.bookId && active.position.path === active.path) {
+      if (
+        active?.ready &&
+        active.position?.book === active.bookId &&
+        active.position.path === active.path &&
+        !useRecent.getState().unviewed.has(active.id)
+      ) {
         rememberPosition(active.position);
       }
       if (prev.activeId) void flushPositions();
@@ -138,6 +145,14 @@ export function installReader(): () => void {
         if (s.activeId === prev.activeId) void flushPositions();
       }
       notifyReaderChanged();
+    }
+  });
+  const offSurface = useReadingSurface.subscribe((s, prev) => {
+    if (s.visible && s.tabId && (s.visible !== prev.visible || s.tabId !== prev.tabId)) {
+      const active = tabById(s.tabId);
+      if (active?.ready && active.position?.book === active.bookId && active.position.path === active.path) {
+        rememberPosition(active.position);
+      }
     }
   });
   const onHide = () => {
@@ -153,6 +168,7 @@ export function installReader(): () => void {
     offFind();
     offSearch();
     offTabs();
+    offSurface();
     window.removeEventListener("pagehide", onHide);
   };
 }

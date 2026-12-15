@@ -124,9 +124,35 @@ interface RecentState {
   activatedAt: Readonly<Record<string, number>>;
   /** 仅在手机书籍主页后台预加载、尚未在阅读容器可见过的标签：不进入最近页面，也不取代“继续阅读”。 */
   unviewed: ReadonlySet<string>;
+  /** 仅因书籍主页预加载而触发 open_book 的书 -> 预加载前的真实 last_opened_at（从未读过为 null）。真正进入阅读后清除。 */
+  preloadedOpenedAt: ReadonlyMap<string, number | null>;
 }
 
-export const useRecent = create<RecentState>(() => ({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set() }));
+export const useRecent = create<RecentState>(() => ({
+  pages: [],
+  activated: {},
+  activatedAt: {},
+  unviewed: new Set(),
+  preloadedOpenedAt: new Map(),
+}));
+
+/** 登记一本书仅为查看书籍主页而预加载（记下预加载前真实的 last_opened_at，未曾读过为 null）。 */
+export function markBookPreloaded(book: string, prevOpenedAt: number | null) {
+  const cur = useRecent.getState();
+  if (cur.preloadedOpenedAt.has(book) || cur.pages.some((p) => p.book === book)) return;
+  const next = new Map(cur.preloadedOpenedAt);
+  next.set(book, prevOpenedAt);
+  useRecent.setState({ preloadedOpenedAt: next });
+}
+
+/** 书在阅读容器真正可见后解除预加载标记。 */
+export function clearBookPreloaded(book: string) {
+  const cur = useRecent.getState().preloadedOpenedAt;
+  if (!cur.has(book)) return;
+  const next = new Map(cur);
+  next.delete(book);
+  useRecent.setState({ preloadedOpenedAt: next });
+}
 
 /** 标签当前页的查询串（含会话凭证的查询不记录）。 */
 function tabQuery(tab: Tab): string | null | undefined {
@@ -290,10 +316,14 @@ export function watchRecent(now: () => number = Date.now): () => void {
     if (s.tabs !== prev.tabs || s.activeId !== prev.activeId) check();
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {
-    if (s.visible && s.tabId && useRecent.getState().unviewed.has(s.tabId)) {
-      const next = new Set(useRecent.getState().unviewed);
-      next.delete(s.tabId);
-      useRecent.setState({ unviewed: next });
+    if (s.visible && s.tabId) {
+      const tab = useTabs.getState().tabs.find((t) => t.id === s.tabId);
+      if (tab) clearBookPreloaded(tab.bookId);
+      if (useRecent.getState().unviewed.has(s.tabId)) {
+        const next = new Set(useRecent.getState().unviewed);
+        next.delete(s.tabId);
+        useRecent.setState({ unviewed: next });
+      }
     }
     if (s.visible !== prev.visible || s.tabId !== prev.tabId) check();
   });
@@ -315,5 +345,5 @@ export function resetRecent() {
   persistTimer = null;
   lastPersisted = "";
   activationSeq = 0;
-  useRecent.setState({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set() });
+  useRecent.setState({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set(), preloadedOpenedAt: new Map() });
 }

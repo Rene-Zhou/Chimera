@@ -6,8 +6,8 @@ import { Cover } from "../components/Cover";
 import { Icon } from "../components/Icon";
 import { relativeTime } from "../lib/time";
 import { useLibrary } from "../state/library";
+import { useRecent, type RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
-import type { RecentItem } from "../state/recent";
 import { openSheet, push, type StackEntry } from "./nav";
 import { openBookHome, resumeFromLibrary } from "./flows";
 import { TopBar, useRecentItems } from "./parts";
@@ -21,12 +21,18 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
   const { t, i18n } = useTranslation();
   const { books, status, picking, unavailable, issue } = useLibrary();
   const recent = useRecentItems();
+  const preloadedOpenedAt = useRecent((s) => s.preloadedOpenedAt);
   useEffect(() => {
     void useLibrary.getState().refresh();
   }, []);
   const inLibrary = (book: string) => books.find((b) => b.book === book);
+  const openedAt = (b: (typeof books)[number]) => (preloadedOpenedAt.has(b.book) ? (preloadedOpenedAt.get(b.book) ?? null) : b.last_opened_at);
   const last = recent.find((r) => inLibrary(r.book));
-  const lastBook = last ? inLibrary(last.book) : books.find((b) => b.last_opened_at);
+  const fallbackBook = [...books]
+    .filter((b) => openedAt(b) !== null)
+    .sort((a, b) => (openedAt(b) ?? 0) - (openedAt(a) ?? 0))[0];
+  const lastBook = last ? inLibrary(last.book) : fallbackBook;
+  const lastBookOpened = lastBook ? openedAt(lastBook) : null;
   const when = (ms: number) => relativeTime(Math.floor(ms / 1000), i18n.language);
 
   return (
@@ -76,7 +82,7 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
                       <span className="w">{when(last.at || Date.now())}</span>
                     </>
                   ) : (
-                    lastBook.last_opened_at && <span className="w">{t("phone.library.opened", { when: relativeTime(lastBook.last_opened_at, i18n.language) })}</span>
+                    lastBookOpened && <span className="w">{t("phone.library.opened", { when: relativeTime(lastBookOpened, i18n.language) })}</span>
                   )}
                 </span>
               </button>
@@ -102,12 +108,13 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
               {books.map((b) => {
                 const missing = unavailable.has(b.book);
                 const read = recent.find((r) => r.book === b.book);
+                const bookOpened = openedAt(b);
                 const sub = missing
                   ? t("phone.library.unavailable")
                   : read
                     ? t("phone.library.readTo", { when: when(read.at || Date.now()), page: read.title })
-                    : b.last_opened_at
-                      ? t("phone.library.opened", { when: relativeTime(b.last_opened_at, i18n.language) })
+                    : bookOpened
+                      ? t("phone.library.opened", { when: relativeTime(bookOpened, i18n.language) })
                       : t("phone.library.notRead");
                 return (
                   <li key={b.book} className="ph-row-w">

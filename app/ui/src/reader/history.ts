@@ -18,6 +18,18 @@ export interface HistoryEntry {
   fragment: string | null;
   /** 离开（或最近一次停留）时的阅读位置；没有时按锚点或页首定位。 */
   locator: PageLocator | null;
+  /** 由显式同页定位（搜索命中、书签等）建立的语义目标键，用于区分同页不同目标并避免重复同命中入栈。 */
+  targetKey?: string | null;
+}
+
+/** 显式定位目标的语义去重键（不依赖易变的日常滚动 progress，除非 Locator 仅含 progress）。 */
+export function locatorTargetKey(locator: PageLocator | null | undefined): string | null {
+  if (!locator) return null;
+  const quote = locator.quote ? [locator.quote.prefix ?? "", locator.quote.exact, locator.quote.suffix ?? ""] : null;
+  if (locator.fragment || locator.css || quote) {
+    return JSON.stringify([locator.path, locator.fragment ?? null, locator.css ?? null, quote]);
+  }
+  return typeof locator.progress === "number" ? JSON.stringify([locator.path, Math.round(locator.progress * 1000)]) : null;
 }
 
 /** 历史项上限：超过时丢弃最早的项。 */
@@ -40,13 +52,20 @@ export class TabHistory {
     return i >= 0 && i < this.entries.length;
   }
 
-  /** 新导航：截断前进分支并入栈。与当前项完全相同（路径、查询串与锚点）时不重复入栈。 */
-  push(path: string, fragment: string | null, query: string | null = null) {
+  /**
+   * 新导航：截断前进分支并入栈。
+   * 普通同页导航（无显式 reveal）与当前项路径、查询串、锚点一致时不重复入栈；
+   * 显式定位跳转（搜索命中、书签等）指向同页不同目标 Locator 时建一项历史，重复同一命中不重复入栈。
+   */
+  push(path: string, fragment: string | null, query: string | null = null, reveal: PageLocator | null = null) {
+    const targetKey = locatorTargetKey(reveal);
     const cur = this.current;
-    if (cur && cur.path === path && cur.query === query && cur.fragment === fragment) return;
+    if (cur && cur.path === path && cur.query === query && cur.fragment === fragment) {
+      if (!targetKey || cur.targetKey === targetKey || (cur.targetKey == null && locatorTargetKey(cur.locator) === targetKey)) return;
+    }
     this.leaving = this.index >= 0 ? this.index : null;
     this.entries = this.entries.slice(0, this.index + 1);
-    this.entries.push({ path, query, fragment, locator: null });
+    this.entries.push({ path, query, fragment, locator: reveal, targetKey });
     if (this.entries.length > HISTORY_LIMIT) {
       const drop = this.entries.length - HISTORY_LIMIT;
       this.entries = this.entries.slice(drop);

@@ -506,7 +506,13 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
   await (leaving ?? capturePosition(tab));
   if (!navigationCurrent()) return null;
-  callHooks("beforeNavigate", tab, { path, fragment, query: resolved.query, ...(target.historyDirection && { historyDirection: target.historyDirection }) });
+  callHooks("beforeNavigate", tab, {
+    path,
+    fragment,
+    query: resolved.query,
+    ...(reveal && !target.historyDirection && { reveal: reveal.locator }),
+    ...(target.historyDirection && { historyDirection: target.historyDirection }),
+  });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {

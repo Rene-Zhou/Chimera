@@ -18,7 +18,7 @@ import { adoptOpened, closeSession, isActiveTab, openBookFile, openDefaultPage, 
 import { tocModel } from "../state/books";
 import { leftVisible, showLeft, useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { useRecent, type RecentItem } from "../state/recent";
+import { markBookPreloaded, useRecent, type RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
 import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
@@ -37,6 +37,23 @@ export function tabForBook(book: string): Tab | null {
 
 function activate(tab: Tab) {
   if (useTabs.getState().activeId !== tab.id) useTabs.getState().activate(tab.id);
+}
+
+/**
+ * 捕获手机跨书请求发起时的阅读代次（当前阅读页栈项 ID、导航代次、阅读上下文）：
+ * 即使中途退出阅读到目录/主页又重新点击继续阅读回到同一标签，旧跨书结果仍会被判定为过期并释放目标会话。
+ */
+export function capturePhoneCrossBookGuard(): () => boolean {
+  const start = usePhoneNav.getState();
+  const top = start.stack.at(-1);
+  if (!top || top.screen.kind !== "reader") return () => false;
+  const readerId = top.id;
+  const epoch = start.epoch;
+  const ctx = start.trail.at(-1);
+  return () => {
+    const now = usePhoneNav.getState();
+    return now.stack.at(-1)?.id === readerId && now.epoch === epoch && now.trail.at(-1) === ctx;
+  };
 }
 
 /**
@@ -62,6 +79,8 @@ export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Pr
     activate(tab);
     return;
   }
+  const prevOpenedAt = useLibrary.getState().books.find((b) => b.book === book.book)?.last_opened_at ?? null;
+  markBookPreloaded(book.book, prevOpenedAt);
   await openLibraryBook(book, { valid: origin.valid });
 }
 
@@ -75,6 +94,7 @@ export async function relocateBook(book: string, entryId?: number): Promise<void
   if (!ok || !origin.valid() || tabForBook(book)) return;
   const entry = useLibrary.getState().books.find((b) => b.book === book);
   if (!entry) return;
+  markBookPreloaded(book, entry.last_opened_at ?? null);
   await openLibraryBook(entry, { valid: origin.valid });
 }
 
@@ -248,8 +268,25 @@ export function pageTitle(book: string, path: string, query: string | null = nul
 
 // ───────────── 外壳切换 ─────────────
 
-/** 手机外壳上次的活动标签快照：切回手机时据此判断原来的栈是否仍然对应同一处阅读。 */
-let lastPhone: { activeId: string | null; session: string | null; kind: Tab["kind"] | null; bookId: string | null; tabs: number } | null = null;
+/** 手机外壳上次的活动标签快照：切回手机时据此判断原来的栈是否仍然对应同一处阅读（含同书同会话内导航）。 */
+let lastPhone: {
+  activeId: string | null;
+  session: string | null;
+  kind: Tab["kind"] | null;
+  bookId: string | null;
+  nav: number | null;
+  path: string | null;
+  docUrl: string | null;
+  fragment: string | null;
+  historyIndex: number | null;
+  tabs: number;
+} | null = null;
+
+function historyIndexSnapshot(tab: Tab | null): number | null {
+  if (!tab) return null;
+  const h = peekHistory(tab.id);
+  return h && h.session === tab.session ? h.index : null;
+}
 
 /** 由宽屏状态建立手机导航栈：激活标签成为阅读页当前页（整段阅读历史保留），左栏正在搜索时盖上搜索页。 */
 export function stackFromWide(): Screen[] {
@@ -262,7 +299,7 @@ export function stackFromWide(): Screen[] {
   return screens;
 }
 
-/** 进入手机外壳。原来的栈仍对应同一处阅读时保留（来回切换不丢位置），否则按宽屏状态重建。 */
+/** 进入手机外壳。原来的栈仍对应同一处阅读（含页面与历史位置未变）时保留，否则按宽屏状态重建。 */
 export function enterPhone() {
   const { activeId, tabs } = useTabs.getState();
   const active = tabs.find((t) => t.id === activeId) ?? null;
@@ -274,6 +311,11 @@ export function enterPhone() {
     lastPhone.session === (active?.session ?? null) &&
     lastPhone.kind === (active?.kind ?? null) &&
     lastPhone.bookId === (active?.bookId ?? null) &&
+    lastPhone.nav === (active?.nav ?? null) &&
+    lastPhone.path === (active?.path ?? null) &&
+    lastPhone.docUrl === (active?.docUrl ?? null) &&
+    lastPhone.fragment === (active?.fragment ?? null) &&
+    lastPhone.historyIndex === historyIndexSnapshot(active) &&
     lastPhone.tabs === tabs.length &&
     (!reader || (topCtx?.tabId === activeId && topCtx?.session === (active?.session ?? null)));
   if (keep) {
@@ -292,7 +334,7 @@ export function enterPhone() {
   if (readerIndex(usePhoneNav.getState().stack) >= 0) beginReading(true);
 }
 
-/** 离开手机外壳：记下状态；栈顶是搜索、目录、关键词或书签时在宽屏左栏显示同一视图。 */
+/** 离开手机外壳：记下状态（含同书当前页与历史位置）；栈顶是搜索、目录、关键词或书签时在宽屏左栏显示同一视图。 */
 export function leavePhone() {
   const { activeId, tabs } = useTabs.getState();
   const active = tabs.find((t) => t.id === activeId) ?? null;
@@ -301,11 +343,21 @@ export function leavePhone() {
     session: active?.session ?? null,
     kind: active?.kind ?? null,
     bookId: active?.bookId ?? null,
+    nav: active?.nav ?? null,
+    path: active?.path ?? null,
+    docUrl: active?.docUrl ?? null,
+    fragment: active?.fragment ?? null,
+    historyIndex: historyIndexSnapshot(active),
     tabs: tabs.length,
   };
   const top = topScreen(usePhoneNav.getState().stack);
   const view = top.kind === "search" ? "search" : top.kind === "toc" ? "toc" : top.kind === "index" ? "index" : top.kind === "bookmarks" ? "bookmarks" : null;
   if (view && (view === "search" || activeTab())) showLeft(view);
+}
+
+/** 测试用：清空外壳切换快照。 */
+export function resetPhoneFlows() {
+  lastPhone = null;
 }
 
 /** 系统打开请求在手机上打开了书：栈为“书库 › 书籍主页 › 阅读页”。 */

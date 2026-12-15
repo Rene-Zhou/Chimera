@@ -163,10 +163,27 @@ function set(patch: Partial<PhoneNavState>) {
   usePhoneNav.setState(patch);
 }
 
-/** 离开阅读页时清空本次的阅读上下文，同时递增导航栈代次。 */
+/** 离开阅读页时清空本次的阅读上下文并截断其残留前进分支，同时递增导航栈代次。 */
 function withStack(stack: StackEntry[]): Partial<PhoneNavState> {
-  const hasReader = readerIndex(stack) >= 0;
   const s = usePhoneNav.getState();
+  const hadReader = readerIndex(s.stack) >= 0;
+  const hasReader = readerIndex(stack) >= 0;
+  if (hadReader && !hasReader) {
+    let truncated = false;
+    const seen = new Set<string>();
+    for (const ctx of s.trail) {
+      if (seen.has(ctx.tabId)) continue;
+      seen.add(ctx.tabId);
+      const h = peekHistory(ctx.tabId);
+      if (h && h.session === ctx.session && h.truncateForward()) truncated = true;
+    }
+    const active = activeTab();
+    if (active && !seen.has(active.id)) {
+      const h = peekHistory(active.id);
+      if (h && h.session === active.session && h.truncateForward()) truncated = true;
+    }
+    if (truncated) notifyReaderChanged();
+  }
   return {
     stack,
     epoch: s.epoch + 1,

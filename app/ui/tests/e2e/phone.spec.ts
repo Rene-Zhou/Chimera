@@ -617,6 +617,150 @@ test.describe("手机竖屏", () => {
     await onTop(page, "book");
     await expect(page.getByTestId("v1-import")).toHaveCount(0);
   });
+
+  test("二轮回归 1：延迟跨书后退出阅读再立即继续回到同一标签，旧请求因阅读代次过期被丢弃并释放会话", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station" }).click();
+    await screen(page, "book").getByRole("button", { name: /^Tests/ }).click();
+    await screen(page, "toc").getByRole("button", { name: "Links" }).click();
+    await shown(h, "Links");
+    await page.evaluate(() => { (window as unknown as Record<string, unknown>).__delays = { resolve_open_book: 1200 }; });
+    await h.frame().locator("#slow").click();
+    await expect.poll(async () => (await h.ipc()).some((c) => c.command === "resolve_open_book")).toBe(true);
+    // 退出阅读至目录 → 主页，再立刻继续阅读回到同一 Links 标签。
+    await page.getByRole("button", { name: "返回Tests", exact: true }).click();
+    await onTop(page, "toc");
+    expect(await systemBack(page)).toBe(false);
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Links");
+    // 等待迟到的跨书响应返回并被关闭，不得抢走当前 Links 会话。
+    await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "close_session").length, { timeout: 6000 }).toBe(1);
+    await expect.poll(() => h.revoked.size).toBe(1);
+    await shown(h, "Links");
+    expect(h.active.size).toBe(1);
+  });
+
+  test("二轮回归 3：阅读内搜 shutter 先后点同页第 1、2 处命中，系统返回先回第 1 处；重复同命中不增历史；搜索框清除按钮无双叉", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await toolbar(page).getByRole("button", { name: "搜索" }).click();
+    await onTop(page, "search");
+    const search = screen(page, "search");
+    const input = search.getByRole("searchbox", { name: "搜索" });
+    await input.fill("shutter");
+    // 验证自定义清除按钮可用且原生搜索清除装饰已隐藏。
+    const clearBtn = search.getByRole("button", { name: "清除" });
+    await expect(clearBtn).toBeVisible();
+    await clearBtn.click();
+    await expect(input).toHaveValue("");
+    await input.fill("shutter");
+    await search.getByRole("button", { name: "Many shutters 第 1 处命中" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Many shutters");
+    await expect(h.frame().locator("p:has([data-chimera-flash])")).toContainText("first brass shutter");
+    const y1 = await h.frame().locator("body").evaluate(() => window.scrollY);
+    expect(y1).toBeLessThan(400);
+
+    // 再点同页第 2 处命中。
+    await toolbar(page).getByRole("button", { name: "搜索" }).click();
+    await onTop(page, "search");
+    await search.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Many shutters");
+    await expect(h.frame().locator("p:has([data-chimera-flash])")).toContainText("second brass shutter");
+    await expect.poll(() => h.frame().locator("body").evaluate(() => window.scrollY)).toBeGreaterThan(1000);
+
+    // 重复点击同一第 2 处命中不制造重复历史。
+    await toolbar(page).getByRole("button", { name: "搜索" }).click();
+    await onTop(page, "search");
+    await search.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Many shutters");
+
+    // 首次系统返回回到第 1 处（仍在 Many shutters），二次系统返回回到 Signal Station。
+    expect(await systemBack(page)).toBe(false);
+    await onTop(page, "reader");
+    await shown(h, "Many shutters");
+    await expect.poll(() => h.frame().locator("body").evaluate(() => window.scrollY)).toBeLessThan(400);
+    expect(await systemBack(page)).toBe(false);
+    await onTop(page, "reader");
+    await shown(h, "Signal Station");
+  });
+
+  test("二轮回归 4：A→Beacon→后退→退出阅读→读 Anchors→最近切回 A，旧前进分支已清空", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await h.frame().getByRole("link", { name: "Beacon" }).click();
+    await shown(h, "Beacon");
+    expect(await systemBack(page)).toBe(false);
+    await shown(h, "Signal Station");
+    // 离开阅读页至书库 → 进入 Anchors 阅读 → 最近页面切回 Signal Station。
+    await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
+    await onTop(page, "book");
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    await screen(page, "library").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    await page.getByRole("button", { name: /最近页面/ }).click();
+    await onTop(page, "recent");
+    await screen(page, "recent").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Signal Station");
+    await toolbar(page).getByRole("button", { name: "更多" }).click();
+    const sheet = page.getByTestId("phone-sheet");
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole("button", { name: "前进", exact: true })).toBeDisabled();
+  });
+
+  test("二轮回归 5：“更多”内 Shift+Tab/Tab 限制在弹层内，切至查找后直接输入保留焦点", async ({ page }) => {
+    await setup(page, { shell: "phone" });
+    await toolbar(page).getByRole("button", { name: "更多" }).click();
+    const sheet = page.getByTestId("phone-sheet");
+    await expect(sheet).toBeVisible();
+    // 等弹层初始聚焦落位后连续 Shift+Tab / Tab，焦点始终停留在 .ph-sheet 内。
+    await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".ph-sheet")))).toBe(true);
+    for (let i = 0; i < 4; i += 1) {
+      await page.keyboard.press("Shift+Tab");
+      expect(await page.evaluate(() => Boolean(document.activeElement?.closest(".ph-sheet")))).toBe(true);
+    }
+    await page.keyboard.press("Tab");
+    expect(await page.evaluate(() => Boolean(document.activeElement?.closest(".ph-sheet")))).toBe(true);
+    // 点“查找”关闭弹层并进入页内查找：越过弹层 240ms 收尾定时后，焦点仍在查找框且直接键入有效。
+    await sheet.getByRole("button", { name: "查找", exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+    const findInput = page.locator(".findbar input");
+    await expect(findInput).toBeFocused();
+    await page.keyboard.type("station");
+    await expect(findInput).toHaveValue("station");
+  });
+
+  test("二轮回归 6：无历史新书库仅进书籍主页预加载再返回不产生继续阅读卡，真正阅读后才出现", async ({ page }) => {
+    const h = await setup(page, { shell: "phone", open: false });
+    await onTop(page, "library");
+    await expect(page.getByTestId("phone-resume")).toHaveCount(0);
+    await screen(page, "library").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await expect(screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ })).toBeEnabled();
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    await expect(page.getByTestId("phone-resume")).toHaveCount(0);
+    await expect(screen(page, "library").getByRole("button", { name: /Anchors/ })).toContainText("还没有读过");
+    expect((await h.ipc()).filter((c) => c.command === "position_set")).toHaveLength(0);
+    // 真正点“开始阅读”进入阅读页后再返回书库：继续阅读卡出现。
+    await screen(page, "library").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    await page.getByRole("button", { name: "返回Anchors", exact: true }).click();
+    await onTop(page, "book");
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    await expect(page.getByTestId("phone-resume")).toContainText("Anchors");
+  });
 });
 
 test.describe("手机横屏（宽 ≥ 600、高 < 480）", () => {
@@ -863,6 +1007,30 @@ test.describe("宽窄切换（折叠屏、分屏）", () => {
     await input.blur();
     await expect(page.getByTestId("phone-shell")).toBeVisible();
     await shown(h, "Signal Station");
+  });
+
+  test("二轮回归 2：手机退至书籍主页→宽屏同书同会话导航至 Beacon→折回手机应进入新阅读页", async ({ page }) => {
+    await page.setViewportSize(PHONE);
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
+    await onTop(page, "book");
+    // 未导航直接展开再折回：保留书籍主页。
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await expect(page.getByTestId("app")).toBeVisible();
+    await shown(h, "Signal Station");
+    await page.setViewportSize(PHONE);
+    await expect(page.getByTestId("phone-shell")).toBeVisible();
+    await onTop(page, "book");
+    // 再次展开并在同书同会话点击 Beacon，折回手机不得复用旧书籍主页栈。
+    await page.setViewportSize({ width: 1000, height: 800 });
+    await expect(page.getByTestId("app")).toBeVisible();
+    await shown(h, "Signal Station");
+    await h.frame().getByRole("link", { name: "Beacon" }).click();
+    await shown(h, "Beacon");
+    await page.setViewportSize(PHONE);
+    await expect(page.getByTestId("phone-shell")).toBeVisible();
+    await onTop(page, "reader");
+    await shown(h, "Beacon");
   });
 });
 

@@ -22,7 +22,7 @@ import { activeTab } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { BookmarksScreen } from "./BookmarksScreen";
 import { BookScreen } from "./BookScreen";
-import { enterPhone, handlePhoneCrossBook, leavePhone, showExternallyOpened, tocScreenForReading } from "./flows";
+import { capturePhoneCrossBookGuard, enterPhone, handlePhoneCrossBook, leavePhone, showExternallyOpened, tocScreenForReading } from "./flows";
 import { phoneSwipe } from "./gestures";
 import { IndexScreen } from "./IndexScreen";
 import { LibraryScreen } from "./LibraryScreen";
@@ -153,6 +153,7 @@ function routeShortcut(action: ShellAction): boolean {
 export function PhoneShell() {
   const stack = usePhoneNav((s) => s.stack);
   const chrome = usePhoneNav((s) => s.chrome);
+  const sheetOpen = usePhoneNav((s) => s.sheet !== null);
   const items = useStackPresence(stack);
   const pageVars = usePageVars();
 
@@ -164,7 +165,7 @@ export function PhoneShell() {
   useEffect(() => {
     setSwipeOverride(phoneSwipe);
     setShortcutRouter(routeShortcut);
-    setCrossBookHandler(handlePhoneCrossBook);
+    setCrossBookHandler(handlePhoneCrossBook, capturePhoneCrossBookGuard);
     onExternalOpen(showExternallyOpened);
     return () => {
       setSwipeOverride(null);
@@ -186,12 +187,12 @@ export function PhoneShell() {
         data-pos={readerPos}
         data-chrome={chrome}
         style={{ ...pageVars, zIndex: readerAt >= 0 ? 9 + readerAt * 2 : 0 }}
-        inert={readerPos !== "top" && readerPos !== "enter"}
+        inert={sheetOpen || (readerPos !== "top" && readerPos !== "enter")}
       >
         <ReadingSurface shell="phone" visible={readerPos === "top"} />
       </div>
       {items.map((item, i) => (
-        <ScreenHost key={item.entry.id} entry={item.entry} pos={positionOf(item, stack)} z={10 + i * 2} />
+        <ScreenHost key={item.entry.id} entry={item.entry} pos={positionOf(item, stack)} z={10 + i * 2} occluded={sheetOpen} />
       ))}
       <SheetLayer />
       <PhoneNotice />
@@ -199,7 +200,7 @@ export function PhoneShell() {
   );
 }
 
-function ScreenHost({ entry, pos, z }: { entry: StackEntry; pos: Pos; z: number }) {
+function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; z: number; occluded: boolean }) {
   const ref = useRef<HTMLElement>(null);
   const saved = useRef<HTMLElement | null>(null);
   const was = useRef<Pos | null>(null);
@@ -233,7 +234,7 @@ function ScreenHost({ entry, pos, z }: { entry: StackEntry; pos: Pos; z: number 
       data-kind={s.kind}
       data-pos={pos}
       data-modal={MODAL_SCREENS.has(s.kind) || undefined}
-      inert={!live}
+      inert={!live || occluded}
       tabIndex={-1}
       aria-modal={MODAL_SCREENS.has(s.kind) && live ? true : undefined}
       role={MODAL_SCREENS.has(s.kind) ? "dialog" : undefined}
