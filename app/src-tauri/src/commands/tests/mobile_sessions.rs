@@ -177,6 +177,62 @@ fn cross_book_activation_rechecks_source_and_closes_only_failed_registration() {
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
+const PICKS: [&str; 8] = [
+    "87654321-0000-4000-8000-000000000001",
+    "87654321-0000-4000-8000-000000000002",
+    "87654321-0000-4000-8000-000000000003",
+    "87654321-0000-4000-8000-000000000004",
+    "87654321-0000-4000-8000-000000000005",
+    "87654321-0000-4000-8000-000000000006",
+    "87654321-0000-4000-8000-000000000007",
+    "87654321-0000-4000-8000-000000000008",
+];
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn open_input_releases_picks_on_wire_errors_before_begin_open() {
+    use crate::android_files::Host;
+    use serde_json::json;
+    use tauri::ipc::InvokeBody;
+
+    let state = mobile_state();
+    let files = Host::test_picker(state.store.clone());
+    let select = |path| SelectedFile {
+        path,
+        files: Some(files.clone()),
+    };
+    let book = sample("basic-utf8.chm").id.clone();
+    for (i, id) in PICKS.into_iter().enumerate() {
+        let path = files.test_pick(id).unwrap();
+        let input = match i % 3 {
+            0 => {
+                json!({"path":path,"expectedBook":book,"locator":{"book":book,"path":"relative.htm"}})
+            }
+            1 => json!({"path":path,"expectedBook":"bad-id"}),
+            _ => json!({"path":path,"recordOpen":0}),
+        };
+        assert!(matches!(
+            open_input(&InvokeBody::Json(input), select),
+            Err(ApiError::InvalidInput)
+        ));
+    }
+    assert_eq!(files.test_pending(), 0);
+    let path = files
+        .test_pick("87654321-0000-4000-8000-000000000009")
+        .unwrap();
+    let body = InvokeBody::Json(json!({"path":path,"expectedBook":book,"recordOpen":false,
+        "locator":{"book":book,"path":"/index.htm"}}));
+    let (file, options) = open_input(&body, select).unwrap();
+    assert_eq!(file.path, path);
+    assert_eq!(options.expected_book, Some(book));
+    assert_eq!(options.record_open, Some(false));
+    assert_eq!(options.locator.unwrap().path, "/index.htm");
+    assert_eq!(files.test_pending(), 1);
+    drop(file);
+    assert_eq!(files.test_pending(), 0);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
 #[test]
 fn transaction_releases_unclaimed_files_on_errors_and_queue_cancellation() {
     use crate::android_files::Host;
@@ -189,17 +245,7 @@ fn transaction_releases_unclaimed_files_on_errors_and_queue_cancellation() {
     };
     let a = sample("basic-utf8.chm");
     let b = sample("anchors.chm");
-    let paths = [
-        "87654321-0000-4000-8000-000000000001",
-        "87654321-0000-4000-8000-000000000002",
-        "87654321-0000-4000-8000-000000000003",
-        "87654321-0000-4000-8000-000000000004",
-        "87654321-0000-4000-8000-000000000005",
-        "87654321-0000-4000-8000-000000000006",
-        "87654321-0000-4000-8000-000000000007",
-        "87654321-0000-4000-8000-000000000008",
-    ];
-    for (i, id) in paths.into_iter().enumerate() {
+    for (i, id) in PICKS.into_iter().enumerate() {
         let file = SelectedFile {
             path: files.test_pick(id).unwrap(),
             files: Some(files.clone()),

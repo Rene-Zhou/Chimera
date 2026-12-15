@@ -139,20 +139,41 @@ pub(crate) async fn pick_book(app: AppHandle) -> ApiResult<Option<PathBuf>> {
     .await
 }
 
-#[tauri::command]
-pub(crate) async fn open_book(
-    state: State<'_, AppState>,
-    path: PathBuf,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenOptions {
     locator: Option<Locator>,
     expected_book: Option<BookId>,
     record_open: Option<bool>,
+}
+
+fn open_input(
+    body: &tauri::ipc::InvokeBody,
+    select: impl FnOnce(PathBuf) -> SelectedFile,
+) -> ApiResult<(SelectedFile, OpenOptions)> {
+    let tauri::ipc::InvokeBody::Json(value @ Value::Object(_)) = body else {
+        return Err(ApiError::InvalidInput);
+    };
+    let path = PathBuf::deserialize(value.get("path").ok_or(ApiError::InvalidInput)?)
+        .map_err(|_| ApiError::InvalidInput)?;
+    // 若让 Tauri 逐个解码可选参数，错误会早于函数体，Android 的临时句柄无人回收。
+    let file = select(path);
+    let options = OpenOptions::deserialize(value).map_err(|_| ApiError::InvalidInput)?;
+    Ok((file, options))
+}
+
+#[tauri::command]
+pub(crate) async fn open_book(
+    state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
 ) -> ApiResult<OpenedBook> {
+    let (file, options) = open_input(request.body(), SelectedFile::new)?;
     let (pending, work) = begin_open(
         state.inner(),
-        SelectedFile::new(path),
-        locator,
-        expected_book,
-        record_open,
+        file,
+        options.locator,
+        options.expected_book,
+        options.record_open,
     )?;
     let result = blocking(work).await;
     drop(pending);
