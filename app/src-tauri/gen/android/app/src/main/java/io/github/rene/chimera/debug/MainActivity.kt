@@ -1,19 +1,26 @@
 package io.github.rene.chimera.debug
 
+import android.app.AlertDialog
+import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.webkit.WebView
+import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ViewModel
 
 /** 仅在原生层传递选择结果，不把 URI 放入 WebView 或书库。 */
+@androidx.annotation.Keep
 internal class BookSelection private constructor(val uri: Uri, val persistable: Boolean) {
     companion object {
         fun pickerIntent() = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -48,6 +55,70 @@ internal class BookInbox : ViewModel() {
     var resultReady = false
     var result: BookSelection? = null
     var view: BookSelection? = null
+        private set
+
+    fun receive(intent: Intent, enabled: Boolean, restored: Boolean) {
+        // 确认框始终对应原来的请求。第二个 Intent 不能替换用户即将确认的对象。
+        if (!restored && view == null) view = BookSelection.viewed(intent, enabled)
+    }
+
+    fun consume(selection: BookSelection): Boolean {
+        if (view !== selection) return false
+        view = null
+        return true
+    }
+}
+
+/** 只在当前前台窗口确认。暂停销毁旧窗口，配置重建后从 ViewModel 重新询问。 */
+internal class ViewConfirmation(
+    private val activity: ComponentActivity,
+    private val inbox: BookInbox,
+    private val confirmed: (BookSelection) -> Unit,
+) : DefaultLifecycleObserver {
+    private var dialog: AlertDialog? = null
+
+    init {
+        activity.lifecycle.addObserver(this)
+    }
+
+    override fun onResume(owner: LifecycleOwner) = showIfReady()
+
+    override fun onPause(owner: LifecycleOwner) {
+        val old = dialog
+        dialog = null
+        // cancel() 立即关窗，但 Android 可能稍后才派发取消回调。
+        if (old != null && !old.isShowing) inbox.view?.let(inbox::consume)
+        old?.dismiss()
+    }
+
+    fun showIfReady() {
+        val selection = inbox.view ?: return
+        if (dialog != null || activity.isFinishing || activity.isDestroyed ||
+            !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        ) return
+
+        val chinese = activity.resources.configuration.locales[0].language == "zh"
+        fun finish(source: DialogInterface, accept: Boolean) {
+            if (dialog !== source || activity.isFinishing || activity.isDestroyed) return
+            dialog = null
+            if (inbox.consume(selection) && accept) confirmed(selection)
+        }
+        val message = if (chinese) {
+            "其他应用请求打开文件。确认后，Chimera 会临时复制并校验文件，不会自动加入书库。当前版本暂不支持阅读正文。"
+        } else {
+            "Another app wants to open a file. Chimera will make a temporary copy and check it. " +
+                "The file won’t be added to your library automatically. Reading is currently unavailable."
+        }
+        val alert = AlertDialog.Builder(activity)
+            .setTitle(if (chinese) "校验外部 CHM 文件？" else "Check an external CHM file?")
+            .setMessage(message)
+            .setPositiveButton(if (chinese) "复制并校验" else "Copy and check") { source, _ -> finish(source, true) }
+            .setNegativeButton(android.R.string.cancel) { source, _ -> finish(source, false) }
+            .setOnCancelListener { source -> finish(source, false) }
+            .create()
+        dialog = alert
+        alert.show()
+    }
 }
 
 /** 单任务入口。仅在可信宿主完成绑定后转交返回操作。 */
@@ -56,7 +127,7 @@ class MainActivity : TauriActivity() {
     private var onBack: (() -> Unit)? = null
     private var onSave: (() -> Unit)? = null
     private var onPicked: (() -> Unit)? = null
-    private var onView: (() -> Unit)? = null
+    private var confirmation: ViewConfirmation? = null
     private val back = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() { onBack?.invoke() }
     }
@@ -84,7 +155,7 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.requestApplyInsets(content)
         onBackPressedDispatcher.addCallback(this, back)
-        if (savedInstanceState == null) acceptView(incoming)
+        acceptView(incoming, restored = savedInstanceState != null)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -96,10 +167,9 @@ class MainActivity : TauriActivity() {
         }
     }
 
-    private fun acceptView(intent: Intent) {
-        val selection = BookSelection.viewed(intent, BuildConfig.ACCEPT_VIEW) ?: return
-        inbox.view = selection
-        onView?.invoke()
+    private fun acceptView(intent: Intent, restored: Boolean = false) {
+        inbox.receive(intent, BuildConfig.ACCEPT_VIEW, restored)
+        confirmation?.showIfReady()
     }
 
     override fun onWebViewCreate(webView: WebView) {
@@ -116,12 +186,11 @@ class MainActivity : TauriActivity() {
 
     /** 只允许受信任的宿主在主线程调用。回调仅投递通知，不在这里做文件 I/O。 */
     @JvmName("bindHost")
-    internal fun bindHost(picked: () -> Unit, view: () -> Unit, save: () -> Unit) {
+    internal fun bindHost(picked: () -> Unit, view: (BookSelection) -> Unit, save: () -> Unit) {
         onPicked = picked
-        onView = view
+        if (BuildConfig.ACCEPT_VIEW) confirmation = ViewConfirmation(this, inbox, view)
         onSave = save
         if (inbox.resultReady) picked()
-        if (inbox.view != null) view()
     }
 
     /** 主界面没有可退回的阅读历史或导航层时传 null，交还系统。 */
@@ -151,8 +220,4 @@ class MainActivity : TauriActivity() {
         inbox.resultReady = false
         inbox.result = null
     }
-
-    /** 消费最新的外部请求，必须由宿主确认后再导入。 */
-    @JvmName("consumeView")
-    internal fun consumeView(): BookSelection? = inbox.view.also { inbox.view = null }
 }

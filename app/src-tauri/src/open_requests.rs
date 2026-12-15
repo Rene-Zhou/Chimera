@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use chimera_locator::Locator;
 use serde::Serialize;
@@ -23,8 +24,20 @@ pub(crate) enum OpenRequest {
     Rejected { error: ApiError },
 }
 
+// 截止时间只在宿主内有效，不进入 IPC。其余平台的请求没有期限。
+struct Queued {
+    request: OpenRequest,
+    deadline: Option<Instant>,
+}
+
+impl Queued {
+    fn live(&self, now: Instant) -> bool {
+        self.deadline.is_none_or(|end| now < end)
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct OpenRequests(Mutex<VecDeque<OpenRequest>>);
+pub(crate) struct OpenRequests(Mutex<VecDeque<Queued>>);
 
 impl OpenRequests {
     #[cfg(any(desktop, test))]
@@ -62,25 +75,63 @@ impl OpenRequests {
         }
     }
 
-    fn record(&self, result: ApiResult<OpenRequest>) {
-        self.push(result.unwrap_or_else(|error| OpenRequest::Rejected { error }));
+    /// 只接受 Android 文件宿主校验过的句柄，不解析外部 URI。
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    pub(crate) fn android_view(&self, result: ApiResult<(PathBuf, Instant)>) {
+        match result {
+            Ok((path, deadline)) => self.push(OpenRequest::File { path }, Some(deadline)),
+            Err(error) => self.record(Err(error)),
+        }
     }
 
-    fn push(&self, request: OpenRequest) {
-        if let Ok(mut queue) = self.0.lock()
-            && !queue.contains(&request)
-        {
+    /// 按原始字节撤回未消费的请求。锁内不调用文件服务。
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    pub(crate) fn withdraw_android_view(&self, handle: &std::path::Path) {
+        if let Ok(mut queue) = self.0.lock() {
+            queue.retain(|entry| {
+                !matches!(&entry.request, OpenRequest::File { path }
+                if path.as_os_str() == handle.as_os_str())
+            });
+        }
+    }
+
+    fn record(&self, result: ApiResult<OpenRequest>) {
+        self.push(
+            result.unwrap_or_else(|error| OpenRequest::Rejected { error }),
+            None,
+        );
+    }
+
+    fn push(&self, request: OpenRequest, deadline: Option<Instant>) {
+        if let Ok(mut queue) = self.0.lock() {
+            let now = Instant::now();
+            queue.retain(|entry| entry.live(now));
+            let item = Queued { request, deadline };
+            if !item.live(now) || queue.iter().any(|entry| entry.request == item.request) {
+                return;
+            }
             if queue.len() >= 64 {
                 queue.pop_front();
             }
-            queue.push_back(request);
+            queue.push_back(item);
         }
     }
 
     pub fn drain(&self) -> Vec<OpenRequest> {
-        self.0
-            .lock()
-            .map_or_else(|_| Vec::new(), |mut queue| queue.drain(..).collect())
+        self.drain_with_clock(Instant::now)
+    }
+
+    // 文件线程可能仍在复制下一本书。交接时独立检查原始期限，不等待物理删除。
+    pub(crate) fn drain_with_clock(&self, clock: impl FnOnce() -> Instant) -> Vec<OpenRequest> {
+        let Ok(mut queue) = self.0.lock() else {
+            return Vec::new();
+        };
+        let now = clock();
+        queue
+            .drain(..)
+            .filter(|item| item.live(now))
+            .map(|item| item.request)
+            .collect()
     }
 }
 
@@ -117,6 +168,27 @@ fn file_request(path: PathBuf) -> ApiResult<OpenRequest> {
 mod tests {
     use super::*;
     use chimera_locator::BookId;
+
+    #[cfg(unix)]
+    #[test]
+    fn android_withdrawal_only_removes_the_exact_handle() {
+        let queue = OpenRequests::default();
+        let handle = Path::new("android-saf:c204c3fe-93f1-48d6-8677-9868d06c8d5f.chm");
+        let alias = handle.join("");
+        let end = Instant::now() + std::time::Duration::from_secs(120);
+        queue.android_view(Ok((handle.into(), end)));
+        queue.android_view(Ok((handle.into(), end)));
+        queue.android_view(Err(ApiError::Book));
+        queue.withdraw_android_view(&alias);
+        assert_eq!(queue.0.lock().unwrap().len(), 2);
+        queue.withdraw_android_view(handle);
+        assert!(matches!(
+            queue.drain().as_slice(),
+            [OpenRequest::Rejected {
+                error: ApiError::Book
+            }]
+        ));
+    }
 
     #[test]
     fn queues_cli_citations_and_resolves_second_instance_relative_paths() {

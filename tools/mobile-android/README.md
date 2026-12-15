@@ -15,15 +15,30 @@ cd src-tauri/gen/android
 
 首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行。API 29 和 35 的兼容性用例替换系统调用及 JNI 方法，保留实际的读取路径选择、授权和回滚逻辑。JVM 测试不验证设备上的原生库、真实提供方、系统文件选择器或折叠事件。
 
-默认应用标识和 Kotlin/JNI 命名空间均为 `io.github.rene.chimera.debug`。默认构建不声明文件关联，显式发送的 VIEW 也会被忽略。仅正式发布流程可向 Gradle 传入 `-PchimeraDistribution=true`，仅 release 变体改用 `io.github.rene.chimera` 并合并 `src/distribution/AndroidManifest.xml`。保持 Wry 生成类的命名空间不变。关联限于 `content` 和 `application/vnd.ms-htmlhelp`，未知 MIME 用选择器打开。尚未接入宿主确认流程或发布签名。
+默认应用标识和 Kotlin/JNI 命名空间均为 `io.github.rene.chimera.debug`。默认构建不声明文件关联，显式发送的 VIEW 也会被忽略。仅正式发布流程可向 Gradle 传入 `-PchimeraDistribution=true`，仅 release 变体改用 `io.github.rene.chimera` 并合并 `src/distribution/AndroidManifest.xml`。保持 Wry 生成类的命名空间不变。关联限于 `content` 和 `application/vnd.ms-htmlhelp`，未知 MIME 用选择器打开。分发配置可用以下命令仅核对合并清单，不生成签名包。
 
-## 供后续宿主接入的 Kotlin 接口
+```sh
+./gradlew --no-watch-fs -PchimeraDistribution=true :app:processArm64ReleaseMainManifest :app:processArm64DebugMainManifest
+```
 
-所有类型均在 `io.github.rene.chimera.debug`。这些方法仅供原生调用，本包不注册 JNI 或 IPC，不启用书页。系统 UI 相关方法在主线程调用。
+## 外部应用请求打开 CHM
 
-- `MainActivity.bindHost(picked: () -> Unit, view: () -> Unit, save: () -> Unit): Unit` 在可信壳就绪时绑定，分别通知选择完成、外部打开和停止前保存。每次新 Activity 都重新绑定，回调只投递工作。
+冷启动和 `onNewIntent` 都先向 Tauri 交付不含外部数据的 MAIN，再由原生层处理 VIEW。仅分发版 release 接受带临时读授权、明确 CHM MIME 和有效 `content` 地址的请求。历史启动和带实例状态的重建不重新解析启动请求。未确认的对象只保存在内存中的 `BookInbox`，配置重建后可以重新询问，进程重启后不会恢复。已有请求等待确认时忽略新请求，避免替换即将确认的文件。
+
+宿主绑定且窗口恢复前台后显示系统确认框。确认前不访问提供方。取消、返回或过期窗口的回调不会启动复制。用户确认后，私有 JNI 只投递任务，由文件工作线程使用当次临时读授权调用 `AndroidBookFiles.stage`，即使传入持久授权标志也只复制，不申请持久读权限。正在复制或校验时，另一份确认请求返回 `busy`。
+
+Rust 阻塞线程用 `Book::from_source` 解析副本并计算 BookId，成功才将 `android-saf:<UUID>.chm` 作为既有 File 请求交给 `take_open_requests`。失败只交付 Rejected 错误码。待领取句柄与本次 BookId 绑定，重新读取时核对内容。**当前正文仍禁用**，主界面调用 `open_book` 后宿主撤销待处理句柄并返回 `content_unavailable`，不会自动加入书库或建立阅读会话。
+
+非配置重建的 Activity 销毁会撤回本轮未消费的 VIEW 并使迟到结果失效。选择器和 VIEW 共用最多 8 个待处理句柄，复制完成起 120 秒到期。打开队列在入队和取出时独立核对原始期限。即使文件线程忙于另一份复制，过期请求也不会交给主窗口。文件线程恢复后清理副本，队列淘汰或取走后丢失回执也按原期限回收。到期和关闭只按精确句柄撤回，不影响其他请求和已登记来源。进程中断由下次文件服务初始化回收未提交副本。
+
+普通 JVM 测试使用 `ComponentActivity`、真实确认框与合成提供方模拟生命周期。仓库根目录执行 `cargo test -p chimera-app --lib android` 覆盖文件线程、校验、队列和回收。两组测试分别覆盖原生与 Rust，两者之间的 JNI 调用尚需设备验证。
+
+## Kotlin 宿主接口
+
+所有类型均在 `io.github.rene.chimera.debug`。这些方法仅供原生调用。Rust 文件宿主注册私有 JNI 方法，无新增 IPC。系统 UI 相关方法在主线程调用。
+
+- `MainActivity.bindHost(picked: () -> Unit, view: (BookSelection) -> Unit, save: () -> Unit): Unit` 在可信壳就绪时绑定，分别通知选择完成、已确认的外部打开和停止前保存。每次新 Activity 都重新绑定，回调只投递工作。
 - `MainActivity.pick(): Boolean` 发起单选。已有请求或未取结果时返回 false。`MainActivity.consumePicked(): BookSelection?` 在 picked 回调中调用一次，null 表示取消或无效结果。
-- `MainActivity.consumeView(): BookSelection?` 取出最新外部打开请求。宿主须先确认用户意愿，再使用临时授权。未确认的请求仅驻留内存。不得把传入 URI 当成书籍身份。
 - `MainActivity.setReaderBack(handler: (() -> Unit)?): Unit` 仅在主界面可消费系统返回时传入回调，按 DESIGN §5.3 优先返回引用会话、阅读历史或导航层。退到根层、壳重载或失去绑定时传 null，由系统处理。不要用 WebView 的 goBack 回退书页。
 
 文件操作在宿主文件工作线程串行执行。进程内只创建一个 `AndroidBookFiles(context: Context)`，进程重启重新创建。它只保留 ContentResolver 和私有目录。
@@ -32,7 +47,7 @@ Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）�
 
 1. `stage(selection: BookSelection): String` 生成随机 UUID 句柄并预留来源。只尝试保留选择器授予的读取权。首次选择时遇到临时授权、管道、切片及不适合直接读取的描述符，会流式复制到 noBackupFilesDir 下，单份上限 512 MiB，检查实际长度并同步后原子改名。副本上限不限制可直接定位的来源。
 2. `open(handle: String): ParcelFileDescriptor` 重新打开，只交付独占、只读、完整文件描述符。由宿主在出错时关闭，成功交接时只 detach 一次，Rust 接管后使用定位读取并负责最终关闭。持久授权被撤销时要求用户重新选择。每次打开按实际内容哈希验证 BookId 和 expectedBook，句柄不代表内容不变。
-3. 校验失败、取消或错书调用 `discard(handle: String): Unit`。它只撤销未确认记录。启动自动回收未确认记录、中断写入和待回收记录。
+3. 校验失败、取消或错书调用 `discard(handle: String): Unit`。它只撤销未确认记录，删除失败时下一次调用会继续清理 `dropping` 记录，保留已登记的 `kept` 记录。启动自动回收未确认记录、中断写入和待回收记录。
 4. 校验成功调用 `commit(handle: String): Unit`，然后由宿主登记句柄。宿主须协调两处存储的崩溃恢复，在登记失败或启动对账确认无引用后回收孤立句柄。
 5. `forget(handle: String): Unit` 只供宿主在事务确认移出、替换或登记失败后调用。宿主须串行复核活跃标签、搜索、索引、重加等引用。重复选择使用独立句柄，最后一个同源引用才释放本模块持有的授权。仅删除应用自己的副本。文件服务关闭使用 `close(): Unit`。
 
@@ -44,7 +59,7 @@ Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）�
 
 文件工作线程直接以非阻塞方式读取，用单调时钟计算 `poll` 的剩余时间。中断和虚假就绪不重置计时。超时沿原失败路径关闭读端、清理临时文件，首次选择回滚本次预留，重开保留原句柄和授权。没有后台复制任务。此时限不覆盖提供方返回描述符之前的调用、普通文件 I/O 或本地写入。JVM 测试用 `PipeOs` 模拟管道和套接字，覆盖写入 7 字节后停滞时同队列的下一本书、连续超时回收、授权归属、慢流、切片和长度检查。
 
-不要将 URI、路径、描述符、平台异常原文或授权交给 WebView。错误由宿主转换为既有错误类别。尚未接入 Rust 的 pick_book、随机读取、状态保存与返回分发。
+不要将 URI、路径、描述符、平台异常原文或授权交给 WebView。错误由宿主转换为既有错误类别。Rust 已接入 `pick_book` 和随机读取。状态保存与返回分发另行接入。
 
 ## 折叠与后续独立阅读视图
 

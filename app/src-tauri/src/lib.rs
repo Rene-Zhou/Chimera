@@ -157,7 +157,8 @@ impl AppState {
             library::Library::start(store.clone(), sessions.clone(), index_root)?
         };
         #[cfg(target_os = "android")]
-        let library = library.with_android_files(android_files::bind(store.clone())?);
+        let library =
+            library.with_android_files(android_files::bind(store.clone(), pending.clone())?);
         Ok(Self {
             store,
             session_writes: Default::default(),
