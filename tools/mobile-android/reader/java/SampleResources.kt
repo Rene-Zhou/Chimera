@@ -40,8 +40,8 @@ internal enum class Trail(val query: String?, val quote: String, val title: Stri
 internal class SampleResources(
     private val assets: AssetManager,
     val prefix: String,
-    private val pending: () -> Unit,
-    private val finished: (Int) -> Unit,
+    private val pending: (Int) -> Unit,
+    private val finished: (Int, Int) -> Unit,
     private val waitMs: Long = 2500,
 ) {
     private val headers = mapOf(
@@ -55,17 +55,19 @@ internal class SampleResources(
     private var loadingParent = true
     private var closed = false
     private var target: String? = null
+    private var document = 0
     private var revoked = CountDownLatch(1)
     private val served = linkedSetOf<String>()
 
     @Synchronized fun counts() = served.joinToString(" · ")
 
-    @Synchronized fun select(path: String?) {
+    @Synchronized fun select(path: String?, doc: Int = 0) {
         if (closed) return
         loadingParent = false
         revoked.countDown()
         revoked = CountDownLatch(1)
         target = path
+        document = doc
         served.retainAll(setOf("主帧", "父页 JS", "父页 CSS"))
     }
 
@@ -124,7 +126,11 @@ internal class SampleResources(
                 else -> reject()
             }
             if (url == prefix + WAIT && active == WAIT) {
-                pending()
+                val doc = synchronized(this) {
+                    if (closed || revoked !== ticket) return reject()
+                    document
+                }
+                pending(doc)
                 val cancelled = try {
                     ticket.await(waitMs, TimeUnit.MILLISECONDS)
                 } catch (_: InterruptedException) {
@@ -132,7 +138,7 @@ internal class SampleResources(
                     false
                 }
                 val result = reject(if (cancelled) 403 else 503)
-                finished(result.statusCode)
+                finished(doc, result.statusCode)
                 return result
             }
             val page = Trail.entries.singleOrNull { active == it.target } ?: return reject()

@@ -18,7 +18,7 @@ class ReaderSmokeTest {
     private val channel = ReaderChannel()
     private val prefix = channel.prefix
     private val assets = RuntimeEnvironment.getApplication().assets
-    private val resources = SampleResources(assets, prefix, {}, {})
+    private val resources = SampleResources(assets, prefix, {}, { _, _ -> })
 
     @Test fun parentIsInitialMainFrameOnly() {
         assertEquals(403, resources.respond(INDEX, "GET", false).statusCode)
@@ -94,7 +94,7 @@ class ReaderSmokeTest {
 
     @Test fun pendingRequestIsCancelledBeforeBytesAreReturned() {
         val started = CountDownLatch(1)
-        val slow = SampleResources(assets, prefix, { started.countDown() }, {})
+        val slow = SampleResources(assets, prefix, { started.countDown() }, { _, _ -> })
         slow.respond(INDEX, "GET", true)
         slow.select(WAIT)
         val executor = Executors.newSingleThreadExecutor()
@@ -114,12 +114,26 @@ class ReaderSmokeTest {
     }
 
     @Test fun pendingRequestTimesOutWithoutNetworkFallback() {
-        val slow = SampleResources(assets, prefix, {}, {}, waitMs = 1)
+        val slow = SampleResources(assets, prefix, {}, { _, _ -> }, waitMs = 1)
         slow.respond(INDEX, "GET", true)
         slow.select(WAIT)
         val response = slow.respond(prefix + WAIT, "GET", false)
         assertEquals(503, response.statusCode)
         assertEquals(-1, response.data.read())
+    }
+
+    @Test fun cancellationKeepsTheOriginalDocumentAcrossReplacement() {
+        val events = mutableListOf<Pair<Int, Int>>()
+        lateinit var slow: SampleResources
+        slow = SampleResources(assets, prefix, { doc ->
+            events.add(doc to 0)
+            slow.select(WAIT, 7)
+        }, { doc, status -> events.add(doc to status) })
+        slow.respond(INDEX, "GET", true)
+        slow.select(WAIT, 6)
+        assertEquals(403, slow.respond(prefix + WAIT, "GET", false).statusCode)
+        assertEquals(listOf(6 to 0, 6 to 403), events)
+        slow.close()
     }
 
     @Test fun nativeBindingSequencesAndDocumentAreChecked() {

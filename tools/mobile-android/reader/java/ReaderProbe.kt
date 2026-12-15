@@ -32,8 +32,8 @@ internal class ReaderProbe(
     private val channel = ReaderChannel()
     private val ui = Handler(Looper.getMainLooper())
     private val resources = SampleResources(activity.assets, channel.prefix,
-        pending = { ui.post { if (!closed && waiting) unload(false) } },
-        finished = { code -> ui.post { if (!closed) { cancellation = code; report() } } },
+        pending = { doc -> ui.post { if (!closed && waiting && !unloading && doc == channel.doc) unload(false) } },
+        finished = { doc, code -> ui.post { if (!closed && doc == channel.doc) { cancellation = code; report() } } },
     )
     private var port: WebMessagePort? = null
     private val layer = ReaderLayer(main, reader) {
@@ -185,8 +185,8 @@ internal class ReaderProbe(
         position = false
         waiting = stall
         val target = if (stall) WAIT else page.target
-        resources.select(target)
         val msg = channel.load(target)
+        resources.select(target, channel.doc)
         if (stall) {
             cancellation = 0
             phase = "等待挂起请求"
