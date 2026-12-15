@@ -240,3 +240,6 @@ impl Drop for Stream {
         }
     }
 }
+
+#[cfg(target_os = "android")]
+mod android;

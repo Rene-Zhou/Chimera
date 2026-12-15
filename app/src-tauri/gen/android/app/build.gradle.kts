@@ -19,6 +19,10 @@ val safSmoke = providers.gradleProperty("chimeraSafSmoke").orNull == "true"
 val compositionSmoke = providers.gradleProperty("chimeraCompositionSmoke").orNull == "true"
 val readerSmoke = providers.gradleProperty("chimeraReaderSmoke").orNull == "true"
 val readerChmSmoke = providers.gradleProperty("chimeraReaderChmSmoke").orNull == "true"
+val runtimeSmoke = providers.gradleProperty("chimeraReaderRuntimeSmoke").orNull == "true"
+require(!runtimeSmoke || !(readerSmoke || readerChmSmoke || safSmoke || compositionSmoke || distribution)) {
+    "chimeraReaderRuntimeSmoke requires a dedicated debug build"
+}
 require(!readerChmSmoke || (!readerSmoke && !safSmoke && !compositionSmoke && !distribution)) {
     "chimeraReaderChmSmoke requires a dedicated debug build"
 }
@@ -42,6 +46,28 @@ android {
     }
     if (distribution) {
         sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
+    }
+    if (runtimeSmoke) {
+        val probe = file("../../../../../tools/mobile-android/reader")
+        val runtimeAssets = tasks.register<Sync>("copyReaderRuntimeAssets") {
+            from("../../../../mobile-reader/www") {
+                include("index.android.html", "reader.js", "reader.css")
+            }
+            into(layout.buildDirectory.dir("readerRuntimeAssets/reader"))
+        }
+        sourceSets["debug"].apply {
+            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
+            java.srcDir("../../../mobile-reader-android")
+            java.srcDir(probe.resolve("runtime"))
+            manifest.srcFile(probe.resolve("runtime/AndroidManifest.xml"))
+            assets.srcDir(layout.buildDirectory.dir("readerRuntimeAssets").get().asFile)
+        }
+        sourceSets["testDebug"].java.srcDir(probe.resolve("runtimeTest"))
+        tasks.named("preBuild").configure { dependsOn(runtimeAssets) }
+        buildTypes.getByName("debug").applicationIdSuffix = ".readerport"
+        tasks.matching { it.name.startsWith("pre") && it.name.endsWith("ReleaseBuild") }.configureEach {
+            doFirst { throw GradleException("chimeraReaderRuntimeSmoke is debug only") }
+        }
     }
     if (readerSmoke || readerChmSmoke) {
         val probe = file("../../../../../tools/mobile-android/reader")
