@@ -50,7 +50,7 @@ export function TocScreen({ entry, book, node }: { entry: StackEntry; book: stri
           {self?.path && (
             <ul className="ph-group" style={{ marginBottom: 12 }}>
               <li className="ph-row-w">
-                <button className="ph-row" onClick={() => void openInBook(book, { path: self.path!, query: self.query ?? null, fragment: self.fragment })}>
+                <button className="ph-row" onClick={() => void openInBook(book, { path: self.path!, query: self.query ?? null, fragment: self.fragment }, entry.id)}>
                   <Icon icon={FileText} size="sm" />
                   <span className="tx">
                     <span className="t">{t("phone.toc.overview")}</span>
@@ -72,7 +72,7 @@ export function TocScreen({ entry, book, node }: { entry: StackEntry; book: stri
                       aria-current={here === id && !count ? true : undefined}
                       onClick={() => {
                         if (count) push({ kind: "toc", book, node: id });
-                        else if (n.path) void openInBook(book, { path: n.path, query: n.query ?? null, fragment: n.fragment });
+                        else if (n.path) void openInBook(book, { path: n.path, query: n.query ?? null, fragment: n.fragment }, entry.id);
                       }}
                     >
                       <span className="tx">

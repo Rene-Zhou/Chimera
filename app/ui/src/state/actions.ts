@@ -15,6 +15,7 @@ import { FrameConnection, requestId, type FrameBinding } from "../bridge/connect
 import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
+import { peekHistory } from "../reader/history";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
@@ -340,8 +341,8 @@ export async function pickAndOpen(): Promise<boolean> {
 }
 
 /** 从书库、最近阅读和书切换器按身份打开。 */
-export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">) {
-  return openBookFile(book.file, { expectedBook: book.book });
+export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">, opts: { valid?: () => boolean } = {}) {
+  return openBookFile(book.file, { expectedBook: book.book, ...(opts.valid && { valid: opts.valid }) });
 }
 
 /**
@@ -620,12 +621,39 @@ export function prepareFramesForRemount() {
   const tabs = useTabs.getState();
   for (const tab of tabs.tabs) {
     if (tab.kind !== "page" || tab.closing || !tab.path) continue;
+    const s = sessionOf(tab);
     const pos = tab.position;
     const locator: PageLocator | null = pos && pos.book === tab.bookId && pos.path === tab.path
       ? stripBook(pos)
       : tab.pendingReveal?.path === tab.path ? tab.pendingReveal.locator : tab.fragment ? { path: tab.path, fragment: tab.fragment } : null;
+    // 书页脚本可能已自行切换同路径查询串（或路径）：tab.docUrl 已确认最新文档，而 tab.url 仍是旧地址。
+    // 重挂前同步为已确认的文档地址（不含旧锚点，精确定位交由 pendingReveal），保留无/空/转义原始查询串。
+    let nextUrl = tab.url;
+    let nextDocUrl = tab.docUrl;
+    if (s) {
+      if (tab.docUrl && tab.docUrl.startsWith(s.contentBase)) {
+        nextUrl = tab.docUrl;
+      } else {
+        const hist = peekHistory(tab.id);
+        const query = hist && hist.session === tab.session && hist.current?.path === tab.path ? hist.current.query : null;
+        if (query === null || (isDocumentQuery(query) && !queryContainsSession(query, tab.session))) {
+          const rebuilt = pageUrl(s.contentBase, entryPath(tab.path), null, query);
+          if (rebuilt && rebuilt.startsWith(s.contentBase)) {
+            nextUrl = rebuilt;
+            nextDocUrl = rebuilt;
+          }
+        }
+      }
+    }
     lastRecorded.delete(tab.id);
-    tabs.update(tab.id, { ready: false, scroll: null, selection: null, pendingReveal: locator ? { path: tab.path, locator, highlight: false } : null });
+    tabs.update(tab.id, {
+      url: nextUrl,
+      docUrl: nextDocUrl,
+      ready: false,
+      scroll: null,
+      selection: null,
+      pendingReveal: locator ? { path: tab.path, locator, highlight: false } : null,
+    });
   }
 }
 

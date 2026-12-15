@@ -6,7 +6,7 @@
  * 手机上一本书只用一个阅读上下文：同一本书已有标签时激活并在其中导航（算一步阅读历史），不再像桌面那样新开标签。
  */
 import type { Locator } from "../../../bridge/protocol";
-import type { LibraryBook } from "../ipc/client";
+import type { LibraryBook, OpenedBook } from "../ipc/client";
 import { entryPath } from "../lib/paths";
 import { ancestors, chapterOf } from "../lib/sitemap";
 import { peekHistory } from "../reader/history";
@@ -14,7 +14,7 @@ import { savedPosition } from "../reader/positions";
 import { tocNodeFor } from "../reader/tocSync";
 import { currentFragment } from "../reader/tocSync";
 import { documentQuery } from "../lib/paths";
-import { openBookFile, openDefaultPage, openLibraryBook, openPage } from "../state/actions";
+import { adoptOpened, closeSession, isActiveTab, openBookFile, openDefaultPage, openLibraryBook, openPage } from "../state/actions";
 import { tocModel } from "../state/books";
 import { leftVisible, showLeft, useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
@@ -23,7 +23,7 @@ import { useSearch } from "../state/search";
 import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
 import i18n from "../i18n";
-import { beginReading, enterReader, push, readerIndex, resetStack, topScreen, usePhoneNav, type Screen } from "./nav";
+import { beginReading, captureOrigin, enterReader, push, readerIndex, resetStack, topScreen, usePhoneNav, type NavOrigin, type Screen } from "./nav";
 
 /** 一本书在手机上的阅读上下文：前台标签属于这本书时用它，否则取最近激活过的这本书的标签。 */
 export function tabForBook(book: string): Tab | null {
@@ -39,56 +39,87 @@ function activate(tab: Tab) {
   if (useTabs.getState().activeId !== tab.id) useTabs.getState().activate(tab.id);
 }
 
-/** 书库中点一本书：进入书籍主页；这本书没有打开时按身份打开（恢复上次位置，书页在后台加载）。 */
+/**
+ * 手机外壳跨书导航：保留来源标签、独立会话、位置与历史，不替换或关闭来源会话；
+ * 若等待跨书期间已离开阅读页或切换了前台标签，则释放迟到的目标会话。
+ */
+export function handlePhoneCrossBook(opened: OpenedBook, current: Tab): boolean {
+  const nav = usePhoneNav.getState();
+  if (topScreen(nav.stack).kind !== "reader" || !isActiveTab(current.id)) {
+    void closeSession(opened.session);
+    return true;
+  }
+  adoptOpened(opened, { newTab: true, after: current.id, activate: true });
+  return true;
+}
+
+/** 书库中点一本书：进入书籍主页；这本书没有打开时按身份打开（绑定该主页栈项与代次，离开后迟到会话直接释放）。 */
 export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
   push({ kind: "book", book: book.book });
+  const origin = captureOrigin();
   const tab = tabForBook(book.book);
   if (tab) {
     activate(tab);
     return;
   }
-  await openLibraryBook(book);
+  await openLibraryBook(book, { valid: origin.valid });
 }
 
 /** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
-export function resumeBook(book: string): Promise<boolean> {
-  return enterReader(async () => {
+export function resumeBook(book: string, opts: { entryId?: number; origin?: NavOrigin } = {}): Promise<boolean> {
+  return enterReader(async (valid) => {
     const tab = tabForBook(book);
-    if (!tab) return false;
-    activate(tab);
-    if (tab.kind === "page") return true;
+    if (!tab || !valid()) return false;
+    if (tab.kind === "page") {
+      activate(tab);
+      return true;
+    }
     const saved = await savedPosition(book);
+    if (!valid()) return false;
     const current = tabById(tab.id);
-    if (!current || current.closing || useTabs.getState().activeId !== tab.id) return false;
+    if (!current || current.closing || current.bookId !== book) return false;
     if (saved?.book === book) {
       const { book: _b, ...locator } = saved;
-      if (await openPage(tab.id, { path: saved.path, fragment: saved.fragment ?? null, reveal: { locator, highlight: false } })) return true;
+      const opened = await openPage(tab.id, { path: saved.path, fragment: saved.fragment ?? null, reveal: { locator, highlight: false }, valid });
+      if (opened && valid()) {
+        activate(opened);
+        return true;
+      }
+      if (!valid()) return false;
     }
+    activate(current);
     openDefaultPage(tab.id);
     return true;
-  });
+  }, opts);
 }
 
-/** 书库首页的“继续阅读”卡片：栈为“书库 › 书籍主页 › 阅读页”（DESIGN §5.3）。 */
+/** 书库首页的“继续阅读”卡片：栈为“书库 › 书籍主页 › 阅读页”（DESIGN §5.3），全程绑定同一来源代次。 */
 export async function resumeFromLibrary(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
-  await openBookHome(book);
-  if (!tabForBook(book.book)) return;
-  await resumeBook(book.book);
+  push({ kind: "book", book: book.book });
+  const origin = captureOrigin();
+  if (!tabForBook(book.book)) {
+    const ok = await openLibraryBook(book, { valid: origin.valid });
+    if (!ok || !origin.valid()) return;
+  }
+  if (!tabForBook(book.book) || !origin.valid()) return;
+  await resumeBook(book.book, { origin });
 }
 
 /** 在这本书的阅读上下文中打开一个目录项、关键词目标等书内地址。 */
-export function openInBook(book: string, target: { path: string; query?: string | null; fragment?: string | null }): Promise<boolean> {
-  return enterReader(async () => {
+export function openInBook(book: string, target: { path: string; query?: string | null; fragment?: string | null }, entryId?: number): Promise<boolean> {
+  return enterReader(async (valid) => {
     const tab = tabForBook(book);
-    if (!tab) return false;
-    activate(tab);
-    return (await openPage(tab.id, { path: target.path, query: target.query ?? null, fragment: target.fragment ?? null })) !== null;
-  });
+    if (!tab || !valid()) return false;
+    const opened = await openPage(tab.id, { path: target.path, query: target.query ?? null, fragment: target.fragment ?? null, valid });
+    if (!opened || !valid()) return false;
+    activate(opened);
+    return true;
+  }, { ...(entryId !== undefined && { entryId }) });
 }
 
 /**
- * 打开一个 Locator（搜索命中、书签、最近页面）：同一本书在它的阅读上下文中导航；另一本已打开的书激活它的标签后导航；
- * 书库中未打开的书按身份打开。返回是否打开。
+ * 打开一个 Locator（搜索命中、书签、最近页面）：同一本书或已打开的另一本书先完成导航、复核 valid 后再激活
+ * （避免提前激活导致全库搜索上下文被清掉）；书库中未打开的书按身份打开。返回是否打开。
  */
 export async function openLocatorHere(locator: Locator, opts: { highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<boolean> {
   const { book: _book, ...page } = locator;
@@ -101,8 +132,10 @@ export async function openLocatorHere(locator: Locator, opts: { highlight: boole
   };
   const tab = tabForBook(locator.book);
   if (tab) {
-    activate(tab);
-    return (await openPage(tab.id, target)) !== null;
+    const opened = await openPage(tab.id, target);
+    if (!opened || (opts.valid && !opts.valid())) return false;
+    activate(opened);
+    return true;
   }
   let book = useLibrary.getState().books.find((b) => b.book === locator.book);
   if (!book) {
@@ -118,13 +151,20 @@ export async function openLocatorHere(locator: Locator, opts: { highlight: boole
 }
 
 /** 打开定位并进入（或回到）阅读页。 */
-export function readLocator(locator: Locator, opts: { highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<boolean> {
-  return enterReader(() => openLocatorHere(locator, opts));
+export function readLocator(locator: Locator, opts: { highlight: boolean; query?: string | null; valid?: () => boolean; entryId?: number }): Promise<boolean> {
+  return enterReader(
+    (valid) => openLocatorHere(locator, { highlight: opts.highlight, ...(opts.query !== undefined && { query: opts.query }), valid }),
+    {
+      ...(opts.entryId !== undefined && { entryId: opts.entryId }),
+      ...(opts.valid && { valid: opts.valid }),
+    },
+  );
 }
 
 /** 最近页面中点一项：仍打开的标签切换为当前阅读上下文；记录按保存的位置打开，都算一步。 */
-export function openRecent(item: RecentItem): Promise<boolean> {
-  return enterReader(async () => {
+export function openRecent(item: RecentItem, entryId?: number): Promise<boolean> {
+  return enterReader(async (valid) => {
+    if (!valid()) return false;
     if (item.current) return true;
     const tab = item.tabId ? tabById(item.tabId) : null;
     if (tab && !tab.closing) {
@@ -132,8 +172,8 @@ export function openRecent(item: RecentItem): Promise<boolean> {
       return true;
     }
     const locator = item.locator ?? { book: item.book, path: item.path };
-    return openLocatorHere(locator, { highlight: false, query: item.query });
-  });
+    return openLocatorHere(locator, { highlight: false, query: item.query, valid });
+  }, { ...(entryId !== undefined && { entryId }) });
 }
 
 // ───────────── 目录 ─────────────
@@ -205,7 +245,7 @@ export function stackFromWide(): Screen[] {
   const screens: Screen[] = [{ kind: "library" }, { kind: "book", book: tab.bookId }];
   if (tab.kind === "page") screens.push({ kind: "reader" });
   const layout = useLayout.getState();
-  if (leftVisible(layout) && layout.leftView === "search" && useSearch.getState().query.trim()) screens.push({ kind: "search" });
+  if (leftVisible(layout) && layout.leftView === "search" && useSearch.getState().query.trim()) screens.push({ kind: "search", book: tab.bookId });
   return screens;
 }
 

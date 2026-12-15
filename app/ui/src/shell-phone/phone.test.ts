@@ -1,15 +1,23 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { systemBack } from "../app/back";
 import { isDesktopMac, isMobilePlatform, runtimePlatform } from "../lib/platform";
 import { buildTree } from "../lib/sitemap";
+import { historyFor, resetHistories } from "../reader/history";
 import { neighbors, readingOrder } from "../reader/sequence";
 import { useV1Import } from "../reader/v1Import";
+import { prepareFramesForRemount } from "../state/actions";
+import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
+import { useLibrary } from "../state/library";
 import { mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, type RecentPage } from "../state/recent";
+import { clearResults, runSearch, useSearch, watchSearchContext } from "../state/search";
 import { parseRecentPages } from "../state/settings";
 import { nextShell, useShell } from "../state/shell";
+import { makeTab, useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
-import { backDecision, contextBase, entry, inReaderContext, navUp, openSheet, push, readerIndex, resetPhoneNav, resetStack, topScreen, usePhoneNav } from "./nav";
+import { installIpc } from "../test/ipc";
+import { handlePhoneCrossBook, openBookHome } from "./flows";
+import { backDecision, captureOrigin, contextBase, entry, inReaderContext, navUp, openSheet, push, readerIndex, resetPhoneNav, resetStack, topScreen, usePhoneNav } from "./nav";
 
 const BOOK_A = "a".repeat(64);
 const BOOK_B = "b".repeat(64);
@@ -209,5 +217,179 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
     expect(systemBack()).toBe(true);
     expect(useLayout.getState().focus).toBe(false);
     expect(systemBack()).toBe(false);
+  });
+});
+
+describe("手机核心回归（跨书、上下文同步、异步代次、重挂查询串、全库搜索保护）", () => {
+  beforeEach(() => {
+    resetPhoneNav();
+    resetRecent();
+    resetHistories();
+    clearResults();
+    useBooks.setState({ sessions: {}, data: {} });
+    useTabs.setState({ tabs: [], activeId: null });
+    useLibrary.setState({ books: [], status: "ready", revision: 0, unavailable: new Set(), picking: false, issue: null });
+    useShell.setState({ shell: "phone", width: 390, height: 844 });
+  });
+  afterEach(() => {
+    clearResults();
+  });
+
+  it("跨书保留来源独立会话；离开阅读页后迟到的跨书结果释放会话", () => {
+    const ipc = installIpc({ close_session: () => null, book_toc: () => ({ schema_version: 1, book: BOOK_B, nodes: [] }) });
+    const baseA = `https://chm.test/${BOOK_A}/TA/`;
+    const baseB = `https://chm.test/${BOOK_B}/TB/`;
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "Links", url: `${baseA}links.htm`, docUrl: `${baseA}links.htm`, path: "/links.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }, { kind: "reader" }], [{ tabId: tabA.id, session: "SA", base: 0 }]);
+
+    const openedB = {
+      info: { schema_version: 1 as const, book: BOOK_B, file: "/b.chm", title: "Book B", default_topic: "/index.htm", lcid: 1033, encoding: "utf-8", entry_count: 2, keyword_count: 0 },
+      session: "SB1",
+      content_base: baseB,
+      url: `${baseB}chapter.htm`,
+      locator: null,
+    };
+    expect(handlePhoneCrossBook(openedB, tabA)).toBe(true);
+    expect(useTabs.getState().tabs).toHaveLength(2);
+    expect(useTabs.getState().tabs.some((t) => t.id === tabA.id && t.session === "SA")).toBe(true);
+    expect(ipc.calls.filter((c) => c.command === "close_session")).toHaveLength(0);
+
+    // 离开阅读页后迟到的跨书结果：直接关闭目标会话，不新增标签。
+    navUp();
+    const lateB = { ...openedB, session: "SB_LATE" };
+    expect(handlePhoneCrossBook(lateB, tabA)).toBe(true);
+    expect(useTabs.getState().tabs).toHaveLength(2);
+    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "SB_LATE" }]);
+  });
+
+  it("左上返回归属书籍主页时同步激活该书标签", () => {
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/a.htm", ready: true, nav: 1 });
+    const tabB = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", path: "/b.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    useTabs.getState().add(tabB);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_B }, { kind: "reader" }], [{ tabId: tabB.id, session: "SB", base: 0 }, { tabId: tabA.id, session: "SA", base: 0 }]);
+    useTabs.getState().activate(tabA.id);
+    expect(useTabs.getState().activeId).toBe(tabA.id);
+    navUp();
+    expect(topScreen(usePhoneNav.getState().stack)).toEqual({ kind: "book", book: BOOK_B });
+    expect(useTabs.getState().activeId).toBe(tabB.id);
+  });
+
+  it("异步打开绑定来源栈项与代次：离开 A 主页进入 B 后，A 迟到释放会话不覆盖 B", async () => {
+    let startedA!: () => void;
+    let releaseA!: () => void;
+    const onStartA = new Promise<void>((r) => { startedA = r; });
+    const gateA = new Promise<void>((r) => { releaseA = r; });
+    const bookA = { book: BOOK_A, file: "/a.chm", title: "Book A", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
+    const bookB = { book: BOOK_B, file: "/b.chm", title: "Book B", size: 1, mtime: 1, added_at: 2, last_opened_at: null };
+    useLibrary.setState({ books: [bookA, bookB], status: "ready" });
+    const ipc = installIpc({
+      open_book: async (args) => {
+        const a = args as { expectedBook?: string; path: string };
+        if (a.expectedBook === BOOK_A) {
+          startedA();
+          await gateA;
+        }
+        const id = a.expectedBook ?? BOOK_A;
+        const session = id === BOOK_A ? "S_A_LATE" : "S_B_OK";
+        const base = `https://chm.test/${id}/${session}/`;
+        return {
+          info: { schema_version: 1, book: id, file: a.path, title: id === BOOK_A ? "Book A" : "Book B", default_topic: "/index.htm", lcid: 1033, encoding: "utf-8", entry_count: 1, keyword_count: 0 },
+          session,
+          content_base: base,
+          url: `${base}index.htm`,
+          locator: null,
+        };
+      },
+      position_get: () => null,
+      book_toc: () => ({ schema_version: 1, book: BOOK_B, nodes: [] }),
+      library_list: () => ({ schema_version: 1, books: [bookA, bookB] }),
+      close_session: () => null,
+    });
+
+    const pendingA = openBookHome(bookA);
+    await onStartA;
+    // 在 A 的 open_book 挂起期间返回书库再打开 B。
+    navUp();
+    await openBookHome(bookB);
+    releaseA();
+    await pendingA;
+    expect(useTabs.getState().tabs.map((t) => t.bookId)).toEqual([BOOK_B]);
+    expect(ipc.calls.filter((c) => c.command === "close_session").map((c) => c.args)).toEqual([{ session: "S_A_LATE" }]);
+
+    // 额外验证 captureOrigin 在导航后失效。
+    const originCheck = captureOrigin();
+    expect(originCheck.valid()).toBe(true);
+    navUp();
+    expect(originCheck.valid()).toBe(false);
+  });
+
+  it.each([
+    { name: "无查询", docSuffix: "links.htm", query: null },
+    { name: "空查询", docSuffix: "links.htm?", query: "" },
+    { name: "转义查询", docSuffix: "links.htm?view=3&source=x%23y", query: "view=3&source=x%23y" },
+  ])("prepareFramesForRemount 保留已确认文档地址（$name），不回退到旧 tab.url", ({ docSuffix, query }) => {
+    const base = `https://chm.test/${BOOK_A}/SA/`;
+    useBooks.getState().addSession({
+      info: { schema_version: 1, book: BOOK_A, file: "/a.chm", title: "Book A", default_topic: "/index.htm", lcid: 1033, encoding: "utf-8", entry_count: 1, keyword_count: 0 },
+      session: "SA",
+      content_base: base,
+      url: `${base}index.htm`,
+      locator: null,
+    });
+    const tab = makeTab({
+      kind: "page",
+      session: "SA",
+      bookId: BOOK_A,
+      title: "Links",
+      url: `${base}links.htm?view=2&source=a%23b#second`,
+      docUrl: `${base}${docSuffix}`,
+      path: "/links.htm",
+      ready: true,
+      nav: 2,
+      position: { book: BOOK_A, path: "/links.htm", progress: 0.45 },
+    });
+    useTabs.getState().add(tab);
+    historyFor(tab.id, "SA").push("/links.htm", null, query);
+    prepareFramesForRemount();
+    const updated = useTabs.getState().tabs[0]!;
+    expect(updated.url).toBe(`${base}${docSuffix}`);
+    expect(updated.docUrl).toBe(`${base}${docSuffix}`);
+    expect(updated.pendingReveal).toEqual({ path: "/links.htm", locator: { path: "/links.htm", progress: 0.45 }, highlight: false });
+  });
+
+  it("手机外壳已完成的全库搜索允许切到他书标签，但查询变更、书库变化和来源会话关闭仍清空", async () => {
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/a.htm", ready: true, nav: 1 });
+    const tabB = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", path: "/b.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    useTabs.getState().add(tabB, { activate: false });
+    installIpc({
+      search_start: () => "job1",
+      search_status: () => ({ state: "finished", result: { schema_version: 1, groups: [], unavailable_books: [] } }),
+      search_cancel: () => null,
+    });
+    useSearch.setState({ query: "q", scope: "library", exact: false, countOnly: false });
+    const off = watchSearchContext();
+    try {
+      await runSearch({ scope: { type: "library", session: "SA" }, query: "q", exact: false, limit: 200 }, BOOK_A);
+      expect(useSearch.getState().status).toBe("done");
+      // 手机上切前台到 B 查看命中：保留结果
+      useTabs.getState().activate(tabB.id);
+      expect(useSearch.getState().report).not.toBeNull();
+      // 来源 A 会话关闭：立即清空
+      useTabs.getState().update(tabA.id, { closing: true });
+      expect(useSearch.getState().report).toBeNull();
+
+      // 重跑一次：验证书库变化与查询变更仍清空
+      useTabs.getState().update(tabA.id, { closing: false });
+      useTabs.getState().activate(tabA.id);
+      await runSearch({ scope: { type: "library", session: "SA" }, query: "q", exact: false, limit: 200 }, BOOK_A);
+      expect(useSearch.getState().report).not.toBeNull();
+      useLibrary.setState((s) => ({ revision: s.revision + 1 }));
+      expect(useSearch.getState().report).toBeNull();
+    } finally {
+      off();
+    }
   });
 });

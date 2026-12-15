@@ -106,14 +106,17 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
             className="ph-field big"
             disabled={!tab}
             onClick={() => {
-              useSearch.getState().set({ scope: "book" });
-              push({ kind: "search" });
+              const target = tabForBook(book);
+              if (!target || target.closing) return;
+              if (useTabs.getState().activeId !== target.id) useTabs.getState().activate(target.id);
+              useSearch.getState().set({ scope: "book", subtree: null });
+              push({ kind: "search", book });
             }}
           >
             <Icon icon={Search} />
             {t("phone.book.searchBook")}
           </button>
-          <button className="ph-cta" disabled={!tab} onClick={() => void resumeBook(book)}>
+          <button className="ph-cta" disabled={!tab} onClick={() => void resumeBook(book, { entryId: entry.id })}>
             <Icon icon={BookOpen} size="sm" />
             <span className="k">{resumeLabel ? t("phone.book.resume") : t("phone.book.start")}</span>
             <span className="w">{resumeLabel}</span>
@@ -155,7 +158,7 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
                         aria-current={here === id && !kids ? true : undefined}
                         onClick={() => {
                           if (kids) push({ kind: "toc", book, node: id });
-                          else if (node.path) void openInBook(book, { path: node.path, query: node.query ?? null, fragment: node.fragment });
+                          else if (node.path) void openInBook(book, { path: node.path, query: node.query ?? null, fragment: node.fragment }, entry.id);
                         }}
                       >
                         <span className="tx">

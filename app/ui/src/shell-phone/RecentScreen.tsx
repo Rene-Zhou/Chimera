@@ -21,7 +21,7 @@ function remove(item: RecentItem) {
   if (item.tabId) void closeTab(item.tabId);
 }
 
-export function RecentScreen({ entry: _entry }: { entry: StackEntry }) {
+export function RecentScreen({ entry }: { entry: StackEntry }) {
   const { t } = useTranslation();
   const items = useRecentItems();
   const current = items.find((i) => i.current) ?? null;
@@ -52,7 +52,7 @@ export function RecentScreen({ entry: _entry }: { entry: StackEntry }) {
       <div className="ph-body">
         <ul className="ph-wrap" aria-labelledby="ph-recent-title" style={{ listStyle: "none", padding: 0, margin: "0 auto" }}>
           {items.map((item) => (
-            <RecentCard key={item.key} item={item} />
+            <RecentCard key={item.key} item={item} entryId={entry.id} />
           ))}
         </ul>
         {items.length > 1 && (
@@ -73,7 +73,7 @@ export function RecentScreen({ entry: _entry }: { entry: StackEntry }) {
   );
 }
 
-function RecentCard({ item }: { item: RecentItem }) {
+function RecentCard({ item, entryId }: { item: RecentItem; entryId: number }) {
   const { t, i18n } = useTranslation();
   const book = useBookTitle(item.book);
   const quote = item.locator?.quote?.exact.replace(/\s+/g, " ").trim() ?? "";
@@ -97,7 +97,7 @@ function RecentCard({ item }: { item: RecentItem }) {
         cardTouch.current = null;
       }}
     >
-      <button className="ph-rp" aria-current={item.current || undefined} onClick={() => void openRecent(item)}>
+      <button className="ph-rp" aria-current={item.current || undefined} onClick={() => void openRecent(item, entryId)}>
         {item.current && <span className="tag">{t("phone.recent.reading")}</span>}
         <span className="t">{item.title || item.path}</span>
         <span className="p">{path}</span>

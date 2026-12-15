@@ -70,7 +70,7 @@ export function BookmarksScreen({ entry, book }: { entry: StackEntry; book: stri
                 const section = model && node !== null ? ancestors(model, node).map((i) => model.nodes[i]!.title).join(" › ") : "";
                 return (
                   <li key={b.id} className="ph-row-w">
-                    <button className="ph-row" onClick={() => void readLocator(b.locator, { highlight: false, query: b.query ?? null })}>
+                    <button className="ph-row" onClick={() => void readLocator(b.locator, { highlight: false, query: b.query ?? null, entryId: entry.id })}>
                       <span className="tx">
                         <span className="t">{b.title}</span>
                         <span className="s">{b.note || section || t("bookmarks.root")}</span>

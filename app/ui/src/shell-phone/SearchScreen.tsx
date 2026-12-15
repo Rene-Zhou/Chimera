@@ -13,22 +13,29 @@ import { Snippet } from "../components/Highlight";
 import { Icon } from "../components/Icon";
 import { useResultAnchor } from "../components/useResultAnchor";
 import type { SearchHit } from "../ipc/client";
+import { sessionOf } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
+import { useRecent } from "../state/recent";
 import { groupHits, runSearch, searchInput, summarize, useSearch, type SearchScope } from "../state/search";
 import { useTabs } from "../state/tabs";
 import { inReaderContext, navUp, phoneBack, usePhoneNav, type StackEntry } from "./nav";
-import { readLocator, readingChapter } from "./flows";
+import { readLocator, readingChapter, tabForBook } from "./flows";
 
 const DEBOUNCE_MS = 250;
 /** 每页默认显示的逐处命中数（与宽屏一致）。 */
 const SHOWN = 3;
 
-export function SearchScreen({ entry: _entry }: { entry: StackEntry }) {
+export function SearchScreen({ entry, book: boundBook }: { entry: StackEntry; book?: string | null | undefined }) {
   const { t } = useTranslation();
   const s = useSearch();
-  const tab = useTabs((st) => st.tabs.find((x) => x.id === st.activeId) ?? null);
+  const tabs = useTabs((st) => st.tabs);
+  const activeId = useTabs((st) => st.activeId);
+  useRecent((st) => st.activated);
+  useBooks((st) => st.sessions);
   const fromReader = usePhoneNav((st) => inReaderContext(st.stack));
+  const rawTab = boundBook ? tabForBook(boundBook) : boundBook === null ? null : (tabs.find((x) => x.id === activeId) ?? null);
+  const tab = rawTab && !rawTab.closing && (!boundBook || rawTab.bookId === boundBook) && sessionOf(rawTab) ? rawTab : null;
   const book = tab?.bookId ?? null;
   useBooks((st) => (book ? st.data[book]?.toc : undefined));
   const chapterNode = fromReader ? (s.subtree ?? readingChapter(tab)) : null;
@@ -51,14 +58,24 @@ export function SearchScreen({ entry: _entry }: { entry: StackEntry }) {
 
   const run = () => {
     const state = useSearch.getState();
-    const active = useTabs.getState().tabs.find((x) => x.id === useTabs.getState().activeId) ?? null;
-    if (active?.closing) return;
+    const currentTabs = useTabs.getState();
+    const candidate = boundBook
+      ? tabForBook(boundBook)
+      : boundBook === null
+        ? null
+        : (currentTabs.tabs.find((x) => x.id === currentTabs.activeId) ?? null);
+    const validTab = candidate && !candidate.closing && (!boundBook || candidate.bookId === boundBook) && sessionOf(candidate) ? candidate : null;
     const library = scope === "library";
-    const req = searchInput(state.query, scope, state.exact, { session: library ? null : (active?.session ?? null), chapterNode, countOnly: false });
+    if (!library) {
+      if (!validTab) return;
+      // 书内搜索明确同步到目标书的有效标签，确保 watchSearchContext 与 search_start 会话一致。
+      if (currentTabs.activeId !== validTab.id) currentTabs.activate(validTab.id);
+    }
+    const req = searchInput(state.query, scope, state.exact, { session: library ? null : (validTab?.session ?? null), chapterNode, countOnly: false });
     if (!req) return;
     if (state.scope !== scope) state.set({ scope });
     if (state.countOnly) state.set({ countOnly: false });
-    void runSearch(req, library ? null : (active?.bookId ?? null), { detached: library });
+    void runSearch(req, library ? null : (validTab?.bookId ?? null), { detached: library });
   };
 
   useEffect(() => {
@@ -125,14 +142,14 @@ export function SearchScreen({ entry: _entry }: { entry: StackEntry }) {
       <div className="ph-body" ref={list}>
         <div className="ph-wrap">
           {scope === "chapter" && chapterTitle && <div className="ph-ssum">{t("phone.search.chapterScope", { name: chapterTitle })}</div>}
-          <Results />
+          <Results entryId={entry.id} />
         </div>
       </div>
     </>
   );
 }
 
-function Results() {
+function Results({ entryId }: { entryId: number }) {
   const { t } = useTranslation();
   const s = useSearch();
   const library = useLibrary((st) => st.books);
@@ -229,7 +246,7 @@ function Results() {
                       <span>{label}</span>
                       <span>{sec.hits.reduce((n, h) => n + h.matches_total, 0)}</span>
                     </div>
-                    {sec.hits.map((hit) => hit.book === g.book && <PageResult key={hit.path} hit={hit} />)}
+                    {sec.hits.map((hit) => hit.book === g.book && <PageResult key={hit.path} hit={hit} entryId={entryId} />)}
                   </section>
                 );
               })}
@@ -242,21 +259,23 @@ function Results() {
 }
 
 /** 一页的结果：页面标题（打开摘要定位点）+ 每一处命中（默认三处，可展开到二十处）。 */
-function PageResult({ hit }: { hit: SearchHit }) {
+function PageResult({ hit, entryId }: { hit: SearchHit; entryId: number }) {
   const { t } = useTranslation();
   const selected = useSearch((s) => s.selected);
-  const [expanded, setExpanded] = useState(false);
   const pageKey = hit.book + "\u0001" + hit.path;
+  const selectedIndex = selected?.startsWith(pageKey + "\u0001") ? Number(selected.slice(pageKey.length + 1)) : -1;
+  const [expanded, setExpanded] = useState(selectedIndex >= SHOWN);
+  const isExpanded = expanded || selectedIndex >= SHOWN;
   const open = (locator: SearchHit["locator"], key: string) => {
     if (locator.book !== hit.book || locator.path !== hit.locator.path) return;
     const { report, set } = useSearch.getState();
     if (!report) return;
     set({ selected: key });
     const valid = () => useSearch.getState().report === report && useSearch.getState().selected === key;
-    void readLocator(locator, { highlight: true, valid });
+    void readLocator(locator, { highlight: true, valid, entryId });
   };
   const matches = hit.matches.slice(0, 20);
-  const shown = expanded ? matches : matches.slice(0, SHOWN);
+  const shown = isExpanded ? matches : matches.slice(0, SHOWN);
   const more = matches.length - shown.length;
   return (
     <div className="ph-res">

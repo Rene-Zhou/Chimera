@@ -49,7 +49,7 @@ export function IndexScreen({ entry, book }: { entry: StackEntry; book: string }
 
   const openNode = (node: number) => {
     const n = model?.nodes[node];
-    if (n?.path) void openInBook(book, { path: n.path, query: n.query ?? null, fragment: n.fragment });
+    if (n?.path) void openInBook(book, { path: n.path, query: n.query ?? null, fragment: n.fragment }, entry.id);
   };
 
   return (
@@ -94,7 +94,7 @@ export function IndexScreen({ entry, book }: { entry: StackEntry; book: string }
               className="ph-chip"
               onClick={() => {
                 useSearch.getState().set({ query: filter.trim(), scope: "book" });
-                push({ kind: "search" });
+                push({ kind: "search", book });
               }}
             >
               {t("phone.index.searchBook")}

@@ -15,13 +15,14 @@ import { ReadingSurface, useOverlayRect } from "../components/ReadingSurface";
 import { setSwipeOverride } from "../reader/swipe";
 import { setThemeLayout, usePageVars } from "../reader/theme";
 import { onExternalOpen } from "../state/actions";
+import { setCrossBookHandler } from "../state/contentHost";
 import { setShortcutRouter, type ShellAction } from "../state/shortcuts";
 import { useSearch } from "../state/search";
 import { activeTab } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { BookmarksScreen } from "./BookmarksScreen";
 import { BookScreen } from "./BookScreen";
-import { enterPhone, leavePhone, showExternallyOpened, tocScreenForReading } from "./flows";
+import { enterPhone, handlePhoneCrossBook, leavePhone, showExternallyOpened, tocScreenForReading } from "./flows";
 import { phoneSwipe } from "./gestures";
 import { IndexScreen } from "./IndexScreen";
 import { LibraryScreen } from "./LibraryScreen";
@@ -124,7 +125,7 @@ function routeShortcut(action: ShellAction): boolean {
       return true;
     case "view.search":
       useSearch.getState().set({ scope: tab ? "book" : "library" });
-      if (topScreen(usePhoneNav.getState().stack).kind !== "search") push({ kind: "search" });
+      if (topScreen(usePhoneNav.getState().stack).kind !== "search") push({ kind: "search", book: tab?.bookId ?? null });
       return true;
     case "view.toc":
       if (tab) push(tab.kind === "page" ? tocScreenForReading(tab) : { kind: "toc", book: tab.bookId, node: null });
@@ -163,10 +164,12 @@ export function PhoneShell() {
   useEffect(() => {
     setSwipeOverride(phoneSwipe);
     setShortcutRouter(routeShortcut);
+    setCrossBookHandler(handlePhoneCrossBook);
     onExternalOpen(showExternallyOpened);
     return () => {
       setSwipeOverride(null);
       setShortcutRouter(null);
+      setCrossBookHandler(null);
       onExternalOpen(null);
     };
   }, []);
@@ -241,7 +244,7 @@ function ScreenHost({ entry, pos, z }: { entry: StackEntry; pos: Pos; z: number 
       {s.kind === "library" && <LibraryScreen entry={entry} />}
       {s.kind === "book" && <BookScreen entry={entry} book={s.book} />}
       {s.kind === "toc" && <TocScreen entry={entry} book={s.book} node={s.node} />}
-      {s.kind === "search" && <SearchScreen entry={entry} />}
+      {s.kind === "search" && <SearchScreen entry={entry} book={s.book} />}
       {s.kind === "index" && <IndexScreen entry={entry} book={s.book} />}
       {s.kind === "bookmarks" && <BookmarksScreen entry={entry} book={s.book} />}
       {s.kind === "reader" && <ReaderScreen entry={entry} />}

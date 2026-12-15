@@ -94,7 +94,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
           onClick={() => {
             const s = useSearch.getState();
             if (s.scope === "library" && !s.query) s.set({ scope: "book" });
-            push({ kind: "search" });
+            push({ kind: "search", book: tab?.bookId ?? null });
           }}
         >
           <Icon icon={Search} />

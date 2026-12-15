@@ -330,7 +330,8 @@ function HitButton({ hit }: { hit: SearchHit }) {
   });
   const matches = hit.matches.slice(0, 20);
   const total = hit.matches_total;
-  const shown = expanded ? matches : matches.slice(0, MATCHES_SHOWN);
+  const selectedIndex = selected?.startsWith(pageKey + "\u0001") ? Number(selected.slice(pageKey.length + 1)) : -1;
+  const shown = expanded || selectedIndex >= MATCHES_SHOWN ? matches : matches.slice(0, MATCHES_SHOWN);
   const more = matches.length - shown.length;
   return (
     <div className="hit-page">

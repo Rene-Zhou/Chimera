@@ -9,6 +9,7 @@ import { errorCode, invokeCommand, type SearchInput, type SearchProgress, type S
 import { chapterOf } from "../lib/sitemap";
 import { tocModel } from "./books";
 import { useLibrary } from "./library";
+import { currentShell } from "./shell";
 import { useTocUi } from "./toc";
 import { activeTab, useTabs } from "./tabs";
 
@@ -169,9 +170,18 @@ export function watchSearchContext(): () => void {
   function check() {
     const { ran, status, query, exact, scope, subtree, countOnly } = useSearch.getState();
     if (!ran || status === "idle") return;
-    const tab = activeTab();
-    const effectiveScope = tab || ran.detached ? scope : "library";
-    if ((tab?.closing && !ran.detached) || !resultsValidFor(ran, tab) || ran.query !== query || ran.scope !== effectiveScope || ran.exact !== exact || ran.countOnly !== countOnly) {
+    const { tabs, activeId } = useTabs.getState();
+    const tab = tabs.find((t) => t.id === activeId) ?? null;
+    // 手机外壳中已完成的书库范围搜索（含从宽屏带入的结果）允许切换前台标签读取他书命中，
+    // 但仍核对来源会话是否仍存活（未关闭、未换书）、查询条件与书库 revision。
+    const phoneLibraryAlive =
+      currentShell() === "phone" &&
+      ran.scope === "library" &&
+      status === "done" &&
+      (ran.session === null || tabs.some((t) => !t.closing && t.bookId === ran.book && t.session === ran.session));
+    const effectiveScope = tab || ran.detached || phoneLibraryAlive ? scope : "library";
+    const tabOk = phoneLibraryAlive || (!(tab?.closing && !ran.detached) && resultsValidFor(ran, tab));
+    if (!tabOk || ran.query !== query || ran.scope !== effectiveScope || ran.exact !== exact || ran.countOnly !== countOnly) {
       clearResults();
       return;
     }

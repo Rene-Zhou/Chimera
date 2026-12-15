@@ -12,7 +12,7 @@ import type { ContentToHost } from "../../../bridge/protocol";
 import type { FrameBinding } from "../bridge/connection";
 import { contentShortcut } from "../bridge/keys";
 import { classifyNavigate } from "../bridge/navigation";
-import { errorCode, invokeCommand } from "../ipc/client";
+import { errorCode, invokeCommand, type OpenedBook } from "../ipc/client";
 import { isMac } from "../lib/platform";
 import { documentQuery, fileName } from "../lib/paths";
 import { tocNodeFor } from "../reader/tocSync";
@@ -36,6 +36,20 @@ export function cleanTitle(title: string): string {
 }
 
 let crossBookBusy = false;
+
+/** 外壳接管跨书结果（手机外壳：保留来源会话、位置与历史，以独立标签打开目标书）。返回 true 表示已处理。 */
+export type CrossBookHandler = (
+  opened: OpenedBook,
+  current: Tab,
+  opts: { newTab: boolean; binding: FrameBinding },
+) => boolean;
+
+let crossBookHandler: CrossBookHandler | null = null;
+
+/** 登记或撤销外壳的跨书处理。宽屏外壳不登记，沿用原标签替换/新标签规则。 */
+export function setCrossBookHandler(fn: CrossBookHandler | null) {
+  crossBookHandler = fn;
+}
 
 /** 后台标签（非当前激活标签）不得发起新标签和弹窗类动作（外链确认、klink 列表）。 */
 function isActive(tab: Tab): boolean {
@@ -190,6 +204,7 @@ async function crossBook(tab: Tab, href: string, newTab: boolean, binding: Frame
       void closeSession(opened.session);
       return;
     }
+    if (crossBookHandler?.(opened, current, { newTab, binding })) return;
     // 请求发起后来源转到后台：新标签在后台打开，不抢占前台。
     if (newTab) adoptOpened(opened, { newTab: true, after: current.id, activate: isActiveTab(current.id) });
     else adoptOpened(opened, { newTab: false, replace: current });

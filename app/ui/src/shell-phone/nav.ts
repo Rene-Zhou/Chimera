@@ -12,6 +12,8 @@
 import { create } from "zustand";
 import { goHistory } from "../reader";
 import { peekHistory } from "../reader/history";
+import { useRecent } from "../state/recent";
+import { currentShell } from "../state/shell";
 import { activeTab, tabById, useTabs } from "../state/tabs";
 
 export type Screen =
@@ -19,7 +21,8 @@ export type Screen =
   | { kind: "book"; book: string }
   /** 目录层级页；node 为 null 时是全书目录。 */
   | { kind: "toc"; book: string; node: number | null }
-  | { kind: "search" }
+  /** 搜索页：`book` 为书 ID 时明确绑定该书，为 null 时来自书库全库搜索，省略时跟当前标签。 */
+  | { kind: "search"; book?: string | null }
   | { kind: "index"; book: string }
   | { kind: "bookmarks"; book: string }
   | { kind: "reader" }
@@ -48,18 +51,20 @@ export interface ReaderContext {
 
 export interface PhoneNavState {
   stack: StackEntry[];
+  /** 导航栈代次：每次推栈、弹栈、替换或重置都递增，用于校验在途异步打开是否过期。 */
+  epoch: number;
   sheet: Sheet | null;
   /** 本次阅读页的上下文轨迹，最后一项是当前上下文。离开阅读页时清空。 */
   trail: ReaderContext[];
   /** 阅读页界面（顶栏、底部工具栏）显示中；false 为沉浸模式。 */
   chrome: boolean;
-  /** 手机页内查找条。 */
-  find: boolean;
 }
 
 export const MODAL_SCREENS: ReadonlySet<ScreenKind> = new Set(["recent"]);
 
 let ids = 0;
+let openSeq = 0;
+
 export function entry(screen: Screen): StackEntry {
   ids += 1;
   return { id: ids, screen };
@@ -67,11 +72,43 @@ export function entry(screen: Screen): StackEntry {
 
 export const usePhoneNav = create<PhoneNavState>(() => ({
   stack: [entry({ kind: "library" })],
+  epoch: 0,
   sheet: null,
   trail: [],
   chrome: true,
-  find: false,
 }));
+
+/** 异步打开操作的来源快照：绑定来源栈项、导航栈代次与打开序号。 */
+export interface NavOrigin {
+  entryId: number;
+  epoch: number;
+  seq: number;
+  valid(): boolean;
+}
+
+/** 捕获当前栈项与代次，用于校验在途打开操作是否已被导航、取消或新打开取代。 */
+export function captureOrigin(entryId?: number, extraValid?: () => boolean): NavOrigin {
+  const nav = usePhoneNav.getState();
+  const id = entryId ?? nav.stack.at(-1)?.id ?? 0;
+  const epoch = nav.epoch;
+  openSeq += 1;
+  const seq = openSeq;
+  return {
+    entryId: id,
+    epoch,
+    seq,
+    valid() {
+      const cur = usePhoneNav.getState();
+      return (
+        currentShell() === "phone" &&
+        openSeq === seq &&
+        cur.epoch === epoch &&
+        cur.stack.at(-1)?.id === id &&
+        (!extraValid || extraValid())
+      );
+    },
+  };
+}
 
 // ───────────── 纯函数 ─────────────
 
@@ -118,16 +155,28 @@ function set(patch: Partial<PhoneNavState>) {
   usePhoneNav.setState(patch);
 }
 
-/** 离开阅读页时清空本次的阅读上下文。 */
+/** 离开阅读页时清空本次的阅读上下文，同时递增导航栈代次。 */
 function withStack(stack: StackEntry[]): Partial<PhoneNavState> {
   const hasReader = readerIndex(stack) >= 0;
   const s = usePhoneNav.getState();
   return {
     stack,
+    epoch: s.epoch + 1,
     sheet: null,
-    ...(hasReader ? {} : { trail: [], find: false }),
-    ...(s.find && topScreen(stack).kind !== "reader" ? { find: false } : {}),
+    ...(hasReader ? {} : { trail: [] }),
   };
+}
+
+/** 返回到归属某本书的整页（书籍主页、目录、关键词、书签、书内搜索）时，同步激活该书的有效标签。 */
+function syncScreenBook(screen: Screen) {
+  const book = "book" in screen && typeof screen.book === "string" ? screen.book : null;
+  if (!book) return;
+  const { tabs, activeId } = useTabs.getState();
+  const live = tabs.filter((t) => t.bookId === book && !t.closing);
+  if (!live.length || live.some((t) => t.id === activeId)) return;
+  const rank = useRecent.getState().activated;
+  const best = [...live].sort((a, b) => (rank[b.id] ?? 0) - (rank[a.id] ?? 0))[0];
+  if (best) useTabs.getState().activate(best.id);
 }
 
 export function push(screen: Screen) {
@@ -151,20 +200,27 @@ export function replaceTop(screen: Screen) {
 export function popTo(index: number) {
   const s = usePhoneNav.getState();
   if (index < 0 || index >= s.stack.length - 1) return;
-  set(withStack(s.stack.slice(0, index + 1)));
+  const next = s.stack.slice(0, index + 1);
+  set(withStack(next));
+  syncScreenBook(topScreen(next));
 }
 
 /** 左上角 ‹ 与“取消”“完成”：直接回到上一层，不逐页后退。 */
 export function navUp(): boolean {
   const s = usePhoneNav.getState();
   if (s.stack.length <= 1) return false;
-  set({ ...withStack(s.stack.slice(0, -1)), ...(topScreen(s.stack.slice(0, -1)).kind === "reader" ? { chrome: true } : {}) });
+  const next = s.stack.slice(0, -1);
+  const top = topScreen(next);
+  set({ ...withStack(next), ...(top.kind === "reader" ? { chrome: true } : {}) });
+  syncScreenBook(top);
   return true;
 }
 
 /** 重置整个栈（外壳切换、打开系统请求的书）。 */
 export function resetStack(screens: Screen[], trail: ReaderContext[] = []) {
-  set({ stack: screens.map(entry), sheet: null, trail, chrome: true, find: false });
+  const s = usePhoneNav.getState();
+  openSeq += 1;
+  set({ stack: screens.map(entry), epoch: s.epoch + 1, sheet: null, trail, chrome: true });
 }
 
 export function openSheet(sheet: Sheet | null) {
@@ -277,20 +333,26 @@ function contextAfterSwitch() {
 }
 
 /**
- * 进入阅读页：在阅读上下文中（目录、搜索、书签盖在阅读页上）先弹回阅读页再导航，算一步阅读历史，
- * 换到另一个标签时记为新的上下文（起点为导航之后的位置）；否则先导航、再把阅读页推入栈并以导航后的位置为历史起点。
- * `navigate` 返回 false 表示没有打开（保持原页面）。
+ * 进入阅读页：绑定来源栈项与导航代次，先等待 `navigate(valid)` 成功并复核仍未过期，再弹回已有阅读页或推入新阅读页。
+ * 这样在途异步打开被取消、返回或新打开取代时不会提前弹栈，也不会迟到抢回阅读页。
  */
-export async function enterReader(navigate: () => Promise<boolean>): Promise<boolean> {
-  const ri = readerIndex(usePhoneNav.getState().stack);
-  if (ri >= 0) popTo(ri);
+export async function enterReader(
+  navigate: (valid: () => boolean) => Promise<boolean>,
+  opts: { entryId?: number; valid?: () => boolean; origin?: NavOrigin } = {},
+): Promise<boolean> {
+  const origin = opts.origin ?? captureOrigin(opts.entryId, opts.valid);
+  if (!origin.valid()) return false;
+  const riBefore = readerIndex(usePhoneNav.getState().stack);
   const trailBefore = usePhoneNav.getState().trail;
-  const ok = await navigate();
+  const ok = await navigate(origin.valid);
+  if (!ok || !origin.valid()) return false;
   const tab = activeTab();
-  if (!ok || !tab) return false;
+  if (!tab || tab.closing) return false;
   const now = usePhoneNav.getState();
+  const ri = readerIndex(now.stack);
   const top = trailBefore.at(-1);
-  if (ri >= 0 && readerIndex(now.stack) >= 0 && top) {
+  if (riBefore >= 0 && ri >= 0 && top) {
+    popTo(ri);
     const same = top.tabId === tab.id && top.session === tab.session;
     set({ trail: same ? trailBefore : [...trailBefore, { tabId: tab.id, session: tab.session, base: historyIndexOf(tab.id, tab.session) }], chrome: true });
     return true;
@@ -301,7 +363,7 @@ export async function enterReader(navigate: () => Promise<boolean>): Promise<boo
 }
 
 /**
- * 订阅标签：阅读页在栈中时，前台标签被其他途径切换（书页请求的新标签、最近页面）也记为一个新的阅读上下文；
+ * 订阅标签：阅读页在栈中时，前台标签被其他途径切换（书页请求的新标签、跨书链接、最近页面）也记为一个新的阅读上下文；
  * 当前标签关闭后，轨迹回到仍打开的上一个上下文。返回注销函数。
  */
 export function watchReaderContext(): () => void {
@@ -319,6 +381,7 @@ export function watchReaderContext(): () => void {
 /** 测试用。 */
 export function resetPhoneNav() {
   ids = 0;
+  openSeq = 0;
   restoringContext = false;
-  usePhoneNav.setState({ stack: [entry({ kind: "library" })], sheet: null, trail: [], chrome: true, find: false });
+  usePhoneNav.setState({ stack: [entry({ kind: "library" })], epoch: 0, sheet: null, trail: [], chrome: true });
 }

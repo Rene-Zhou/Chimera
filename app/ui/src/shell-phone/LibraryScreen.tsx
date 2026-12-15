@@ -52,8 +52,8 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
           <button
             className="ph-field"
             onClick={() => {
-              useSearch.getState().set({ scope: "library" });
-              push({ kind: "search" });
+              useSearch.getState().set({ scope: "library", subtree: null });
+              push({ kind: "search", book: null });
             }}
           >
             <Icon icon={Search} size="sm" />
