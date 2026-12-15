@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod document;
 mod events;
+pub(crate) mod native;
 #[cfg(test)]
 mod tests;
 

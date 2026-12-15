@@ -1,6 +1,6 @@
 # WP4.1p 移动阅读视图接入契约
 
-**Rust 宿主核心已实现，产品和原生平台待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 契约仅随测试或显式的 `mobile-reader-runtime` 编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
+**Rust 宿主和共用原生适配层已实现，产品和平台私有胶水待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 契约仅随测试或显式的 `mobile-reader-runtime` 编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
 
 ## 工作包边界
 
@@ -16,12 +16,29 @@
 
 ### 平台适配顺序
 
-1. 每个主窗口保留一份 Runtime。iOS 与 Android 各实现 `Adapter`，将入口、计时器和原生回调串行送回视图线程。每次都带原始身份，禁止在回调时改取当前身份。不得在 `dispatch` 内重入。调用方从已授权主窗口取得 generation。mount、update、poll、unmount 使用下文的主窗口契约。mount 和 unmount 立即返回一次性结果接收端，在视图线程外等待。主窗口交接 poll 批次时只能做非阻塞投递，失败须返回错误。原生独立定时驱动 `tick`，停轮询、失焦或无视图时也要执行。
+1. 每个主窗口保留一份 Runtime。iOS 与 Android 各实现下文的 `Port`，共用 `Native<P>` 实现的 `Adapter`，将入口、计时器和原生回调串行送回视图线程。每次都带原始身份，禁止在回调时改取当前身份。不得在 `dispatch` 内重入。调用方从已授权主窗口取得 generation。mount、update、poll、unmount 使用下文的主窗口契约。mount 和 unmount 立即返回一次性结果接收端，在视图线程外等待。主窗口交接 poll 批次时只能做非阻塞投递，失败须返回错误。原生独立定时驱动 `tick`，停轮询、失焦或无视图时也要执行。
 2. `Action::Init` 在隐藏视图中完成平台隔离和一次性 init。核对实例、主帧、来源和信封后回调 `attached`。每份 `Action::Post` 只序列化规定载荷，由原生添加固定父页信封和对应的 doc、load。原生在解析前限长，按信道逐条校验 bind 和序号，向 `parent` 传入原始 doc、可选 load、上行序号和类型化事件。解析失败、异步发送失败或渲染进程退出调用 `lost`。原生用加载器实际观察到的正文主文档实现 `document_url`，以便 Rust 在 ready、confirm 和显示前复核。
 3. `Hide` 同步隐藏并停用触摸与读屏。`Prepare` 只测量，不改变可见性。带原绑定和 seq 回调 `layout_ready`。当前版本收到 `Apply` 后必须同步提交视口换算、覆盖区裁剪和输入状态，成功返回才算布局实际生效。不能同步确认就返回失败。Rust 只在有效隐藏布局生效后发一次 load。
 4. 原生识别同一 iframe 自行导航起始时立即调用 `navigating`。同一目标先通过 `Rebind` 换掉私有资源绑定，让新的主文档能在 iframe load 前读取。主窗口身份等相邻 loading 才推进。没有提前通知时，收到 loading 再切换。注销中单独推进待收尾的 load，始终禁止资源领取。原生先移除监听、端口和视图，再用原绑定回调 `destroyed`。Rust 此后才交付卸载成功值或 closed，并允许新挂载。
 5. 将 `Init` 的 `Weak<Resources>` 与原生实例关联，单次操作才升级为强引用。沿用 [Reader](../app/src-tauri/src/protocol/mobile.rs) 的 submit、Pending::wait_ready、claim_head、read_chunk、cancel 和 release。每次实际交付前再按任务和绑定复核。等待和后台 join 均不得阻塞视图线程。关闭会话或重载主窗口在后台调用已有 `Sessions::close / clear`，在同一注册表写锁内撤销视图和票据，随后通知视图线程执行 tick。服务退出前先完成销毁，再调用 shutdown，后台 join 完成后才重建。
 6. 失焦和恢复调用 `focus`。提交系统返回、生命周期保存时分别调用 `back / save`，传平台剩余时限。按窗口代次接收 `Adapter::system`，仅 DefaultBack 允许默认返回，Disconnected 表示本次已超时，禁止补退。保存状态和首次阅读写入仍由主窗口处理。
+
+### WP4.1v 共用原生适配入口
+
+[native.rs](../app/src-tauri/src/protocol/mobile/runtime/native.rs) 和[信封编解码](../app/src-tauri/src/protocol/mobile/runtime/native/wire.rs)属于原生适配层，随 `mobile-reader-runtime` 编译。两端使用 `Runtime::start(sessions, platform, Native::new(port))`。原生私有胶水实现 `Port::deliver(binding, control)`、`document_url(binding)` 和 `system(generation, result)`。原始 Binding 作为独立的 Rust 身份随操作保留。只可把 Control 的 `text` 交给父页，不能把 Control 本身、资源入口或系统回执交给网页。
+
+| 接入点 | 平台交接 |
+| --- | --- |
+| Swift | 接受 Init 后隐藏建视图，先核对视图对象、独立 world、主帧和固定文档，再用 `ios_boot(text)` 核对一次就绪信号。随后把 Init 的 text 作为结构化字符串参数发送一次。boot 不占序号，也不算 attached。 |
+| Kotlin | 核对独立阅读视图对象与固定父页加载完成后，向精确的父页 origin 一次性发送 Init 的 text 和端口。此后只收原生侧对应端口的字符串。 |
+| 上行 | 每条先由平台核对来源、实例与通道，再调用 `runtime.receive(原绑定, 原文)`。Rust 核对 bind、版本、计数器及载荷形状，将首条 attached 和其余 Parent 分开交给 Runtime。保留原始 doc、可省略的 load 和上行 seq。解析失败走原绑定的 lost。下行仅在 Init 重置序号，Post 从 2 继续，达到正 Int32 的终止值前停用。 |
+| 放置与销毁 | Prepare 仅测量，随后调用 `layout_ready(原绑定, seq)`。Apply 和 Hide 必须同步生效。Init 即使拒收或只创建了部分对象，也要接受原绑定的 Hide、Destroy，确认已无监听、端口和视图后异步回 `destroyed`。不得在 deliver 内重入。 |
+| 资源与自行重载 | Init 和 Rebind 附带不序列化的 `Source`。只有接受 Rebind 才替换它，拒收后仍以旧身份接收销毁。若先收到导航起始，调用 `navigating` 后资源绑定可能先于主窗口的 load 推进。下一个 loading 仍传父页原值。加载器通过 `runtime.native_port()` 按原绑定记录实际文档地址，不能照抄 Post 的预期 url。 |
+| 任务 | `Source::submit` 返回后台限时等待的 Pending 和交付侧 Stream。用 `claim_head` 取头，`read_chunk` 按需读段。Pending 继续等通知，Ready(0) 才是 EOF，None 中断。停止先摘除任务再 cancel，丢弃 Stream 自动释放。来源和流仅持弱引用，等待时不保留服务。 |
+
+**限额分两次检查。** 原生复制前沿用 Android 65,536、iOS 4 Mi 个 UTF-16 码元的上限。Rust 反序列化前检查整份原始信封至多 256 KiB UTF-8，Android 同时复核码元数。下行序列化后的父页文本至多 1 Mi 个 UTF-16 码元。轮询另按投影后的 ReaderEvent 序列化计费，含 current、数组括号和逗号，整批至多 256 KiB UTF-8。原文合格不保证投影能单独装入一批。单条超限不截断，关闭对应视图，保留窗口系统事件。旧实例或旧绑定的超限回调不能关闭新视图。
+
+[合成回归](../app/src-tauri/src/protocol/mobile/runtime/native/tests.rs)用两端的虚拟地址、A 层 anchors 会话及真实资源线程，核对 Range 分段、接收失败、延迟回调、卸载与多字节标题列表的两道限额。平台操作由 Rust 替身记录。这里没有 C ABI、JNI、平台 UI 或设备验收。
 
 ### 生命周期交错与平台恢复
 
@@ -41,6 +58,7 @@ export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target/wp41r"
 export CHIMERA_STATE_DIR="$PWD/target/wp41r-state" CHIMERA_CACHE_DIR="$PWD/target/wp41r-cache"
 export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
 cargo clippy -p chimera-app --all-targets --features mobile-reader-runtime -- -D warnings
+cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::mobile::runtime::native::
 cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::mobile::runtime::tests::lifecycle::
 cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::
 cargo test -p chimera-app --lib --features mobile-reader-runtime,mobile-reader-test-host protocol::
