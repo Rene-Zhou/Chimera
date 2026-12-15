@@ -135,6 +135,25 @@ fn bounded_reads_and_empty_range() {
 }
 
 #[test]
+fn desktop_limits_the_requested_span_not_the_whole_resource() {
+    let mut book = Book::new(&["/large.png"], "012345");
+    let length = 64 * 1024 * 1024 + 2;
+    book.entries[0].length = length;
+    let service = book.service();
+
+    let oversized = service.serve("large.png", None, Some(ByteRange::From(1)));
+    assert_eq!(oversized.status, 500);
+    let small = service.serve("large.png", None, Some(ByteRange::Closed(1, 4)));
+    assert_eq!(small.status, 206);
+    assert_eq!(small.body, b"1234");
+    assert!(
+        small
+            .headers
+            .contains(&("Content-Range".into(), format!("bytes 1-4/{length}")))
+    );
+}
+
+#[test]
 fn prepared_binary_owns_its_entry_and_stays_inside_the_selected_range() {
     let service = Book::new(&["/broken.png", "/file%23.png"], "0123456789").service();
     let (head, body) = service.prepare("FILE%2523.PNG", Some(""), Some(ByteRange::Closed(2, 7)));
