@@ -1,0 +1,103 @@
+import { expect, test, type Locator } from "@playwright/test";
+import { contrastRatio } from "../../src/design/color";
+import { MOD, setup } from "./harness";
+
+const current = 'mark[data-chimera-hit="current"]';
+
+interface Sample {
+  flash: string | null;
+  ink: string;
+  background: string;
+  outline: string;
+}
+
+// 在点击前安装探针。等到 Playwright 找到可见 iframe 才开始采样可能漏掉初始黄底。
+function trackHighlight(selector: string) {
+  if (!location.pathname.endsWith("/many.htm")) return;
+  const highlight = new Promise<Sample[]>((resolve) => {
+    const samples: Sample[] = [];
+    function sample() {
+      const mark = document.querySelector(selector);
+      if (mark && getComputedStyle(mark).getPropertyValue("--chimera-mark-current")) {
+        const { webkitTextFillColor, backgroundColor, outline } = getComputedStyle(mark);
+        const flash = mark.getAttribute("data-chimera-flash");
+        samples.push({ ink: webkitTextFillColor, background: backgroundColor, outline, flash });
+        if (flash === null) return resolve(samples);
+      }
+      requestAnimationFrame(sample);
+    }
+    requestAnimationFrame(sample);
+  });
+  Object.assign(window, { highlight });
+}
+
+async function checkHighlight(mark: Locator) {
+  const samples = await mark.evaluate(() => (window as unknown as { highlight: Promise<Sample[]> }).highlight);
+  expect(samples[0]?.flash).toBe("");
+  expect(samples[0]?.outline).toContain("solid");
+  expect(samples.some(s => s.flash === "done" && s.outline.includes("rgba"))).toBe(true);
+  expect(samples.at(-1)?.outline).toContain("none");
+  expect(Math.min(...samples.map(s => contrastRatio(s.ink, s.background)))).toBeGreaterThanOrEqual(4.5);
+  return new Set(samples.map(s => s.background));
+}
+
+test("跨页命中从主题注入首帧到定位淡出后始终可读", async ({ page }) => {
+  await page.addInitScript(trackHighlight, current);
+  const h = await setup(page, { settings: { "appearance.mode": "dark" } });
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await page.getByPlaceholder("搜索全文").fill("brass shutter");
+  await page.getByRole("button", { name: "Many shutters 第 3 处命中" }).click();
+  const mark = h.frame().locator(current);
+  await expect(mark).toHaveAttribute("data-chimera-flash", "");
+  await expect(mark).toBeInViewport({ ratio: 1 });
+  await expect(mark).toHaveText("brass shutter");
+  expect(await checkHighlight(mark)).toEqual(new Set(["rgb(112, 90, 44)"]));
+  await expect(mark).toBeInViewport({ ratio: 1 });
+});
+
+test("减少动态效果下切换书页方案，链接、彩字与页内查找命中保持可读，清除后恢复原色", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.addInitScript(trackHighlight, current);
+  await page.addInitScript(() => {
+    if (!location.pathname.endsWith("/many.htm")) return;
+    document.addEventListener("DOMContentLoaded", () => {
+      const [first, second] = document.querySelectorAll("p");
+      document.head.insertAdjacentHTML("beforeend", "<style>mark{background:yellow!important;transition:all 1s!important}</style>");
+      first!.innerHTML = '<a href="links.htm">brass shutter</a>';
+      second!.innerHTML = '<span style="color:white;background:navy;-webkit-text-fill-color:white">brass shutter</span>';
+    });
+  });
+  const h = await setup(page, { settings: { "appearance.mode": "light" } });
+  await page.getByRole("button", { name: "搜索", exact: true }).click();
+  await page.getByPlaceholder("搜索全文").fill("brass shutter");
+  await page.getByRole("button", { name: "Many shutters 第 1 处命中" }).click();
+  const mark = h.frame().locator("a").locator(current);
+  await expect(mark).toHaveAttribute("data-chimera-flash", "");
+  await page.getByRole("button", { name: "字号与主题" }).click();
+  const pop = page.getByTestId("reading-popover");
+  const light = "rgb(235, 203, 139)", black = "rgb(101, 79, 32)";
+  await expect(mark).toHaveCSS("background-color", light);
+  await pop.getByRole("button", { name: /墨黑/ }).click();
+  await expect(mark).toHaveCSS("background-color", black);
+  await pop.getByRole("button", { name: /原样/ }).click();
+  await expect(mark).toHaveCSS("background-color", light);
+  expect(await checkHighlight(mark)).toEqual(new Set([light, black]));
+  await page.keyboard.press("Escape");
+  await page.keyboard.press(`${MOD}+KeyF`);
+  await page.getByPlaceholder("在本页中查找").fill("brass shutter");
+  await expect(page.getByTestId("find-count")).toHaveText("1 / 3");
+  await page.keyboard.press("Enter");
+  await expect(page.getByTestId("find-count")).toHaveText("2 / 3");
+  await expect(h.frame().locator("span").locator(current)).toBeInViewport();
+  const hits = await h.frame().locator("mark[data-chimera-hit]").evaluateAll(marks => marks.map(el => {
+    const { webkitTextFillColor: color, backgroundColor } = getComputedStyle(el);
+    return { color, backgroundColor };
+  }));
+  expect(hits).toHaveLength(3);
+  expect(hits[0]?.backgroundColor).not.toEqual(hits[1]?.backgroundColor);
+  for (const hit of hits) expect(contrastRatio(hit.color, hit.backgroundColor)).toBeGreaterThanOrEqual(4.5);
+  await page.keyboard.press("Escape");
+  await expect(h.frame().locator("mark")).toHaveCount(0);
+  await expect(h.frame().locator("span")).toHaveCSS("color", "rgb(255, 255, 255)");
+  await expect(h.frame().locator("a")).toHaveAttribute("href", "links.htm");
+});

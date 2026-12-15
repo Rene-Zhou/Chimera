@@ -57,7 +57,18 @@ impl Normalized {
 
 // 简繁转换按最长词命中。字数相等的词逐字对齐，缩写/展开时引用完整原词。
 // ASCII 不变长，变音符和连字在此处折叠，避免分词和原文校验的口径不同。
-fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
+fn fold(text: &str, by_char: bool, output: impl FnMut(char, Range<usize>)) {
+    fold_with(text, by_char, None, output);
+}
+
+// 逐处单字定位时保留词级已命中的字，其余位置按字转换。两种形式
+// 同时命中时只发出一次，避免为高频字合并两份无界的命中列表。
+fn fold_with(
+    text: &str,
+    by_char: bool,
+    keep: Option<char>,
+    mut output: impl FnMut(char, Range<usize>),
+) {
     // 与正文抽取使用相同的 Unicode 空白规则。保留整段空白的原文范围。
     let mut space: Option<Range<usize>> = None;
     let mut started = false;
@@ -133,7 +144,24 @@ fn fold(text: &str, by_char: bool, mut output: impl FnMut(char, Range<usize>)) {
         let source = &text[from..to];
         if by_char && source.chars().nth(1).is_some() {
             // 只需拆开多字词条，例如「乾坤」中的「乾」必须和单查时一致。
+            if let Some(ch) = keep
+                && replacement.starts_with(ch)
+                && replacement.len() == ch.len_utf8()
+            {
+                push_kana(ch, from..to);
+                last = to;
+                continue;
+            }
+            let mut contextual = keep
+                .filter(|_| source.chars().count() == replacement.chars().count())
+                .map(|_| replacement.chars());
             for (i, c) in source.char_indices() {
+                if let Some(ch) = contextual.as_mut().and_then(Iterator::next)
+                    && Some(ch) == keep
+                {
+                    push_kana(ch, from + i..from + i + c.len_utf8());
+                    continue;
+                }
                 let single = &source[i..i + c.len_utf8()];
                 let mapped = converter
                     .search(single)
@@ -184,6 +212,41 @@ pub(super) fn original_ranges(text: &str, by_char: bool, ranges: &mut [Range<usi
             ranges[i].end = span.end;
         }
     });
+    extend_marks(text, ranges);
+}
+
+// 单个原字符展开成多个规范化字符时，不能只取展开的一部分。
+// 延迟到下一个原文区间再确认本处，保留正文顺序和原文偏移。
+pub(super) fn single_matches(text: &str, needle: char, limit: usize) -> (u32, Vec<Range<usize>>) {
+    let mut count = 0u32;
+    let mut ranges = Vec::new();
+    let mut record = |range| {
+        count = count.saturating_add(1);
+        if ranges.len() < limit {
+            ranges.push(range);
+        }
+    };
+    let mut previous = None;
+    let mut pending = None;
+    fold_with(text, true, Some(needle), |c, span| {
+        if previous == Some(span.start) {
+            pending = None;
+            return;
+        }
+        if let Some(range) = pending.take() {
+            record(range);
+        }
+        previous = Some(span.start);
+        pending = (c == needle).then_some(span);
+    });
+    if let Some(range) = pending {
+        record(range);
+    }
+    extend_marks(text, &mut ranges);
+    (count, ranges)
+}
+
+fn extend_marks(text: &str, ranges: &mut [Range<usize>]) {
     // 分解形式的重音随基字符一起高亮（例如 e + U+0301）。
     let mut extended = std::collections::HashMap::new();
     for range in ranges {

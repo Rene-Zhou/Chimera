@@ -4,9 +4,11 @@ mod book;
 mod commands;
 #[cfg(target_os = "macos")]
 mod desktop;
+mod library;
 mod open_requests;
 mod protocol;
 mod search;
+mod session_writes;
 mod smoke;
 include!("command_names.rs");
 
@@ -14,11 +16,10 @@ include!("command_names.rs");
 mod tests;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use chimera_locator::BookId;
 use chimera_store::Store;
 use serde::Serialize;
 use tauri::http::HeaderMap;
@@ -99,8 +100,8 @@ impl From<chimera_store::StoreError> for ApiError {
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
-    library_writes: Arc<Mutex<()>>,
-    index_root: PathBuf,
+    session_writes: Arc<session_writes::SessionWrites>,
+    library: library::Library,
     warmup: Option<search::Warmup>,
     v1_dir: Option<PathBuf>,
     sessions: Arc<Sessions>,
@@ -142,14 +143,20 @@ impl AppState {
         } else {
             None
         };
+        let store = Arc::new(store);
+        let library = if smoke.is_some() {
+            library::Library::new(store.clone(), sessions.clone(), index_root)
+        } else {
+            library::Library::start(store.clone(), sessions.clone(), index_root)?
+        };
         Ok(Self {
-            store: Arc::new(store),
+            store,
+            session_writes: Default::default(),
             warmup: smoke
                 .is_none()
-                .then(|| search::Warmup::new(index_root.clone()).ok())
+                .then(|| search::Warmup::new(library.clone()).ok())
                 .flatten(),
-            library_writes: Arc::new(Mutex::new(())),
-            index_root,
+            library,
             v1_dir,
             sessions,
             jobs: Arc::new(search::Jobs::default()),
@@ -160,29 +167,10 @@ impl AppState {
         })
     }
 
-    fn save_book(&self, mut book: chimera_store::Book) -> ApiResult<chimera_store::Book> {
-        let _guard = self.library_writes.lock().map_err(|_| ApiError::Internal)?;
-        if let Some(saved) = self
-            .store
-            .books()?
-            .into_iter()
-            .find(|saved| saved.id == book.id)
-        {
-            book.added_at = saved.added_at;
-            book.last_opened_at = book.last_opened_at.or(saved.last_opened_at);
-        }
-        self.store.upsert_book(&book)?;
-        Ok(book)
-    }
-
-    fn remove_book(&self, book: &BookId) -> ApiResult<()> {
-        let _guard = self.library_writes.lock().map_err(|_| ApiError::Internal)?;
-        Ok(self.store.remove_from_library(book)?)
-    }
-
     fn reset_window(&self) {
         if let Some(generation) = self.sessions.clear() {
             self.jobs.cancel_window(generation);
+            self.library.retry();
             self.external.clear(generation);
         }
     }
@@ -239,15 +227,21 @@ fn valid_key(headers: &HeaderMap, secret: &str) -> bool {
 
 fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) -> String {
     let dev = serde_json::to_string(&dev_origin).expect("serialize development origin");
+    let order = session_writes::ORDER_HEADER;
     format!(
         r#"(() => {{
             const origin = location.protocol + "//" + location.host;
             if (window !== window.top || (origin !== "{APP_ORIGIN}" && origin !== {dev})
                 || !["/", "/index.html"].includes(location.pathname)) return;
+            let tabOrder = 0;
             Object.defineProperty(window, "chimeraInvoke", {{
-                value: (command, args = {{}}) => window.__TAURI_INTERNALS__.invoke(
-                    command, args, {{ headers: {{ "{IPC_HEADER}": "{secret}" }} }}
-                )
+                value: (command, args = {{}}) => {{
+                    const headers = {{ "{IPC_HEADER}": "{secret}" }};
+                    if (command === "settings_merge" && args.patch?.["session.tabs"] !== undefined) {{
+                        headers["{order}"] = String(++tabOrder);
+                    }}
+                    return window.__TAURI_INTERNALS__.invoke(command, args, {{ headers }});
+                }}
             }});
             Object.defineProperty(window, "chimeraSmokeEnabled", {{ value: {smoke} }});
         }})();"#
@@ -489,6 +483,11 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
             }
         }
         RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>()
+                && !state.session_writes.drain(Duration::from_secs(1))
+            {
+                eprintln!("退出时会话写入超时");
+            }
             if let Some(smoke) = &smoke_events {
                 smoke.fail(format_args!("event-loop-exit"));
             }

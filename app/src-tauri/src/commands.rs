@@ -17,6 +17,7 @@ use crate::book::{
     Book, BookInfo, Node, Page, hash_book, local_file, locator_path, validate_file_path,
     validate_locator,
 };
+use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
 use crate::protocol::{Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
@@ -129,24 +130,47 @@ pub(crate) async fn open_book(
     state: State<'_, AppState>,
     path: PathBuf,
     locator: Option<Locator>,
+    expected_book: Option<BookId>,
 ) -> ApiResult<OpenedBook> {
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
     if !crate::CONTENT_ENABLED {
         return Err(ApiError::ContentUnavailable);
     }
+    // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
+    let request = state.library.begin(Intent::Open(expected_book))?;
+    blocking(move || open_requested_file(&state, &path, request, locator, generation)).await
+}
+
+fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
+    // 比对本次打开的文件句柄计算出的哈希，验证后继续使用同一个 Book。
+    let book = Book::open(path)?;
+    if expected_book.is_some_and(|id| id != &book.id) {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(book)
+}
+
+fn open_requested_file(
+    state: &AppState,
+    path: &Path,
+    request: Registration,
+    locator: Option<Locator>,
+    generation: u64,
+) -> ApiResult<OpenedBook> {
+    let expected_book = request.expected();
     if let Some(locator) = &locator {
         validate_locator(locator)?;
+        if expected_book.is_some_and(|id| id != &locator.book) {
+            return Err(ApiError::InvalidInput);
+        }
     }
-    blocking(move || {
-        let book = Book::open(&path)?;
-        let page = match &locator {
-            Some(locator) => book.locator_page(locator)?,
-            None => book.default_page()?,
-        };
-        activate(&state, book, page, locator, generation, None)
-    })
-    .await
+    let book = checked_book(path, expected_book)?;
+    let page = match &locator {
+        Some(locator) => book.locator_page(locator)?,
+        None => book.default_page()?,
+    };
+    activate(state, book, page, locator, generation, None, request)
 }
 
 fn activate(
@@ -156,21 +180,37 @@ fn activate(
     locator: Option<Locator>,
     generation: u64,
     source: Option<&Session>,
+    request: Registration,
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
-    let saved = book.saved(true)?;
+    // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
+    let prepared = state.library.prepare(request, book.saved(true)?)?;
     let session = state.sessions.open(Arc::new(book), generation, source)?;
+    finish_open(state, &session, info, page, locator, prepared)
+}
+
+// 登记成功才把临时会话交给调用方。任一步失败都只撤销本次会话。
+fn finish_open(
+    state: &AppState,
+    session: &Session,
+    info: BookInfo,
+    page: Page,
+    locator: Option<Locator>,
+    prepared: Prepared,
+) -> ApiResult<OpenedBook> {
     let opened = (|| {
         let url = page.url(&session.base)?;
-        state.save_book(saved)?;
-        // 返回会话后界面会并行读取目录和展开状态，因此先完成旧节点 ID 的换算。
-        state.store.migrate_v1_toc(&info.book, |paths| {
+        // 换算不持有写锁。将旧目录与登记一同提交，避免迁移失败时已隐藏旧书。
+        let expanded = state.store.prepare_v1_toc(&info.book, |paths| {
             let toc = session.book.toc().ok()?;
             Some(legacy_expansion(
                 toc.nodes.iter().map(|n| n.parent_id),
                 paths,
             ))
         })?;
+        state
+            .library
+            .commit_with_toc(prepared, expanded.as_deref())?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -184,6 +224,7 @@ fn activate(
     })();
     if opened.is_err() {
         let _ = state.sessions.close(&session.token);
+        state.library.retry();
     } else if let Some(warmup) = &state.warmup {
         warmup.enqueue(&session.book);
     }
@@ -194,6 +235,7 @@ fn activate(
 pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
     state.sessions.close(&session)?;
     state.jobs.cancel_session(&session);
+    state.library.retry();
     Ok(())
 }
 
@@ -248,10 +290,13 @@ fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResul
 #[tauri::command]
 pub(crate) async fn library_list(state: State<'_, AppState>) -> ApiResult<Library> {
     let store = state.store.clone();
+    let library = state.library.clone();
     blocking(move || {
+        let books = store.books()?;
+        library.retry();
         Ok(Library {
             schema_version: SCHEMA_VERSION,
-            books: store.books()?.into_iter().map(LibraryBook::from).collect(),
+            books: books.into_iter().map(LibraryBook::from).collect(),
         })
     })
     .await
@@ -261,19 +306,27 @@ pub(crate) async fn library_list(state: State<'_, AppState>) -> ApiResult<Librar
 pub(crate) async fn library_add(
     state: State<'_, AppState>,
     path: PathBuf,
+    expected_book: Option<BookId>,
 ) -> ApiResult<LibraryBook> {
     let state = state.inner().clone();
-    blocking(move || {
-        let book = Book::open(&path)?;
-        Ok(state.save_book(book.saved(false)?)?.into())
-    })
-    .await
+    let request = state.library.begin(Intent::Add(expected_book))?;
+    blocking(move || add_requested_file(&state, &path, request)).await
+}
+
+fn add_requested_file(
+    state: &AppState,
+    path: &Path,
+    request: Registration,
+) -> ApiResult<LibraryBook> {
+    let book = checked_book(path, request.expected())?;
+    let prepared = state.library.prepare(request, book.saved(false)?)?;
+    Ok(state.library.commit(prepared)?.into())
 }
 
 #[tauri::command]
 pub(crate) async fn library_remove(state: State<'_, AppState>, book: BookId) -> ApiResult<()> {
     let state = state.inner().clone();
-    blocking(move || state.remove_book(&book)).await
+    blocking(move || state.library.remove(&book)).await
 }
 
 #[tauri::command]
@@ -384,13 +437,9 @@ pub(crate) async fn search_start(
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
     blocking(move || {
-        state.jobs.start(
-            request,
-            &state.sessions,
-            &state.store,
-            state.index_root.clone(),
-            generation,
-        )
+        state
+            .jobs
+            .start(request, &state.sessions, &state.library, generation)
     })
     .await
 }
@@ -571,7 +620,12 @@ pub(crate) async fn position_get(
 pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -> ApiResult<()> {
     validate_locator(&locator)?;
     let store = state.store.clone();
-    blocking(move || Ok(store.set_position(&locator)?)).await
+    let writing = state.session_writes.begin();
+    blocking(move || {
+        let _writing = writing;
+        Ok(store.set_position(&locator)?)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -620,6 +674,7 @@ pub(crate) async fn settings_get(
 pub(crate) async fn settings_merge(
     window: tauri::WebviewWindow,
     state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
     patch: Value,
 ) -> ApiResult<()> {
     if !patch.is_object() {
@@ -639,10 +694,33 @@ pub(crate) async fn settings_merge(
     #[cfg(not(target_os = "macos"))]
     let _ = window;
     let store = state.store.clone();
-    #[cfg(target_os = "macos")]
-    blocking(move || crate::desktop::merge_preferences(&store, patch)).await?;
-    #[cfg(not(target_os = "macos"))]
-    blocking(move || Ok(store.merge_settings(&patch)?)).await?;
+    let writing = patch
+        .get("session.tabs")
+        .map(|_| state.session_writes.begin());
+    let order = request
+        .headers()
+        .get(crate::session_writes::ORDER_HEADER)
+        .and_then(|value| value.to_str().ok()?.parse::<u64>().ok())
+        .map(|number| {
+            state
+                .sessions
+                .generation()
+                .map(|generation| (generation, number))
+        })
+        .transpose()?;
+    blocking(move || {
+        let merge = |patch: Value| -> ApiResult<()> {
+            #[cfg(target_os = "macos")]
+            return crate::desktop::merge_preferences(&store, patch);
+            #[cfg(not(target_os = "macos"))]
+            Ok(store.merge_settings(&patch)?)
+        };
+        match writing {
+            Some(write) => write.merge_tabs(order, patch, merge),
+            None => merge(patch),
+        }
+    })
+    .await?;
     #[cfg(target_os = "macos")]
     if notify {
         crate::desktop::notify_change(&window);
@@ -655,16 +733,33 @@ pub(crate) async fn import_v1(
     state: State<'_, AppState>,
     directory: Option<PathBuf>,
 ) -> ApiResult<chimera_store::V1ImportReport> {
+    import_v1_from(&state, directory).await
+}
+
+async fn import_v1_from(
+    state: &AppState,
+    directory: Option<PathBuf>,
+) -> ApiResult<chimera_store::V1ImportReport> {
     let directory = directory
         .or_else(|| state.v1_dir.clone())
         .ok_or(ApiError::InvalidInput)?;
     validate_file_path(&directory)?;
     let store = state.store.clone();
+    let revision = store.library_revision()?;
+    let library = state.library.clone();
     blocking(move || {
         if !directory.is_dir() {
             return Err(ApiError::NotFound);
         }
-        Ok(store.import_v1(&directory, &hash_book)?)
+        let reservations = std::cell::RefCell::new(Vec::new());
+        let report = store.import_v1_since(revision, &directory, &|path| {
+            let id = hash_book(path)?;
+            let usage = library.importing(&id).map_err(std::io::Error::other)?;
+            reservations.borrow_mut().push(usage);
+            Ok(id)
+        })?;
+        library.retry();
+        Ok(report)
     })
     .await
 }
@@ -859,6 +954,7 @@ pub(crate) async fn resolve_open_book(
     session: String,
     href: String,
 ) -> ApiResult<OpenedBook> {
+    let request = state.library.begin(Intent::CrossBook)?;
     let generation = state.sessions.generation()?;
     let source = state.sessions.get(&session)?;
     let state = state.inner().clone();
@@ -866,7 +962,7 @@ pub(crate) async fn resolve_open_book(
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;
-        activate(&state, book, page, None, generation, Some(&source))
+        activate(&state, book, page, None, generation, Some(&source), request)
     })
     .await
 }
@@ -985,9 +1081,8 @@ mod smoke_commands {
             let smoke = state.smoke.as_ref().ok_or(ApiError::Forbidden)?;
             let reloaded = smoke.check_reload(&state.sessions, generation)?;
             let mut open = |path: &Path| {
-                let book = Book::open(path)?;
-                let page = book.default_page()?;
-                activate(&state, book, page, None, generation, None)
+                let request = state.library.begin(Intent::Open(None))?;
+                open_requested_file(&state, path, request, None, generation)
             };
             let a = open(&smoke.a)?;
             let b = open(&smoke.b)?;
@@ -1030,6 +1125,269 @@ mod smoke_commands {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod registration;
+
+    fn open_file(
+        state: &AppState,
+        path: &Path,
+        expected_book: Option<&BookId>,
+        locator: Option<Locator>,
+        generation: u64,
+    ) -> ApiResult<OpenedBook> {
+        let request = state.library.begin(Intent::Open(expected_book.cloned()))?;
+        open_requested_file(state, path, request, locator, generation)
+    }
+
+    fn add_file(
+        state: &AppState,
+        path: &Path,
+        expected_book: Option<&BookId>,
+    ) -> ApiResult<LibraryBook> {
+        let request = state.library.begin(Intent::Add(expected_book.cloned()))?;
+        add_requested_file(state, path, request)
+    }
+
+    fn library_state() -> AppState {
+        state_at(Path::new(":memory:"), PathBuf::new())
+    }
+
+    fn state_at(db: &Path, cache: PathBuf) -> AppState {
+        let store = Arc::new(chimera_store::Store::open(db).unwrap());
+        let sessions = Arc::new(Sessions::default());
+        AppState {
+            library: crate::library::Library::new(store.clone(), sessions.clone(), cache),
+            store,
+            session_writes: Default::default(),
+            warmup: None,
+            v1_dir: None,
+            sessions,
+            jobs: Default::default(),
+            pending: Default::default(),
+            external: Default::default(),
+            #[cfg(feature = "smoke")]
+            smoke: None,
+        }
+    }
+
+    #[test]
+    fn delayed_known_open_cannot_undo_removal_relocation_or_readdition() {
+        let original = crate::tests::sample("basic-utf8.chm");
+        let temp = tempfile::tempdir().unwrap();
+        let moved = temp.path().join("moved.chm");
+        std::fs::copy(&original.file, &moved).unwrap();
+
+        for change in ["remove", "relocate", "readd", "replace"] {
+            let state = library_state();
+            let id = &original.id;
+            add_file(&state, &original.file, None).unwrap();
+            // 在文件与页面都已核验、即将创建会话的边界暂停旧请求。
+            let pending = state.library.begin(Intent::Open(Some(id.clone()))).unwrap();
+            let book = checked_book(&original.file, Some(id)).unwrap();
+            let page = book.default_page().unwrap();
+            match change {
+                "remove" => state.library.remove(id).unwrap(),
+                "relocate" => {
+                    add_file(&state, &moved, Some(id)).unwrap();
+                }
+                "readd" => {
+                    state.library.remove(id).unwrap();
+                    add_file(&state, &original.file, None).unwrap();
+                }
+                _ => {
+                    let other = crate::tests::sample("anchors.chm");
+                    state
+                        .library
+                        .register(chimera_store::Book {
+                            path: original.file.clone(),
+                            ..other.saved(false).unwrap()
+                        })
+                        .unwrap();
+                }
+            }
+            let before = state.store.books().unwrap();
+            let cleanup = state.store.pending_index_cleanup().unwrap();
+            assert!(
+                matches!(
+                    activate(&state, book, page, None, 0, None, pending),
+                    Err(ApiError::NotFound)
+                ),
+                "{change}"
+            );
+            assert!(state.sessions.book(id).unwrap().is_none());
+            assert_eq!(state.store.books().unwrap(), before);
+            assert_eq!(state.store.pending_index_cleanup().unwrap(), cleanup);
+            if change == "readd" {
+                assert!(open_file(&state, &original.file, Some(id), None, 0).is_ok());
+            } else {
+                assert!(matches!(
+                    open_file(&state, &original.file, Some(id), None, 0),
+                    Err(ApiError::NotFound)
+                ));
+                assert!(open_file(&state, &original.file, None, None, 0).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn opening_an_unregistered_expected_book_and_parallel_tabs_is_allowed() {
+        let state = library_state();
+        let a = crate::tests::sample("basic-utf8.chm");
+        let first = state
+            .library
+            .begin(Intent::Open(Some(a.id.clone())))
+            .unwrap();
+        let second = state
+            .library
+            .begin(Intent::Open(Some(a.id.clone())))
+            .unwrap();
+        let other = crate::tests::sample("anchors.chm");
+        add_file(&state, &other.file, None).unwrap();
+        for request in [first, second] {
+            let opened = open_requested_file(&state, &a.file, request, None, 0).unwrap();
+            assert_eq!(opened.info.book, a.id);
+            assert!(state.sessions.get(&opened.session).is_ok());
+        }
+    }
+
+    #[test]
+    fn expected_book_relocates_without_opening_and_guards_default_page_retry() {
+        let state = library_state();
+        let original = crate::tests::sample("basic-utf8.chm");
+        let dir = tempfile::tempdir().unwrap();
+        let moved = dir.path().join("moved.chm");
+        std::fs::copy(&original.file, &moved).unwrap();
+        let first = add_file(&state, &original.file, None).unwrap();
+        let relocated = add_file(&state, &moved, Some(&first.book)).unwrap();
+        assert_eq!(relocated.book, first.book);
+        assert_eq!(relocated.added_at, first.added_at);
+        assert_eq!(relocated.last_opened_at, None);
+        let saved = state.store.books().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].path, moved.canonicalize().unwrap());
+        assert!(state.sessions.book(&first.book).unwrap().is_none());
+
+        let missing = Locator::page(first.book.clone(), "/missing.htm");
+        let open = |locator| open_file(&state, &moved, Some(&first.book), locator, 0);
+        assert!(matches!(open(Some(missing)), Err(ApiError::NotFound)));
+        // 位置失效后到重试前，原路径可能已换成另一本书。
+        let other = crate::tests::sample("cross-book-b.chm");
+        std::fs::copy(&other.file, &moved).unwrap();
+        assert!(matches!(open(None), Err(ApiError::InvalidInput)));
+        assert_eq!(state.store.books().unwrap(), saved);
+        assert!(state.sessions.book(&other.id).unwrap().is_none());
+        std::fs::copy(&original.file, &moved).unwrap();
+        let opened = open(None).unwrap();
+        assert_eq!(opened.info.book, first.book);
+        assert!(state.sessions.get(&opened.session).is_ok());
+        assert!(state.store.books().unwrap()[0].last_opened_at.is_some());
+    }
+
+    #[test]
+    fn relocation_preserves_opened_history_and_same_metadata_cannot_evade_expected_book() {
+        use std::fs;
+        let state = library_state();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copy.chm");
+        let original = crate::tests::sample("basic-utf8.chm");
+        fs::copy(&original.file, &file).unwrap();
+        let saved = chimera_store::Book {
+            added_at: 12,
+            last_opened_at: Some(34),
+            ..original.saved(false).unwrap()
+        };
+        state.store.upsert_book(&saved).unwrap();
+        let position = Locator::page(saved.id.clone(), "/beacon.htm");
+        state.store.set_position(&position).unwrap();
+        state
+            .store
+            .add_bookmark_with_note(&position, "saved", Some("note"))
+            .unwrap();
+        let relocated = add_file(&state, &file, Some(&saved.id)).unwrap();
+        assert_eq!(
+            (relocated.added_at, relocated.last_opened_at),
+            (12, Some(34))
+        );
+        assert!(state.sessions.book(&saved.id).unwrap().is_none());
+        let before = state.store.books().unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let mut bytes = fs::read(crate::tests::sample("cross-book-b.chm").file.clone()).unwrap();
+        bytes.resize(saved.size as usize, 0);
+        bytes[104..112].copy_from_slice(&saved.size.to_le_bytes());
+        fs::write(&file, &bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(file.metadata().unwrap().modified().unwrap(), modified);
+        assert!(matches!(
+            add_file(&state, &file, Some(&saved.id)),
+            Err(ApiError::InvalidInput)
+        ));
+        assert!(matches!(
+            open_file(&state, &file, Some(&saved.id), None, 0),
+            Err(ApiError::InvalidInput)
+        ));
+        assert_eq!(state.store.books().unwrap(), before);
+        assert!(state.store.pending_index_cleanup().unwrap().is_empty());
+        let new_id = BookId::from_content(&bytes);
+        assert!(state.sessions.book(&new_id).unwrap().is_none());
+        let replacement = add_file(&state, &file, None).unwrap();
+        assert_eq!(replacement.book, new_id);
+        let visible = state.store.books().unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, new_id);
+        assert!(state.store.position(&new_id).unwrap().is_none());
+        assert!(state.store.bookmarks(&new_id).unwrap().is_empty());
+        state.library.remove(&new_id).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        let restored = add_file(&state, &original.file, Some(&saved.id)).unwrap();
+        assert_eq!((restored.added_at, restored.last_opened_at), (12, Some(34)));
+        assert_eq!(state.store.position(&saved.id).unwrap(), Some(position));
+        assert_eq!(
+            state.store.bookmarks(&saved.id).unwrap()[0].note.as_deref(),
+            Some("note")
+        );
+    }
+
+    #[test]
+    fn expected_book_mismatch_never_registers_or_creates_a_session() {
+        let state = library_state();
+        let a = crate::tests::sample("cross-book-a.chm");
+        let b = crate::tests::sample("cross-book-b.chm");
+        add_file(&state, &a.file, None).unwrap();
+        let before = state.store.books().unwrap();
+        assert!(matches!(
+            add_file(&state, &b.file, Some(&a.id)),
+            Err(ApiError::InvalidInput)
+        ));
+        let locator = Locator::page(b.id.clone(), "/index.htm");
+        for (file, position) in [
+            (&b.file, None),
+            (&b.file, Some(locator.clone())),
+            (&a.file, Some(locator)),
+        ] {
+            assert!(matches!(
+                open_file(&state, file, Some(&a.id), position, 0),
+                Err(ApiError::InvalidInput)
+            ));
+        }
+        assert_eq!(state.store.books().unwrap(), before);
+        assert!(state.sessions.book(&a.id).unwrap().is_none());
+        assert!(state.sessions.book(&b.id).unwrap().is_none());
+        // 旧调用仍可按路径打开，并保留原有的 Locator 身份检查。
+        let wrong_book = Locator::page(a.id.clone(), "/index.htm");
+        assert!(matches!(
+            open_file(&state, &b.file, None, Some(wrong_book), 0),
+            Err(ApiError::NotFound)
+        ));
+        assert_eq!(
+            open_file(&state, &b.file, None, None, 0).unwrap().info.book,
+            b.id
+        );
+    }
 
     #[test]
     fn legacy_expansion_maps_sibling_paths_to_preorder_parents() {
@@ -1264,7 +1622,7 @@ mod tests {
             },
             chimera_store::Bookmark {
                 id: 5,
-                locator,
+                locator: locator.clone(),
                 title: "Plain".into(),
                 query: None,
                 created_at: 2,
@@ -1294,6 +1652,16 @@ mod tests {
             },
         ];
         let actual = json!({
+            "library_add": [
+                { "path": "sample.chm" },
+                { "path": "moved.chm", "expectedBook": book },
+            ],
+            "open_book": [
+                { "path": "sample.chm" },
+                { "path": "sample.chm", "locator": locator },
+                { "path": "moved.chm", "expectedBook": book, "locator": locator },
+                { "path": "moved.chm", "expectedBook": book },
+            ],
             "opened": opened,
             "forked": forked,
             "page_target": crate::protocol::PageTarget {

@@ -50,6 +50,16 @@ const opened = {
 } satisfies Commands["open_book"]["result"];
 
 export const wire = {
+  library_add: [
+    { path: "sample.chm" },
+    { path: "moved.chm", expectedBook: book },
+  ] satisfies Commands["library_add"]["args"][],
+  open_book: [
+    { path: "sample.chm" },
+    { path: "sample.chm", locator },
+    { path: "moved.chm", expectedBook: book, locator },
+    { path: "moved.chm", expectedBook: book },
+  ] satisfies Commands["open_book"]["args"][],
   opened,
   forked: {
     ...opened,

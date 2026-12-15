@@ -395,6 +395,14 @@ fn single_character_recall_is_independent_of_surrounding_words() {
             assert_eq!(hit.locator.quote.as_ref().unwrap().exact, original);
         }
     }
+    let only_count = index
+        .search(&SearchQuery {
+            limit: 0,
+            ..query("干")
+        })
+        .unwrap();
+    assert_eq!(only_count.total_pages, 2);
+    assert!(only_count.hits.is_empty());
     assert_eq!(index.search(&query("乾坤")).unwrap().total_pages, 1);
     assert_eq!(index.search(&query("乾 法術")).unwrap().total_pages, 2);
 }
@@ -662,4 +670,218 @@ fn literal_hash_filename_is_skipped_without_failing_the_book() {
     let results = index.search(&query("mooncalf")).unwrap();
     let paths: Vec<_> = results.hits.iter().map(|hit| hit.path.as_str()).collect();
     assert_eq!(paths, ["/guide/other.htm"]);
+}
+
+#[test]
+fn single_han_details_include_contextual_and_direct_forms_once() {
+    let (_tmp, index) = build(vec![page("mixed", "🎲乾坤 干 乾坤")]);
+    for text in ["干", "乾"] {
+        for mode in [MatchMode::Relevance, MatchMode::ExactPhrase] {
+            let results = index
+                .search(&SearchQuery {
+                    mode,
+                    ..query(text)
+                })
+                .unwrap();
+            let hit = &results.hits[0];
+            assert_eq!(hit.matches_total, 3);
+            let quotes: Vec<_> = hit
+                .matches
+                .iter()
+                .map(|m| m.locator.quote.as_ref().unwrap().exact.as_str())
+                .collect();
+            assert_eq!(quotes, ["乾", "干", "乾"]);
+            for (m, expected) in hit.matches.iter().zip([(2, 3), (5, 6), (7, 8)]) {
+                let [(a, b)] = m.snippet.highlights[..] else {
+                    panic!()
+                };
+                let utf16 = |i| m.snippet.text[..i].encode_utf16().count();
+                assert_eq!((utf16(a), utf16(b)), expected);
+                m.locator.validate().unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn dotted_initials_are_one_bounded_abbreviation() {
+    let (_tmp, index) = build(vec![
+        page("good", "中文Ａ．Ｃ．与 A.C. 兼容"),
+        page("apart", "C and A. A C"),
+        page("inside", "XA.C. A.Cat"),
+        page("plain", "AC 和ＡＣ。trace ac2"),
+    ]);
+    let r = index.search(&query("A.C.")).unwrap();
+    assert_eq!(r.total_pages, 1);
+    assert_eq!(r.hits[0].matches_total, 2);
+    assert_eq!(r.hits[0].locator.quote.as_ref().unwrap().exact, "Ａ．Ｃ．");
+    let plain = index.search(&query("AC")).unwrap();
+    assert_eq!(plain.total_pages, 1);
+    assert_eq!(plain.hits[0].matches_total, 2);
+}
+
+#[test]
+fn dotted_initials_reject_attached_components_only_in_relevance_mode() {
+    let cases = [
+        "A.C.D.",
+        "B.A.C.",
+        "A.C.2",
+        "A.C.Xray",
+        "２．ａ．Ｃ．",
+        "Ａ．Ｃ．Ｄ",
+        "prefix.A.C.",
+        "XA.C. A C",
+        "A.C.β",
+        "A.C.９",
+    ];
+    let (_tmp, index) = build(
+        cases
+            .iter()
+            .enumerate()
+            .map(|(i, text)| page(&i.to_string(), text))
+            .collect(),
+    );
+    for term in ["A.C.", "a.C", "Ａ．ｃ．", "ａ．Ｃ"] {
+        let mut q = query(term);
+        let relevant = index.search(&q).unwrap();
+        assert_eq!(
+            relevant.total_pages,
+            0,
+            "{term}: {:?}",
+            relevant.hits.iter().map(|h| &h.path).collect::<Vec<_>>()
+        );
+        q.mode = MatchMode::ExactPhrase;
+        let exact = index.search(&q).unwrap();
+        assert_eq!(exact.total_pages, cases.len(), "{term}");
+        for hit in exact.hits {
+            assert_eq!((hit.match_count, hit.matches_total), (1, 1));
+            let text = &hit.locator.quote.as_ref().unwrap().exact;
+            assert_eq!(text.chars().count(), term.chars().count());
+        }
+    }
+}
+
+#[test]
+fn standalone_initials_preserve_punctuation_context_and_original_ranges() {
+    let (_tmp, index) = build(vec![
+        page(
+            "mixed",
+            "🎲B.A.C.中Ａ．ｃ．文（a.C.）A.C.D. B. A.c. Next A.Cat",
+        ),
+        page("end", "A.C"),
+        page("punctuation", "A.C.，见 A.C.。 A.C."),
+        page("plain", "Star.Map.Next"),
+    ]);
+    for (term, expected) in [
+        ("Ａ．C．", ["Ａ．ｃ．", "a.C.", "A.c."]),
+        ("a.c", ["Ａ．ｃ", "a.C", "A.c"]),
+    ] {
+        let result = index.search(&query(term)).unwrap();
+        assert_eq!(result.total_pages, if term == "a.c" { 3 } else { 2 });
+        let punctuation = result
+            .hits
+            .iter()
+            .find(|h| h.path == "/punctuation.htm")
+            .unwrap();
+        assert_eq!((punctuation.match_count, punctuation.matches_total), (3, 3));
+        let hit = result.hits.iter().find(|h| h.path == "/mixed.htm").unwrap();
+        assert_eq!(
+            (hit.match_count, hit.matches_total, hit.matches.len()),
+            (3, 3, 3)
+        );
+        assert_eq!(hit.locator.quote.as_ref().unwrap().exact, expected[0]);
+        let highlights: Vec<_> = hit
+            .snippet
+            .highlights
+            .iter()
+            .map(|&(a, b)| &hit.snippet.text[a..b])
+            .collect();
+        assert_eq!(highlights, expected);
+        for (item, text) in hit.matches.iter().zip(expected) {
+            assert_eq!(item.locator.quote.as_ref().unwrap().exact, text);
+            let [(a, b)] = item.snippet.highlights[..] else {
+                panic!()
+            };
+            assert_eq!(&item.snippet.text[a..b], text);
+        }
+        let first = &hit.matches[0].snippet;
+        let (a, b) = first.highlights[0];
+        assert_eq!(first.text[..a].encode_utf16().count(), 9);
+        assert_eq!(
+            first.text[..b].encode_utf16().count(),
+            9 + expected[0].chars().count()
+        );
+    }
+    let plain = index.search(&query("Map")).unwrap();
+    assert_eq!(plain.total_pages, 1);
+    assert_eq!(plain.hits[0].locator.quote.as_ref().unwrap().exact, "Map");
+}
+
+#[test]
+fn repeated_subtree_references_count_each_page_once_before_truncation() {
+    let pages = (0..203)
+        .map(|i| PageInput {
+            toc_ancestors: vec![0, 1, 1, 10, 11],
+            section_path: vec!["第一章".into(), "详情".into()],
+            ..page(&format!("{i:03}"), &"甲".repeat(23))
+        })
+        .chain([page("outside", "甲甲")])
+        .collect();
+    let (_tmp, index) = build(pages);
+    for (node, limit) in [(0, 0), (1, 1), (10, 200), (11, 20)] {
+        let results = index
+            .search(&SearchQuery {
+                scope: Scope::TocSubtree(node),
+                mode: MatchMode::ExactPhrase,
+                limit,
+                ..query("甲甲")
+            })
+            .unwrap();
+        assert_eq!((results.total_pages, results.hits.len()), (203, limit));
+        for (i, hit) in results.hits.iter().enumerate() {
+            assert_eq!(hit.path, format!("/{i:03}.htm"));
+            assert_eq!(hit.section_path, ["第一章", "详情"]);
+            assert_eq!((hit.matches_total, hit.matches.len()), (22, 20));
+            assert_eq!(
+                hit.matches[19].locator.quote.as_ref().unwrap().prefix,
+                "甲".repeat(19)
+            );
+        }
+    }
+}
+
+#[test]
+fn rejected_prefix_retries_without_double_counting_accepted_names() {
+    let body = format!("{}🎲XSOS SOS SOS SOS", "XSOSX ".repeat(10_000));
+    let (_tmp, index) = build(vec![page("a", &body)]);
+    let r = index.search(&query("求救 SOS SOS")).unwrap();
+    let hit = &r.hits[0];
+    assert_eq!((hit.match_count, hit.matches_total), (1, 2));
+    let offsets: Vec<_> = hit
+        .matches
+        .iter()
+        .map(|m| {
+            let [(start, end)] = m.snippet.highlights[..] else {
+                panic!()
+            };
+            assert_eq!(&m.snippet.text[start..end], "SOS SOS");
+            let utf16 = |i| m.snippet.text[..i].encode_utf16().count();
+            (utf16(start), utf16(end))
+        })
+        .collect();
+    assert_eq!(offsets, [(25, 32), (25, 32)]);
+    assert!(hit.matches[0].locator.progress < hit.matches[1].locator.progress);
+}
+
+#[test]
+fn contextual_only_han_keeps_each_original_match() {
+    let (_tmp, index) = build(vec![page("a", "藉口 借 藉口")]);
+    let hit = index.search(&query("借")).unwrap().hits.remove(0);
+    assert_eq!((hit.match_count, hit.matches_total), (3, 3));
+    let quotes: Vec<_> = hit
+        .matches
+        .iter()
+        .map(|m| m.locator.quote.as_ref().unwrap().exact.as_str())
+        .collect();
+    assert_eq!(quotes, ["藉", "借", "藉"]);
 }

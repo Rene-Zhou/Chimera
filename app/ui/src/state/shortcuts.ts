@@ -10,6 +10,7 @@ import { toggleBookmark } from "./bookmarkActions";
 import { closeOverlayPanel, setFocus, showLeft, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
 import { handledByHooks } from "./readerHooks";
 import { activeTab, useTabs } from "./tabs";
+import { useSearch } from "./search";
 import { requestFocus, useUi } from "./ui";
 
 export type ShellAction =
@@ -67,7 +68,10 @@ export function runShortcut(action: ShellAction): boolean {
   const view = VIEW[action];
   if (view) {
     showLeft(view);
-    if (view === "search") requestFocus("search");
+    if (view === "search") {
+      useSearch.getState().set({ scope: activeTab() ? "book" : "library" });
+      requestFocus("search");
+    }
     return true;
   }
   switch (action) {
@@ -105,7 +109,7 @@ export function runShortcut(action: ShellAction): boolean {
 
 /** 主窗口 keydown：返回 true 表示已处理（调用方 preventDefault）。 */
 export function handleKeydown(e: KeyboardEvent): boolean {
-  if (e.isComposing) return false;
+  if (e.isComposing || (e.target instanceof Element && e.target.closest(".scope-picker"))) return false;
   const mac = /mac/i.test(navigator.platform);
   const mod = mac ? e.metaKey : e.ctrlKey;
   // ⌘1–9 切换标签（9 为最后一个）。

@@ -1,6 +1,7 @@
 //! 检索评测工具：用搜索金标（`docs/CHM_COMPAT.md` §5）评测 `chimera-index`。
 //! 只输出标识符和统计量，不打印原文、查询词、目录或路径。
 
+mod library;
 #[cfg(test)]
 mod tests;
 mod toc;
@@ -11,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use chimera_chm::ContainerRead;
-use chimera_chm::encoding::{decode, detect_page_encoding, encoding_for_lcid};
+use chimera_chm::encoding::{decode, detect_page_encoding};
+use chimera_chm::{Chm, Entry};
+use chimera_content::path::PathIndex;
 use chimera_content::text::extract_text;
 use chimera_index::{BookIndex, MatchMode, PageInput, PageSourceError, Scope, SearchQuery};
 use chimera_locator::BookId;
-use chimera_testkit::ChmlibReader;
 use serde::Deserialize;
 
 use toc::Toc;
@@ -46,42 +47,44 @@ struct Relevant {
     grade: u8,
 }
 
-// WP1.2 合入后使用 Chm 的元数据。部分编译器把 ITSF 头语言固定为英语。
-fn system_lcid(reader: &dyn ContainerRead) -> Option<u32> {
-    let bytes = reader.read_path("/#SYSTEM").ok()?;
-    let mut records = bytes.get(4..)?;
-    while let [a, b, c, d, rest @ ..] = records {
-        let (value, tail) = rest.split_at_checked(u16::from_le_bytes([*c, *d]) as usize)?;
-        if u16::from_le_bytes([*a, *b]) == 4 {
-            return Some(u32::from_le_bytes(value.get(..4)?.try_into().ok()?));
-        }
-        records = tail;
-    }
-    None
+fn html_entry(e: &Entry) -> bool {
+    !e.is_system()
+        && !e.is_dir()
+        && e.path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ["htm", "html", "xhtml", "shtml", "xht"]
+                .iter()
+                .any(|html| ext.eq_ignore_ascii_case(html))
+        })
 }
 
-fn build(path: &Path, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
-    let reader = ChmlibReader::open(path).map_err(|_| anyhow::anyhow!("打开 CHM 失败"))?;
-    let encoding = encoding_for_lcid(system_lcid(&reader).unwrap_or(reader.header_lcid()));
-    let toc = Toc::read(&reader, encoding)?;
+fn read_page(chm: &Chm, entry: &Entry) -> Result<Vec<u8>, PageSourceError> {
+    chm.container()
+        .read_range(entry, 0..entry.length.min(16 * 1024 * 1024))
+        .map_err(|_| PageSourceError {
+            path: entry.path.clone(),
+            message: "读取失败".into(),
+        })
+}
+
+fn build_chm(chm: &Chm, paths: &PathIndex, dir: &Path, book: BookId) -> Result<(BookIndex, Toc)> {
+    let encoding = chm
+        .default_encoding()
+        .map_err(|_| anyhow::anyhow!("读取编码失败"))?;
+    let toc = Toc::read(chm, paths)?;
+    let reader = chm.container();
+    // 与桌面宿主使用相同的页面范围、读取上限和目录来源。
     let mut entries = reader
         .entries()
         .iter()
-        .filter(|e| {
-            let path = e.path.to_ascii_lowercase();
-            path.ends_with(".htm") || path.ends_with(".html")
-        })
+        .filter(|e| html_entry(e))
         .collect::<Vec<_>>();
-    entries.sort_by_key(|e| e.offset);
+    entries.sort_unstable_by_key(|e| (e.offset, &e.path));
     let total = entries.len();
     let pages = entries.into_iter().map(|entry| {
-        let bytes = reader.read(entry).map_err(|_| PageSourceError {
-            path: entry.path.clone(),
-            message: "读取失败".into(),
-        })?;
+        let bytes = read_page(chm, entry)?;
         let html = decode(&bytes, detect_page_encoding(&bytes, encoding));
         let page = extract_text(&html);
-        let section = toc.pages.get(&entry.path.to_lowercase());
+        let section = toc.pages.get(&entry.path);
         let title = section
             .and_then(|s| s.titles.last())
             .filter(|s| !s.is_empty())
@@ -150,6 +153,13 @@ impl Stats {
     }
 }
 
+struct BookStats {
+    label: String,
+    build: Duration,
+    normal: Stats,
+    questions: Stats,
+}
+
 #[derive(Default)]
 struct Report {
     acceptance: Stats,
@@ -164,7 +174,7 @@ struct Report {
 }
 
 impl Report {
-    fn evaluate(&mut self, book_path: &Path, gold: Gold) -> Result<()> {
+    fn evaluate(&mut self, book_path: &Path, gold: Gold) -> Result<BookStats> {
         let mut ids = HashSet::new();
         let mut queries = HashSet::new();
         for case in &gold.queries {
@@ -203,12 +213,14 @@ impl Report {
         ensure!(gold.book_sha256 == book, "书与金标的 SHA-256 不符");
         let tmp = tempfile::tempdir()?;
         let start = Instant::now();
-        let (index, toc) = build(book_path, &tmp.path().join("index"), book)?;
+        let chm = Chm::open_path(book_path).map_err(|_| anyhow::anyhow!("打开 CHM 失败"))?;
+        let reader = chm.container();
+        let paths = PathIndex::build(reader.as_ref());
+        let (index, toc) = build_chm(&chm, &paths, &tmp.path().join("index"), book)?;
         let duration = start.elapsed();
         self.books += 1;
         self.build += duration;
         let label = gold.queries[0].id.split('-').next().unwrap_or_default();
-        println!("{label} 建索引 {:.3} s", duration.as_secs_f64());
         let mut normal = Stats::default();
         let mut questions = Stats::default();
         for case in &gold.queries {
@@ -232,16 +244,30 @@ impl Report {
                 scope,
                 limit: 10,
             };
-            let relevant = case
-                .relevant
-                .iter()
-                .map(|r| (r.path.to_lowercase(), r.grade))
-                .collect::<HashMap<_, _>>();
-            ensure!(
-                relevant.values().any(|g| *g == 2) && relevant.values().all(|g| matches!(g, 1 | 2)),
-                "{} 等级错误",
-                case.id
-            );
+            let mut relevant = HashMap::new();
+            let mut has_grade_two = false;
+            for page in &case.relevant {
+                ensure!(matches!(page.grade, 1 | 2), "{} 等级错误", case.id);
+                has_grade_two |= page.grade == 2;
+                let path = match paths.lookup_unique(&page.path) {
+                    Some(id) => &reader.entries()[id].path,
+                    None => {
+                        // 逐书开发集仍将缺页计作未命中，但不能按条目顺序消歧。
+                        ensure!(
+                            paths.lookup(&page.path).is_none(),
+                            "{} 目标页有歧义",
+                            case.id
+                        );
+                        &page.path
+                    }
+                };
+                ensure!(
+                    relevant.insert(path, page.grade).is_none(),
+                    "{} 目标页重复",
+                    case.id
+                );
+            }
+            ensure!(has_grade_two, "{} 等级错误", case.id);
             let ideal = relevant.values().copied().collect::<Vec<_>>();
             let start = Instant::now();
             let hits = index
@@ -251,7 +277,7 @@ impl Report {
             let grades = hits
                 .hits
                 .iter()
-                .map(|h| relevant.get(&h.path.to_lowercase()).copied().unwrap_or(0))
+                .map(|h| relevant.get(&h.path).copied().unwrap_or(0))
                 .collect::<Vec<_>>();
             if case.kind == "variant" {
                 let simplified = zhconv::zhconv(&case.q, zhconv::Variant::ZhHans);
@@ -290,9 +316,12 @@ impl Report {
                     .add(&grades, &ideal, time);
             }
         }
-        normal.print(label);
-        questions.print(&format!("{label}/question"));
-        Ok(())
+        Ok(BookStats {
+            label: label.to_owned(),
+            build: duration,
+            normal,
+            questions,
+        })
     }
 }
 
@@ -323,14 +352,22 @@ fn read_gold(dir: &Path) -> Result<Vec<Gold>> {
 
 fn evaluate(root: &Path, books: Vec<Gold>) -> Result<Report> {
     let mut report = Report::default();
-    println!("组别 n Top-1 Top-3 Top-10 grade2@3 nDCG@10 p50(ms) p95(ms)");
+    let mut results = Vec::new();
     for gold in books {
         let book = root.join(&gold.book);
         if !book.try_exists()? {
             println!("SKIPPED（缺少 {}）", gold.book);
             continue;
         }
-        report.evaluate(&book, gold)?;
+        results.push(report.evaluate(&book, gold)?);
+    }
+    // 后续书籍的标注也可能无效，全部评测成功后再输出逐书成绩。
+    println!("组别 n Top-1 Top-3 Top-10 grade2@3 nDCG@10 p50(ms) p95(ms)");
+    for result in results {
+        let label = result.label;
+        println!("{label} 建索引 {:.3} s", result.build.as_secs_f64());
+        result.normal.print(&label);
+        result.questions.print(&format!("{label}/question"));
     }
     Ok(report)
 }
@@ -381,13 +418,31 @@ fn run(root: &Path, dirs: &[PathBuf]) -> Result<Report> {
     evaluate(root, merge(sets)?)
 }
 
-fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|flag| flag.to_string_lossy().starts_with("--library-"))
+    {
+        // 独立进程的隐私边界。包括 RUST_BACKTRACE 在内，底层诊断不得进入报告。
+        std::panic::set_hook(Box::new(|_| eprintln!("跨书评测无效")));
+        if library::command(&args).is_err() {
+            eprintln!("跨书评测无效");
+            return std::process::ExitCode::FAILURE;
+        }
+    } else if let Err(error) = single_book(args.into_iter()) {
+        eprintln!("Error: {error:#}");
+        return std::process::ExitCode::FAILURE;
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn single_book(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut dirs = Vec::new();
     while let Some(flag) = args.next() {
         ensure!(
             flag == "--gold-dir",
-            "用法 chimera-search-eval [--gold-dir <目录>]..."
+            "用法 chimera-search-eval [--gold-dir <目录>]... | --library-dev | --library-gold <清单> | --library-preflight <清单> [冻结文件] | --library-freeze <清单> <冻结文件> | --library-summary <清单> <冻结文件>"
         );
         dirs.push(PathBuf::from(args.next().context("--gold-dir 缺少目录")?));
     }

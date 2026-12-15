@@ -1,10 +1,9 @@
 //! 书库选择、本地页读取与目录节点映射。
 
 use std::collections::{BTreeSet, HashMap};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
 use anyhow::{Context, anyhow};
@@ -20,6 +19,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::commands::{Failure, MAX_ARG_CHARS, Result, check_length};
+
+mod snapshot;
 
 const APP_ID: &str = "io.github.rene.chimera";
 const MAX_HTML_BYTES: u64 = 16 * 1024 * 1024;
@@ -62,7 +63,7 @@ pub(crate) fn open_store() -> anyhow::Result<Store> {
     Store::open_read_only(&dir.join("store.sqlite")).context("Cannot read the library")
 }
 
-pub(crate) fn index_path(id: &BookId) -> anyhow::Result<PathBuf> {
+pub(crate) fn index_paths(id: &BookId) -> anyhow::Result<(PathBuf, PathBuf)> {
     let dir = env_path("CHIMERA_CACHE_DIR")
         .or_else(|| platform_dir(true))
         .context("Cannot locate the app cache directory. Set CHIMERA_CACHE_DIR.")?;
@@ -71,7 +72,8 @@ pub(crate) fn index_path(id: &BookId) -> anyhow::Result<PathBuf> {
         .canonicalize()
         .context("Cannot resolve the cache root")?;
     let indexes = cache_subdirectory(&root, &root, "indexes")?;
-    cache_subdirectory(&root, &indexes, id.as_str())
+    let directory = cache_subdirectory(&root, &indexes, id.as_str())?;
+    Ok((root, directory))
 }
 
 fn cache_subdirectory(root: &Path, parent: &Path, name: &str) -> anyhow::Result<PathBuf> {
@@ -175,6 +177,7 @@ pub(crate) struct Book {
     pub(crate) chm: Chm,
     pub(crate) id: BookId,
     pub(crate) file: PathBuf,
+    original: Arc<FileSource>,
     paths: PathIndex,
     path_encoding: &'static Encoding,
     document_encoding: &'static Encoding,
@@ -185,12 +188,12 @@ impl Book {
         check_book_path(selector)?;
         let path = Path::new(selector);
         match path.metadata() {
-            Ok(_) => Self::from_path(path, open_store().ok().as_ref()),
+            Ok(_) => Self::from_path(path),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let store = open_store()?;
                 let books = store.books().context("Cannot list library books")?;
                 if let Some(book) = select_saved(&books, selector)? {
-                    Self::from_saved(book, &store)
+                    Self::from_saved(book)
                 } else if path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("chm"))
@@ -218,11 +221,11 @@ impl Book {
             .iter()
             .find(|book| &book.id == id)
             .ok_or_else(|| Failure::MissingBook(format!("No library book has BookId {id}")))?;
-        Self::from_saved(book, &store)
+        Self::from_saved(book)
     }
 
-    fn from_saved(book: &SavedBook, store: &Store) -> Result<Self> {
-        let opened = Self::from_path(&book.path, Some(store))?;
+    fn from_saved(book: &SavedBook) -> Result<Self> {
+        let opened = Self::from_path(&book.path)?;
         if opened.id != book.id {
             return Err(Failure::MissingBook(
                 "The registered file's BookId has changed".into(),
@@ -231,7 +234,7 @@ impl Book {
         Ok(opened)
     }
 
-    fn from_path(path: &Path, store: Option<&Store>) -> Result<Self> {
+    fn from_path(path: &Path) -> Result<Self> {
         check_book_path(&path.to_string_lossy())?;
         let context = || format!("Cannot open {}", path.display());
         let file = path
@@ -244,25 +247,58 @@ impl Book {
             anyhow::ensure!(metadata.is_file(), "The book path must be a regular file");
             let source = Arc::new(FileSource::open(&file)?);
             let chm = Chm::open(source.clone())?;
-            let document_encoding = chm.default_encoding()?;
-            let path_encoding = encoding_for_lcid(chm.container().header_lcid());
-            let cached = cached_id(store, &file, &metadata).or_else(|| {
-                (file != path)
-                    .then(|| cached_id(store, path, &metadata))
-                    .flatten()
-            });
-            let id = cached.map_or_else(|| hash_source(source.as_ref()), Ok)?;
-            let paths = PathIndex::build(chm.container().as_ref());
-            Ok(Self {
-                chm,
-                id,
-                file,
-                paths,
-                path_encoding,
-                document_encoding,
-            })
+            // 同路径、同长度、同修改时间仍可能换书，只信任解析所用句柄的内容。
+            let id = hash_source(source.as_ref())?;
+            Self::from_chm(chm, id, file, source)
         };
         open().with_context(context).map_err(Failure::Book)
+    }
+
+    fn from_chm(
+        chm: Chm,
+        id: BookId,
+        file: PathBuf,
+        original: Arc<FileSource>,
+    ) -> anyhow::Result<Self> {
+        let document_encoding = chm.default_encoding()?;
+        let path_encoding = encoding_for_lcid(chm.container().header_lcid());
+        let paths = PathIndex::build(chm.container().as_ref());
+        Ok(Self {
+            chm,
+            id,
+            file,
+            original,
+            paths,
+            path_encoding,
+            document_encoding,
+        })
+    }
+
+    // 打开书时解析的目录项、编码和解压缓存可能早于 BookId，全部从校验后的副本重建。
+    pub(crate) fn into_index_snapshot(self, root: &Path) -> Result<(Self, Toc)> {
+        drop((self.chm, self.paths));
+        let snapshot = snapshot::Snapshot::capture(root, self.original.as_ref(), &self.id)
+            .context("Cannot copy the index source")
+            .map_err(Failure::Index)?;
+        let chm = Chm::open(snapshot.clone()).map_err(|e| Failure::Index(e.into()))?;
+        let book =
+            Self::from_chm(chm, self.id, self.file, self.original).map_err(Failure::Index)?;
+        let toc = Toc::load(&book)?;
+        // 目录解析允许回退，不能让副本的读错误被当成缺失目录。
+        snapshot.check_reads().map_err(Failure::Index)?;
+        Ok((book, toc))
+    }
+
+    // 发布前继续拒绝持续改写、截短和追加。路径可能已被替换，只复核原句柄。
+    pub(crate) fn verify_source(&self) -> anyhow::Result<()> {
+        let id = hash_source(self.original.as_ref()).context("Cannot verify the index source")?;
+        anyhow::ensure!(id == self.id, "The source changed while building the index");
+        // FileSource 的长度固定在打开时。截短会让哈希读取失败，追加需单独确认原末尾。
+        match self.original.read_at(self.original.len(), &mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(()),
+            Err(e) => Err(e).context("Cannot verify the index source length"),
+            Ok(()) => anyhow::bail!("The source grew while building the index"),
+        }
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<&Entry> {
@@ -337,32 +373,19 @@ fn select_saved<'a>(books: &'a [SavedBook], selector: &str) -> Result<Option<&'a
     Ok(matched)
 }
 
-fn cached_id(store: Option<&Store>, path: &Path, metadata: &std::fs::Metadata) -> Option<BookId> {
-    let mtime = unix_seconds(metadata.modified().ok()?);
-    store?
-        .cached_book_id(path, metadata.len(), mtime)
-        .ok()
-        .flatten()
-}
-
-fn unix_seconds(time: SystemTime) -> i64 {
-    let seconds = match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => i128::from(duration.as_secs()),
-        Err(error) => {
-            let duration = error.duration();
-            -i128::from(duration.as_secs()) - i128::from(duration.subsec_nanos() != 0)
-        }
-    };
-    seconds.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
-}
-
 fn hash_source(source: &dyn RandomAccess) -> io::Result<BookId> {
+    copy_and_hash(source, io::sink())
+}
+
+fn copy_and_hash(source: &dyn RandomAccess, mut output: impl Write) -> io::Result<BookId> {
     let mut sha256 = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
+    let len = source.len();
     let mut offset = 0;
-    while offset < source.len() {
-        let count = (source.len() - offset).min(buffer.len() as u64) as usize;
+    while offset < len {
+        let count = (len - offset).min(buffer.len() as u64) as usize;
         source.read_at(offset, &mut buffer[..count])?;
+        output.write_all(&buffer[..count])?;
         sha256.update(&buffer[..count]);
         offset += count as u64;
     }
@@ -514,6 +537,39 @@ impl Toc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_discards_parser_and_toc_from_before_identification() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/chm-built/chmcmd/basic-utf8.chm");
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/chm-src/basic-utf8/expected.json"
+        ))
+        .unwrap();
+        let original = Arc::new(FileSource::open(&source).unwrap());
+        let id = hash_source(original.as_ref()).unwrap();
+        // 模拟初次解析及其缓存取到了别的版本，计算 BookId 时已经恢复。
+        let other = Chm::open(Arc::new(chimera_chm::BytesSource::new(
+            include_bytes!("../../../fixtures/chm-built/chmcmd/anchors.chm").as_slice(),
+        )))
+        .unwrap();
+        let stale = Book::from_chm(other, id, source, original).unwrap();
+        assert!(Toc::load(&stale).unwrap().scope("Photo notes").is_ok());
+        let (book, toc) = stale.into_index_snapshot(root.path()).unwrap();
+        let path = expected["search"][0]["expect_paths"][0].as_str().unwrap();
+        let page = book.page_text(book.entry(path).unwrap()).unwrap();
+        assert!(
+            page.text
+                .contains(expected["search"][0]["q"].as_str().unwrap())
+        );
+        let node = toc.scope("/Signal Station/Beacon").unwrap();
+        assert!(toc.ancestors(path).contains(&node));
+        assert!(toc.scope("Photo notes").is_err());
+        assert!(book.entry("/chapter.htm").is_none());
+        drop(book);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
 
     #[test]
     fn windows_path_namespaces_are_classified_without_io() {

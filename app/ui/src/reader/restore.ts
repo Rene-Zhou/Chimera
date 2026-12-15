@@ -3,44 +3,51 @@
  * 及其阅读位置）记入设置 `session.tabs`，重启后按顺序重新打开并激活原来的标签。
  *
  * - 保存文件路径、BookId、Locator 和独立的查询串，不保存会话凭证或内容地址；
- * - 每个标签各自 `open_book` 取得独立会话（与新建标签相同的隔离规则）；文件已移动或校验失败的标签跳过，
- *   结束时提示一次；文件内容变了（BookId 不同）时只打开书，不恢复旧位置；
- * - 恢复期间不保存，避免把部分结果写回；用户关闭全部标签后保存空列表，下次启动不再恢复。
+ * - 只恢复当前书库中可见的书，以最新路径按 BookId 校验并为每个标签取得独立会话。
+ *   已移出书库的标签静默跳过，文件不可用或校验失败时在结束后提示一次；
+ * - 恢复期间不写回部分结果，手动切换只改原快照的活动下标；关闭全部标签后保存空列表。
  */
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { errorCode, invokeCommand } from "../ipc/client";
-import { documentQuery, entryPath, pageUrl, queryContainsSession } from "../lib/paths";
-import { adoptOpened } from "../state/actions";
-import { useBooks } from "../state/books";
-import { useLibrary } from "../state/library";
+import { documentQuery, queryContainsSession } from "../lib/paths";
+import { restoreBookTab } from "../state/actions";
+import { libraryFile, useLibrary } from "../state/library";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
 import { useTabs } from "../state/tabs";
 import { notify } from "../state/ui";
 
 const SAVE_DEBOUNCE_MS = 800;
 let restoring = false;
+let waitingForLibrary = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSaved = "";
-
-function fileFor(book: string, session: string): string | null {
-  return useLibrary.getState().books.find((b) => b.book === book)?.file ?? useBooks.getState().sessions[session]?.info.file ?? null;
-}
 
 /** 当前标签的快照。 */
 export function snapshotTabs(): SavedTabs {
   const { tabs, activeId } = useTabs.getState();
+  // 关闭时还要向书页采集位置。按 remove 的规则预选右邻或最后一页，
+  // 即使在采集结束前退出，也不恢复正在关闭的标签。
+  const current = tabs.findIndex(t => t.id === activeId);
+  const selected = tabs[current]?.closing
+    ? (tabs.slice(current + 1).find(t => !t.closing) ?? tabs.slice(0, current).reverse().find(t => !t.closing))?.id
+    : activeId;
   const out: SavedTab[] = [];
   let active = 0;
   for (const tab of tabs) {
-    if (out.length >= MAX_SAVED_TABS) break;
-    const file = fileFor(tab.bookId, tab.session);
+    if (tab.closing || (out.length >= MAX_SAVED_TABS && tab.id !== selected)) continue;
+    const file = libraryFile(tab.bookId);
     if (!file) continue;
-    if (tab.id === activeId) active = out.length;
+    if (tab.id === selected) {
+      if (out.length === MAX_SAVED_TABS) out.pop();
+      active = out.length;
+    }
     let locator: Locator | null = null;
     if (tab.kind === "page" && tab.path) {
       const pos = tab.position;
-      locator = pos && pos.book === tab.bookId && pos.path === tab.path ? pos : { book: tab.bookId, path: tab.path, ...(tab.fragment ? { fragment: tab.fragment } : {}) };
+      const target = tab.pendingReveal?.locator;
+      if (pos && pos.book === tab.bookId && pos.path === tab.path) locator = pos;
+      else if (target?.path === tab.path) locator = { book: tab.bookId, ...target };
+      else locator = { book: tab.bookId, path: tab.path, ...(tab.fragment ? { fragment: tab.fragment } : {}) };
     }
     const saved: SavedTab = { file, book: tab.bookId, kind: tab.kind, locator };
     const query = documentQuery(tab.docUrl);
@@ -50,76 +57,99 @@ export function snapshotTabs(): SavedTabs {
   return { tabs: out, active };
 }
 
-export function saveTabsNow() {
-  if (timer) clearTimeout(timer);
-  timer = null;
-  if (restoring || !useSettings.getState().loaded) return;
-  const snap = snapshotTabs();
+function commitTabs(snap: SavedTabs) {
   const key = JSON.stringify(snap);
   if (key === lastSaved) return;
   lastSaved = key;
   useSettings.getState().set("sessionTabs", snap);
 }
 
-/** 订阅标签变化（防抖保存），返回注销函数。 */
+export function saveTabsNow() {
+  if (timer) clearTimeout(timer);
+  timer = null;
+  if (restoring || !useSettings.getState().loaded) return;
+  // 启动时无法判定可见性，不能把尚未恢复的快照覆盖成空列表。
+  if ((!lastSaved || waitingForLibrary) && !useTabs.getState().tabs.length) return;
+  commitTabs(snapshotTabs());
+}
+
+/** 移出或重新定位不会关闭现有标签，也需要更新重启快照。 */
 export function watchTabsForRestore(): () => void {
-  return useTabs.subscribe((s, prev) => {
-    if (s.tabs === prev.tabs && s.activeId === prev.activeId) return;
+  const schedule = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(saveTabsNow, SAVE_DEBOUNCE_MS);
+  };
+  const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.tabs.length) waitingForLibrary = false;
+    // 系统正常退出可能没有 pagehide。标签选择和增删在本次操作内提交，
+    // 位置等高频变化才防抖，到期时重新读取当前状态。
+    if (s.activeId !== prev.activeId || s.tabs.length !== prev.tabs.length ||
+        s.tabs.some((t, i) => t.closing !== prev.tabs[i]?.closing)) saveTabsNow();
+    else if (s.tabs !== prev.tabs) schedule();
   });
+  const offLibrary = useLibrary.subscribe((s, prev) => {
+    if (waitingForLibrary && s.status === "ready") void restoreTabs();
+    if (s.revision !== prev.revision && useTabs.getState().tabs.length) saveTabsNow();
+  });
+  return () => {
+    offTabs();
+    offLibrary();
+    if (timer) clearTimeout(timer);
+    timer = null;
+  };
 }
 
 /**
  * 重新打开上次的标签。已经有标签（例如系统打开请求先到）时什么也不做。返回恢复的标签数。
  */
 export async function restoreTabs(): Promise<number> {
+  if (restoring) return 0;
+  waitingForLibrary = false;
   const saved = useSettings.getState().sessionTabs;
   lastSaved = JSON.stringify(saved);
   if (!saved || saved.tabs.length === 0 || useTabs.getState().tabs.length > 0) return 0;
   restoring = true;
   let failed = 0;
   let restored = 0;
-  let activeId: string | null = null;
+  const ids = new Map<string, number>();
+  let target: string | undefined;
+  let selected = false;
+  // restoreBookTab 只追加后台标签。仅 activate 保持 tabs 引用不变，
+  // 因此可以区分用户选择和首个恢复标签的自动激活。
+  const offSelection = useTabs.subscribe((s, prev) => {
+    if (s.tabs !== prev.tabs || !s.activeId || !useSettings.getState().loaded) return;
+    const index = ids.get(s.activeId);
+    if (index === undefined) return;
+    selected = true;
+    commitTabs({ ...saved, active: index });
+  });
   try {
+    const library = useLibrary.getState();
+    if (library.status !== "ready" && !await library.refresh()) {
+      waitingForLibrary = !useTabs.getState().tabs.length;
+      return 0;
+    }
+    if (useTabs.getState().tabs.length) return 0;
     for (const [i, entry] of saved.tabs.entries()) {
-      let opened;
       try {
-        opened = await invokeCommand("open_book", entry.locator ? { path: entry.file, locator: entry.locator } : { path: entry.file });
-      } catch (e) {
-        // 位置失效（页面不存在等）时退回只打开书。
-        // Rust 对书已替换（BookId 改变）和页面已删除均返回 not_found。
-        if (entry.locator && (errorCode(e) === "not_found" || errorCode(e) === "invalid_input")) {
-          try {
-            opened = await invokeCommand("open_book", { path: entry.file });
-          } catch {
-            failed += 1;
-            continue;
-          }
-        } else {
-          failed += 1;
-          continue;
-        }
+        const tab = await restoreBookTab(entry);
+        if (!tab) continue;
+        restored += 1;
+        ids.set(tab.id, i);
+        if (i === saved.active) target = tab.id;
+      } catch {
+        failed += 1;
       }
-      if (opened.info.book !== entry.book && opened.locator) {
-        // 不会发生（Rust 校验 locator.book），防御性处理：内容变了就不用旧位置。
-        opened = { ...opened, locator: null };
-      }
-      // 只在 Rust 校验并返回原书的定位时恢复查询，回退到默认页时丢弃旧参数。
-      if (opened.locator && entry.query !== undefined) {
-        const url = pageUrl(opened.content_base, entryPath(opened.locator.path), opened.locator.fragment, entry.query);
-        if (url) opened = { ...opened, url };
-      }
-      const tab = adoptOpened(opened, { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: entry.kind === "home" });
-      restored += 1;
-      if (i === saved.active) activeId = tab.id;
     }
   } finally {
+    offSelection();
+    if (!selected && restored) {
+      const tabs = useTabs.getState();
+      target ??= tabs.tabs[0]?.id;
+      if (target) tabs.activate(target);
+    }
     restoring = false;
   }
-  const tabs = useTabs.getState();
-  const target = activeId ?? tabs.tabs[0]?.id;
-  if (target) tabs.activate(target);
   if (failed > 0) notify(i18n.t("restore.failed", { count: failed }), "info");
   void useLibrary.getState().refresh();
   return restored;

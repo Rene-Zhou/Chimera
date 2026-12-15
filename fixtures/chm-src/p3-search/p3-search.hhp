@@ -1,0 +1,14 @@
+[OPTIONS]
+Compiled file=p3-search.chm
+Title=Hilltop Signals
+Default topic=index.htm
+Language=0x409 English (United States)
+Contents file=contents.hhc
+
+[FILES]
+index.htm
+beacon.htm
+sos.htm
+log.htm
+lamp.htm
+noise.htm

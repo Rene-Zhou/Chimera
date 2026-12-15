@@ -4,14 +4,15 @@ use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::time::SystemTime;
 
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Book, BookId, Locator, Result, V1ImportReport, book_params, database_error, encode_locator,
-    format_error, insert_bookmark, read_settings, unix_seconds, write_settings,
+    Book, BookId, BookLocation, LibraryRevision, Locator, Result, Store, Update, V1ImportReport,
+    database_error, encode_locator, encode_path, format_error, insert_bookmark, read_settings,
+    unix_seconds, write_settings,
 };
 
 const COCOA_EPOCH: f64 = 978_307_200.0;
@@ -197,17 +198,84 @@ impl Import {
         import
     }
 
-    pub(super) fn save(mut self, tx: &Transaction<'_>) -> Result<V1ImportReport> {
+    pub(super) fn save(
+        mut self,
+        tx: &Transaction<'_>,
+        revision: LibraryRevision,
+    ) -> Result<V1ImportReport> {
+        // 对同一份事务快照逐路径检查外部冲突。本批先登记的书不能使后续项
+        // “过期”，同一 ID 的另一份副本也不能跳过自己的路径检查。
+        let mut accepted = Vec::new();
+        let mut seen = HashSet::new();
+        let mut claims = Vec::new();
+        let mut existing = BTreeMap::new();
+        let mut displaced = Vec::new();
+        let mut verified = HashSet::new();
         for imported in self.books {
             let book = &imported.book;
+            if !revision.current(tx, book)? {
+                self.report
+                    .skipped
+                    .push(format!("{}：导入期间书库归属已变更", book.path.display()));
+                continue;
+            }
+            verified.insert((book.id.to_string(), encode_path(&book.path)));
+            accepted.push(imported);
+        }
+        // 先判定整批的时效，再核对升级时离线的重复归属，最后按同一份结果规划迁移。
+        for imported in &accepted {
+            Store::confirm_owner(tx, &imported.book)?;
+        }
+        for (index, imported) in accepted.iter().enumerate() {
+            let book = &imported.book;
+            if seen.insert(book.id.clone()) {
+                match Store::location(tx, &book.id)? {
+                    BookLocation::Unregistered => {
+                        claims.push(index);
+                    }
+                    BookLocation::Visible(path) if path != book.path => {
+                        existing.entry(path).or_insert_with(Vec::new).push(index);
+                    }
+                    BookLocation::Hidden => {
+                        if let Some(owner) = recovery_owner(tx, book)? {
+                            displaced.push((index, owner));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.report.books = claims.len();
+        // 旧写者可能已经登记了替代书。只有同批也核实了原址现任所有者，
+        // 才能迁回因重复归属被自动隐藏的书。两者顺序无关，均不计入新增。
+        for (index, owner) in displaced {
+            if verified.contains(&owner) {
+                claims.push(index);
+            }
+        }
+        // 普通重试不挪动 v2 已登记的副本，也不会复活用户移出的 ID。
+        let mut next = 0;
+        while next < claims.len() {
+            let target = &accepted[claims[next]].book.path;
+            if let Some(displaced) = existing.remove(target) {
+                claims.extend(displaced);
+            }
+            next += 1;
+        }
+        // 从迁移链尾开始腾出位置，中途不会为同批迁移的书排队清理。
+        for index in claims.into_iter().rev() {
+            let book = &accepted[index].book;
+            let location = Store::location(tx, &book.id)?;
+            let mut saved = book.clone();
+            if location != BookLocation::Unregistered {
+                saved.last_opened_at = None;
+            }
+            Store::register_at(tx, &saved, &location, Update::Register)?;
+        }
+        // 各旧路径的阅读数据和旁文件仍需合并，已有的 v2 阅读数据优先。
+        for imported in accepted {
+            let book = &imported.book;
             let id = book.id.as_str();
-            self.report.books += tx
-                .execute(
-                    "INSERT INTO books (id, path, title, size, mtime, added_at, last_opened_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
-                    book_params(book),
-                )
-                .map_err(database_error)?;
             if let Some(last_opened_at) = book.last_opened_at {
                 tx.execute(
                     "UPDATE books SET last_opened_at = ?2 WHERE id = ?1 AND last_opened_at IS NULL",
@@ -376,19 +444,43 @@ impl Import {
     }
 }
 
+// 新址必须空闲，不能用旧数据覆盖用户后来在该处的登记。显式移出、
+// 重新登记或原址所有者的变化都会作废自动隐藏凭据。
+fn recovery_owner(tx: &Transaction<'_>, book: &Book) -> Result<Option<(String, Vec<u8>)>> {
+    tx.query_row(
+        "SELECT owner.id, owner.path FROM library_displaced d
+         JOIN books owner ON owner.id = d.owner_id
+         JOIN books hidden ON hidden.id = d.book_id
+         WHERE d.book_id = ?1 AND hidden.in_library = 0
+           AND owner.in_library = 1 AND owner.path = hidden.path
+           AND NOT EXISTS (SELECT 1 FROM books WHERE in_library = 1 AND path = ?2)",
+        params![book.id.as_str(), encode_path(&book.path)],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(database_error)
+}
+
 fn load_book(
     path: &Path,
     hash_book: &dyn Fn(&Path) -> io::Result<BookId>,
     now: i64,
     last_opened_at: Option<i64>,
 ) -> io::Result<Book> {
-    let metadata = path.metadata()?;
+    // 旁文件仍按 v1 原路径和大小匹配，书库则只登记实际读取的规范路径。
+    let canonical = path.canonicalize()?;
+    let metadata = canonical.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(ErrorKind::InvalidData, "书路径不是普通文件"));
     }
+    // 哈希回调仍接收用户指定的原路径，保留宿主对扩展名和路径类型的校验。
+    let id = hash_book(path)?;
+    if path.canonicalize()? != canonical {
+        return Err(io::Error::other("计算内容哈希期间书路径已变更"));
+    }
     Ok(Book {
-        id: hash_book(path)?,
-        path: path.to_owned(),
+        id,
+        path: canonical,
         title: path
             .file_name()
             .unwrap_or(path.as_os_str())

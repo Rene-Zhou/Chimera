@@ -23,6 +23,7 @@ import i18n from "../i18n";
 import { adoptOpened, bindingCurrent, capturePositionOf, closeSession, confirmDocument, forgetRecordedPosition, isActiveTab, loadIndex, newHomeTab, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
 import { bookData, tocModel } from "./books";
 import { limitsFor, takeNavigate, takeSensitive } from "./limits";
+import { libraryFile, useLibrary, withBookOperation } from "./library";
 import { callHooks } from "./readerHooks";
 import { runShortcut } from "./shortcuts";
 import { tabById, useTabs, type Tab } from "./tabs";
@@ -164,27 +165,35 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
  * 来源标签已关闭、已导航到别的页面或换了书时，结果一律丢弃，并关闭为它创建的目标会话。
  */
 async function crossBook(tab: Tab, href: string, newTab: boolean, binding: FrameBinding) {
-  let opened;
-  try {
-    opened = await invokeCommand("resolve_open_book", { session: tab.session, href });
-  } catch (e) {
-    if (bindingCurrent(binding)) notify(i18n.t(`errors.crossBook.${errorCode(e)}`, { defaultValue: i18n.t("errors.crossBook.default") }));
-    return;
-  }
-  let current = bindingCurrent(binding);
-  if (current && !newTab) {
-    // 在原标签换书：先采集原书的位置（F11），再核对一次绑定。
-    await capturePositionOf(current);
-    current = bindingCurrent(binding);
-  }
-  if (!current) {
-    // 来源已关闭、正在关闭、已导航或换书：目标会话从未交给任何标签，直接释放（失败时统一提示）。
-    void closeSession(opened.session);
-    return;
-  }
-  // 请求发起后来源转到后台：新标签在后台打开，不抢占前台。
-  if (newTab) adoptOpened(opened, { newTab: true, after: current.id, activate: isActiveTab(current.id) });
-  else adoptOpened(opened, { newTab: false, replace: current });
+  return withBookOperation(undefined, "file", async (valid, finishWrite) => {
+    if (!bindingCurrent(binding)) return;
+    let opened;
+    try {
+      opened = await invokeCommand("resolve_open_book", { session: tab.session, href });
+    } catch (e) {
+      finishWrite();
+      if (errorCode(e) === "not_found" && bindingCurrent(binding)) await useLibrary.getState().refresh();
+      if (bindingCurrent(binding)) notify(i18n.t(`errors.crossBook.${errorCode(e)}`, { defaultValue: i18n.t("errors.crossBook.default") }));
+      return;
+    }
+    const { book, file, title } = opened.info;
+    finishWrite({ book, file, title });
+    if (valid()) void useLibrary.getState().refresh();
+    let current = bindingCurrent(binding);
+    if (valid() && current && !newTab) {
+      // 在原标签换书：先采集原书的位置（F11），再核对一次绑定。
+      await capturePositionOf(current);
+      current = bindingCurrent(binding);
+    }
+    if (!current || !valid() || libraryFile(book) !== file) {
+      // 来源已失效，或目标已移出或改址。释放从未交给任何标签的会话。
+      void closeSession(opened.session);
+      return;
+    }
+    // 请求发起后来源转到后台：新标签在后台打开，不抢占前台。
+    if (newTab) adoptOpened(opened, { newTab: true, after: current.id, activate: isActiveTab(current.id) });
+    else adoptOpened(opened, { newTab: false, replace: current });
+  });
 }
 
 /**

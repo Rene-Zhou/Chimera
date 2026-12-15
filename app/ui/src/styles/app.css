@@ -86,12 +86,12 @@
   .ph h2 { margin: 0; font-size: 13px; font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .pbody { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; }
   .field { flex: none; display: flex; align-items: center; gap: 6px; height: 30px; margin: 0 10px 8px; padding: 0 8px; border-radius: var(--ch-radius-md); background: var(--ch-bg-surface); border: 1px solid var(--ch-border-strong); color: var(--ch-fg-subtle); }
-  .field:focus-within { border-color: var(--ch-accent); box-shadow: 0 0 0 3px var(--ch-accent-soft); }
+  .field:has(input:focus) { border-color: var(--ch-focus-ring); box-shadow: 0 0 0 1px var(--ch-focus-ring); }
   .field input { flex: 1; min-width: 0; border: 0; background: none; height: 100%; color: var(--ch-fg); }
   .field input:focus-visible, .dialog:focus-visible { outline: none; }
   .field input::placeholder { color: var(--ch-fg-subtle); }
   .field .ibtn { width: 22px; height: 22px; }
-  .note { margin: 12px 14px; color: var(--ch-fg-muted); font-size: 12px; }
+  .note { overflow-wrap: anywhere; margin: 12px 14px; color: var(--ch-fg-muted); font-size: 12px; }
   .link-btn { color: var(--ch-accent); }
   .link-btn:hover { text-decoration: underline; }
 
@@ -112,7 +112,17 @@
   mark.hl { background: var(--ch-mark); color: var(--ch-mark-fg); border-radius: 2px; padding: 0 1px; }
 
   /* 搜索 */
-  .sopts { display: flex; align-items: center; gap: 6px; margin: 0 10px 10px; flex-wrap: wrap; }
+  .sopts .seg { flex: 1 0 100%; }
+  .sopts .seg button { flex: 1; padding: 0 4px; }
+  .sopts .chip-toggle { padding-inline: 5px; }
+  .subtree { display: flex; align-items: center; gap: 6px; width: 100%; padding: 4px 6px; color: var(--ch-fg-muted); font-size: 12px; border-radius: var(--ch-radius-sm); }
+  .subtree:hover, .scope-option:hover, .add-book:hover { background: var(--ch-bg-hover); }
+  .subtree span, .sbook .book-title { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+  .palette.scope-picker { height: min(440px, 80vh); width: min(440px, 90vw); padding-bottom: 8px; }
+  .scope-option { position: absolute; inset-inline: 6px; display: block; line-height: var(--ch-row-h); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 8px; border-radius: var(--ch-radius-sm); }
+  .scope-option[aria-selected=true] { color: var(--ch-accent); background: var(--ch-bg-selected); }
+  .unavailable .sbook { font-size: 12px; color: var(--ch-fg-muted); font-weight: 400; }
+  .sopts { flex: none; display: flex; align-items: center; gap: 6px; margin: 0 10px 10px; flex-wrap: wrap; }
   .seg { display: inline-flex; padding: 2px; border-radius: var(--ch-radius-md); background: var(--ch-bg-sunken); gap: 2px; }
   .seg button { height: 22px; padding: 0 8px; border-radius: var(--ch-radius-sm); color: var(--ch-fg-muted); font-size: 12px; white-space: nowrap; }
   .seg button:hover { color: var(--ch-fg); }
@@ -131,7 +141,7 @@
   .sgh[aria-expanded="false"] .i { transform: rotate(-90deg); }
   .sgh .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .count { font: 11px/16px var(--ch-font-ui); font-variant-numeric: tabular-nums; padding: 0 5px; border-radius: var(--ch-radius-xs); background: var(--ch-bg-sunken); color: var(--ch-fg-muted); }
-  .hit { display: block; width: calc(100% - 12px); margin: 0 6px 2px; text-align: left; padding: 4px 8px 4px 10px; border-radius: var(--ch-radius-sm); }
+  .hit { scroll-margin-top: 28px; display: block; width: calc(100% - 12px); margin: 0 6px 2px; text-align: left; padding: 4px 8px 4px 10px; border-radius: var(--ch-radius-sm); }
   .hit:hover { background: var(--ch-bg-hover); }
   .hit[aria-current="true"] { background: var(--ch-bg-selected); }
   .hit:focus-visible { outline-offset: -2px; }
@@ -143,12 +153,12 @@
   .hit.match { padding-block: 3px; margin-bottom: 1px; }
   .hit.match .sn { padding-left: 20px; border-left: 2px solid var(--ch-border); margin-left: 6px; padding-inline-start: 10px; }
   .hit.match[aria-current="true"] .sn { border-left-color: var(--ch-accent); color: var(--ch-fg); }
-  .hit-more { display: block; margin: 0 6px 4px 42px; font-size: 12px; color: var(--ch-fg-subtle); text-align: left; }
+  .hit-more { display: block; margin: 0 6px 4px 42px; font-size: 12px; color: var(--ch-fg-muted); text-align: left; }
   button.hit-more { color: var(--ch-accent); }
   .progress { height: 3px; margin: 0 14px 10px; border-radius: 2px; background: var(--ch-bg-sunken); overflow: hidden; }
   .progress span { display: block; height: 100%; background: var(--ch-accent); }
   .recent-q { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 14px; }
-  .recent-q button { height: 24px; padding: 0 9px; border-radius: var(--ch-radius-full); background: var(--ch-bg-surface); border: 1px solid var(--ch-border-strong); font-size: 12px; color: var(--ch-fg-muted); }
+  .recent-q button { max-width: 100%; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; height: 24px; padding: 0 9px; border-radius: var(--ch-radius-full); background: var(--ch-bg-surface); border: 1px solid var(--ch-border-strong); font-size: 12px; color: var(--ch-fg-muted); }
   .recent-q button:hover { color: var(--ch-fg); border-color: var(--ch-border-control); }
 
   /* 索引、书签、书库 */
@@ -172,6 +182,12 @@
   .bm[aria-current="true"] .t { color: var(--ch-accent); }
   .bm .edit { grid-column: 1 / span 2; margin-top: 4px; }
   .bm .edit input { width: 100%; height: 28px; padding: 0 8px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-accent); background: var(--ch-bg-surface); }
+  .library-list { margin: 0; padding: 0 0 12px; list-style: none; }
+  .library-list .book { gap: 6px; }
+  .book-name { min-width: 0; text-align: left; }
+  .book-actions, .add-book { display: flex; align-items: center; font-size: 12px; }
+  .book-actions .ibtn { width: 23px; }
+  .add-book { gap: 4px; padding: 4px 6px; border-radius: var(--ch-radius-sm); }
   .book { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto; gap: 10px; align-items: center; margin: 0 6px; padding: 8px; border-radius: var(--ch-radius-sm); width: calc(100% - 12px); text-align: left; }
   .book:hover { background: var(--ch-bg-hover); }
   .book[aria-current="true"] { background: var(--ch-bg-selected); }

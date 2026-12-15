@@ -270,29 +270,42 @@ interface SettingsState extends Settings {
 
 const pending = new Map<string, Json>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let saving: Promise<void> | null = null;
+
+// 会话快照独占一个顶层键。旧请求的回执可能晚于 WebView 退出，
+// 所以后续快照最多合并到本轮微任务，提交顺序由宿主保证。
+let queuedTabs: Json | undefined;
+const tabWrites = new Set<Promise<void>>();
+
+function sendTabs() {
+  if (queuedTabs === undefined) return;
+  const patch = { [SETTING_KEYS.sessionTabs]: queuedTabs };
+  queuedTabs = undefined;
+  const write = invokeCommand("settings_merge", { patch }).catch(() => {
+    // 存储失败保留本地选择，后续快照仍可提交。
+  }).then(() => { tabWrites.delete(write); });
+  tabWrites.add(write);
+}
 
 /** 写入任意键（迁移时清空旧键用）。 */
 export function persistRaw(key: string, value: Json) {
   persist(key, value);
 }
 
-let saving: Promise<void> | null = null;
-
-/** 同一窗口顺序提交。等待中的刷新必须等到在途写入与新改动全部完成。 */
+/** 等待本窗口的偏好与标签快照提交。 */
 export async function flushSettings(): Promise<void> {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
-  while (saving || pending.size) {
-    if (saving) {
-      await saving;
-      continue;
+  while (saving || pending.size || queuedTabs !== undefined || tabWrites.size) {
+    sendTabs();
+    if (!saving && pending.size) {
+      const patch: JsonObject = Object.fromEntries(pending);
+      pending.clear();
+      saving = invokeCommand("settings_merge", { patch }).catch(() => {
+        // 存储失败保留当前窗口的本地选择。
+      }).then(() => { saving = null; });
     }
-    const patch: JsonObject = Object.fromEntries(pending);
-    pending.clear();
-    saving = invokeCommand("settings_merge", { patch }).catch(() => {
-      // 存储失败保留当前窗口的本地选择。
-    }).then(() => { saving = null; });
-    await saving;
+    await Promise.all([saving, ...tabWrites]);
   }
 }
 
@@ -301,9 +314,16 @@ function macWindow() {
 }
 
 function persist(key: string, value: Json) {
+  if (key === SETTING_KEYS.sessionTabs) {
+    const scheduled = queuedTabs !== undefined;
+    queuedTabs = value;
+    if (!tabWrites.size) sendTabs();
+    else if (!scheduled) queueMicrotask(sendTabs);
+    return;
+  }
   pending.set(key, value);
   if (flushTimer) clearTimeout(flushTimer);
-  if (macWindow() && key !== SETTING_KEYS.sessionTabs && key !== SETTING_KEYS.panels) {
+  if (macWindow() && key !== SETTING_KEYS.panels) {
     queueMicrotask(() => void flushSettings());
     return;
   }

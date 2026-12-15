@@ -300,6 +300,7 @@ test("位置恢复：重启后恢复标签与段落；关闭再从书库打开�
   // 恢复的会话凭证全部是新的
   const opens = (await h.ipc()).filter((c) => c.command === "open_book");
   expect(opens).toHaveLength(2);
+  for (const call of opens) expect(call.args).toMatchObject({ expectedBook: BOOKS[0]!.id });
   // 关闭再从书库打开：position_get → open_book 带位置
   await page.getByRole("tab", { name: /Logbook/ }).getByRole("button", { name: /关闭标签/ }).click({ force: true });
   await page.getByRole("tab", { name: /Many shutters/ }).getByRole("button", { name: /关闭标签/ }).click({ force: true });
@@ -309,7 +310,7 @@ test("位置恢复：重启后恢复标签与段落；关闭再从书库打开�
   await expect(h.frame().locator("h1")).toHaveText("Many shutters");
   await expect.poll(() => scrollY(h)).toBeGreaterThan(2500);
   const last = (await h.ipc()).filter((c) => c.command === "open_book").pop()!.args as { locator?: { path: string } };
-  expect(last.locator?.path).toBe("/many.htm");
+  expect(last).toMatchObject({ expectedBook: BOOKS[0]!.id, locator: { path: "/many.htm" } });
 });
 
 test("页内查找：计数、上一个 / 下一个、Esc 关闭并清除高亮；换页后重新查找", async ({ page }) => {
@@ -565,6 +566,58 @@ test("慢页后退时保留不可交互的旧页，前进可中断尚未完成�
   await expect(page.locator(".doc iframe")).toHaveCount(1);
 });
 
+// 只控制主界面本次换页的两个兜底期限。书页的分批配色、消息传递和两层 rAF 都走真实时钟。
+function watchColorPresentation() {
+  const { setTimeout, clearTimeout } = window;
+  const pending = new Map<number, { delay: number; run: () => void }>();
+  let nextId = 0, loaded = false;
+  Object.assign(window, {
+    setTimeout(handler: TimerHandler, delay?: number, ...args: unknown[]) {
+      if (typeof handler !== "function" || (delay !== 350 && delay !== 3000)) return setTimeout(handler, delay, ...args);
+      if (delay === 350) loaded = true;
+      // 原生定时器编号为正数。
+      pending.set(--nextId, { delay, run: () => handler(...args) });
+      return nextId;
+    },
+    clearTimeout(id: number) {
+      if (!pending.delete(id)) clearTimeout(id);
+    },
+  });
+
+  // 在宿主收到消息时记录，避免只凭书页已发出错误回执就检查显示状态。
+  const received = { position: false, wrongId: false, applied: false };
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = function (message, ...args: unknown[]) {
+    if (message?.type === "theme") {
+      MessagePort.prototype.postMessage = post;
+      const { requestId } = message.payload;
+      this.addEventListener("message", ({ data }) => {
+        if (data.type === "position") received.position = true;
+        if (data.type === "themeApplied") {
+          if (data.payload.requestId === requestId + 1) received.wrongId = true;
+          if (data.payload.requestId === requestId) received.applied = true;
+        }
+      });
+    }
+    Reflect.apply(post, this, [message, ...args]);
+  };
+  return {
+    received,
+    advanceToLoadDeadline() {
+      for (const [id, timer] of pending) {
+        if (timer.delay !== 350) continue;
+        pending.delete(id);
+        timer.run();
+      }
+      return { loaded, remaining: [...pending.values()].map(timer => timer.delay) };
+    },
+    restore() {
+      Object.assign(window, { setTimeout, clearTimeout });
+      return { applied: received.applied, pending: pending.size };
+    },
+  };
+}
+
 test("深色大表格等待首轮配色再显示，历史往返复用原文档且旧端口失效", async ({ page }) => {
   await page.addInitScript(() => {
     if (!location.pathname.endsWith("/colors.htm")) return;
@@ -588,16 +641,21 @@ test("深色大表格等待首轮配色再显示，历史往返复用原文档�
   const h = await setup(page, { settings: { "appearance.mode": "dark", "reading.pageScheme": "black", "reading.zoom": 140 } });
   const current = page.locator('iframe[data-testid="content-frame"]');
   await expect(current).toHaveCSS("opacity", "1");
+  const presentation = await page.evaluateHandle(watchColorPresentation);
   await openToc(page, "Tests", "Colors");
   await expect(h.frame().locator("h1")).toHaveText("Colors");
   const table = page.frames().find((f) => f.url().endsWith("/colors.htm"))!;
   await table.waitForFunction(() => "releaseColors" in window);
-  // 即便 position 和旧的 350ms 超时均已到达，也不能揭开新页。
-  await page.waitForTimeout(400);
+  await expect.poll(() => presentation.evaluate(p => p.received)).toEqual({ position: true, wrongId: true, applied: false });
+  // 越过 load 的 350ms 期限，但不推进握手后的 3s 异常兜底。
+  expect(await presentation.evaluate(p => p.advanceToLoadDeadline())).toEqual({ loaded: true, remaining: [3000] });
   await expect(current).toHaveCSS("opacity", "0");
+  await expect(current).toHaveAttribute("aria-hidden", "true");
   await expect(page.locator(".doc iframe:not([data-testid])")).toHaveCSS("opacity", "1");
   await table.evaluate(() => (window as unknown as { releaseColors(): void }).releaseColors());
   await expect(current).toHaveCSS("opacity", "1");
+  expect(await presentation.evaluate(p => p.restore())).toEqual({ applied: true, pending: 0 });
+  await presentation.dispose();
   await expect(table.locator("td").last()).toHaveCSS("background-color", "rgb(0, 0, 0)");
   await table.evaluate(() => window.scrollTo(0, 1000));
   await openToc(page, "Signal Station", "Beacon");

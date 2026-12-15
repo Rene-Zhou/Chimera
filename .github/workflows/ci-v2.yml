@@ -2,7 +2,7 @@ name: v2 CI
 
 on:
   push:
-    branches: [main, v2, 'phase-*']
+    branches: [main, v2, v3, 'phase-*']
     paths:
       - 'crates/**'
       - 'Cargo.toml'
@@ -150,3 +150,18 @@ jobs:
           if ($exit -ne 0 -or $pass -cnotin $lines -or ($lines -cmatch '^CHIMERA_SMOKE FAIL(\s|$)')) {
             exit 1
           }
+      - uses: actions/setup-python@v6
+        if: matrix.os == 'macos-latest'
+        with:
+          python-version: '3.13'
+      - name: macOS 阶段三桌面走查
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset CHIMERA_SMOKE
+          python3 -B -m unittest discover -s tools/desktop-walkthrough -v
+          log="$RUNNER_TEMP/chimera-phase3.log"
+          python3 tools/desktop-walkthrough/phase3.py | tee "$log"
+          grep -Eq '^PASS 1/2([[:space:]]|$)' "$log"
+          grep -Eq '^PASS 2/2([[:space:]]|$)' "$log"
