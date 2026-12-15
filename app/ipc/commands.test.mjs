@@ -78,3 +78,30 @@ test("invokeCommand normalizes Tauri ACL, argument and transport failures", asyn
     delete globalThis.window;
   }
 });
+
+test("preview retry keeps the identity and only the first visible position names the session", async () => {
+  const calls = [];
+  globalThis.window = {
+    chimeraInvoke(command, args) {
+      calls.push([command, args]);
+      if (command === "open_book" && args.locator) throw { code: "not_found" };
+      return command === "open_book" ? wire.opened : null;
+    },
+  };
+  try {
+    const { path, expectedBook, locator } = wire.open_book[2];
+    const preview = { path, expectedBook, recordOpen: false };
+    await assert.rejects(invokeCommand("open_book", { ...preview, locator }), { code: "not_found" });
+    const { session } = await invokeCommand("open_book", preview);
+    await invokeCommand("position_set", { locator, firstReadSession: session });
+    await invokeCommand("position_set", { locator });
+    assert.deepEqual(calls, [
+      ["open_book", wire.open_book[5]],
+      ["open_book", wire.open_book[6]],
+      ["position_set", wire.position_set[1]],
+      ["position_set", wire.position_set[0]],
+    ]);
+  } finally {
+    delete globalThis.window;
+  }
+});

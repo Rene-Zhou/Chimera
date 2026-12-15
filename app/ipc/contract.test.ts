@@ -59,7 +59,14 @@ export const wire = {
     { path: "sample.chm", locator },
     { path: "moved.chm", expectedBook: book, locator },
     { path: "moved.chm", expectedBook: book },
+    { path: "sample.chm", recordOpen: true },
+    { path: "moved.chm", expectedBook: book, recordOpen: false, locator },
+    { path: "moved.chm", expectedBook: book, recordOpen: false },
   ] satisfies Commands["open_book"]["args"][],
+  position_set: [
+    { locator },
+    { locator, firstReadSession: opened.session },
+  ] satisfies Commands["position_set"]["args"][],
   opened,
   forked: {
     ...opened,

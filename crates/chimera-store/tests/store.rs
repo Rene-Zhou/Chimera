@@ -1297,3 +1297,33 @@ fn converted_toc_never_overrides_a_user_edit_or_commits_for_a_stale_registration
     assert!(attempt(&|| writer.set_toc_expansion(&a.id, &[3, 4]).unwrap()).is_some());
     assert_eq!(store.toc_expansion(&a.id).unwrap(), [3, 4]);
 }
+
+#[test]
+fn first_read_rolls_back_time_on_position_error_and_allows_retry() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    let saved = store
+        .register_book(&book("preview", Some(12)))
+        .unwrap()
+        .book;
+    let revision = store.library_revision().unwrap();
+    let old = Locator::page(saved.id.clone(), "/old.htm");
+    let new = Locator::page(saved.id.clone(), "/new.htm");
+    store.set_position(&old).unwrap();
+    let sql = Connection::open(&db).unwrap();
+    sql.execute_batch(
+        "CREATE TRIGGER reject_position BEFORE UPDATE ON positions
+         BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+    )
+    .unwrap();
+    let commit = || store.set_first_read_position(revision, &saved.path, &new);
+    assert!(commit().is_err());
+    let reader = Store::open_read_only(&db).unwrap();
+    assert_eq!(reader.books().unwrap(), [saved.clone()]);
+    assert_eq!(reader.position(&saved.id).unwrap(), Some(old));
+    sql.execute_batch("DROP TRIGGER reject_position").unwrap();
+    assert!(commit().unwrap());
+    assert!(reader.books().unwrap()[0].last_opened_at.unwrap() > 12);
+    assert_eq!(reader.position(&saved.id).unwrap(), Some(new));
+}

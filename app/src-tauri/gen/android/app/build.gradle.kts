@@ -18,6 +18,10 @@ val distribution = providers.gradleProperty("chimeraDistribution").orNull == "tr
 val safSmoke = providers.gradleProperty("chimeraSafSmoke").orNull == "true"
 val compositionSmoke = providers.gradleProperty("chimeraCompositionSmoke").orNull == "true"
 val readerSmoke = providers.gradleProperty("chimeraReaderSmoke").orNull == "true"
+val readerChmSmoke = providers.gradleProperty("chimeraReaderChmSmoke").orNull == "true"
+require(!readerChmSmoke || (!readerSmoke && !safSmoke && !compositionSmoke && !distribution)) {
+    "chimeraReaderChmSmoke requires a dedicated debug build"
+}
 require(!readerSmoke || (!safSmoke && !compositionSmoke && !distribution)) {
     "chimeraReaderSmoke cannot be combined with chimeraSafSmoke, chimeraCompositionSmoke or chimeraDistribution"
 }
@@ -39,7 +43,7 @@ android {
     if (distribution) {
         sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
     }
-    if (readerSmoke) {
+    if (readerSmoke || readerChmSmoke) {
         val probe = file("../../../../../tools/mobile-android/reader")
         val readerAssets = tasks.register<Sync>("copyReaderSmokeAssets") {
             from("../../../../mobile-reader/www") {
@@ -47,20 +51,38 @@ android {
             }
             val bridge = file("../../../../bridge/dist/_chimera/bridge.js")
             inputs.file(bridge)
-            from(bridge)
-            from(probe.resolve("sample"))
+            if (readerChmSmoke) {
+                // 只复制固定 A 层工程产物。bridge 由 Rust 在编译期嵌入。
+                val css = file("../../../../../tools/mobile-reader-host/fixtures/reader-css/reader-css.chm")
+                val anchors = file("../../../../../fixtures/chm-built/chmcmd/anchors.chm")
+                inputs.files(css, anchors)
+                from(css, anchors)
+            } else {
+                from(bridge)
+                from(probe.resolve("sample"))
+            }
             into(layout.buildDirectory.dir("readerSmokeAssets/reader"))
         }
         sourceSets["debug"].apply {
             java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
             java.srcDir(probe.resolve("java"))
+            java.srcDir(probe.resolve(if (readerChmSmoke) "chm" else "synthetic"))
             manifest.srcFile(probe.resolve("AndroidManifest.xml"))
             assets.srcDir(layout.buildDirectory.dir("readerSmokeAssets").get().asFile)
         }
-        sourceSets["testDebug"].java.srcDir(probe.resolve("test"))
+        sourceSets["testDebug"].java.apply {
+            srcDir(probe.resolve("sharedTest"))
+            srcDir(probe.resolve(if (readerChmSmoke) "chmTest" else "test"))
+        }
         // ARM64 和 universal 等变体各有独立的 pre…DebugBuild，共用 preBuild。
         tasks.named("preBuild").configure { dependsOn(readerAssets) }
-        buildTypes.getByName("debug").applicationIdSuffix = ".reader"
+        buildTypes.getByName("debug").applicationIdSuffix = if (readerChmSmoke) ".readerchm" else ".reader"
+        if (readerChmSmoke) {
+            // Tauri 插件在配置阶段同时查找两种变体的 JNI 任务，须保留任务定义。
+            tasks.matching { it.name.startsWith("pre") && it.name.endsWith("ReleaseBuild") }.configureEach {
+                doFirst { throw GradleException("chimeraReaderChmSmoke is debug only") }
+            }
+        }
     }
     if (compositionSmoke) {
         sourceSets["debug"].apply {

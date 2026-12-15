@@ -25,6 +25,9 @@
 //! }
 //! ```
 
+#[cfg(target_os = "ios")]
+mod ios;
+
 pub use super::{Binding, Pending, Platform, Ticket};
 
 use super::*;

@@ -14,7 +14,22 @@
       "expectedBook": "0000000000000000000000000000000000000000000000000000000000000000",
       "locator": { "book": "0000000000000000000000000000000000000000000000000000000000000000", "path": "/index.htm", "quote": { "exact": "word" } }
     },
-    { "path": "moved.chm", "expectedBook": "0000000000000000000000000000000000000000000000000000000000000000" }
+    { "path": "moved.chm", "expectedBook": "0000000000000000000000000000000000000000000000000000000000000000" },
+    { "path": "sample.chm", "recordOpen": true },
+    {
+      "path": "moved.chm",
+      "expectedBook": "0000000000000000000000000000000000000000000000000000000000000000",
+      "recordOpen": false,
+      "locator": { "book": "0000000000000000000000000000000000000000000000000000000000000000", "path": "/index.htm", "quote": { "exact": "word" } }
+    },
+    { "path": "moved.chm", "expectedBook": "0000000000000000000000000000000000000000000000000000000000000000", "recordOpen": false }
+  ],
+  "position_set": [
+    { "locator": { "book": "0000000000000000000000000000000000000000000000000000000000000000", "path": "/index.htm", "quote": { "exact": "word" } } },
+    {
+      "locator": { "book": "0000000000000000000000000000000000000000000000000000000000000000", "path": "/index.htm", "quote": { "exact": "word" } },
+      "firstReadSession": "sample-session"
+    }
   ],
   "opened": {
     "info": {
