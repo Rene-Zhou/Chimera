@@ -136,7 +136,8 @@ const MAX_WIRE_BYTES: usize = 256 << 10;
 pub(super) fn oversized_stale_seq(
     platform: Platform,
     text: &str,
-    binding: Binding,
+    callback: Binding,
+    current: Binding,
     bind: &Token,
 ) -> Option<u32> {
     const MAX_IOS_UNITS: usize = 4 << 20;
@@ -174,11 +175,14 @@ pub(super) fn oversized_stale_seq(
         | "key" | "swipe" | "scroll" => 256 << 10,
         _ => return None,
     };
+    // 端口已核对实例和窗口代次。当前处理器可收到旧帧排队的信封，
+    // 但先前捕获的回调仍须与信封的原文档和加载完全一致。
+    let source = (u64::from(old.doc.0), u64::from(old.load.0));
     (old.r == 1
         && old.bind == bind.0
         && old.kind == "content"
-        && u64::from(old.doc.0) == binding.document
-        && u64::from(old.load.0) == binding.load
+        && source < (current.document, current.load)
+        && (callback == current || source == (callback.document, callback.load))
         && units <= limit)
         .then_some(old.seq.0)
 }

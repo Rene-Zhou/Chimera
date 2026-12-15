@@ -3,6 +3,8 @@ use super::super::{Pending, Ticket};
 use super::*;
 use tauri::http::{Response, StatusCode};
 
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -154,12 +156,19 @@ impl<P: Port> Runtime<Native<P>> {
         else {
             return;
         };
+        let ios = self.reader.platform == Platform::Ios;
+        let current = v.binding;
+        if ios
+            && (binding.generation != current.generation
+                || (binding.document, binding.load) > (current.document, current.load))
+        {
+            return;
+        }
         let Some((bind, seq, event)) = wire::decode(self.reader.platform, text) else {
-            if binding != v.binding
-                && binding.generation == v.binding.generation
-                && (binding.document, binding.load) < (v.binding.document, v.binding.load)
-                && let Some(seq) =
-                    wire::oversized_stale_seq(self.reader.platform, text, binding, &v.id.bind)
+            // 同一 WK 处理器可能在换绑后才收到 WebKit 排队的原文。重载时
+            // 资源绑定先于窗口的 loading 推进，判断新旧必须用实际接受的绑定。
+            if let Some(seq) =
+                wire::oversized_stale_seq(self.reader.platform, text, binding, current, &v.id.bind)
             {
                 v.consume_stale_seq(seq);
                 return;
@@ -169,6 +178,16 @@ impl<P: Port> Runtime<Native<P>> {
         };
         if bind != v.id.bind {
             self.lost(binding);
+            return;
+        }
+        // 显式旧回调只能消费所捕获文档自己的序号，不能冒充当前加载。
+        if ios && binding != current {
+            if let wire::Up::Parent { doc, load, .. } = event
+                && (u64::from(doc), u64::from(load.unwrap_or(1)))
+                    == (binding.document, binding.load)
+            {
+                v.consume_stale_seq(seq);
+            }
             return;
         }
         match event {

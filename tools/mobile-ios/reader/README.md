@@ -1,6 +1,6 @@
 # iPad 离线阅读验证
 
-独立模拟器工程有两个 Debug 目标。默认 `ReaderProbe` 保留 WP4.1j 合成响应，显式 `--chm` 构建 WP4.1n 的 `CHMProbe`，从包内两个公开 A 层 CHM 实际读取资源。两个目标共用固定父页和隔离的 WKWebView，均无文档或网址关联。产品移动端正文保持关闭。
+独立模拟器工程有三个 Debug 目标。默认 `ReaderProbe` 保留 WP4.1j 合成响应，显式 `--chm` 构建 WP4.1n 的 `CHMProbe`，从包内两个公开 A 层 CHM 实际读取资源。显式 `--port` 构建 WP4.1x 的 `PortProbe`，让 Rust Runtime 驱动 WKWebView。三个目标共用固定父页和隔离的 WKWebView，均无文档或网址关联。产品移动端正文保持关闭。
 
 ## 合成响应基线（WP4.1j）
 
@@ -55,7 +55,7 @@ bundle=io.github.rene.chimera.debug.readerprobe
 
 ## 实读 CHM（WP4.1n）
 
-在上述环境中另需 Rust 的 `aarch64-apple-ios-sim` 目标。以下命令从仓库根目录执行。脚本编译本树 bridge、显式启用 `mobile-reader-test-host` 构建静态库，使用单独的输出目录生成和链接 Swift 工程。Cargo 并发为 3，未指定 `CARGO_TARGET_DIR` 时缓存位于输出目录内。这里只生成 arm64 模拟器应用。
+在上述环境中另需 Rust 的 `aarch64-apple-ios-sim` 目标。以下命令从仓库根目录执行。脚本编译本树 bridge、显式启用 `mobile-reader-test-host` 构建静态库，使用单独的输出目录生成和链接 Swift 工程。Cargo 并发为 2，未指定 `CARGO_TARGET_DIR` 时缓存位于输出目录内。这里只生成 arm64 模拟器应用。
 
 ```sh
 source ~/.local/share/chimera/dev-env/ios.sh
@@ -102,3 +102,34 @@ bundle=io.github.rene.chimera.debug.chmprobe
 - [设备内专项](CHM/Contracts.swift) 在首次挂载阅读视图之前，用独立 ReaderCss 会话执行 15 项 Swift → C → Rust 断言。图片 `bytes=7-789` 返回 206，两段 512 + 271 字节与完整流对应区间相同。HEAD 头一致且正文为空，逆序区间返回 416 和 `bytes */2427`。另查读中取消、跨文档领取旧头、同 iframe 重载后的旧流、空查询和越界地址拒绝。没有观察到 WebKit 自发发出 Range。真实 CHM 页未触发同 iframe 自行重载，该路径分别由合成视图和接口测试覆盖。
 - [Swift 信封测试](Tests/WireTests.swift) 在 macOS 上运行 44 项断言。Rust 的 `cargo test -p chimera-app --lib --features mobile-reader-test-host protocol::` 通过 26 项，另有 1 项文档测试。桌面测试不执行 iOS ABI。
 - 未测物理设备、iOS 17、产品 Tauri/Wry 主视图、用户书、按位置恢复、进程退出、嵌套框架、读屏、资源预算、内存和性能。未做外网探测或出站流量测量。移动端启用仍需独立评审及分端验收。
+
+## iOS 原生端口（WP4.1x）
+
+`PortProbe` 以 Swift 模拟主窗口，实际运行 [Runtime 和原生端口](../../../app/src-tauri/src/protocol/mobile/runtime/native/ios.rs)。入口只在 iOS 模拟器、Debug、`mobile-reader-runtime`、`mobile-reader-test-host` 和 `chimera_ios_port_probe` 同时成立时编译。`build.rs` 只向 rustc 声明该 cfg 名称。仅下面的 `--port` 命令将它传给最终静态库。常规双 feature 构建仍能独立链接动态库。产品 Apple 工程没有引入这些 Swift 源文件。
+
+从仓库根目录执行。隔离工作树已复制同版 `app/bridge/dist/_chimera/bridge.js` 时可设置 `CHIMERA_REUSE_BRIDGE=1`，否则脚本照常构建本树 bridge。
+
+```sh
+source ~/.local/share/chimera/dev-env/ios.sh
+out="$(mktemp -d)"
+tools/mobile-ios/reader/verify.sh "$out" --port
+```
+
+用本次专用设备的 `device_open` 返回的绑定命令安装、打开 `io.github.rene.chimera.debug.portprobe`。启动后自动运行，等到显示「PASS · 重建可读」后取快照，再按当次快照引用点击「断开窗口并退出」。等到「PASS · 已撤销并退出」后保存截图，最后用绑定命令 `close`。若显示 FAIL，标签会指出失败步骤和已通过的断言数。
+
+### 接入与回收
+
+- [验收入口](../../../app/src-tauri/src/protocol/mobile/runtime/native/ios/probe.rs)只从当前 `PortProbe.app/ReaderFixtures` 读取 `anchors.chm`，在后台核对文件类型、大小和全部字节。用这些字节构造 Book，调用 `Session::new` 并在传给 Runtime 的同一个 Sessions 中登记。测试应用不接收文件名，不启动 TestHost，不注册 IPC。默认移动主窗口的内容协议仍关闭。
+- 后续宿主从 UIKit 主线程用自己的 `Arc<Sessions>` 调用 `ios::start`。经 `ios::with_host` 进入原来的 mount、update、poll、unmount。窗口操作的代次由宿主提供。验收中只有 [ProbeWindow](PortProbe/Window.swift) 负责发起窗口请求，等待 mount 和 unmount 回执在后台完成。
+- [Swift 端口](../../../app/src-tauri/ios/ReaderPort/ReaderPort.swift)沿用 ReaderAdapter 的独立 world、主帧和 URL 校验。原始绑定按值传递，只有 Init 和 Post 的 text 送入固定函数。启动信号用 Rust 的 ios_boot 校验，随后原文进入 receive，未启用旧样例的 ReaderWire 序号。加载器记录交付的 HTML 200，导航响应一次性消费对应记录，再把实际响应 URL 交给 Rust。Rebind 成功才更换 Source，拒收后按上次接受的身份销毁。
+- [资源适配](../../../app/src-tauri/src/protocol/mobile/runtime/native/ios/resources.rs)仅持弱流和通知接收端。每次请求有独立编号，按绑定一起复核。后台限时等通知，主线程领取头和原始字节。WebKit stop 先摘除任务再取消，交接期间的释放延至返回后。旧票据不能交付给新视图。
+- Prepare 只测量，回调携带原绑定和序号。Apply 同步复测并应用遮罩、命中和辅助功能状态。重叠遮罩按矩形逐次扣除，不缩小内部滚动视口。Hide 同步停用。原生移除处理器、脚本、代理和视图后，下一轮主队列才确认 destroyed。独立时钟每 25 毫秒驱动 tick。窗口断开时后台 clear 撤销，等待移除确认后在主线程 shutdown，后台 join 返回后才允许重建。
+
+### 专用模拟器结果
+
+2026-12-15，iPad Pro 11 (M5)，iPadOS 27.2，Xcode 27.2。最终调试包 4 份资源与源文件一致。重建可读时通过 44 项，断开后共 46 项。7 个视图实例全部移除，7 次正文导航响应，15 次布局提交，2 次后台退出。截图、快照与构建证据位于主仓忽略目录 `target/wp4-evidence/ios-port/`。
+
+- 实际 WKWebView 完成握手、首页揭页、换页、带转义查询的章节定位和卸载取位。覆盖失焦、恢复、隐藏、交叠遮罩命中、旧回调、重建及运行中清空窗口。无视图且暂停轮询时，独立 tick 仍结算返回超时，保存回执另行验证。
+- 直接调用同一 Swift 资源端口验证 PNG 的 Range 206，783 字节分 512 和 271 字节领取，再验证 EOF、取消、换页时旧头与旧流失效。未观察 WebKit 自动发起 Range。
+- Swift 验收子类注入部分初始化后拒收、实测地址不符、换绑拒收及延迟移除确认。延迟确认期间卸载在约一秒后失败，新挂载仍被拒绝，迟到确认后可重建。设备端验证了主动断开路径，未强制系统杀进程或触发真实场景断连。
+- 旧 `ReaderProbe` 和 `CHMProbe` 完成构建及资源比对，Swift 信封测试 44 项通过。本轮未启动旧包。ARM64 真机目标仅构建和 Clippy，未在物理设备、iOS 17 或产品主窗口验收。

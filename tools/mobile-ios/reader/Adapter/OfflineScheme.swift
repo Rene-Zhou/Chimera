@@ -96,9 +96,10 @@ final class OfflineScheme: NSObject, WKURLSchemeHandler {
 
     func replace(with address: String?) {
         approvedDocument = nil
-        for work in pending.values { work.cancel() }
-        cancelled += pending.count
+        let removed = pending
         pending.removeAll()
+        cancelled += removed.count
+        for work in removed.values { work.cancel() }
         page = address
         holdPage = false
     }

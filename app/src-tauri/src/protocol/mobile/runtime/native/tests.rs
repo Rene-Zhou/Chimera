@@ -486,42 +486,132 @@ fn long_ready(bind: &Token, bytes: usize) -> String {
     text
 }
 
+fn delayed_ready(reload: bool, current_handler: bool) {
+    let (mut h, s) = fixture(Platform::Ios);
+    let id = h.load(&s);
+    let old = h.binding();
+    let next = if reload {
+        h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
+        json!({"kind":"state","doc":1,"load":2,"phase":"loading"})
+    } else {
+        let mut page = json!(mount(&s).page);
+        page["theme"]["requestId"] = json!(3);
+        let next = h
+            .change(&id, 2, json!({"kind":"load","page":page}))
+            .unwrap();
+        h.layout(&next, 3, false);
+        h.layout_ready(h.binding(), 3);
+        json!({"kind":"state","doc":2,"phase":"loading"})
+    };
+    let current = h.binding();
+    assert!(current != old);
+    h.batch(Value::Null);
+    let large = long_ready(&id.bind, 320_000);
+    if !reload && !current_handler {
+        // 对 doc 2 来说两者都已过期，但捕获 load 1 的回调不能替 load 2 占序号。
+        h.receive(old, &large.replace("\"load\":1", "\"load\":2"));
+        assert_eq!(h.active.as_ref().unwrap().parent_seq, 2);
+    }
+    let callback = if current_handler { current } else { old };
+    h.receive(callback, &large);
+    h.receive(callback, &large);
+    assert_eq!(h.active.as_ref().unwrap().parent_seq, 3);
+    h.send(
+        callback,
+        4,
+        json!({"kind":"state","doc":1,"load":1,"phase":"ready","match":true}),
+    );
+    assert_eq!(h.batch(Value::Null), json!([]));
+    h.send(current, 5, next);
+    let batch = h.batch(Value::Null);
+    assert_eq!(batch[0]["seq"], 5);
+    assert_eq!(batch[0]["state"]["phase"], "loading");
+    assert_eq!(batch.as_array().unwrap().len(), 1);
+    h.finish();
+}
+
 #[test]
 fn oversized_old_content_consumes_only_its_own_sequence() {
     for reload in [false, true] {
+        delayed_ready(reload, false);
+    }
+}
+
+#[test]
+fn current_ios_handler_accepts_delayed_document_header() {
+    delayed_ready(false, true);
+}
+
+#[test]
+fn current_ios_handler_accepts_delayed_load_header_before_loading() {
+    delayed_ready(true, true);
+}
+
+#[test]
+fn stale_callback_must_match_its_generation_document_and_load() {
+    let (mut h, s) = fixture(Platform::Ios);
+    let id = h.load(&s);
+    let old = h.binding();
+    h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
+    let current = h.binding();
+    let large = long_ready(&id.bind, 320_000);
+    let different_generation = Binding {
+        generation: old.generation + 1,
+        ..old
+    };
+    let different_instance = Binding {
+        instance: old.instance + 1,
+        ..current
+    };
+    for callback in [different_generation, different_instance] {
+        h.receive(callback, &large);
+        h.send(callback, 3, ready(1));
+        assert_eq!(h.active.as_ref().unwrap().parent_seq, 2);
+    }
+    h.receive(old, &large.replace("\"load\":1", "\"load\":2"));
+    h.send(old, 3, ready(2));
+    h.send(old, 3, json!({"kind":"state","doc":2,"phase":"loading"}));
+    assert_eq!(h.active.as_ref().unwrap().parent_seq, 2);
+    h.receive(current, &large);
+    assert_eq!(h.active.as_ref().unwrap().parent_seq, 3);
+    h.finish();
+}
+
+#[test]
+fn current_ios_handler_cannot_bridge_a_gap_or_excuse_oversized_current_content() {
+    for case in [
+        "gap",
+        "wrong bind",
+        "current",
+        "future",
+        "duplicate field",
+        "unknown type",
+        "platform limit",
+    ] {
         let (mut h, s) = fixture(Platform::Ios);
         let id = h.load(&s);
-        let old = h.binding();
-        let next = if reload {
-            h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
-            json!({"kind":"state","doc":1,"load":2,"phase":"loading"})
-        } else {
-            let mut page = json!(mount(&s).page);
-            page["theme"]["requestId"] = json!(3);
-            let next = h
-                .change(&id, 2, json!({"kind":"load","page":page}))
-                .unwrap();
-            h.layout(&next, 3, false);
-            h.layout_ready(h.binding(), 3);
-            json!({"kind":"state","doc":2,"phase":"loading"})
-        };
+        h.navigating(h.binding(), &format!("{}index.htm?a=+%2B&b=%2523", s.base));
         let current = h.binding();
-        assert!(current != old);
-        h.batch(Value::Null);
         let large = long_ready(&id.bind, 320_000);
-        h.receive(old, &large);
-        h.receive(old, &large);
-        h.send(
-            old,
-            4,
-            json!({"kind":"state","doc":1,"load":1,"phase":"ready","match":true}),
-        );
-        assert_eq!(h.batch(Value::Null), json!([]));
-        h.send(current, 5, next);
-        let batch = h.batch(Value::Null);
-        assert_eq!(batch[0]["seq"], 5);
-        assert_eq!(batch[0]["state"]["phase"], "loading");
-        assert_eq!(batch.as_array().unwrap().len(), 1);
+        let input = match case {
+            "gap" => large.replace("\"seq\":3", "\"seq\":4"),
+            "wrong bind" => large.replace(&id.bind.0, &"x".repeat(43)),
+            "current" => large.replace("\"load\":1", "\"load\":2"),
+            "future" => large.replace("\"doc\":1", "\"doc\":2"),
+            "duplicate field" => large.replace("\"doc\":1", "\"doc\":1,\"doc\":1"),
+            "unknown type" => large.replace("\"ready\"", "\"unknown\""),
+            _ => large + &" ".repeat(4 << 20),
+        };
+        h.receive(current, &input);
+        assert_eq!(h.active.as_ref().unwrap().parent_seq, 2, "{case}");
+        if case == "gap" {
+            h.send(
+                current,
+                5,
+                json!({"kind":"state","doc":1,"load":2,"phase":"loading"}),
+            );
+        }
+        assert_eq!(h.last()["kind"], "destroy", "{case}");
         h.finish();
     }
 }
@@ -533,7 +623,9 @@ fn oversized_old_content_cannot_fill_a_real_gap() {
     let old = h.binding();
     h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
     let large = long_ready(&id.bind, 320_000);
-    assert!(wire::oversized_stale_seq(Platform::Android, &large, old, &id.bind).is_none());
+    assert!(
+        wire::oversized_stale_seq(Platform::Android, &large, old, h.binding(), &id.bind).is_none()
+    );
     for invalid in [
         large.replace("\"ready\"", "\"unknown\""),
         large.replace("\"content\"", "\"state\""),
