@@ -6,6 +6,15 @@ import sys
 STATUS = "Received status code 429 from server: Too Many Requests"
 GET = r"Could not GET 'https://repo\.maven\.apache\.org/maven2/[^'\s]+'\."
 DISABLED = "Repository Gradle Central Plugin Repository is disabled due to earlier error below:"
+ANSI_COLOR = re.compile(r"\x1b\[[0-9;]*m")
+# 编译器和 JUnit 的诊断常常早于 Gradle 摘要。不能把通用的 BUILD FAILED
+# 或依赖下载本身导致的 “> Task :… FAILED” 当作额外的失败。
+OTHER_FAILURE = re.compile(
+    r"^\s*(?:e: |error(?:\[[A-Z]\d+\])?: |(?!> Task ).+ > .+ FAILED\s*$)"
+    r"|:\d+(?::\d+)?: (?:fatal )?error:|\bUnresolved reference\b|\bCompilation error\b"
+    r"|\b(?:AssertionError|AssertionFailedError)\b|\b[1-9][0-9]* (?:tests? )?failed\b",
+    re.IGNORECASE,
+)
 
 
 def throttled(lines):
@@ -64,7 +73,9 @@ if __name__ == "__main__":
     body = []
     active = seen = False
     for raw in sys.stdin:
-        line = raw.rstrip("\n")
+        line = ANSI_COLOR.sub("", raw.rstrip("\r\n"))
+        if OTHER_FAILURE.search(line):
+            sys.exit(1)
         if line == "* What went wrong:":
             if seen:
                 sys.exit(1)

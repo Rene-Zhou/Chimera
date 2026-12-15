@@ -63,7 +63,16 @@ echo "attempt $attempt"
 [[ $MODE == *recover && $attempt == 2 ]] && exit 0
 exec >&2
 if [[ $MODE == real-* ]]; then
+  case "$MODE" in
+    real-kotlin-recover) echo 'e: file:///src/Reader.kt:41:8 Unresolved reference: view' ;;
+    real-junit-recover) echo 'ReaderTest > reload FAILED'; echo '    java.lang.AssertionError at ReaderTest.kt:12' ;;
+    real-count-recover) echo '3 tests completed, 1 failed' ;;
+  esac
   cat "${TRACE%/*}/$step.txt"
+  if [[ $MODE == real-javac-recover ]]; then
+    printf '\033[31mView.java:12: error: cannot find symbol\033[0m\n'
+  fi
+  if [[ $MODE == real-*-recover ]]; then exit 42; fi
   exit $((8 + attempt))
 fi
 echo '* What went wrong:'
@@ -118,6 +127,12 @@ grep -Fq 'JVM 通过 3 项' log
 check build real-persistent 11 'build sleep 30 build sleep 60 build'
 check test real-persistent 11 'build apk test sleep 30 test sleep 60 test'
 echo '实际日志重放：首次限流后成功 2/2，持续限流后返回 11 共 2/2'
+
+# 混合失败的第二次调用会成功。必须保留第一次的 42，不能靠重试把结果变绿。
+for mode in kotlin junit count javac; do
+  check build "real-$mode-recover" 42 build
+  check test "real-$mode-recover" 42 'build apk test'
+done
 
 # 每次只改临时副本。拒绝借用相邻请求、不同层级或不同失败段的状态码。
 mv test.txt original.txt

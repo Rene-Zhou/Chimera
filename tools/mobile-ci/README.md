@@ -18,6 +18,8 @@ Tauri 构建时的 [Kotlin 插件 BOM](fixtures/build.txt) 和 JVM 测试时的 
 
 [限流判定](maven-throttled.py)按缩进解析唯一的 `* What went wrong:` 到 `* Try:` 原因树。每条依赖解析分支都须以对 `https://repo.maven.apache.org/maven2/` 的 GET 和 `429 ... Too Many Requests` 结束。状态码须在同一行或紧邻的下一级。插件仓库禁用提示须能追溯到下载错误，转换失败须对应同一依赖的下载失败。混有其他错误或原因不明时直接失败。
 
+判定时还会逐行检查整次命令的输出。即使编译诊断、断言异常或非零测试失败数出现在 Gradle 摘要之外，也保留原失败码并停止重试。
+
 每条命令最多重试两次，分别等待 30 秒、60 秒，沿用当前任务的缓存。测试阶段限流只重跑测试命令。每次输出都保留在 CI 日志中，只按当次输出判断，最终失败时返回最后一次命令的退出码。
 
 在仓库根目录运行 `bash tools/mobile-ci/test-android.sh` 可离线重放两份日志。脚本在临时目录用替身模拟构建、测试和等待，检查调用顺序、退出码及原有 JUnit 校验，无需 Android SDK。
