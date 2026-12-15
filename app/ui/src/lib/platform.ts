@@ -6,6 +6,38 @@ export function isMac(): boolean {
   return /mac|iphone|ipad/i.test(platform);
 }
 
+export type RuntimePlatform = "ios" | "android" | "mac" | "windows" | "linux" | "other";
+
+type NavigatorLike = Pick<Navigator, "platform" | "userAgent" | "maxTouchPoints"> & { userAgentData?: { platform?: string; mobile?: boolean } };
+
+/**
+ * 运行平台（按系统识别，不按屏幕宽度）。iPadOS 的 WebView 默认报告桌面版 `MacIntel`，
+ * 用多点触控区分：Mac 没有触摸屏，`maxTouchPoints` 为 0。
+ */
+export function runtimePlatform(nav: NavigatorLike | undefined = globalThis.navigator as NavigatorLike | undefined): RuntimePlatform {
+  if (!nav) return "other";
+  const hinted = nav.userAgentData?.platform ?? "";
+  const platform = hinted || nav.platform || "";
+  const ua = nav.userAgent || "";
+  if (/android/i.test(platform) || /android/i.test(ua)) return "android";
+  if (/iphone|ipad|ipod|ios/i.test(platform) || /iphone|ipad|ipod/i.test(ua)) return "ios";
+  if (/mac/i.test(platform)) return (nav.maxTouchPoints ?? 0) > 1 ? "ios" : "mac";
+  if (/win/i.test(platform)) return "windows";
+  if (/linux|x11|cros/i.test(platform)) return "linux";
+  return "other";
+}
+
+/** iOS、iPadOS 与 Android：没有桌面版 v1 数据，也没有桌面专属的窗口与文件入口。 */
+export function isMobilePlatform(nav?: NavigatorLike): boolean {
+  const p = runtimePlatform(nav);
+  return p === "ios" || p === "android";
+}
+
+/** 桌面 macOS（v1 只有 macOS 桌面版）。 */
+export function isDesktopMac(nav?: NavigatorLike): boolean {
+  return runtimePlatform(nav) === "mac";
+}
+
 export interface Shortcut {
   /** 主修饰键：macOS ⌘，其他平台 Ctrl。 */
   mod?: boolean;

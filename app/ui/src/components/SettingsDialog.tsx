@@ -6,7 +6,7 @@ import type { LucideIcon } from "lucide-react";
 import { ALargeSmall, ChevronLeft, Keyboard, Settings, X } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import type { ContentFont, ContentWidth, UiTheme } from "../design";
-import { formatShortcut, isMac } from "../lib/platform";
+import { formatShortcut, isDesktopMac } from "../lib/platform";
 import { resolvedMode, systemDark } from "../app/appearance";
 import { cancelDraft, deleteDraft, saveDraft, startEdit } from "../state/schemeDraft";
 import { MAX_CUSTOM_SCHEMES, useSettings, type Language } from "../state/settings";
@@ -122,7 +122,7 @@ function General() {
           <Switch checked={settings.autoReveal} label={t("appearance.autoReveal")} onChange={(v) => settings.set("autoReveal", v)} />
         </span>
       </div>
-      {isMac() && <div className="set">
+      {isDesktopMac() && <div className="set">
         <span className="l">{t("settings.v1Import")}</span>
         <span className="c">
           <button className="btn" onClick={() => window.chimeraMacWindow === "preferences" ? void finishPreferences("import") : openV1Import()}>

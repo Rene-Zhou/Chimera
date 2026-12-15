@@ -9,22 +9,75 @@
 import type { ContentShortcut } from "../bridge/keys";
 import { documentQuery } from "../lib/paths";
 import type { JsonObject } from "../ipc/client";
-import { openPage, sendToTab } from "../state/actions";
+import { openPage, sendToTab, sessionOf, watchPreviewRegistrations } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
-import { useLibrary } from "../state/library";
+import { libraryFile, useLibrary } from "../state/library";
+import { useRecent } from "../state/recent";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
-import { tabById, useTabs, type Tab } from "../state/tabs";
+import { isPreviewTab, tabById, useTabs, type Tab } from "../state/tabs";
+import { useReadingSurface } from "./surface";
 import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
-import { flushPositions, rememberPosition, savedPosition } from "./positions";
+import { commitFirstRead, flushPositions, rememberPosition, savedPosition } from "./positions";
 import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
-import { updateSwipe, wheelSwipe } from "./swipe";
+import { overrideSwipe, updateSwipe, wheelSwipe } from "./swipe";
 import { sendTheme, watchTheme } from "./theme";
 import { watchTocSync } from "./tocSync";
 import { maybePromptV1Import } from "./v1Import";
 import { stepZoom, ZOOM_DEFAULT } from "./zoom";
+
+function hasMatchingPosition(tab: Tab): tab is Tab & { position: NonNullable<Tab["position"]> } {
+  return Boolean(
+    tab.ready &&
+      tab.kind === "page" &&
+      tab.path &&
+      tab.position &&
+      tab.position.book === tab.bookId &&
+      tab.position.path === tab.path,
+  );
+}
+
+function isSurfaceShowing(tabId: string): boolean {
+  const s = useReadingSurface.getState();
+  return s.visible && s.tabId === tabId && useTabs.getState().activeId === tabId;
+}
+
+/**
+ * 预载会话首次进入可见正文时，在就绪且已有当前文档匹配位置后立即提交
+ * `position_set({ locator, firstReadSession })`；短页无滚动且尚未取到位置时主动请求位置。
+ */
+function tryCommitFirstRead(tab: Tab, requestIfMissing = false) {
+  if (!isPreviewTab(tab) || tab.kind !== "page" || !tab.ready || !isSurfaceShowing(tab.id)) return;
+  if (!hasMatchingPosition(tab)) {
+    if (requestIfMissing && !tab.closing) {
+      sendToTab(tab.id, { type: "requestPosition", payload: {} });
+    }
+    return;
+  }
+  const session = tab.session;
+  const bookId = tab.bookId;
+  const expectedFile = sessionOf(tab)?.info.file;
+  commitFirstRead(bookId, session, tab.position, {
+    canCommit() {
+      const cur = tabById(tab.id);
+      return !!cur && cur.session === session && cur.previewSession === session && cur.bookId === bookId &&
+        !!expectedFile && sessionOf(cur)?.info.file === expectedFile && libraryFile(bookId) === expectedFile;
+    },
+    onCommitted() {
+      const cur = tabById(tab.id);
+      if (cur?.session === session && cur.previewSession === session) {
+        useTabs.getState().update(cur.id, { previewSession: null });
+      }
+      void useLibrary.getState().refresh();
+      saveTabsNow();
+    },
+    onRejected(code) {
+      if (code === "not_found") void useLibrary.getState().refresh();
+    },
+  });
+}
 
 function canGo(tab: Tab, direction: -1 | 1): boolean {
   const h = peekHistory(tab.id);
@@ -93,19 +146,27 @@ export function installReader(): () => void {
       if (!pos) return;
       const { book: _book, ...page } = pos;
       peekHistory(tab.id)?.recordPosition(page);
-      // 后台标签只更新自己的历史和快照，不覆盖书库的“继续阅读”。
-      if (useTabs.getState().activeId === tab.id) rememberPosition(pos);
+      if (isPreviewTab(tab)) {
+        // 隐藏标签的采集只更新自己的历史，不改变同书写入顺序。
+        tryCommitFirstRead(tab);
+        return;
+      }
+      // 后台恢复标签尚未在阅读容器可见时只更新历史，不覆盖书库的“继续阅读”。
+      if (isSurfaceShowing(tab.id) && !useRecent.getState().unviewed.has(tab.id)) {
+        rememberPosition(pos);
+      }
     },
     beforeNavigate(tab, target) {
       // 同文档跳转不触发 ready，也要取消尚未发送的查找，避免覆盖定位。
       pauseFind(tab);
       const history = historyFor(tab.id, tab.session);
       if (target.historyDirection) history.go(target.historyDirection);
-      else history.push(target.path, target.fragment, target.query);
+      else history.push(target.path, target.fragment, target.query, target.reveal ?? null);
       notifyReaderChanged();
     },
     onSwipe(tab, payload) {
       if (useTabs.getState().activeId !== tab.id) return;
+      if (overrideSwipe(tab.id, payload.deltaX, payload.end, Boolean(payload.wheel))) return;
       const allowed = (d: -1 | 1) => canGo(tab, d);
       const dir = payload.wheel
         ? wheel(tab.id, tab.session, payload.deltaX, payload.end, allowed, performance.now())
@@ -119,17 +180,12 @@ export function installReader(): () => void {
   });
   const offTheme = watchTheme();
   const offToc = watchTocSync();
+  const offPreviews = watchPreviewRegistrations();
   const offRestore = watchTabsForRestore();
   const offSearch = watchSearchContext();
   const offFind = watchFindSource();
   const offTabs = useTabs.subscribe((s, prev) => {
-    if (s.activeId !== prev.activeId) {
-      const active = s.tabs.find((t) => t.id === s.activeId);
-      if (active?.ready && active.position?.book === active.bookId && active.position.path === active.path) {
-        rememberPosition(active.position);
-      }
-      if (prev.activeId) void flushPositions();
-    }
+    if (s.activeId !== prev.activeId && prev.activeId) void flushPositions();
     if (s.tabs !== prev.tabs) {
       if (s.tabs.length < prev.tabs.length) {
         const live = new Set(s.tabs.map((t) => t.id));
@@ -139,19 +195,41 @@ export function installReader(): () => void {
       notifyReaderChanged();
     }
   });
+  const offSurface = useReadingSurface.subscribe((s, prev) => {
+    if (s.visible && s.tabId && (s.visible !== prev.visible || s.tabId !== prev.tabId)) {
+      const active = tabById(s.tabId);
+      if (active && useTabs.getState().activeId === active.id) {
+        // 正文真正显示（含展开到宽屏）才把临时上下文变为阅读选择。
+        if (useTabs.getState().priorReadingId) useTabs.getState().activate(active.id);
+        if (isPreviewTab(active)) {
+          // 首次真正进入阅读容器（含预览后切宽屏）：由 positions.ts 按书串行提交首次阅读，
+          // 成功前保持预载标记、排除出快照/最近页/普通写；短页未上报位置时主动采集。
+          tryCommitFirstRead(active, true);
+        } else if (hasMatchingPosition(active)) {
+          rememberPosition(active.position);
+          if (prev.tabId && prev.tabId !== active.id) void flushPositions();
+        }
+      }
+    }
+  });
   const onHide = () => {
-    void flushPositions();
+    void flushPositions(true);
     saveTabsNow();
   };
+  // 主文档重载可能在 pagehide 后立刻撤销会话。提前发送，成功回执前仍不保存预载标签。
+  window.addEventListener("beforeunload", onHide);
   window.addEventListener("pagehide", onHide);
   return () => {
     offHooks();
     offTheme();
     offToc();
+    offPreviews();
     offRestore();
     offFind();
     offSearch();
     offTabs();
+    offSurface();
+    window.removeEventListener("beforeunload", onHide);
     window.removeEventListener("pagehide", onHide);
   };
 }

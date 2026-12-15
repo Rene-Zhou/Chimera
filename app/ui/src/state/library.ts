@@ -14,13 +14,15 @@ interface LibraryState {
   status: "idle" | "loading" | "ready" | "error";
   /** 可检索的书或文件改变时更新，最近打开时间不影响结果。 */
   revision: number;
+  /** 由主动登记或移出改变的书。即使登记文件相同，成功后也会产生新对象。 */
+  registration: { book: string; file?: string } | null;
   unavailable: ReadonlySet<string>;
   picking: boolean;
   issue: { book: string | null; text: string } | null;
   /** 本次读取或更新的读取已成功，才可据此判断书籍是否仍可见。 */
   refresh(): Promise<boolean>;
   remove(book: string): Promise<boolean>;
-  pick(expectedBook?: string): Promise<void>;
+  pick(expectedBook?: string): Promise<boolean>;
   mark(book: string, unavailable: boolean): void;
 }
 
@@ -117,6 +119,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   books: [],
   status: "idle",
   revision: 0,
+  registration: null,
   unavailable: new Set(),
   picking: false,
   issue: null,
@@ -143,7 +146,10 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     }
     const changed = added || before?.file !== file || books.length !== prev.books.length - 1;
     const saved = before?.file === file ? { ...before, ...entry } : entry;
-    set({ books: sortLibrary([...books, saved]), unavailable, revision: prev.revision + Number(changed) });
+    set({
+      books: sortLibrary([...books, saved]), unavailable, revision: prev.revision + Number(changed),
+      ...(changed && { registration: { book, file } }),
+    });
   },
   async refresh() {
     const id = ++nextRead;
@@ -176,42 +182,44 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     }
   },
   async pick(expectedBook) {
-    if (get().picking) return;
+    if (get().picking) return false;
     const previous = expectedBook && libraryFile(expectedBook);
-    if (expectedBook && !previous) return;
+    if (expectedBook && !previous) return false;
     set({ picking: true });
     let path;
     try {
       path = await invokeCommand("pick_book");
     } catch (e) {
       if (errorCode(e) !== "cancelled") set({ issue: { book: expectedBook ?? null, text: i18n.t("library.addFailed") } });
-      return;
+      return false;
     } finally {
       set({ picking: false });
     }
-    if (!path || (expectedBook && previous !== libraryFile(expectedBook))) return;
-    await withBookOperation(expectedBook, expectedBook ? "change" : "file", async (current, finishWrite) => {
+    if (!path || (expectedBook && previous !== libraryFile(expectedBook))) return false;
+    return withBookOperation(expectedBook, expectedBook ? "change" : "file", async (current, finishWrite) => {
       const valid = () => current() && (!expectedBook || !!libraryFile(expectedBook));
-      if (!valid()) return;
+      if (!valid()) return false;
       const beforeWrite = expectedBook && libraryFile(expectedBook);
       try {
         const added = await invokeCommand("library_add", expectedBook ? { path, expectedBook } : { path });
         if (expectedBook && added.book !== expectedBook) throw { code: "invalid_input" };
         finishWrite(added, true);
-        if (!valid()) return;
+        if (!valid()) return false;
         set({ issue: null });
         toast(i18n.t(expectedBook ? "library.relocated" : "library.addedBook"));
         void get().refresh();
+        return true;
       } catch (e) {
         finishWrite();
-        if (!valid() || errorCode(e) === "cancelled") return;
+        if (!valid() || errorCode(e) === "cancelled") return false;
         // 被本次操作取代的旧请求可能已提交到 Q。改址失败也要展示实际登记。
         if (expectedBook || errorCode(e) === "not_found") {
           await get().refresh();
-          if (!valid() || (errorCode(e) === "not_found" && expectedBook && beforeWrite !== libraryFile(expectedBook))) return;
+          if (!valid() || (errorCode(e) === "not_found" && expectedBook && beforeWrite !== libraryFile(expectedBook))) return false;
         }
         const text = i18n.t(expectedBook && errorCode(e) === "invalid_input" ? "library.wrongBook" : "library.addFailed");
         set({ issue: { book: expectedBook ?? null, text } });
+        return false;
       }
     });
   },
@@ -223,7 +231,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
         protect(book);
         const prev = get();
         const books = prev.books.filter(b => b.book !== book);
-        set({ books, revision: prev.revision + 1, issue: null });
+        set({ books, revision: prev.revision + 1, issue: null, registration: { book } });
         get().mark(book, false);
         return current();
       } catch {

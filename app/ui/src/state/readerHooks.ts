@@ -5,7 +5,7 @@
  * 注册：`registerReaderHooks({ ... })`，返回注销函数。所有钩子都在主界面运行，参数中的标签状态只读。
  */
 import { create } from "zustand";
-import type { ContentToHost, HostToContent, Locator } from "../../../bridge/protocol";
+import type { ContentToHost, HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
 import type { ContentShortcut } from "../bridge/keys";
 import type { Tab } from "./tabs";
 
@@ -18,6 +18,8 @@ export interface NavigationTarget {
   path: string;
   fragment: string | null;
   query: string | null;
+  /** 显式定位目标（搜索命中、书签等）：同页跳到不同目标时建立历史步。 */
+  reveal?: PageLocator | null;
   /** 前进后退在导航确认后才移动指针。 */
   historyDirection?: -1 | 1;
 }

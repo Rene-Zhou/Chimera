@@ -36,6 +36,20 @@ export interface SwipeState {
 
 export const useSwipe = create<SwipeState>(() => ({ tabId: null, direction: null, progress: 0, committed: false }));
 
+/** 外壳接管正文横滑（手机外壳：右滑等同系统返回，DESIGN §5.3）。返回 true 表示已处理。 */
+export type SwipeOverride = (tabId: string, deltaX: number, end: boolean, wheel: boolean) => boolean;
+
+let swipeOverride: SwipeOverride | null = null;
+
+/** 登记或撤销外壳的横滑处理。宽屏外壳不登记，沿用历史前进后退。 */
+export function setSwipeOverride(fn: SwipeOverride | null) {
+  swipeOverride = fn;
+}
+
+export function overrideSwipe(tabId: string, deltaX: number, end: boolean, wheel: boolean): boolean {
+  return swipeOverride?.(tabId, deltaX, end, wheel) ?? false;
+}
+
 let clearTimer: ReturnType<typeof setTimeout> | null = null;
 
 /**

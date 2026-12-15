@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
+import { resetRecent, useRecent } from "../state/recent";
 import { flushSettings, MAX_SAVED_TABS, useSettings, type SavedTabs } from "../state/settings";
 import { makeTab, useTabs } from "../state/tabs";
 import { installIpc, type IpcMock } from "../test/ipc";
@@ -208,4 +209,50 @@ it("超过恢复数量上限时仍保留用户最后选中的标签", () => {
   const snap = snapshotTabs();
   expect(snap.tabs).toHaveLength(MAX_SAVED_TABS);
   expect(snap.tabs[snap.active]?.book).toBe(b.bookId);
+});
+
+it("仅预览书籍主页的会话不写入快照，活动项回落到最近真实阅读标签；合法后台 unviewed 标签保留；转真实阅读就绪即写", async () => {
+  resetRecent();
+  const c = makeTab({
+    title: books[2]!.title,
+    bookId: books[2]!.book,
+    session: "preview-c",
+    previewSession: "preview-c",
+    kind: "page",
+    ready: false,
+    path: "/p.htm",
+    position: { book: books[2]!.book, path: "/p.htm", progress: 0 },
+  });
+  // a 较晚真实激活，b 在 unviewed 中模拟恢复中的合法后台标签（非 previewSession）。
+  useRecent.setState({ activated: { [a.id]: 5, [b.id]: 2, [c.id]: 9 }, unviewed: new Set([b.id, c.id]) });
+  useTabs.getState().add(c);
+  // 激活仅预览标签 c：快照只保留 a、b（不含 c），活动项回落到最近真实阅读的 a（下标 0）。
+  expect(snapshotTabs().tabs.map(t => t.book)).toEqual([a.bookId, b.bookId]);
+  expect(snapshotTabs().active).toBe(0);
+  expect(writes().at(-1)?.tabs.map(t => t.book)).toEqual([a.bookId, b.bookId]);
+  expect(writes().at(-1)?.active).toBe(0);
+  await Promise.resolve();
+  // 预览转真实阅读时若尚未就绪，等 ready=true 不经防抖立即提交快照。
+  const beforePromote = writes().length;
+  useTabs.getState().update(c.id, { previewSession: null });
+  expect(writes()).toHaveLength(beforePromote);
+  useTabs.getState().update(c.id, { ready: true });
+  await Promise.resolve();
+  expect(writes()).toHaveLength(beforePromote + 1);
+  expect(writes().at(-1)?.tabs.map(t => t.book)).toEqual([a.bookId, b.bookId, c.bookId]);
+  expect(writes().at(-1)?.active).toBe(2);
+});
+
+it("无真实历史时仅预览标签的快照为空", () => {
+  const c = makeTab({
+    title: books[2]!.title,
+    bookId: books[2]!.book,
+    session: "preview-only",
+    previewSession: "preview-only",
+    kind: "page",
+    ready: true,
+    path: "/p.htm",
+  });
+  useTabs.setState({ tabs: [c], activeId: c.id });
+  expect(snapshotTabs()).toEqual({ tabs: [], active: 0 });
 });
