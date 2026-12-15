@@ -205,10 +205,18 @@ struct Registry {
 }
 
 /// 排入文件工作线程前捕获。只有桌面可以单凭窗口代次打开。
+#[derive(Clone)]
 pub(crate) struct OpenPermit {
     pub generation: u64,
     #[cfg(feature = "mobile-reader-runtime")]
     native: Option<Arc<mobile::sessions::Grant>>,
+}
+
+/// 等待书库和文件服务期间，保留请求发起时的许可与来源。
+pub(crate) struct Opening<'a> {
+    pub session: &'a Arc<Session>,
+    pub permit: OpenPermit,
+    pub source: Option<&'a Session>,
 }
 
 impl From<u64> for OpenPermit {
@@ -244,11 +252,8 @@ struct Host {
 pub(crate) struct Sessions {
     #[cfg(feature = "mobile-reader-runtime")]
     platform: Option<mobile::Platform>,
-    // 登记要先等书库活动锁，而首次写入持活动锁再取 operations。
-    // 登记不能跨书库事务持 operations，以免与排队的撤销写者形成环。
-    #[cfg(feature = "mobile-reader-runtime")]
-    registrations: RwLock<()>,
-    // 后台撤销依次等登记、首次写入，再短暂访问注册表。视图和资源线程只取注册表锁。
+    // 首次写入和书库登记都在取得书库活动锁后才取此锁。撤销不用活动锁。
+    // 视图和资源线程只取注册表锁。
     #[cfg(feature = "mobile-reader-runtime")]
     operations: RwLock<()>,
     registry: Arc<RwLock<Host>>,
@@ -281,8 +286,6 @@ impl Sessions {
                 "android" => Some(mobile::Platform::Android),
                 _ => None,
             },
-            #[cfg(feature = "mobile-reader-runtime")]
-            registrations: RwLock::new(()),
             #[cfg(feature = "mobile-reader-runtime")]
             operations: RwLock::new(()),
             registry: Arc::default(),
@@ -348,29 +351,56 @@ impl Sessions {
         Ok(session)
     }
 
-    /// 只在后台调用。移动端登记前后复核临时会话，事务不占用注册表锁。
+    /// 文件领取前及登记时复核原始许可，不能从同代重建的适配器补领。
+    pub fn check_permit(&self, permit: &OpenPermit, source: Option<&Session>) -> ApiResult<()> {
+        self.check_request(permit, source, None)
+    }
+
+    pub fn check_open(&self, opening: &Opening<'_>) -> ApiResult<()> {
+        self.check_request(&opening.permit, opening.source, Some(opening.session))
+    }
+
+    fn check_request(
+        &self,
+        permit: &OpenPermit,
+        source: Option<&Session>,
+        target: Option<&Session>,
+    ) -> ApiResult<()> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if matches!(self.content, TauriContent::Disabled) {
+            let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+            let registry = &host.sessions;
+            let grant = registry.native_grant()?;
+            if !permit
+                .native
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, grant))
+            {
+                return Err(ApiError::ContentUnavailable);
+            }
+            registry.check(permit.generation, source)?;
+            registry.check(permit.generation, target)?;
+        }
+        let _ = (permit, source, target);
+        Ok(())
+    }
+
+    /// 最终复核通过即授权一次不可撤销的书库事务。只在活动锁内调用，
+    /// 与首次写入一样，SQLite 执行期间不持注册表锁。
     pub fn commit_open<T>(
         &self,
-        session: &Session,
+        opening: Option<&Opening<'_>>,
         work: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
         #[cfg(feature = "mobile-reader-runtime")]
-        if matches!(self.content, TauriContent::Disabled) {
-            let _commit = self.registrations.read().map_err(|_| ApiError::Internal)?;
-            let check = || {
-                let host = self.registry.read().map_err(|_| ApiError::Internal)?;
-                host.sessions.native_grant()?;
-                if !host.sessions.contains(session) {
-                    return Err(ApiError::SessionClosed);
-                }
-                Ok(())
-            };
-            check()?;
-            let result = work()?;
-            check()?;
-            return Ok(result);
+        if let Some(opening) = opening
+            && matches!(self.content, TauriContent::Disabled)
+        {
+            let _commit = self.operations.read().map_err(|_| ApiError::Internal)?;
+            self.check_open(opening)?;
+            return work();
         }
-        let _ = session;
+        let _ = opening;
         work()
     }
 
@@ -438,15 +468,8 @@ impl Sessions {
     }
 
     #[cfg(feature = "mobile-reader-runtime")]
-    fn revocation(
-        &self,
-    ) -> ApiResult<(
-        std::sync::RwLockWriteGuard<'_, ()>,
-        std::sync::RwLockWriteGuard<'_, ()>,
-    )> {
-        let registrations = self.registrations.write().map_err(|_| ApiError::Internal)?;
-        let operations = self.operations.write().map_err(|_| ApiError::Internal)?;
-        Ok((registrations, operations))
+    fn revocation(&self) -> ApiResult<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.operations.write().map_err(|_| ApiError::Internal)
     }
 
     pub fn close(&self, token: &str) -> ApiResult<()> {

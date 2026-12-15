@@ -16,8 +16,14 @@ fn mobile_state() -> AppState {
 }
 
 fn open(state: &AppState, book: &Book, record: bool) -> ApiResult<OpenedBook> {
-    let (permit, request) = begin_open(state, &book.file, Some(book.id.clone()), Some(record))?;
-    open_requested_file(state, &book.file, request, None, permit)
+    let (_pending, work) = begin_open(
+        state,
+        SelectedFile::new(book.file.clone()),
+        None,
+        Some(book.id.clone()),
+        Some(record),
+    )?;
+    work()
 }
 
 #[test]
@@ -25,7 +31,13 @@ fn no_open_or_registration_until_ready_and_no_late_open_after_replacement() {
     let state = mobile_state();
     let a = sample("basic-utf8.chm");
     assert!(matches!(
-        begin_open(&state, &a.file, None, Some(false)),
+        begin_open(
+            &state,
+            SelectedFile::new(a.file.clone()),
+            None,
+            None,
+            Some(false)
+        ),
         Err(ApiError::ContentUnavailable)
     ));
     assert!(matches!(
@@ -33,13 +45,11 @@ fn no_open_or_registration_until_ready_and_no_late_open_after_replacement() {
         Err(ApiError::ContentUnavailable)
     ));
     let disconnect = state.sessions.connect_test_reader();
-    let (permit, request) = begin_open(&state, &a.file, None, None).unwrap();
+    let (_pending, work) =
+        begin_open(&state, SelectedFile::new(a.file.clone()), None, None, None).unwrap();
     disconnect();
     let stop = state.sessions.connect_test_reader();
-    assert!(matches!(
-        open_requested_file(&state, &a.file, request, None, permit),
-        Err(ApiError::ContentUnavailable)
-    ));
+    assert!(matches!(work(), Err(ApiError::ContentUnavailable)));
     assert!(state.store.books().unwrap().is_empty());
     assert!(state.sessions.book(&a.id).unwrap().is_none());
     let opened = open(&state, &a, true).unwrap();
@@ -126,13 +136,10 @@ fn cross_book_activation_rechecks_source_and_closes_only_failed_registration() {
         .library
         .prepare(request, b.saved(true).unwrap())
         .unwrap();
+    let permit = state.sessions.open_permit().unwrap();
     let provisional = state
         .sessions
-        .open(
-            b.clone(),
-            state.sessions.open_permit().unwrap(),
-            Some(&source),
-        )
+        .open(b.clone(), permit.clone(), Some(&source))
         .unwrap();
     // 预检后书库变更，提交冲突不应撤销来源、不应保留临时目标。
     state
@@ -145,7 +152,11 @@ fn cross_book_activation_rechecks_source_and_closes_only_failed_registration() {
     assert!(matches!(
         finish_open(
             &state,
-            &provisional,
+            Opening {
+                session: &provisional,
+                permit,
+                source: Some(&source)
+            },
             b.info().unwrap(),
             b.default_page().unwrap(),
             None,
@@ -162,5 +173,149 @@ fn cross_book_activation_rechecks_source_and_closes_only_failed_registration() {
     assert_eq!(opened.info.book, b.id);
     state.sessions.close(&source.token).unwrap();
     assert!(state.sessions.get(&opened.session).is_ok());
+    stop();
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn transaction_releases_unclaimed_files_on_errors_and_queue_cancellation() {
+    use crate::android_files::Host;
+    let state = mobile_state();
+    let stop = state.sessions.connect_test_reader();
+    let files = Host::test_picker(state.store.clone());
+    let state = AppState {
+        library: state.library.with_android_files(files.clone()),
+        ..state
+    };
+    let a = sample("basic-utf8.chm");
+    let b = sample("anchors.chm");
+    let paths = [
+        "87654321-0000-4000-8000-000000000001",
+        "87654321-0000-4000-8000-000000000002",
+        "87654321-0000-4000-8000-000000000003",
+        "87654321-0000-4000-8000-000000000004",
+        "87654321-0000-4000-8000-000000000005",
+        "87654321-0000-4000-8000-000000000006",
+        "87654321-0000-4000-8000-000000000007",
+        "87654321-0000-4000-8000-000000000008",
+    ];
+    for (i, id) in paths.into_iter().enumerate() {
+        let file = SelectedFile {
+            path: files.test_pick(id).unwrap(),
+            files: Some(files.clone()),
+        };
+        if i % 4 == 0 {
+            assert!(matches!(
+                begin_open(&state, file, None, None, Some(false)),
+                Err(ApiError::InvalidInput)
+            ));
+            continue;
+        }
+        let locator = match i % 4 {
+            1 => Some(Locator::page(b.id.clone(), "/index.htm")),
+            2 => Some(Locator::page(a.id.clone(), "relative.htm")),
+            _ => None,
+        };
+        let (pending, work) = begin_open(&state, file, locator, Some(a.id.clone()), None).unwrap();
+        if i % 4 == 3 {
+            drop(pending);
+            assert_eq!(files.test_pending(), 0);
+            assert!(matches!(work(), Err(ApiError::Cancelled)));
+        } else {
+            assert!(matches!(work(), Err(ApiError::InvalidInput)));
+        }
+    }
+    assert_eq!(files.test_pending(), 0);
+    assert!(
+        files
+            .test_pick("87654321-0000-4000-8000-000000000009")
+            .is_ok()
+    );
+    assert!(state.store.books().unwrap().is_empty());
+    stop();
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn transaction_abandons_unclaimed_on_read_only_library_and_expired_permit() {
+    use crate::android_files::Host;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("library.db");
+    let state = mobile_state();
+    let stop = state.sessions.connect_test_reader();
+    let files = Host::test_picker(state.store.clone());
+    let pick = |id| SelectedFile {
+        path: files.test_pick(id).unwrap(),
+        files: Some(files.clone()),
+    };
+    drop(chimera_store::Store::open(&db).unwrap());
+    let readonly = Arc::new(chimera_store::Store::open_read_only(&db).unwrap());
+    let failing = AppState {
+        library: crate::library::Library::new(
+            readonly.clone(),
+            state.sessions.clone(),
+            PathBuf::new(),
+        )
+        .with_android_files(files.clone()),
+        store: readonly,
+        ..state.clone()
+    };
+    let selected = pick("87654321-0000-4000-8000-000000000001");
+    assert!(matches!(
+        begin_open(&failing, selected, None, None, None),
+        Err(ApiError::Storage)
+    ));
+    assert_eq!(files.test_pending(), 0);
+    let selected = pick("87654321-0000-4000-8000-000000000002");
+    let (pending, work) = begin_open(&state, selected, None, None, None).unwrap();
+    stop();
+    assert!(matches!(work(), Err(ApiError::ContentUnavailable)));
+    drop(pending);
+    assert_eq!(files.test_pending(), 0);
+    let selected = pick("87654321-0000-4000-8000-000000000003");
+    assert!(matches!(
+        begin_open(&state, selected, None, None, None),
+        Err(ApiError::ContentUnavailable)
+    ));
+    assert_eq!(files.test_pending(), 0);
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+#[test]
+fn transaction_abandon_preserves_committed_and_concurrently_claimed_files() {
+    use crate::android_files::Host;
+    let state = mobile_state();
+    let stop = state.sessions.connect_test_reader();
+    let files = Host::test_picker(state.store.clone());
+    let state = AppState {
+        library: state.library.with_android_files(files.clone()),
+        ..state
+    };
+    let selected = |path: &Path| SelectedFile {
+        path: path.to_owned(),
+        files: Some(files.clone()),
+    };
+    let path = files
+        .test_pick("87654321-0000-4000-8000-000000000001")
+        .unwrap();
+    let (_pending, work) = begin_open(&state, selected(&path), None, None, None).unwrap();
+    let saved = work().unwrap();
+    assert!(matches!(
+        begin_open(&state, selected(&path), None, None, Some(false)),
+        Err(ApiError::InvalidInput)
+    ));
+    assert_eq!(files.open(&path).unwrap().id, saved.info.book);
+
+    let other = files
+        .test_pick("87654321-0000-4000-8000-000000000002")
+        .unwrap();
+    let (pending, work) = begin_open(&state, selected(&other), None, None, None).unwrap();
+    let concurrent = files.open(&other).unwrap();
+    drop(pending);
+    assert!(matches!(work(), Err(ApiError::Cancelled)));
+    files.commit(&other).unwrap();
+    assert!(concurrent.source_unchanged());
+    assert_eq!(files.test_pending(), 0);
+    assert_eq!(state.store.books().unwrap()[0].path, path);
     stop();
 }

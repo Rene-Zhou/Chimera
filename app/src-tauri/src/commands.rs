@@ -19,7 +19,7 @@ use crate::book::{
 };
 use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
-use crate::protocol::{OpenPermit, Session, Sessions, random_token, valid_token};
+use crate::protocol::{OpenPermit, Opening, Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
@@ -147,28 +147,86 @@ pub(crate) async fn open_book(
     expected_book: Option<BookId>,
     record_open: Option<bool>,
 ) -> ApiResult<OpenedBook> {
-    let state = state.inner().clone();
-    let (permit, request) = begin_open(&state, &path, expected_book, record_open)?;
-    blocking(move || open_requested_file(&state, &path, request, locator, permit)).await
+    let (pending, work) = begin_open(
+        state.inner(),
+        SelectedFile::new(path),
+        locator,
+        expected_book,
+        record_open,
+    )?;
+    let result = blocking(work).await;
+    drop(pending);
+    result
+}
+
+type PendingFile = Arc<Mutex<Option<SelectedFile>>>;
+
+// 文件服务只丢弃尚未领取的本次选择。进入 Host::open 后由读取租约接管。
+struct SelectedFile {
+    path: PathBuf,
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    files: Option<crate::android_files::Host>,
+}
+
+impl SelectedFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(target_os = "android")]
+            files: crate::android_files::host().ok(),
+            #[cfg(all(test, unix, not(target_os = "android")))]
+            files: None,
+        }
+    }
+
+    fn claim(&mut self) -> ApiResult<Book> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(files) = self.files.take() {
+            return files.open(&self.path);
+        }
+        Book::open(&self.path)
+    }
+}
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+impl Drop for SelectedFile {
+    fn drop(&mut self) {
+        if let Some(files) = &self.files {
+            files.abandon(&self.path);
+        }
+    }
 }
 
 // 先核对阅读后端，再读书库版本。两者均在排入阻塞线程池前捕获。
 fn begin_open(
     state: &AppState,
-    _path: &Path,
+    file: SelectedFile,
+    locator: Option<Locator>,
     expected_book: Option<BookId>,
     record_open: Option<bool>,
-) -> ApiResult<(OpenPermit, Registration)> {
-    let permit = state.sessions.open_permit().inspect_err(|_| {
-        #[cfg(target_os = "android")]
-        if let Ok(files) = crate::android_files::host() {
-            files.abandon(_path);
-        }
-    })?;
+) -> ApiResult<(PendingFile, impl FnOnce() -> ApiResult<OpenedBook> + use<>)> {
+    let permit = state.sessions.open_permit()?;
     let request = state
         .library
         .begin(open_intent(expected_book, record_open)?)?;
-    Ok((permit, request))
+    let state = state.clone();
+    // 等待端取消不会撤掉 spawn_blocking 已排队的闭包。排队、定位校验和
+    // 许可复核期间后台只持弱引用；真正领取前取消就立即释放本次名额。
+    let pending = Arc::new(Mutex::new(Some(file)));
+    let queued = Arc::downgrade(&pending);
+    let claim = move || {
+        let mut file = queued
+            .upgrade()
+            .ok_or(ApiError::Cancelled)?
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .take()
+            .ok_or(ApiError::Cancelled)?;
+        file.claim()
+    };
+    Ok((pending, move || {
+        open_selected(&state, claim, request, locator, permit)
+    }))
 }
 
 fn open_intent(expected: Option<BookId>, record_open: Option<bool>) -> ApiResult<Intent> {
@@ -180,20 +238,40 @@ fn open_intent(expected: Option<BookId>, record_open: Option<bool>) -> ApiResult
 }
 
 fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
+    verify_book(Book::open(path)?, expected_book)
+}
+
+fn verify_book(book: Book, expected_book: Option<&BookId>) -> ApiResult<Book> {
     // 比对本次打开的文件句柄计算出的哈希，验证后继续使用同一个 Book。
-    let book = Book::open(path)?;
     if expected_book.is_some_and(|id| id != &book.id) {
         return Err(ApiError::InvalidInput);
     }
     Ok(book)
 }
 
+#[cfg(any(test, feature = "smoke"))]
 fn open_requested_file(
     state: &AppState,
     path: &Path,
     request: Registration,
     locator: Option<Locator>,
-    permit: impl Into<OpenPermit>,
+    generation: u64,
+) -> ApiResult<OpenedBook> {
+    open_selected(
+        state,
+        || Book::open(path),
+        request,
+        locator,
+        generation.into(),
+    )
+}
+
+fn open_selected(
+    state: &AppState,
+    claim: impl FnOnce() -> ApiResult<Book>,
+    request: Registration,
+    locator: Option<Locator>,
+    permit: OpenPermit,
 ) -> ApiResult<OpenedBook> {
     let expected_book = request.expected();
     if let Some(locator) = &locator {
@@ -202,7 +280,8 @@ fn open_requested_file(
             return Err(ApiError::InvalidInput);
         }
     }
-    let book = checked_book(path, expected_book)?;
+    state.sessions.check_permit(&permit, None)?;
+    let book = verify_book(claim()?, expected_book)?;
     let page = match &locator {
         Some(locator) => book.locator_page(locator)?,
         None => book.default_page()?,
@@ -223,19 +302,28 @@ fn activate(
     // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
     let saved = book.saved(!request.is_preview())?;
     let prepared = state.library.prepare(request, saved)?;
-    let session = state.sessions.open(Arc::new(book), permit, source)?;
-    finish_open(state, &session, info, page, locator, prepared)
+    let permit = permit.into();
+    let session = state
+        .sessions
+        .open(Arc::new(book), permit.clone(), source)?;
+    let opening = Opening {
+        session: &session,
+        permit,
+        source,
+    };
+    finish_open(state, opening, info, page, locator, prepared)
 }
 
 // 登记成功才把临时会话交给调用方。任一步失败都只撤销本次会话。
 fn finish_open(
     state: &AppState,
-    session: &Arc<Session>,
+    opening: Opening<'_>,
     info: BookInfo,
     page: Page,
     locator: Option<Locator>,
     prepared: Prepared,
 ) -> ApiResult<OpenedBook> {
+    let session = opening.session;
     let opened = (|| {
         let url = page.url(&session.base)?;
         // 换算不持有写锁。将旧目录与登记一同提交，避免迁移失败时已隐藏旧书。
@@ -246,11 +334,12 @@ fn finish_open(
                 paths,
             ))
         })?;
-        state.sessions.commit_open(session, || {
-            state
-                .library
-                .commit_with_toc(prepared, expanded.as_deref(), Some(session))
-        })?;
+        state.sessions.check_open(&opening)?;
+        state
+            .library
+            .commit_open(prepared, expanded.as_deref(), &opening)?;
+        // 已获准的事务可能已完成，仍不能把失效会话交给调用方。
+        state.sessions.check_open(&opening)?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -1032,6 +1121,7 @@ pub(crate) async fn resolve_open_book(
     let source = state.sessions.get(&session)?;
     let state = state.inner().clone();
     blocking(move || {
+        state.sessions.check_permit(&permit, Some(&source))?;
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;

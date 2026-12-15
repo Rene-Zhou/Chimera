@@ -239,6 +239,30 @@ impl Library {
         expanded: Option<&[u32]>,
         session: Option<&Arc<Session>>,
     ) -> ApiResult<Book> {
+        // 只有未创建会话的主动添加，以及直接登记会话的独立测试宿主走此入口。
+        #[cfg(not(test))]
+        if session.is_some() {
+            return Err(ApiError::Internal);
+        }
+        self.commit_checked(prepared, expanded, session, None)
+    }
+
+    pub(crate) fn commit_open(
+        &self,
+        prepared: Prepared,
+        expanded: Option<&[u32]>,
+        opening: &crate::protocol::Opening<'_>,
+    ) -> ApiResult<Book> {
+        self.commit_checked(prepared, expanded, Some(opening.session), Some(opening))
+    }
+
+    fn commit_checked(
+        &self,
+        prepared: Prepared,
+        expanded: Option<&[u32]>,
+        session: Option<&Arc<Session>>,
+        opening: Option<&crate::protocol::Opening<'_>>,
+    ) -> ApiResult<Book> {
         let Prepared {
             request,
             book,
@@ -250,6 +274,10 @@ impl Library {
             None
         };
         let mut activity = self.wait_for_cleanup(&book.id)?;
+        let sessions = &self.shared.sessions;
+        if let Some(opening) = opening {
+            sessions.check_open(opening)?;
+        }
         let kind = match request.intent {
             Intent::Add(_) => RegistrationKind::Add,
             Intent::Open(None) => RegistrationKind::Open(verified_path.as_deref()),
@@ -261,11 +289,14 @@ impl Library {
         if let Some(files) = &self.files {
             files.commit(&book.path)?;
         }
-        let registration = self
-            .shared
-            .store
-            .register_book_since(request.revision, &book, kind, expanded)?
-            .ok_or(ApiError::NotFound)?;
+        // 文件线程可能在原生提交时阻塞。返回后重新授权，失效时已提交的
+        // 孤立句柄由文件服务在读取租约释放时对账，不能再把它写入书库。
+        let registration = sessions.commit_open(opening, || {
+            self.shared
+                .store
+                .register_book_since(request.revision, &book, kind, expanded)?
+                .ok_or(ApiError::NotFound)
+        })?;
         #[cfg(any(target_os = "android", all(test, unix)))]
         if let Some(files) = &self.files {
             files.collect();

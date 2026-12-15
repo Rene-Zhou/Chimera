@@ -275,7 +275,14 @@ fn rechecking_the_same_reader_never_revives_a_previous_lease() {
         Err(ApiError::ContentUnavailable)
     ));
     assert_eq!(
-        sessions.commit_open(&old, || panic!("失效会话不得登记书库")),
+        sessions.commit_open(
+            Some(&Opening {
+                session: &old,
+                permit: sessions.open_permit().unwrap(),
+                source: None
+            }),
+            || panic!("失效会话不得登记书库")
+        ),
         Err::<(), _>(ApiError::SessionClosed)
     );
     assert!(sessions.get(&current.token).is_ok());
@@ -371,10 +378,16 @@ fn loss_stops_delivery_without_waiting_for_an_admitted_first_write() {
     library.register(saved.clone()).unwrap();
     let preview = library.begin(Intent::Preview(saved.id.clone())).unwrap();
     let prepared = library.prepare(preview, saved).unwrap();
-    sessions
-        .commit_open(&session, || {
-            library.commit_with_toc(prepared, None, Some(&session))
-        })
+    library
+        .commit_open(
+            prepared,
+            None,
+            &Opening {
+                session: &session,
+                permit: sessions.open_permit().unwrap(),
+                source: None,
+            },
+        )
         .unwrap();
 
     let view = backend.bind(0, &session).unwrap();
@@ -448,4 +461,118 @@ fn loss_stops_delivery_without_waiting_for_an_admitted_first_write() {
         Err(ApiError::SessionClosed)
     ));
     backend.shutdown().join().unwrap();
+}
+
+fn waiting_open(case: &str) {
+    use crate::library::{Intent, Library};
+    use chimera_locator::Locator;
+    use chimera_store::Store;
+
+    let window = window(Platform::Android);
+    let reader = reader(&window, Platform::Android);
+    let lease = reader.adapter_ready(&window, 0).unwrap();
+    let store = Arc::new(Store::open(std::path::Path::new(":memory:")).unwrap());
+    let library = Library::new(store.clone(), window.clone(), Default::default());
+    let first = open(&window, "basic-utf8.chm");
+    let saved = first.book.saved(false).unwrap();
+    library.register(saved.clone()).unwrap();
+    let request = library.begin(Intent::Preview(saved.id.clone())).unwrap();
+    let preview = library.prepare(request, saved).unwrap();
+    library
+        .commit_with_toc(preview, None, Some(&first))
+        .unwrap();
+
+    let permit = window.open_permit().unwrap();
+    let target = window
+        .open(sample("anchors.chm"), permit.clone(), None)
+        .unwrap();
+    let book = target.book.saved(case != "preview").unwrap();
+    if case != "new" {
+        let mut old = target.book.saved(false).unwrap();
+        old.title = "原登记".into();
+        if case == "move" {
+            old.path = old.path.with_file_name("old.chm");
+        }
+        library.register(old).unwrap();
+    }
+    let before = store.books().unwrap().into_iter().find(|b| b.id == book.id);
+    let intent = match case {
+        "preview" => Intent::Preview(book.id.clone()),
+        "known" => Intent::Open(Some(book.id.clone())),
+        _ => Intent::Open(None),
+    };
+    let pending = library
+        .prepare(library.begin(intent).unwrap(), book)
+        .unwrap();
+    let locator = Locator::page(first.book.id.clone(), "/index.htm");
+    let (locked, held) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    let (waiting, queued) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let paused = paused;
+            library.consume_preview(&first.token, &first.book.id, |revision, path| {
+                locked.send(()).unwrap();
+                paused.recv_timeout(LIMIT).unwrap();
+                assert!(store.set_first_read_position(revision, path, &locator)?);
+                Ok(())
+            })
+        });
+        held.recv_timeout(LIMIT).unwrap();
+        let opening = scope.spawn(|| {
+            let origin = Opening {
+                session: &target,
+                permit,
+                source: None,
+            };
+            window.check_open(&origin)?;
+            waiting.send(()).unwrap();
+            library.commit_open(pending, None, &origin)
+        });
+        queued.recv_timeout(LIMIT).unwrap();
+        lease.invalidate();
+        resume.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(opening.join().unwrap().is_err());
+    });
+    lease.retired.recv_timeout(LIMIT).unwrap();
+    reader.shutdown().join().unwrap();
+    assert_eq!(store.position(&first.book.id).unwrap(), Some(locator));
+    let after = store.books().unwrap();
+    assert!(
+        after
+            .iter()
+            .find(|b| b.id == first.book.id)
+            .unwrap()
+            .last_opened_at
+            .is_some()
+    );
+    assert!(
+        after.into_iter().find(|b| b.id == target.book.id) == before,
+        "失效后仍写入书库 {case}"
+    );
+}
+
+#[test]
+fn transaction_waiting_open_cannot_add() {
+    waiting_open("new");
+}
+#[test]
+fn transaction_waiting_open_cannot_touch_recents() {
+    waiting_open("known");
+}
+#[test]
+fn transaction_waiting_open_cannot_relocate() {
+    waiting_open("move");
+}
+#[test]
+fn transaction_waiting_preview_cannot_register() {
+    waiting_open("preview");
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+impl Sessions {
+    pub(crate) fn lose_test_reader(&self) {
+        retire(&self.registry, |_| true);
+    }
 }
