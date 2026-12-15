@@ -1,0 +1,51 @@
+{
+  "reader_mount": {
+    "args": [
+      {"request":{"session":"sssssssssssssssssssssssssssssssssssssssssss","page":{"locator":{"book":"0101010101010101010101010101010101010101010101010101010101010101","path":"/index.htm","quote":{"exact":"example"},"progress":0.25,"fragment":"part"},"query":null,"theme":{"css":"body{color:#123456}","remap":null,"requestId":1},"background":"#ffffff","reveal":{"requestId":2,"highlight":true}}}},
+      {"request":{"session":"sssssssssssssssssssssssssssssssssssssssssss","page":{"locator":{"book":"0101010101010101010101010101010101010101010101010101010101010101","path":"/index.htm","quote":{"exact":"example"},"progress":0.25,"fragment":"part"},"query":"","theme":{"css":"body{color:#123456}","remap":null,"requestId":1},"background":"#ffffff","reveal":{"requestId":2,"highlight":true}}}},
+      {"request":{"session":"sssssssssssssssssssssssssssssssssssssssssss","page":{"locator":{"book":"0101010101010101010101010101010101010101010101010101010101010101","path":"/index.htm","quote":{"exact":"example"},"progress":0.25,"fragment":"part"},"query":"color=%23blue&a=+%2B&b=%2523","theme":{"css":"body{color:#123456}","remap":null,"requestId":1},"background":"#ffffff","reveal":{"requestId":2,"highlight":true}}}}
+    ],
+    "result": [
+      {"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1}
+    ]
+  },
+  "reader_update": {
+    "args": [
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":1,"change":{"kind":"layout","layout":{"viewport":{"x":0.5,"y":4.5,"width":390.5,"height":760.5},"rect":{"x":0.5,"y":40.5,"width":390.5,"height":724.5},"overlays":[{"x":0.5,"y":712.5,"width":390.5,"height":52.5}],"visible":true}}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":2,"change":{"kind":"layout","layout":null}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":3,"change":{"kind":"load","page":{"locator":{"book":"0101010101010101010101010101010101010101010101010101010101010101","path":"/index.htm","quote":{"exact":"example"},"progress":0.25,"fragment":"part"},"query":"color=%23blue&a=+%2B&b=%2523","theme":{"css":"body{color:#123456}","remap":null,"requestId":3},"background":"#ffffff","reveal":null}}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":1},"seq":4,"change":{"kind":"theme","background":"#101010","theme":{"css":"","requestId":4,"remap":{"paper":"#101010","ink":"#dddddd","link":"#aaaaff","dark":true}}}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":5,"change":{"kind":"confirm"}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":6,"change":{"kind":"content","message":{"type":"reveal","payload":{"requestId":5,"locator":{"path":"/index.htm","quote":{"exact":"example"},"progress":0.25},"highlight":false}}}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":7,"change":{"kind":"content","message":{"type":"find","payload":{"requestId":6,"query":"text","direction":"prev"}}}}},
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":8,"change":{"kind":"content","message":{"type":"requestPosition","payload":{}}}}}
+    ],
+    "result": [
+      {"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":1},
+      {"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2}
+    ]
+  },
+  "reader_poll": {
+    "args": [
+      {"request":{"reply":null}},
+      {"request":{"reply":{"kind":"back","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","handled":false}}},
+      {"request":{"reply":{"kind":"save","id":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy","saved":true}}}
+    ],
+    "result": [
+      [],
+      [{"kind":"back","id":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"},{"kind":"save","id":"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"},{"kind":"layout","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":1,"visible":true},{"kind":"layout","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":2,"visible":false},{"kind":"state","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":8,"state":{"phase":"loading"}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":9,"message":{"type":"ready","payload":{"path":"/index.htm","query":"color=%23blue&a=+%2B&b=%2523","title":"Example","headings":[{"level":2,"text":"Heading","locator":{"path":"/index.htm","css":"body>h2"}}]}}},{"kind":"state","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":10,"state":{"phase":"ready","match":false}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":11,"message":{"type":"themeApplied","payload":{"requestId":4,"large":false}}},{"kind":"state","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":12,"state":{"phase":"shown","via":"confirm","reveal":"none"}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":13,"message":{"type":"position","payload":{"locator":{"path":"/index.htm","quote":{"exact":"example"},"progress":0.25}}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":14,"message":{"type":"scroll","payload":{"atTop":true,"atEnd":false,"direction":null}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":15,"message":{"type":"navigate","payload":{"href":"https://example.invalid/","newTab":false}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":16,"message":{"type":"selection","payload":{"text":"","locator":null}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":17,"message":{"type":"revealResult","payload":{"requestId":5,"found":true,"resolvedBy":"quote"}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":18,"message":{"type":"findResult","payload":{"requestId":6,"index":1,"total":2}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":19,"message":{"type":"key","payload":{"key":"f","meta":false,"ctrl":true,"shift":false,"alt":false}}},{"kind":"content","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"seq":20,"message":{"type":"swipe","payload":{"deltaX":-65.5,"end":true,"wheel":true}}},{"kind":"closed","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2}}],
+      [{"kind":"state","current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":1,"load":1},"seq":6,"state":{"phase":"degraded","reveal":"timeout","via":"target"}}]
+    ]
+  },
+  "reader_unmount": {
+    "args": [
+      {"request":{"current":{"bind":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","doc":2,"load":2},"capture":true}}
+    ],
+    "result": [
+      {"position":"captured","locator":{"path":"/index.htm","quote":{"exact":"example"},"progress":0.25}},
+      {"position":"timeout"},
+      {"position":"none"},
+      {"position":"aborted"}
+    ]
+  }
+}
