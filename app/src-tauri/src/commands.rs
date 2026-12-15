@@ -145,6 +145,7 @@ pub(crate) async fn open_book(
     path: PathBuf,
     locator: Option<Locator>,
     expected_book: Option<BookId>,
+    record_open: Option<bool>,
 ) -> ApiResult<OpenedBook> {
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
@@ -156,8 +157,18 @@ pub(crate) async fn open_book(
         return Err(ApiError::ContentUnavailable);
     }
     // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
-    let request = state.library.begin(Intent::Open(expected_book))?;
+    let request = state
+        .library
+        .begin(open_intent(expected_book, record_open)?)?;
     blocking(move || open_requested_file(&state, &path, request, locator, generation)).await
+}
+
+fn open_intent(expected: Option<BookId>, record_open: Option<bool>) -> ApiResult<Intent> {
+    if record_open == Some(false) {
+        Ok(Intent::Preview(expected.ok_or(ApiError::InvalidInput)?))
+    } else {
+        Ok(Intent::Open(expected))
+    }
 }
 
 fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
@@ -202,7 +213,8 @@ fn activate(
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
     // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
-    let prepared = state.library.prepare(request, book.saved(true)?)?;
+    let saved = book.saved(!request.is_preview())?;
+    let prepared = state.library.prepare(request, saved)?;
     let session = state.sessions.open(Arc::new(book), generation, source)?;
     finish_open(state, &session, info, page, locator, prepared)
 }
@@ -210,7 +222,7 @@ fn activate(
 // 登记成功才把临时会话交给调用方。任一步失败都只撤销本次会话。
 fn finish_open(
     state: &AppState,
-    session: &Session,
+    session: &Arc<Session>,
     info: BookInfo,
     page: Page,
     locator: Option<Locator>,
@@ -228,7 +240,7 @@ fn finish_open(
         })?;
         state
             .library
-            .commit_with_toc(prepared, expanded.as_deref())?;
+            .commit_with_toc(prepared, expanded.as_deref(), Some(session))?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -642,15 +654,36 @@ pub(crate) async fn position_get(
 }
 
 #[tauri::command]
-pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -> ApiResult<()> {
+pub(crate) async fn position_set(
+    state: State<'_, AppState>,
+    locator: Locator,
+    first_read_session: Option<String>,
+) -> ApiResult<()> {
+    blocking(position_write(&state, locator, first_read_session)?).await
+}
+
+// 排队前就纳入退出等待，执行时再核对会话和书库版本。
+fn position_write(
+    state: &AppState,
+    locator: Locator,
+    first_read_session: Option<String>,
+) -> ApiResult<impl FnOnce() -> ApiResult<()> + Send + 'static> {
     validate_locator(&locator)?;
     let store = state.store.clone();
+    let library = state.library.clone();
     let writing = state.session_writes.begin();
-    blocking(move || {
+    Ok(move || {
         let _writing = writing;
-        Ok(store.set_position(&locator)?)
+        let Some(session) = first_read_session else {
+            return Ok(store.set_position(&locator)?);
+        };
+        library.consume_preview(&session, &locator.book, |revision, path| {
+            if !store.set_first_read_position(revision, path, &locator)? {
+                return Err(ApiError::NotFound);
+            }
+            Ok(())
+        })
     })
-    .await
 }
 
 #[tauri::command]
@@ -1151,6 +1184,7 @@ mod smoke_commands {
 mod tests {
     use super::*;
 
+    mod preview;
     mod registration;
 
     fn open_file(
@@ -1686,6 +1720,13 @@ mod tests {
                 { "path": "sample.chm", "locator": locator },
                 { "path": "moved.chm", "expectedBook": book, "locator": locator },
                 { "path": "moved.chm", "expectedBook": book },
+                { "path": "sample.chm", "recordOpen": true },
+                { "path": "moved.chm", "expectedBook": book, "recordOpen": false, "locator": locator },
+                { "path": "moved.chm", "expectedBook": book, "recordOpen": false },
+            ],
+            "position_set": [
+                { "locator": locator },
+                { "locator": locator, "firstReadSession": opened.session },
             ],
             "opened": opened,
             "forked": forked,

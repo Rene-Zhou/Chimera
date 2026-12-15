@@ -506,16 +506,43 @@ impl Store {
 
     /// 保存一本书的阅读位置（调用方负责节流）。
     pub fn set_position(&self, locator: &Locator) -> Result<()> {
+        self.write(|tx| Self::write_position(tx, locator))
+    }
+
+    /// 预载会话首次阅读时，在同一写事务内保存位置并更新最近打开时间。
+    /// 使用预载前取得的版本和已核实的规范路径。归属已变化或不可见时返回 false，
+    /// 不重新登记书籍。调用方负责校验会话，并在提交成功后消费首次阅读标记。
+    pub fn set_first_read_position(
+        &self,
+        revision: LibraryRevision,
+        path: &Path,
+        locator: &Locator,
+    ) -> Result<bool> {
         self.write(|tx| {
-            let json = encode_locator(locator)?;
-            tx.execute(
-                "INSERT INTO positions (book_id, locator) VALUES (?1, ?2)
-                 ON CONFLICT (book_id) DO UPDATE SET locator = excluded.locator",
-                params![locator.book.as_str(), json],
-            )
-            .map_err(database_error)?;
-            Ok(())
+            if !revision.current_at(tx, &locator.book, path)? {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE books SET last_opened_at = ?1 WHERE id = ?2 AND path = ?3 AND in_library = 1",
+                params![unix_seconds(SystemTime::now()), locator.book.as_str(), encode_path(path)],
+            ).map_err(database_error)?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            Self::write_position(tx, locator)?;
+            Ok(true)
         })
+    }
+
+    fn write_position(tx: &Transaction<'_>, locator: &Locator) -> Result<()> {
+        let json = encode_locator(locator)?;
+        tx.execute(
+            "INSERT INTO positions (book_id, locator) VALUES (?1, ?2)
+             ON CONFLICT (book_id) DO UPDATE SET locator = excluded.locator",
+            params![locator.book.as_str(), json],
+        )
+        .map_err(database_error)?;
+        Ok(())
     }
 
     /// 一本书的目录展开状态：已展开节点的序号（目录按先序遍历展开后的位置）。
