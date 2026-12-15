@@ -5,6 +5,7 @@ import android.view.View.MeasureSpec
 import android.webkit.WebResourceResponse
 import android.widget.FrameLayout
 import io.github.rene.chimera.debug.composition.ReaderLayer
+import io.github.rene.chimera.debug.readerport.BackListener
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.*
@@ -65,6 +66,43 @@ class RuntimePortTest {
         assertEquals(403, request().get().statusCode)
         response.data.close()
         assertEquals(1, observed.size)
+    }
+
+    @Test fun fullHtmlResponseIgnoresRangeButStillRequiresFirstExactTarget() {
+        check(loader.begin(page))
+        fun ranged(url: String) = worker.submit<WebResourceResponse> {
+            loader.request(url, "GET", "bytes=1-2")
+        }.get()
+        assertEquals(403, ranged(prefix + "other.htm").statusCode)
+        assertTrue(observed.isEmpty())
+        val bytes = "<p>Full page</p>".toByteArray()
+        var sent = false
+        read = { if (sent) byteArrayOf() else bytes.also { sent = true } }
+        val response = ranged(page)
+        assertEquals(200, response.statusCode)
+        assertArrayEquals(bytes, worker.submit<ByteArray> { response.data.use { it.readBytes() } }.get())
+        assertEquals(403, ranged(page).statusCode)
+        assertEquals(key to page, observed.single())
+    }
+
+    @Test fun successfulPollRestoresBackWithoutReplayingTimedOutGesture() {
+        var callback: (() -> Unit)? = null
+        var installs = 0
+        var gestures = 0
+        val back = BackListener({ handler ->
+            callback = handler
+            if (handler != null) installs++
+        }, { gestures++ })
+        back.polled()
+        callback!!.invoke()
+        back.disconnect()
+        assertNull(callback)
+        back.polled()
+        back.polled()
+        assertEquals(1, gestures)
+        assertEquals(2, installs)
+        callback!!.invoke()
+        assertEquals(2, gestures)
     }
 
     @Test fun wrongPrefixOverLimitAndUiWaitNeverSubmit() {

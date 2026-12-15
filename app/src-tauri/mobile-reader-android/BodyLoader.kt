@@ -90,11 +90,10 @@ internal class BodyLoader(
                 // Android 不提供子帧 ID。本视图只交付唯一目标的一次成功 HTML GET。
                 // 嵌套 HTML 不在这个适配范围，不能用 Post 的 url 冒充实际观察。
                 val html = mime == "text/html" && status == 200 && method == "GET"
-                if (html) {
-                    if (document || url != target || range != null) {
-                        finish(number, true)
-                        return reject()
-                    }
+                // Rust 对改写后的 HTML 忽略 Range，仍按完整 200 响应核对目标。
+                if (html && (document || url != target)) {
+                    finish(number, true)
+                    return reject()
                 }
                 val body = if (method == "HEAD" || headers["content-length"] == "0") {
                     finish(number, false)

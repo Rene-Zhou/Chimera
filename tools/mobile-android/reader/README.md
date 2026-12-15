@@ -58,6 +58,10 @@ bash tools/mobile-android/reader/check-apk.sh runtime
 
 ### 本次验收
 
+正文可见时点“停轮询”，提交一次系统返回，等待显示 `disconnected`。此时不得补退。再点“停轮询”，成功收到下一批事件后显示“轮询已恢复”。再次提交系统返回应收到 `handled`，页面保持可见。无正文时“停轮询”仍自动暂停 1.6 秒，用于验证保存超时。
+
+补充的两项 JVM 回归分别验证返回监听恢复及 HTML 区间请求。Rust 对 HTML 忽略 Range，加载器接受目标首次 GET 的完整 200 响应，仍拒绝错误目标和第二次 HTML。
+
 在同一独立工作树按 runtime、chm、reader、ordinary 顺序分别构建 ARM64 调试 APK，运行上表四种模式的检查和各自的 `:app:testArm64DebugUnitTest`。四组实测分别通过 76、76、78、67 项，均无失败、错误和跳过。runtime 含 [9 项新增 Robolectric 测试](runtimeTest/RuntimePortTest.kt)，覆盖原绑定和查询、拒绝响应、后台等待中撤销、读取完成后撤销、EOF、关闭、主线程不得等待、同步布局与过期版本。五个互斥开关逐一与专用开关组合执行 `:app:tasks`，均在配置阶段拒绝。单开专用开关执行 `:app:preArm64ReleaseBuild` 同样拒绝。
 
 使用 T3 绑定的 Chimera_API_37_ARM64（Android 17）仅安装并打开 `io.github.rene.chimera.debug.readerport`。以下 9 次观测均来自系统 WebView 与真实 JNI。主窗口用调试占位页，验收按钮模拟可信主窗口，不接用户书库。

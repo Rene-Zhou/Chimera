@@ -22,6 +22,24 @@ private fun obj(vararg values: Pair<String, Any?>) = JSONObject().apply {
     for ((key, value) in values) put(key, value ?: JSONObject.NULL)
 }
 
+/** 仅在主窗口接收轮询结果后监听系统返回。 */
+internal class BackListener(
+    private val install: ((() -> Unit)?) -> Unit,
+    private val submit: () -> Unit,
+) {
+    private var listening = false
+
+    fun polled() {
+        if (!listening) install(submit)
+        listening = true
+    }
+
+    fun disconnect() {
+        listening = false
+        install(null)
+    }
+}
+
 /** 专用包的主窗口替身。只选择固定目标，显示计数。不回显地址、凭证、异常或上行原文。 */
 internal class Probe(
     private val activity: MainActivity,
@@ -43,6 +61,7 @@ internal class Probe(
         setPadding(24, 12, 12, 8)
     }
     private val port = AndroidPort(owner, main, ::system)
+    private val back = BackListener(activity::setReaderBack, port::systemBack)
     private var credentials: JSONObject? = null
     private var current: JSONObject? = null
     private var seq = 0
@@ -57,6 +76,7 @@ internal class Probe(
     private var system = ""
     private var stopping = false
     private var paused = false
+    private var backProbe = false
     private var focused = true
     private var previous: BodyLoader? = null
     private val replies = ArrayDeque<JSONObject>()
@@ -70,6 +90,12 @@ internal class Probe(
                 val raw = request(4, obj("reply" to replies.removeFirstOrNull())) ?: return fail()
                 val batch = JSONArray(raw)
                 for (i in 0 until batch.length()) receive(batch.getJSONObject(i))
+                back.polled()
+                if (backProbe) {
+                    backProbe = false
+                    system = "轮询已恢复"
+                    report()
+                }
             }
             ui.postDelayed(this, 40)
         }
@@ -92,7 +118,15 @@ internal class Probe(
         button("取位卸载") { if (visible) unload() }
         button("重挂") { if (current == null && port.loader() == null) mount() }
         button("停轮询") {
-            if (!paused) {
+            // 正文可见时手动恢复，便于在真实系统返回超时后检查下一次手势。
+            if (backProbe) {
+                paused = false
+            } else if (!paused && visible) {
+                backProbe = true
+                paused = true
+                system = "暂停中，再按恢复"
+                report()
+            } else if (!paused) {
                 paused = true
                 system = "等待 tick"
                 port.saveState()
@@ -115,7 +149,6 @@ internal class Probe(
                 if (raw == null) return@post fail()
                 credentials = JSONObject(raw)
                 port.begin()
-                activity.setReaderBack { port.systemBack() }
                 main.addOnLayoutChangeListener(resize)
                 ui.post(poll)
                 mount()
@@ -334,9 +367,9 @@ internal class Probe(
     private fun system(result: String) {
         system = if (result == "unsaved" && paused) "独立 tick 超时" else result
         if (result == "defaultBack") {
-            activity.setReaderBack(null)
+            back.disconnect()
             activity.onBackPressedDispatcher.onBackPressed()
-        } else if (result == "disconnected") activity.setReaderBack(null)
+        } else if (result == "disconnected") back.disconnect()
         report()
     }
 
@@ -355,7 +388,7 @@ internal class Probe(
         stopping = true
         ui.removeCallbacks(poll)
         main.removeOnLayoutChangeListener(resize)
-        activity.setReaderBack(null)
+        back.disconnect()
         host.removeView(panel)
         if (credentials == null) return done(false)
         fun retire() {
