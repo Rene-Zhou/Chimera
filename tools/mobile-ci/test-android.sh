@@ -4,7 +4,8 @@ set -euo pipefail
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/tools/mobile-ci"
-cp "$(dirname "$0")"/{android.sh,check-tests.py} "$root/tools/mobile-ci/"
+cp "$(dirname "$0")"/{android.sh,check-tests.py,maven-throttled.py} "$root/tools/mobile-ci/"
+cp "$(dirname "$0")"/fixtures/{build,test}.txt "$root/"
 cd "$root"
 export JAVA_HOME_21_X64="$root/java" ANDROID_HOME="$root/sdk" TRACE="$root/trace"
 bin=$JAVA_HOME_21_X64/bin
@@ -59,8 +60,12 @@ echo "$step" >> "$TRACE"
 [[ $step == "$STEP" ]] || exit 0
 attempt=$(grep -c "^$step$" "$TRACE")
 echo "attempt $attempt"
-[[ $MODE == recover && $attempt == 2 ]] && exit 0
+[[ $MODE == *recover && $attempt == 2 ]] && exit 0
 exec >&2
+if [[ $MODE == real-* ]]; then
+  cat "${TRACE%/*}/$step.txt"
+  exit $((8 + attempt))
+fi
 echo '* What went wrong:'
 echo "$context"
 if [[ $MODE == assertion || ($MODE == changed && $attempt == 2) ]]; then
@@ -104,6 +109,38 @@ check() {
   fi
   count=$((count + 1))
 }
+check build real-recover 0 'build sleep 30 build apk test'
+grep -Fq 'kotlin-gradle-plugins-bom-2.4.21.pom' log
+grep -Fq 'JVM 通过 3 项' log
+check test real-recover 0 'build apk test sleep 30 test'
+grep -Fq 'nativeruntime-dist-compat-1.0.18.jar' log
+grep -Fq 'JVM 通过 3 项' log
+check build real-persistent 11 'build sleep 30 build sleep 60 build'
+check test real-persistent 11 'build apk test sleep 30 test sleep 60 test'
+echo '实际日志重放：首次限流后成功 2/2，持续限流后返回 11 共 2/2'
+
+# 每次只改临时副本。拒绝借用相邻请求、不同层级或不同失败段的状态码。
+mv test.txt original.txt
+reject_test() {
+  awk "$1 { print }" original.txt > test.txt
+  check test real-reject 9 'build apk test'
+}
+reject_test '/Could not GET/ { sub(/repo.maven.apache.org/, "repo1.maven.org") }'
+reject_test '/Could not GET/ { print; sub(/repo.maven.apache.org/, "repo1.maven.org") }'
+reject_test '/Received status/ { sub(/429 from server: Too Many Requests/, "403 from server: Forbidden") }'
+reject_test '/Received status/ { print "               > Received status code 403 from server: Forbidden" }'
+reject_test '/Received status/ { print "" }'
+reject_test '/Received status/ { sub(/^   /, "") }'
+reject_test '/Received status/ { print "* Try:"; print "* What went wrong:" }'
+reject_test '/Failed to transform/ { sub(/nativeruntime-dist-compat-1.0.18.jar/, "other.jar") }'
+reject_test '/Could not download/ { print "      > Execution failed for JetifyTransform" }'
+reject_test '/^\* Try:/ { print "> There were failing tests." }'
+# Kotlin 同段有三个 GET。即便另外两个返回 429，混入一个 403 也必须失败。
+awk '/Received status/ && !seen++ { sub(/429 from server: Too Many Requests/, "403 from server: Forbidden") }
+     { print }' build.txt > mixed.txt
+mv mixed.txt build.txt
+check build real-reject 9 build
+
 check build recover 0 'build sleep 30 build apk test'
 grep -Fq 'kotlin-bom-2.4.21.pom' log
 grep -Fq 'attempt 2' log

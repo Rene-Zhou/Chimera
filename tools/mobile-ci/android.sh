@@ -29,24 +29,7 @@ done
 ensure_package "ndk;$ndk" "$NDK_HOME/source.properties"
 grep -Fx "Pkg.Revision = $ndk" "$NDK_HOME/source.properties"
 
-# 只接受 Gradle 单个失败段内的依赖解析错误。请求、仓库和状态码必须在同一行。
-maven_throttled() {
-  awk -F "'" '
-    /^\* What went wrong:/ { sections++; active = 1; next }
-    /^\* / { active = 0 }
-    active && /^[[:space:]]*> / {
-      sub(/^[[:space:]]*> /, "")
-      if (NF == 3 && $1 == "Could not GET " &&
-          $2 ~ /^https:\/\/repo\.maven\.apache\.org\/maven2\/[^[:space:]]+$/ &&
-          $3 ~ /^\. Received status code 429 from server: Too Many Requests[[:space:]]*$/)
-        throttled = 1
-      else if (!/^Could not (resolve |download |get resource |parse POM |determine the dependencies of )/ &&
-               !/^There (is|are) [0-9]+ more failures? with identical causes?\./)
-        other = 1
-    }
-    END { exit !(sections == 1 && throttled && !other) }
-  ' "$1"
-}
+classifier="$PWD/tools/mobile-ci/maven-throttled.py"
 
 retry_gradle() (
   local log delay status
@@ -62,7 +45,7 @@ retry_gradle() (
     if (( status[0] == 0 )); then
       return "${status[1]}"
     fi
-    if (( delay == 0 || status[0] >= 126 || status[1] != 0 )) || ! maven_throttled "$log"; then
+    if (( delay == 0 || status[0] >= 126 || status[1] != 0 )) || ! python3 "$classifier" < "$log"; then
       return "${status[0]}"
     fi
     echo "::warning::Maven Central HTTP 429，${delay} 秒后重试 $1"
