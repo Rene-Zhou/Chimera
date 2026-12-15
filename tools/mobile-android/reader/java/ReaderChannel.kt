@@ -19,7 +19,7 @@ internal class ReaderChannel(
     private var sent = 0L
     private var received = 0L
     private var started = false
-    private var unloading = false
+    private var unloadLoad: Int? = null
     private var active = false
     var doc = initialDoc - 1
         private set
@@ -35,7 +35,7 @@ internal class ReaderChannel(
 
     fun load(target: String): JSONObject {
         started = false
-        unloading = false
+        unloadLoad = null
         active = true
         load = 1
         return envelope("load").put("doc", ++doc).put("url", prefix + target)
@@ -44,7 +44,7 @@ internal class ReaderChannel(
     fun theme() = envelope("theme").put("doc", doc)
     fun confirm() = envelope("confirm").put("doc", doc).put("load", load)
     fun unload(capture: Boolean): JSONObject {
-        unloading = true
+        unloadLoad = load
         return envelope("unload").put("doc", doc).put("capture", capture)
     }
 
@@ -62,21 +62,34 @@ internal class ReaderChannel(
         } else {
             if (!active || msg.opt("doc") != doc) return null
             val number = msg.opt("load")
+            val retiring = unloadLoad
             when (msg.opt("kind")) {
-                "content" -> if (number != load) return null
+                "content" -> {
+                    if (number != load) return null
+                    if (retiring != null && (retiring != load ||
+                            msg.optJSONObject("message")?.opt("type") != "position")) return null
+                }
                 "state" -> when (msg.opt("phase")) {
                     "loading" -> when {
-                        unloading -> return null
+                        retiring != null -> {
+                            // 父页可能先重载、后收到卸载。仅推进收尾代次，不换绑资源或重新显示。
+                            if (started && retiring < Int.MAX_VALUE && number == retiring + 1) {
+                                unloadLoad = retiring + 1
+                                received = next
+                            }
+                            return null
+                        }
                         !started && !msg.has("load") -> started = true
                         started && load < Int.MAX_VALUE && number == load + 1 -> load++
                         else -> return null
                     }
                     "failed", "unloaded" -> {
                         // 首次 iframe load 前的失败和卸载没有 load 字段。
-                        if (number != load && (msg.has("load") || load != 1)) return null
+                        val expected = retiring ?: load
+                        if (number != expected && (msg.has("load") || expected != 1)) return null
                         active = false
                     }
-                    "ready", "shown", "degraded" -> if (number != load || unloading) return null
+                    "ready", "shown", "degraded" -> if (number != load || retiring != null) return null
                     else -> return null
                 }
                 else -> return null

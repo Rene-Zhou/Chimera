@@ -59,7 +59,31 @@ class ReaderChannelTest {
         assertNotNull(channel.receive(event("state", 2, "loading").toString()))
         channel.unload(false)
         assertNull(channel.receive(event("state", 3, "loading").toString()))
-        assertNotNull(channel.receive(event("state", 2, "unloaded").toString()))
+        assertEquals(2, channel.load)
+        assertNull(channel.receive(event("state", 2, "unloaded").toString()))
+        assertNotNull(channel.receive(event("state", 3, "unloaded").toString()))
         assertNull(channel.receive(event("content", 2).toString()))
+    }
+
+    @Test fun reloadDuringCaptureOnlyAdvancesTheUnloadReceipt() {
+        attach()
+        channel.unload(true)
+        val position = JSONObject().put("type", "position")
+        assertNull(channel.receive(event("state", 3, "loading").toString()))
+        assertNull(channel.receive(event("state", 2, "unloaded").toString()))
+        assertNull(channel.receive(event("state", 2, "loading").toString()))
+        assertEquals(1, channel.load)
+        for (load in 1..2) {
+            assertNull(channel.receive(event("content", load).put("message", position).toString()))
+            assertNull(channel.receive(event("state", load, "shown").toString()))
+        }
+        assertNull(channel.receive(event("state", 1, "unloaded").toString()))
+        assertNotNull(channel.receive(event("state", 2, "unloaded").toString()))
+        assertNull(channel.receive(event("state", 2, "unloaded").toString()))
+        channel.load("index.htm")
+        assertNotNull(channel.receive(event("state", null, "loading", doc = 2).toString()))
+        channel.unload(true)
+        assertNotNull(channel.receive(event("content", 1, doc = 2).put("message", position).toString()))
+        assertNotNull(channel.receive(event("state", 1, "unloaded", doc = 2).toString()))
     }
 }
