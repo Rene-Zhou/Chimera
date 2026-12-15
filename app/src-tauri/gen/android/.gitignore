@@ -1,0 +1,16 @@
+*.iml
+.gradle/
+.kotlin/
+.idea/
+.DS_Store
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+local.properties
+key.properties
+keystore.properties
+*.keystore
+*.jks
+/.tauri/
+/tauri.settings.gradle
