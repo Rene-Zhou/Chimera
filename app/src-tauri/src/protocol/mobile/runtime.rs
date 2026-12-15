@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 mod document;
 mod events;
+pub(crate) mod native;
 #[cfg(test)]
 mod tests;
 
@@ -195,6 +196,13 @@ struct Active {
 }
 
 impl Active {
+    // 同一父页的旧回调只能消费紧邻的序号，不能越过缺口或推进新实例。
+    fn consume_stale_seq(&mut self, seq: u32) {
+        if seq == self.parent_seq + 1 && seq < i32::MAX as u32 {
+            self.parent_seq = seq;
+        }
+    }
+
     fn send(&self, adapter: &mut impl Adapter, action: Action<'_>) -> ApiResult<()> {
         adapter
             .dispatch(self.binding, &self.id, action)
@@ -416,10 +424,7 @@ impl<A: Adapter> Runtime<A> {
             return;
         }
         if binding != v.binding {
-            // 同一父页串行投递的旧信封可以占用紧邻的序号，但旧回调不能使新文档失效。
-            if seq == v.parent_seq + 1 && seq < i32::MAX as u32 {
-                v.parent_seq = seq;
-            }
+            v.consume_stale_seq(seq);
             return;
         }
         if seq != v.parent_seq + 1 || seq >= i32::MAX as u32 {
