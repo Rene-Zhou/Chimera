@@ -231,15 +231,9 @@ private fun AssetFileDescriptor.withBookReader(limit: Long, copy: ((ByteArray) -
             createInputStream().use { copy(it::read) }
             return
         }
-        val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
-        val blocking = flags and OsConstants.O_NONBLOCK == 0
-        if (blocking) Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
-        try {
+        parcelFileDescriptor.withNonBlockingBookFd {
             if (startOffset !in 0..limit) throw IOException("Invalid book offset")
             copy(BookStream(this)::read)
-        } finally {
-            // 提供方可能仍持有同一个打开文件描述的副本。
-            if (blocking) Os.fcntlInt(fd, OsConstants.F_SETFL, flags)
         }
     } catch (error: ErrnoException) {
         throw IOException("Cannot read book", error)
@@ -302,8 +296,7 @@ private fun AssetFileDescriptor.canReadAt(): Boolean {
     val fd = fileDescriptor
     return try {
         val stat = Os.fstat(fd)
-        val mode = Os.fcntlInt(fd, OsConstants.F_GETFL, 0) and OsConstants.O_ACCMODE
-        OsConstants.S_ISREG(stat.st_mode) && mode == OsConstants.O_RDONLY && stat.st_size > 0 &&
+        OsConstants.S_ISREG(stat.st_mode) && parcelFileDescriptor.isReadOnlyBookFd() && stat.st_size > 0 &&
             (declaredLength < 0 || declaredLength == stat.st_size) &&
             Os.pread(fd, ByteArray(1), 0, 1, stat.st_size - 1) == 1
     } catch (_: ErrnoException) {

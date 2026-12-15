@@ -622,6 +622,7 @@ dependencies = [
  "chimera-locator",
  "chimera-store",
  "getrandom 0.4.4",
+ "libc",
  "percent-encoding",
  "serde",
  "serde_json",

@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.system.Os
-import android.system.OsConstants
 import android.util.Log
 import android.view.Gravity
 import android.widget.Button
@@ -86,7 +85,7 @@ class BookSmoke : Application(), Application.ActivityLifecycleCallbacks {
     private fun verify(files: AndroidBookFiles, id: String) {
         files.open(id).use {
             val fd = it.fileDescriptor
-            check(Os.fcntlInt(fd, OsConstants.F_GETFL, 0) and OsConstants.O_ACCMODE == OsConstants.O_RDONLY)
+            check(it.isReadOnlyBookFd())
             check(Os.fstat(fd).st_size == sample.size.toLong())
             val bytes = ByteArray(sample.size)
             check(Os.pread(fd, bytes, 0, bytes.size, 0L) == bytes.size)

@@ -13,7 +13,7 @@ cd src-tauri/gen/android
 ./gradlew --no-watch-fs :app:testArm64DebugUnitTest
 ```
 
-首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行，注入可寻址性判断，不验证设备的真实提供方、`pread`、系统文件选择器或折叠事件。
+首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行。API 29 和 35 的兼容性用例替换系统调用及 JNI 方法，保留实际的读取路径选择、授权和回滚逻辑。JVM 测试不验证设备上的原生库、真实提供方、系统文件选择器或折叠事件。
 
 默认应用标识和 Kotlin/JNI 命名空间均为 `io.github.rene.chimera.debug`。默认构建不声明文件关联，显式发送的 VIEW 也会被忽略。仅正式发布流程可向 Gradle 传入 `-PchimeraDistribution=true`，仅 release 变体改用 `io.github.rene.chimera` 并合并 `src/distribution/AndroidManifest.xml`。保持 Wry 生成类的命名空间不变。关联限于 `content` 和 `application/vnd.ms-htmlhelp`，未知 MIME 用选择器打开。尚未接入宿主确认流程或发布签名。
 
@@ -27,6 +27,8 @@ cd src-tauri/gen/android
 - `MainActivity.setReaderBack(handler: (() -> Unit)?): Unit` 仅在主界面可消费系统返回时传入回调，按 DESIGN §5.3 优先返回引用会话、阅读历史或导航层。退到根层、壳重载或失去绑定时传 null，由系统处理。不要用 WebView 的 goBack 回退书页。
 
 文件操作在宿主文件工作线程串行执行。进程内只创建一个 `AndroidBookFiles(context: Context)`，进程重启重新创建。它只保留 ContentResolver 和私有目录。
+
+Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）在首次使用时通过 `BookFdNative.register` 注册私有 JNI 方法，独立于宿主绑定。适配器通过 NDK `fcntl` 检查打开模式和切换非阻塞位，同步借用当前描述符，不转移所有权。恢复时重新读取其他标志位。库尚不可用或注册失败时，本次操作按 I/O 失败回滚，后续访问可重试。SAF 验收包与普通包共用只读检查。
 
 1. `stage(selection: BookSelection): String` 生成随机 UUID 句柄并预留来源。只尝试保留选择器授予的读取权。首次选择时遇到临时授权、管道、切片及不适合直接读取的描述符，会流式复制到 noBackupFilesDir 下，单份上限 512 MiB，检查实际长度并同步后原子改名。副本上限不限制可直接定位的来源。
 2. `open(handle: String): ParcelFileDescriptor` 重新打开，只交付独占、只读、完整文件描述符。由宿主在出错时关闭，成功交接时只 detach 一次，Rust 接管后使用定位读取并负责最终关闭。持久授权被撤销时要求用户重新选择。每次打开按实际内容哈希验证 BookId 和 expectedBook，句柄不代表内容不变。

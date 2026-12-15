@@ -88,6 +88,8 @@ class AndroidBookFilesTest {
     private fun pipe(offset: Long = 0, length: Long = AssetFileDescriptor.UNKNOWN_LENGTH) {
         PipeOs.flags = 0
         PipeOs.mode = OsConstants.S_IFIFO
+        PipeOs.fileSize = 0L
+        PipeOs.probes = 0
         PipeOs.onPoll = { 0 }
         PipeOs.onRead = { _, _ -> error("unexpected read") }
         provider.asset = {
@@ -97,6 +99,80 @@ class AndroidBookFilesTest {
         }
     }
 
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
+    @Test fun directAccessChecksReadOnlyAndProbesLastByteOnEachOpen() {
+        pipe()
+        PipeOs.mode = OsConstants.S_IFREG
+        PipeOs.fileSize = provider.book.length()
+        AndroidBookFiles(resolver, root).use { books ->
+            val id = books.stage(picked).also(books::commit)
+            assertTrue(granted())
+            assertTrue(copies().isEmpty())
+            books.open(id).close()
+            assertEquals(2, PipeOs.probes)
+            PipeOs.flags = OsConstants.O_RDWR
+            val copy = books.stage(picked)
+            assertEquals(2, PipeOs.probes)
+            assertArrayEquals(provider.book.readBytes(), books.open(copy).bytes())
+            assertTrue(granted())
+            books.discard(copy)
+            books.forget(id)
+        }
+    }
+
+    @Config(sdk = [29], shadows = [PipeOs::class, LegacyFdShadow::class])
+    @Test fun missingNativeRegistrationAndFlagErrorsCanBeRetried() {
+        pipe()
+        AndroidBookFiles(resolver, root).use { books ->
+            fun reject(message: String) {
+                val error = assertThrows(IOException::class.java) { books.stage(picked) }
+                assertEquals(message, error.message)
+                assertFalse(PipeOs.pipe.valid())
+                assertFalse(granted())
+                assertTrue(copies().isEmpty())
+            }
+            try {
+                LegacyFdShadow.missing = true
+                reject("Book descriptor adapter unavailable")
+                LegacyFdShadow.missing = false
+                LegacyFdShadow.refuseRegistration = true
+                reject("Cannot register book descriptor adapter")
+                LegacyFdShadow.refuseRegistration = false
+                LegacyFdShadow.failOperation = 1
+                reject("Cannot access book descriptor flags")
+                LegacyFdShadow.failOperation = 2
+                reject("Cannot access book descriptor flags")
+                pipe()
+                PipeOs.mode = OsConstants.S_IFREG
+                PipeOs.fileSize = provider.book.length()
+                LegacyFdShadow.failOperation = 0
+                reject("Cannot access book descriptor flags")
+            } finally {
+                LegacyFdShadow.missing = false
+                LegacyFdShadow.refuseRegistration = false
+                LegacyFdShadow.failOperation = null
+            }
+            val id = books.stage(picked)
+            assertEquals(1, PipeOs.probes)
+            books.discard(id)
+        }
+    }
+
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
+    @Test fun restoringBlockingModePreservesOtherChanges() {
+        pipe()
+        PipeOs.onPoll = {
+            assertTrue(PipeOs.flags and OsConstants.O_NONBLOCK != 0)
+            PipeOs.flags = PipeOs.flags or OsConstants.O_APPEND
+            0
+        }
+        AndroidBookFiles(resolver, root).use { books ->
+            assertThrows(IOException::class.java) { books.stage(picked) }
+            assertEquals(OsConstants.O_APPEND, PipeOs.flags)
+        }
+    }
+
+    @Config(sdk = [29, 35])
     @Test fun regularSliceKeepsAndroidOffsetAndLength() {
         provider.asset = {
             val source = ParcelFileDescriptor.open(provider.book, ParcelFileDescriptor.MODE_READ_ONLY)
@@ -109,7 +185,7 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun silentPicksRollBackOnlyTheirOwnGrantsAndCloseEveryReader() {
         pipe()
         files(seek = false).use { books ->
@@ -138,7 +214,41 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
+    @Test fun reliableEofChecksProviderErrorBeforePublishing() {
+        pipe()
+        var checked = false
+        provider.asset = {
+            val source = ParcelFileDescriptor.open(provider.book, ParcelFileDescriptor.MODE_READ_ONLY)
+            PipeOs.pipe = source.fileDescriptor
+            val reliable = object : ParcelFileDescriptor(source) {
+                override fun canDetectErrors() = true
+                override fun checkError() {
+                    checked = true
+                    throw IOException("synthetic provider error")
+                }
+            }
+            AssetFileDescriptor(reliable, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+        }
+        var sent = false
+        PipeOs.onPoll = { OsConstants.POLLHUP }
+        PipeOs.onRead = { _, _ ->
+            if (sent) 0 else {
+                sent = true
+                1
+            }
+        }
+        AndroidBookFiles(resolver, root).use { books ->
+            val error = assertThrows(IOException::class.java) { books.stage(picked) }
+            assertEquals("synthetic provider error", error.message)
+            assertTrue(checked)
+            assertFalse(PipeOs.pipe.valid())
+            assertTrue(copies().isEmpty())
+            assertFalse(granted())
+        }
+    }
+
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun slowUnknownStreamResetsOnlyOnProgressAndDrainsHangup() {
         pipe()
         val input = byteArrayOf(1, 2, 3)
@@ -164,7 +274,7 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun retriesWithoutBytesDoNotExtendDeadline() {
         pipe()
         PipeOs.mode = OsConstants.S_IFSOCK
@@ -186,7 +296,7 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun pipeCopiesOnlyDeclaredSliceWithoutWaitingForEof() {
         pipe(offset = 2, length = 3)
         val input = byteArrayOf(0, 0, 1, 2, 3, 0)
@@ -207,7 +317,7 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun invalidStreamsNeverPublishPartialCopies() {
         files(seek = false, limit = 3).use { books ->
             fun reject() {
@@ -232,7 +342,7 @@ class AndroidBookFilesTest {
         }
     }
 
-    @Config(shadows = [PipeOs::class])
+    @Config(sdk = [29, 35], shadows = [PipeOs::class, LegacyFdShadow::class])
     @Test fun stalledReopenDoesNotBlockUnrelatedBook() {
         val id = keptSource()
         val other = files().use { books ->
