@@ -8,7 +8,6 @@ targetTemplates:
     platform: iOS
     sources:
       - Adapter
-      - Probe
       - ../composition/Layout/ReaderLayout.swift
       - ../composition/Probe/App.swift
       - path: ../../../app/mobile-reader/www/index.ios.html
@@ -36,6 +35,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.readerprobe
     sources:
+      - Probe
       - path: ../../../app/bridge/dist/_chimera/bridge.js
         buildPhase: resources
       - path: ../../../fixtures/chm-src/anchors/index.htm
@@ -52,6 +52,7 @@ targets:
   CHMProbe:
     templates: [Reader]
     sources:
+      - Probe
       - CHM
     settings:
       base:
@@ -74,3 +75,24 @@ targets:
           mkdir -p "$(dirname "$SCRIPT_OUTPUT_FILE_0")"
           cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
           cp "$SCRIPT_INPUT_FILE_1" "$SCRIPT_OUTPUT_FILE_1"
+
+  PortProbe:
+    templates: [Reader]
+    sources:
+      - PortProbe
+      - ../../../app/src-tauri/ios/ReaderPort
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.portprobe
+        INFOPLIST_KEY_CFBundleDisplayName: 原生端口验证
+        SWIFT_OBJC_BRIDGING_HEADER: $(PROBE_DIR)/PortProbe/Probe.h
+        ARCHS: arm64
+        OTHER_LDFLAGS: ['$(inherited)', '$(PROBE_LIB)', '-lc++', '-lz', '-framework', Security, '-framework', SystemConfiguration]
+    postBuildScripts:
+      - name: 复制公开 anchors 样本
+        inputFiles: ['$(PROBE_DIR)/../../../fixtures/chm-built/chmcmd/anchors.chm']
+        outputFiles: ['$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ReaderFixtures/anchors.chm']
+        script: |
+          set -eu
+          mkdir -p "$(dirname "$SCRIPT_OUTPUT_FILE_0")"
+          cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"

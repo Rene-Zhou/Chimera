@@ -3,6 +3,8 @@ use super::super::{Pending, Ticket};
 use super::*;
 use tauri::http::{Response, StatusCode};
 
+#[cfg(target_os = "ios")]
+pub(crate) mod ios;
 #[cfg(test)]
 mod tests;
 mod wire;

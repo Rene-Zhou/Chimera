@@ -9,7 +9,13 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     private var checkedPage = false
     private var initialized = false
     private var deadline: Task<Void, Never>?
-    private(set) var wire: ReaderWire
+    // 旧样例自行编解码。接入原生端口时不创建 ReaderWire，信封全由 Rust 处理。
+    private(set) lazy var wire = ReaderWire(scope: loader.scope)
+    private var booted = false
+    var checkBoot: ((String) -> Bool)?
+    var onRaw: ((String) -> Void)?
+    var allowNavigation: ((String) -> Bool)?
+    var observeDocument: ((String) -> Bool)?
     let loader: OfflineScheme
     var onReady: (() -> Void)?
     var onEvent: ((ReaderEvent) -> Void)?
@@ -22,7 +28,6 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
 
     init(loader: OfflineScheme) {
         self.loader = loader
-        wire = ReaderWire(scope: loader.scope)
     }
 
     func makeView(rules: WKContentRuleList, script: String, frame: CGRect) -> WKWebView? {
@@ -56,7 +61,7 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
 
     func start() {
         guard let web = loader.view, loader.active, !started, let url = URL(string: ReaderScope.top) else { return }
-        watch("主帧握手超时")
+        if onRaw == nil { watch("主帧握手超时") }
         web.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
     }
 
@@ -73,6 +78,10 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     func close() {
         watch(nil)
         loader.revoke()
+        onRaw = nil
+        checkBoot = nil
+        allowNavigation = nil
+        observeDocument = nil
         onReady = nil
         onEvent = nil
         onFailure = nil
@@ -91,7 +100,7 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     }
 
     private func initializeIfReady() {
-        guard wire.booted, checkedPage, !initialized else { return }
+        guard booted, checkedPage, !initialized else { return }
         initialized = true
         onReady?()
     }
@@ -100,13 +109,24 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         guard loader.active, let web = loader.view, web.url?.absoluteString == ReaderScope.top,
               let text = wire.command(kind, fields) else { onFailure?("下行信封错误"); return }
         let doc = wire.doc, load = wire.load
-        web.callAsyncJavaScript("return globalThis.chimeraReaderReceive(text)",
-                                arguments: ["text": text], in: nil, in: world) { [weak self] result in
+        post(text, to: web) { [weak self] accepted in
             guard let self, loader.active, wire.current(doc: doc, load: load) else { return }
-            guard case let .success(accepted) = result, accepted as? Bool == true else {
+            guard accepted else {
                 onFailure?("下行未确认 · " + kind)
                 return
             }
+        }
+    }
+
+    func post(_ text: String, to web: WKWebView, completion: @escaping @MainActor (Bool) -> Void) {
+        guard web === loader.view, loader.active, web.url?.absoluteString == ReaderScope.top else {
+            completion(false)
+            return
+        }
+        web.callAsyncJavaScript("return globalThis.chimeraReaderReceive(text)",
+                                arguments: ["text": text], in: nil, in: world) { result in
+            guard case let .success(accepted) = result else { completion(false); return }
+            completion(accepted as? Bool == true)
         }
     }
 
@@ -114,9 +134,26 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
         guard loader.active, let web = loader.view, web === message.webView,
               controller === web.configuration.userContentController, message.world === world,
               message.name == Self.handler, message.frameInfo.isMainFrame,
-              message.frameInfo.request.url?.absoluteString == ReaderScope.top, web.url?.absoluteString == ReaderScope.top,
-              let text = message.body as? String, let event = wire.accept(text) else { return }
-        if event.kind == "boot" { initializeIfReady() }
+              message.frameInfo.request.url?.absoluteString == ReaderScope.top, web.url?.absoluteString == ReaderScope.top
+        else { return }
+        if let onRaw {
+            guard let raw = message.body as? NSString, raw.length <= 4 * 1024 * 1024 else {
+                onFailure?("上行类型或长度错误")
+                return
+            }
+            if !booted {
+                guard checkBoot?(raw as String) == true else { onFailure?("启动信号错误"); return }
+                booted = true
+                initializeIfReady()
+            } else if initialized {
+                onRaw(raw as String)
+            } else {
+                onFailure?("主帧尚未就绪")
+            }
+            return
+        }
+        guard let text = message.body as? String, let event = wire.accept(text) else { return }
+        if event.kind == "boot" { booted = true; initializeIfReady() }
         else { onEvent?(event) }
     }
 
@@ -150,7 +187,10 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
             guard !started, address == ReaderScope.top else { decisionHandler(.cancel); return }
             started = true
         } else {
-            guard wire.attached, address == loader.page else { decisionHandler(.cancel); return }
+            guard address == loader.page, allowNavigation?(address) ?? wire.attached else {
+                decisionHandler(.cancel)
+                return
+            }
             // 自发重载在父页的 load 事件之前就隐藏，撤销上一份文档的在途读取。
             onNavigation?()
         }
@@ -165,8 +205,9 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
             return
         }
         guard webView === loader.view, let expected, response.canShowMIMEType,
-              response.response.url?.absoluteString == expected, response.response.mimeType == "text/html",
-              loader.consumeDocument(expected) else {
+              let actual = response.response.url?.absoluteString, actual == expected,
+              response.response.mimeType == "text/html", loader.consumeDocument(actual),
+              response.isForMainFrame || (observeDocument?(actual) ?? true) else {
             decisionHandler(.cancel)
             return
         }

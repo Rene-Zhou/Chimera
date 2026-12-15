@@ -5,6 +5,7 @@ macro_rules! names {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(chimera_ios_port_probe)");
     check_debug_bundle();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let bridge = "../bridge/dist/_chimera/bridge.js";
