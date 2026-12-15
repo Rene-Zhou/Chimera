@@ -44,9 +44,21 @@ impl OpenRequests {
         }
     }
 
+    #[cfg(any(not(target_os = "ios"), test))]
     pub fn url(&self, value: &str) {
         if value.starts_with("file:") || value.starts_with("chimera:") {
             self.record(parse_open_url(value));
+        }
+    }
+
+    /// iOS 只把已导入的书籍交给界面。系统交付的临时路径不可用于下次打开。
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    pub(crate) fn ios_url(&self, value: &str, import: impl FnOnce(PathBuf) -> ApiResult<PathBuf>) {
+        if value.starts_with("file:") || value.starts_with("chimera:") {
+            self.record(parse_open_url(value).and_then(|request| match request {
+                OpenRequest::File { path } => file_request(import(path)?),
+                other => Ok(other),
+            }));
         }
     }
 

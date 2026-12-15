@@ -115,12 +115,23 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub(crate) async fn pick_book(app: AppHandle) -> ApiResult<Option<PathBuf>> {
     blocking(move || {
-        app.dialog()
-            .file()
-            .add_filter("CHM", &["chm"])
+        let picker = app.dialog().file();
+        // 调试版不注册 CHM 类型，部分文件提供者无法按动态 UTI 过滤。导入时校验扩展名和内容。
+        #[cfg(not(target_os = "ios"))]
+        let picker = picker.add_filter("CHM", &["chm"]);
+        #[cfg(target_os = "ios")]
+        let _guard = crate::ios::begin_picker()?;
+        #[cfg(target_os = "ios")]
+        let picker = picker.set_file_access_mode(tauri_plugin_dialog::FileAccessMode::Copy);
+        let selected = picker
             .blocking_pick_file()
             .map(|file| file.into_path().map_err(|_| ApiError::InvalidInput))
-            .transpose()
+            .transpose()?;
+        #[cfg(target_os = "ios")]
+        let selected = selected
+            .map(|path| crate::ios::import(&app, path))
+            .transpose()?;
+        Ok(selected)
     })
     .await
 }
