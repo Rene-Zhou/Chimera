@@ -4,6 +4,8 @@ mod book;
 mod commands;
 #[cfg(target_os = "macos")]
 mod desktop;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios;
 mod library;
 mod open_requests;
 mod protocol;
@@ -476,6 +478,9 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
         RunEvent::Opened { urls } => {
             if let Some(state) = app.try_state::<AppState>() {
+                #[cfg(target_os = "ios")]
+                ios::opened(app.clone(), state.pending.clone(), urls);
+                #[cfg(not(target_os = "ios"))]
                 for url in urls {
                     state.pending.url(url.as_str());
                 }
