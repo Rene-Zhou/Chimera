@@ -58,7 +58,8 @@ android {
             assets.srcDir(layout.buildDirectory.dir("readerSmokeAssets").get().asFile)
         }
         sourceSets["testDebug"].java.srcDir(probe.resolve("test"))
-        tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(readerAssets) }
+        // ARM64 和 universal 等变体各有独立的 pre…DebugBuild，共用 preBuild。
+        tasks.named("preBuild").configure { dependsOn(readerAssets) }
         buildTypes.getByName("debug").applicationIdSuffix = ".reader"
     }
     if (compositionSmoke) {
