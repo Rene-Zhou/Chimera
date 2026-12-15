@@ -12,7 +12,11 @@
 
 - [android.sh](android.sh) 选用预装 JDK 21 和 `apkanalyzer`，补装 Rust 的 `aarch64-linux-android`。镜像默认 NDK 与工程要求不同，固定选择 28.2.13676358。
 - 仅在组件缺失时调用 [sdkmanager](https://developer.android.com/tools/sdkmanager) 安装指定包，关闭标准输入并复核文件。若镜像缺少已接受的许可或 SDK 目录不可写，任务失败。先向编排者报告缺失项，不自动接受许可或提权。
-- 用 Gradle Wrapper 9.9.2 和 AGP 9.5.2 构建一次 ARM64 APK。检查 UI、bridge、[普通包清单、DEX 与资源](../mobile-android/reader/check-apk.sh)和 ARM64 库。随后执行 `:app:testArm64DebugUnitTest`，从本次 Gradle XML 中统计通过数。无需模拟器。
+- 用 Gradle Wrapper 9.9.2 和 AGP 9.5.2 构建 ARM64 APK。检查 UI、bridge、[普通包清单、DEX 与资源](../mobile-android/reader/check-apk.sh)和 ARM64 库。随后执行 `:app:testArm64DebugUnitTest`，从本次 Gradle XML 中统计通过数。无需模拟器。
+
+Tauri 构建时的 Kotlin BOM 和 JVM 测试时的 Robolectric JAR 都曾遇到 Maven Central 限流。脚本仅在 Gradle 单个 `* What went wrong:` 段的依赖解析错误中，确认同一行的 `Could not GET` 指向 `https://repo.maven.apache.org/maven2/` 且返回 `429 ... Too Many Requests` 时重试。每条命令最多重试两次，分别等待 30 秒、60 秒，沿用当前任务的缓存。测试阶段限流只重跑测试命令。每次输出都保留在 CI 日志中，只按当次输出判断，最终失败时返回最后一次命令的退出码。
+
+在仓库根目录运行 `bash tools/mobile-ci/test-android.sh` 可离线回归。脚本在临时目录用替身模拟构建、测试和等待，检查调用顺序、退出码及原有 JUnit 校验，无需 Android SDK。
 
 ## iOS
 
