@@ -71,7 +71,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);
       // 脚本可能在握手前改了查询串。旧文档的锚点和待定定位都不属于新版本。
       const sameDocument = docUrl !== null && docUrl === tab.docUrl;
-      const pending = sameDocument ? tab.pendingReveal : null;
+      const pending = sameDocument && !binding.native ? tab.pendingReveal : null;
       // 每次 ready 都是一次新的文档加载（含同路径重载、只改查询参数、书页自己导航）：
       // 上一个文档的位置、选区与滚动状态一律清空，位置去重记录失效。
       forgetRecordedPosition(tab.id);
@@ -85,13 +85,15 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
         headings: message.payload.headings,
         error: null,
         pendingReveal: null,
-        revealing: false,
+        revealing: binding.native?.initialReveal ?? false,
         revealSettledAt: 0,
         position: null,
         selection: null,
         scroll: null,
       });
-      const revealed = pending?.path === path && revealInTab(tab.id, { ...pending.locator, path }, pending.highlight) !== null;
+      const revealed = binding.native
+        ? binding.native.initialReveal || binding.native.reload
+        : pending?.path === path && revealInTab(tab.id, { ...pending.locator, path }, pending.highlight) !== null;
       const updated = tabById(tab.id);
       if (updated) callHooks("onReady", updated, message.payload, revealed);
       return;

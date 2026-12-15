@@ -53,6 +53,7 @@ interface BookQueue {
 const books = new Map<string, BookQueue>();
 // 终态会话仍须保留预载标记，直到关闭前都不再接受它的位置。
 const finished = new Set<SessionId>();
+const failedBooks = new Set<string>();
 let timer: ReturnType<typeof setTimeout> | null = null;
 
 function queueFor(book: string): BookQueue {
@@ -81,6 +82,7 @@ async function writeFirst(queue: BookQueue, entry: FirstReadEntry) {
     await Promise.race([invokeCommand("position_set", { locator, firstReadSession: session }), revoked]);
   } catch (e) {
     if (queue.first.get(session) !== entry) return;
+    failedBooks.add(locator.book);
     const code = errorCode(e);
     if (code === "storage" && !entry.finalAttempt && entry.attempts < MAX_FIRST_READ_ATTEMPTS && entry.canCommit()) {
       // 旧标签回滚后已有更新的阅读位置。保留其预载资格，切回它之前不再提交。
@@ -102,6 +104,7 @@ async function writeFirst(queue: BookQueue, entry: FirstReadEntry) {
     return;
   }
   if (queue.first.get(session) !== entry) return;
+  failedBooks.delete(locator.book);
   // 只有最后一次可见采集属于本会话，才允许补写。即便位置相同，切回本标签后
   // 若仍有同书的首次提交排在后面，也要把本次可见位置保留到队尾。
   const current = entry.canCommit();
@@ -118,7 +121,9 @@ async function writeFirst(queue: BookQueue, entry: FirstReadEntry) {
 async function writeOrdinary(locator: Locator) {
   try {
     await invokeCommand("position_set", { locator });
+    failedBooks.delete(locator.book);
   } catch {
+    failedBooks.add(locator.book);
     // 存储失败不影响阅读；下一次位置变化时再写。
   }
 }
@@ -172,6 +177,13 @@ export function commitFirstRead(book: string, session: SessionId, locator: Locat
   pump(queue, book);
 }
 
+/** 收尾只更新已经由可见正文发起的首次写入，不能给隐藏预载创建首次资格。 */
+export function updateFirstReadPosition(session: SessionId, locator: Locator) {
+  const queue = books.get(locator.book);
+  const entry = queue?.first.get(session);
+  if (queue && entry && isLatest(queue, entry) && entry.canCommit()) entry.latest = locator;
+}
+
 /** 记录普通标签的可见位置，节流期间只保留最后一处。 */
 export function rememberPosition(locator: Locator) {
   const queue = queueFor(locator.book);
@@ -222,13 +234,14 @@ export function forgetPositionSession(session: SessionId) {
 }
 
 /** 立即写入尚未保存的位置。退出时同步唤醒回滚重试，不依赖页面卸载后的定时器。 */
-export async function flushPositions(exiting = false): Promise<void> {
+export async function flushPositions(exiting = false): Promise<boolean> {
   if (timer) clearTimeout(timer);
   timer = null;
   await Promise.all([...books].map(([book, queue]) => {
     if (exiting) for (const entry of queue.first.values()) expedite(entry);
     return drain(queue, book);
   }));
+  return !failedBooks.size && ![...books.values()].some(queue => queue.first.size);
 }
 
 /** 一本书保存的位置（没有或读取失败时为 null）。尚未写入的普通位置优先。 */
@@ -253,4 +266,5 @@ export function resetPositions() {
   }
   books.clear();
   finished.clear();
+  failedBooks.clear();
 }

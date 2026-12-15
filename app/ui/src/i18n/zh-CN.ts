@@ -1,6 +1,7 @@
 /** 简体中文文案（DESIGN §7：全角标点、中文引号“”、中西文之间手写半角空格；键按位置命名）。 */
 export const zhCN = {
   common: { cancel: "取消", save: "保存", close: "关闭", clear: "清除", dismiss: "关闭提示", loading: "正在加载……" },
+  nativeReader: { failed: "无法显示书页。", retry: "重试", degraded: "已打开书页，未能定位到指定位置。" },
   activity: { label: "侧栏视图" },
   views: { toc: "目录", search: "搜索", index: "关键词", bookmarks: "书签", library: "书库" },
   titlebar: {

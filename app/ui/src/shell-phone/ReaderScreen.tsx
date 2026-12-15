@@ -135,23 +135,26 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findOpen, sheet]);
 
+  const footRef = useRef<HTMLButtonElement>(null);
+  const findRef = useRef<HTMLDivElement>(null);
+  useOverlayRect(footRef, "phone.reader.foot", top && !chrome && !scroll?.atEnd);
+  useOverlayRect(findRef, "phone.reader.find", top && findOpen);
   const topRef = useRef<HTMLElement>(null);
   const barRef = useRef<HTMLElement>(null);
-  const endRef = useRef<HTMLElement>(null);
   useOverlayRect(topRef, "phone.reader.top", top && chrome);
   useOverlayRect(barRef, "phone.reader.toolbar", top && chrome);
-  useOverlayRect(endRef, "phone.reader.endnav", top && Boolean(scroll?.atEnd));
 
   return (
     <div className="ph-reader" data-chrome={chrome} data-at-end={Boolean(scroll?.atEnd)} style={pageVars}>
       <ReaderTop tab={page} below={below} innerRef={topRef} />
       {page && findOpen && (
-        <div className="ph-findbar">
+        <div className="ph-findbar" ref={findRef}>
           <FindBar tab={page} />
         </div>
       )}
-      {page && <EndNav tab={page} show={Boolean(scroll?.atEnd)} innerRef={endRef} />}
+      {page && <EndNav tab={page} show={Boolean(scroll?.atEnd)} top={top} />}
       <button
+        ref={footRef}
         className="ph-rfoot"
         tabIndex={chrome ? -1 : 0}
         aria-label={t("phone.reader.showChrome")}
@@ -232,12 +235,15 @@ function ReaderTop({ tab, below, innerRef }: { tab: Tab | null; below: ReturnTyp
 }
 
 /** 页末导航卡：上一篇 · 目录 · 下一篇（按目录顺序跨章节；首末页与不在目录中的页面置灰）。 */
-function EndNav({ tab, show, innerRef }: { tab: Tab; show: boolean; innerRef: React.RefObject<HTMLElement | null> }) {
+function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
   const { t } = useTranslation();
   const toc = useBooks((s) => s.data[tab.bookId]?.toc);
   const model = toc?.status === "ready" ? toc.value : null;
   const query = documentQuery(tab.docUrl);
   const near = useMemo(() => (model && tab.path ? neighbors(model, tab.path, query) : null), [model, tab.path, query]);
+  // 目录可能在首个 atEnd 之后才返回。由实际挂载导航卡的组件登记矩形。
+  const innerRef = useRef<HTMLElement>(null);
+  useOverlayRect(innerRef, "phone.reader.endnav", top && show && !!model && !!tab.path);
   if (!model || !tab.path) return null;
   const outside = near?.index === null;
   const go = (node: number | null) => {

@@ -224,6 +224,7 @@
   .crumbs .sep .i { width: 12px; height: 12px; }
   .ibtn.bm-active { color: var(--ch-accent); }
   .ibtn.bm-active svg { fill: currentColor; }
+  .native-error { position: absolute; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; color: var(--ch-frame-ink); }
   .doc { flex: 1; min-height: 0; position: relative; overflow: clip; background: var(--ch-frame-paper, var(--ch-page-paper)); }
   /* iframe 底色跟随书页配色（reader/theme.ts 在 .doc 上设置 --ch-frame-paper；“书的原样”时为白纸），
      书页加载与主题下发之前也不会闪出与书页不同的底色。 */

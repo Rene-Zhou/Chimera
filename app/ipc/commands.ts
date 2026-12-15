@@ -1,4 +1,5 @@
 /** Chimera IPC 契约。只在顶层应用文档中导入。 */
+import type { MobileReaderCommands } from "./mobile-reader";
 import type { Locator } from "../bridge/protocol";
 
 /** 文件内容的 SHA-256，小写十六进制。 */
@@ -273,12 +274,16 @@ export interface Commands {
   take_open_requests: { args: undefined; result: OpenRequest[] };
 }
 
-type Command = keyof Commands;
-type Args<C extends Command> = Commands[C]["args"];
-type Result<C extends Command> = Commands[C]["result"];
+// 只扩展调用方类型。候选移动命令由宿主单独授权。
+type InvokeCommands = Commands & MobileReaderCommands;
+type Command = keyof InvokeCommands;
+type Args<C extends Command> = InvokeCommands[C]["args"];
+type Result<C extends Command> = InvokeCommands[C]["result"];
 
 declare global {
   interface Window {
+    /** 仅由已接入阅读视图的主窗口在顶层文档启动前定义。 */
+    readonly chimeraNativeReader?: 1;
     /** macOS 原生窗口类型，由宿主在本地顶层文档中注入。 */
     chimeraMacWindow?: "main" | "preferences";
     /** 由本地主 WebView 的初始化脚本提供。 */

@@ -6,12 +6,13 @@ import { useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { sectionPath, type TreeModel } from "../lib/sitemap";
 import { useSearch } from "../state/search";
+import { useReaderPopup } from "./ReadingSurface";
 import { Icon } from "./Icon";
 import { useRowHeight } from "./TocPanel";
 
 export function SubtreePicker({ model, node }: { model: TreeModel; node: number }) {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useReaderPopup("wide.subtree");
   const path = sectionPath(model, node).join(" › ");
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>

@@ -8,6 +8,7 @@ import { ChevronRight, Quote, Redo2, TextSearch, Undo2 } from "lucide-react";
 import { resolvedMode } from "../app/appearance";
 import { PageSwatches, SchemeCards, useSchemeLabel } from "../components/Appearance";
 import { Icon } from "../components/Icon";
+import { useCanCover } from "../reader/surface";
 import { useOccluder } from "../components/ReadingSurface";
 import { Seg } from "../components/SettingsDialog";
 import type { ContentFont, UiTheme } from "../design";
@@ -58,7 +59,8 @@ export function SheetLayer() {
   const panel = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLElement | null>(null);
   const drag = useRef<{ y: number; x: number; active: boolean } | null>(null);
-  useOccluder("phone.sheet", shown ? "sheet" : null);
+  const canCover = useCanCover();
+  useOccluder("phone.sheet", sheet || shown ? "sheet" : null);
 
   useLayoutEffect(() => {
     if (sheet) {
@@ -95,9 +97,9 @@ export function SheetLayer() {
         revealInSheet(el, target);
       }
     }
-  }, [open]);
+  }, [open, canCover]);
 
-  if (!shown) return null;
+  if (!shown || !canCover) return null;
   return (
     <div className="ph-sheet-layer" data-open={open && sheet !== null}>
       <div className="ph-sheet-scrim" onClick={() => openSheet(null)} aria-hidden="true" />

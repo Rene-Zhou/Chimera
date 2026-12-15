@@ -11,6 +11,8 @@ import { SettingsDialog } from "../components/SettingsDialog";
 import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
 import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client";
+import { installNativeReader } from "../reader/native";
+import { nativeReader, useCanCover } from "../reader/surface";
 import { installReader, startReader } from "../reader";
 import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
@@ -129,7 +131,7 @@ function useReader() {
 /** 外壳选择、最近页面与系统返回（两套外壳共用）。 */
 function useShellSelection() {
   const shell = useShell((s) => s.shell);
-  useEffect(() => watchShell(prepareFramesForRemount), []);
+  useEffect(() => watchShell(nativeReader ? undefined : prepareFramesForRemount), []);
   useEffect(() => watchRecent(), []);
   useEffect(() => watchSystemBack(), []);
   useEffect(() => {
@@ -138,7 +140,7 @@ function useShellSelection() {
   return shell;
 }
 
-/** 覆盖阅读区域的对话框与浮层（reader/surface.ts），供以后的原生阅读视图隐藏正文。 */
+/** 覆盖阅读区域的对话框与浮层（reader/surface.ts），供原生阅读视图隐藏正文。 */
 function useGlobalOccluders() {
   const settings = useUi((s) => s.settings !== null);
   const palette = useUi((s) => s.palette);
@@ -160,13 +162,17 @@ function ReaderApp() {
   useKeyboard();
   useGlobalOccluders();
   const shell = useShellSelection();
+  useEffect(installNativeReader, []);
+  const canCover = useCanCover();
   return (
     <>
       {shell === "phone" ? <PhoneShell /> : <WideShell />}
-      <CommandPalette />
-      <SettingsDialog />
-      <KlinkDialog />
-      <V1ImportDialog />
+      {canCover && <>
+        <CommandPalette />
+        <SettingsDialog />
+        <KlinkDialog />
+        <V1ImportDialog />
+      </>}
       <Toast />
     </>
   );

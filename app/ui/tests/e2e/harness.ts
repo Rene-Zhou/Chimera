@@ -482,6 +482,9 @@ function mockIpc(data: {
       return opened;
   }
   w.chimeraInvoke = async (command: string, args: Record<string, unknown> = {}) => {
+    if (command.startsWith("reader_") && typeof w.__nativeInvoke === "function") {
+      return w.__nativeInvoke(command, structuredClone(args.request));
+    }
     if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
     const h = handlers[command];
     if (!h) throw { code: "internal" };

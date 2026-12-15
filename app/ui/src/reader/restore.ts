@@ -99,6 +99,11 @@ export function saveTabsNow() {
   commitTabs(snapshotTabs());
 }
 
+/** 正在恢复或书库未就绪时不能确认系统保存成功。 */
+export function canSaveTabs(): boolean {
+  return useSettings.getState().loaded && !restoring && !waitingForLibrary;
+}
+
 /** 移出或重新定位不会关闭现有标签，也需要更新重启快照。 */
 export function watchTabsForRestore(): () => void {
   const pendingFirstSave = new Set<string>();
