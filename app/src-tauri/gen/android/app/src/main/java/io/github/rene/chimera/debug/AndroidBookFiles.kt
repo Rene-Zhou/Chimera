@@ -41,7 +41,7 @@ internal class AndroidBookFiles(
             buildList { while (it.moveToNext()) add(it.getString(0)) }
         }
         abandoned.forEach { remove(it) }
-        // 已登记来源改由管道提供时，若在 rename 和更新数据库之间中断，仍以原 URI 为准。
+        // 清理重开期间进程中断遗留的 .part 和旧版未登记副本，不碰已登记的私有书。
         db.rawQuery("SELECT id FROM sources WHERE uri IS NOT NULL", null).use {
             while (it.moveToNext()) {
                 partial(it.getString(0)).delete()
@@ -67,7 +67,9 @@ internal class AndroidBookFiles(
             val persisted = direct && (hasGrant(uri) || takeGrant(uri))
             source(uri).use { asset ->
                 if (!persisted || !seekable(asset)) {
-                    copy(asset, id)
+                    withCopy(asset, id) { tmp ->
+                        Files.move(tmp.toPath(), local(id).toPath(), StandardCopyOption.ATOMIC_MOVE)
+                    }
                     if (direct) unlinkGrant(id, uri, owned)
                 }
             }
@@ -87,9 +89,16 @@ internal class AndroidBookFiles(
             if (!hasGrant(uri)) throw IOException("Book permission expired")
             source(uri).use { asset ->
                 if (seekable(asset)) return ParcelFileDescriptor.dup(asset.fileDescriptor)
-                // 同一提供方下次打开时可能改为返回管道。
-                copy(asset, handle)
-                unlinkGrant(handle, uri, entry.managed)
+                // 宿主稍后才校验内容。保留 URI 和授权，每次重开都重新读取提供方。
+                return withCopy(asset, handle) { tmp ->
+                    val reader = ParcelFileDescriptor.open(tmp, ParcelFileDescriptor.MODE_READ_ONLY)
+                    // 在离开同步区前去掉目录项。即使宿主 detach，最后一个 fd 关闭时仍会回收。
+                    if (!tmp.delete()) {
+                        reader.close()
+                        throw IOException("Cannot unlink temporary book")
+                    }
+                    reader
+                }
             }
         }
         return ParcelFileDescriptor.open(local(handle), ParcelFileDescriptor.MODE_READ_ONLY)
@@ -177,7 +186,8 @@ internal class AndroidBookFiles(
     private fun local(id: String) = File(root, "$id.chm")
     private fun partial(id: String) = File(root, "$id.part")
 
-    private fun copy(asset: AssetFileDescriptor, id: String) {
+    // stage 和 open 串行写入同一句柄的临时路径。交给调用方前必须改名或解除链接。
+    private fun <T> withCopy(asset: AssetFileDescriptor, id: String, finish: (File) -> T): T {
         val tmp = partial(id)
         try {
             val expected = asset.declaredLength
@@ -197,7 +207,7 @@ internal class AndroidBookFiles(
                     output.fd.sync()
                 }
             }
-            Files.move(tmp.toPath(), local(id).toPath(), StandardCopyOption.ATOMIC_MOVE)
+            return finish(tmp)
         } finally {
             tmp.delete()
         }

@@ -19,17 +19,21 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /** 仅在本机测试中提供 A 层合成文件，不注册到产品包。 */
 class FixtureProvider : ContentProvider() {
     lateinit var book: File
     var available = true
+    var declaredLength = AssetFileDescriptor.UNKNOWN_LENGTH
     override fun onCreate() = true
     override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
         if (!available) throw SecurityException()
         check(mode == "r")
         val file = ParcelFileDescriptor.open(book, ParcelFileDescriptor.MODE_READ_ONLY)
-        return AssetFileDescriptor(file, 0, AssetFileDescriptor.UNKNOWN_LENGTH)
+        return AssetFileDescriptor(file, 0, declaredLength)
     }
     override fun getType(uri: Uri) = "application/octet-stream"
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?,
@@ -65,6 +69,11 @@ class AndroidBookFilesTest {
 
     private fun files(seek: Boolean = true, limit: Long = 1_000_000) =
         AndroidBookFiles(resolver, root, limit) { seek }
+
+    private fun keptSource() = files().use { books -> books.stage(picked).also(books::commit) }
+
+    private fun ParcelFileDescriptor.bytes() =
+        ParcelFileDescriptor.AutoCloseInputStream(this).use { it.readBytes() }
 
     private fun copies() = root.listFiles()!!.filter { it.extension in setOf("chm", "part") }
     private fun granted() = resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
@@ -176,21 +185,128 @@ class AndroidBookFilesTest {
     }
 
     @Test fun providerSwitchToStreamingDoesNotRevokeOtherReferences() {
-        val ids = files().use { books ->
-            List(2) { books.stage(picked).also(books::commit) }
-        }
+        val first = keptSource()
+        val second = keptSource()
         files(seek = false).use { books ->
-            books.open(ids.first()).close()
-            assertArrayEquals(provider.book.readBytes(), copies().single().readBytes())
+            assertArrayEquals(provider.book.readBytes(), books.open(first).bytes())
+            books.forget(second)
             assertTrue(granted())
-            books.forget(ids.last())
+            assertTrue(copies().isEmpty())
+            books.forget(first)
             assertFalse(granted())
         }
+    }
+
+    @Test fun wrongBookDoesNotReplaceRegisteredSource() {
+        val id = keptSource()
+        val original = provider.book.readBytes()
+        val wrong = original.clone().apply { this[lastIndex] = (last() + 1).toByte() }
+        provider.book.writeBytes(wrong)
+        files(seek = false).use { books ->
+            assertArrayEquals(wrong, books.open(id).bytes())
+            // 模拟宿主在读取后拒绝内容哈希不匹配的文件。
+            books.discard(id)
+        }
+        provider.book.writeBytes(original)
+        files(seek = false).use { books ->
+            assertArrayEquals(original, books.open(id).bytes())
+            assertTrue(granted())
+            assertTrue(copies().isEmpty())
+        }
+    }
+
+    @Test fun truncatedUnknownStreamCanBeRetriedWhenProviderRecovers() {
+        val id = keptSource()
+        val original = provider.book.readBytes()
+        provider.book.writeBytes(original.copyOf(7))
+        files(seek = false).use { books ->
+            assertEquals(7, books.open(id).bytes().size)
+            provider.book.writeBytes(original)
+            assertArrayEquals(original, books.open(id).bytes())
+            assertTrue(granted())
+        }
+    }
+
+    @Test fun declaredShortAndOversizedStreamsLeaveSourceRetryable() {
+        val id = keptSource()
+        provider.declaredLength = provider.book.length() + 1
+        files(seek = false).use { books -> assertThrows(IOException::class.java) { books.open(id) } }
+        provider.declaredLength = AssetFileDescriptor.UNKNOWN_LENGTH
+        files(seek = false, limit = 4).use { books ->
+            assertThrows(IOException::class.java) { books.open(id) }
+        }
+        assertTrue(granted())
+        assertTrue(copies().isEmpty())
+        files(seek = false).use { assertArrayEquals(provider.book.readBytes(), it.open(id).bytes()) }
+    }
+
+    @Test fun interruptedReopenCleansPartialWithoutLosingGrantOrPrivateBook() {
+        val id = keptSource()
+        val local = files().use { books ->
+            books.stage(BookSelection.viewed(view, true)!!).also(books::commit)
+        }
+        File(root, "$id.part").writeText("partial")
+        files(seek = false).use { books ->
+            assertEquals(listOf(File(root, "$local.chm")), copies())
+            assertArrayEquals(provider.book.readBytes(), books.open(local).bytes())
+            assertArrayEquals(provider.book.readBytes(), books.open(id).bytes())
+            assertTrue(granted())
+            assertEquals(listOf(File(root, "$local.chm")), copies())
+        }
+    }
+
+    @Test fun overlappingReadersGetIndependentSnapshotsWithoutNamedFiles() {
+        val id = keptSource()
+        val original = provider.book.readBytes()
+        val other = original.copyOf(9)
+        files(seek = false).use { books ->
+            books.open(id).use { first ->
+                provider.book.writeBytes(other)
+                books.open(id).use { second ->
+                    assertArrayEquals(other, second.bytes())
+                    assertTrue(copies().isEmpty())
+                }
+                assertArrayEquals(original, first.bytes())
+            }
+            assertTrue(granted())
+        }
+    }
+
+    @Test fun concurrentReopensKeepIndependentReadPositions() {
+        val id = keptSource()
+        val expected = provider.book.readBytes()
+        val readers = Executors.newFixedThreadPool(3)
+        val ready = CyclicBarrier(3)
+        files(seek = false).use { books ->
+            try {
+                val results = List(3) {
+                    readers.submit<ByteArray> {
+                        books.open(id).use { reader ->
+                            // 等另外两个线程也拿到描述符，之后各自从起点读取。
+                            ready.await(10, TimeUnit.SECONDS)
+                            reader.bytes()
+                        }
+                    }
+                }
+                results.forEach { assertArrayEquals(expected, it.get(15, TimeUnit.SECONDS)) }
+                assertTrue(copies().isEmpty())
+                assertTrue(granted())
+            } finally {
+                readers.shutdownNow()
+            }
+        }
+    }
+
+    @Test fun resumedSeekableProviderIsUsedAndRevocationIsRespected() {
+        val id = keptSource()
+        files(seek = false).use { it.open(id).close() }
         provider.available = false
         files().use { books ->
-            books.open(ids.first()).close()
-            books.forget(ids.first())
-            assertTrue(copies().isEmpty())
+            assertThrows(SecurityException::class.java) { books.open(id) }
+            provider.available = true
+            assertArrayEquals(provider.book.readBytes(), books.open(id).bytes())
+            resolver.releasePersistableUriPermission(uri, grant)
+            assertThrows(IOException::class.java) { books.open(id) }
         }
     }
 
