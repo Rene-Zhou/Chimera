@@ -25,9 +25,11 @@ pub(super) struct Document {
     content_ready: bool,
     pub(super) ready: bool,
     confirmed: bool,
-    shown: bool,
+    // 父页每次加载只揭页一次。它可能已用之前的主题完成这一步。
+    parent_show: Option<ReaderState>,
     theme: Serial,
-    theme_acked: bool,
+    pending_themes: Vec<Serial>,
+    applied: Option<Serial>,
     location: Location,
     find: Option<Serial>,
     reveal: Option<Serial>,
@@ -85,6 +87,7 @@ impl Document {
         Ok(Self {
             target,
             theme: page.theme.request_id,
+            pending_themes: vec![page.theme.request_id],
             location: reveal
                 .as_ref()
                 .map_or(Location::None, |r| Location::Pending(r.request_id)),
@@ -100,8 +103,8 @@ impl Document {
             content_ready: false,
             ready: false,
             confirmed: false,
-            shown: false,
-            theme_acked: false,
+            parent_show: None,
+            applied: None,
             find: None,
             reveal: None,
             ready_by: None,
@@ -112,15 +115,10 @@ impl Document {
     }
 
     pub(super) fn expired(&self, now: Instant) -> bool {
-        [
-            self.ready_by,
-            self.theme_by,
-            self.confirm_by,
-            self.shown_by.filter(|_| self.theme_acked),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|end| now >= end)
+        [self.ready_by, self.theme_by, self.confirm_by, self.shown_by]
+            .into_iter()
+            .flatten()
+            .any(|end| now >= end)
     }
 
     fn reset_for_reload(&mut self, now: Instant) {
@@ -128,8 +126,10 @@ impl Document {
         self.content_ready = false;
         self.ready = false;
         self.confirmed = false;
-        self.shown = false;
-        self.theme_acked = false;
+        self.parent_show = None;
+        self.pending_themes.clear();
+        self.pending_themes.push(self.theme);
+        self.applied = None;
         self.location = Location::None;
         self.find = None;
         self.reveal = None;
@@ -139,8 +139,16 @@ impl Document {
         self.shown_by = None;
     }
 
+    pub(super) fn can_show(&self) -> bool {
+        self.parent_show.is_some() && self.applied == Some(self.theme)
+    }
+
     fn await_shown(&mut self, now: Instant) {
-        if self.ready && self.confirmed && self.theme_acked && !self.shown {
+        if self.ready
+            && self.confirmed
+            && self.applied == Some(self.theme)
+            && self.parent_show.is_none()
+        {
             // 初始定位的 3 秒期限由父页判定。另留一秒收取 shown / degraded。
             self.shown_by = Some(now + Duration::from_secs(4));
         }
@@ -202,17 +210,26 @@ impl Document {
             }
             _ if !self.ready => return Ok(false),
             FromContent::ThemeApplied { request_id, .. } => {
-                if *request_id != self.theme || self.theme_acked {
+                // 只承认当前加载实际下发过的编号。旧确认能解释在途的揭页和初始
+                // 定位结果，不能替代最新确认、取消其期限或作为最新配色上报。
+                let Ok(index) = self.pending_themes.binary_search(request_id) else {
+                    return Ok(false);
+                };
+                self.pending_themes.drain(..=index);
+                self.applied = Some(*request_id);
+                if *request_id != self.theme {
                     return Ok(false);
                 }
-                self.theme_acked = true;
                 self.theme_by = None;
                 self.await_shown(now);
             }
             FromContent::RevealResult {
                 request_id, found, ..
             } => {
-                if self.location == Location::Pending(*request_id) && self.shown_by.is_some() {
+                if self.location == Location::Pending(*request_id)
+                    && self.confirmed
+                    && self.applied.is_some()
+                {
                     self.location = if *found {
                         Location::Found
                     } else {
@@ -282,10 +299,10 @@ impl Document {
                     ) => {}
             _ => return Err(UNAVAILABLE),
         }
-        if !self.ready || !self.confirmed || !self.theme_acked || self.shown {
+        if !self.ready || !self.confirmed || self.applied.is_none() || self.parent_show.is_some() {
             return Err(UNAVAILABLE);
         }
-        self.shown = true;
+        self.parent_show = Some(*state);
         self.shown_by = None;
         self.location = Location::None;
         Ok(())
@@ -333,7 +350,8 @@ impl Active {
             }
             Change::Layout { layout } => {
                 if let Some(value) = &layout
-                    && (!value.valid() || (value.visible && (!focused || !self.document.shown)))
+                    && (!value.valid()
+                        || (value.visible && (!focused || !self.document.can_show())))
                 {
                     return Err(ApiError::InvalidInput);
                 }
@@ -358,6 +376,18 @@ impl Active {
                 if !valid_theme(&theme, &background) || theme.request_id <= self.document.theme {
                     return Err(ApiError::InvalidInput);
                 }
+                // 同一加载可以连续换色，按在途上限反压，不能用编号范围猜测曾发出的主题。
+                if self.document.pending_themes.len() >= 128 {
+                    return Err(ApiError::Busy);
+                }
+                if self
+                    .placement
+                    .as_ref()
+                    .and_then(|p| p.layout.as_ref())
+                    .is_some_and(|l| l.visible)
+                {
+                    self.hide(adapter)?;
+                }
                 self.send(
                     adapter,
                     Action::Post(Post::Theme {
@@ -366,7 +396,8 @@ impl Active {
                     }),
                 )?;
                 self.document.theme = theme.request_id;
-                self.document.theme_acked = false;
+                self.document.pending_themes.push(theme.request_id);
+                self.document.shown_by = None;
                 if self.document.ready {
                     self.document.theme_by = Some(now + Duration::from_secs(5));
                 }
@@ -395,7 +426,10 @@ impl Active {
     pub(super) fn apply(&mut self, adapter: &mut impl Adapter, reader: &Reader) -> ApiResult<()> {
         let p = self.placement.take().ok_or(UNAVAILABLE)?;
         let visible = p.layout.as_ref().is_some_and(|l| l.visible);
-        if visible && adapter.document_url(self.binding) != Some(&self.document.target.url) {
+        if visible
+            && (!self.document.can_show()
+                || adapter.document_url(self.binding) != Some(&self.document.target.url))
+        {
             return Err(UNAVAILABLE);
         }
         self.send(
@@ -508,6 +542,9 @@ impl Active {
                 return Ok(None);
             }
             match &event {
+                Parent::State(state) if self.document.parent_show.as_ref() == Some(state) => {
+                    return Ok(None);
+                }
                 Parent::State(state) => self.document.state(state, self.id.load.0 == 1, now)?,
                 Parent::Content(message) => {
                     let actual = if matches!(message, FromContent::Ready { .. }) {

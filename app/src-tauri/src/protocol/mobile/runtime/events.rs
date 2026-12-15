@@ -78,13 +78,40 @@ impl Queue {
         });
     }
 
-    fn take(&mut self, id: &ReaderId, batch: &mut Vec<ReaderEvent>) -> ApiResult<()> {
+    fn take(
+        &mut self,
+        id: &ReaderId,
+        can_show: bool,
+        batch: &mut Vec<ReaderEvent>,
+    ) -> ApiResult<()> {
         // 方括号计两字节，每两个相邻事件间计一个逗号。
         let mut used = 2 + batch.len().saturating_sub(1);
         for event in batch.iter() {
             used += size(event)?;
         }
-        while let Some((event, len)) = self.events.front() {
+        while let Some((head, _)) = self.events.front() {
+            // 揭页和随后的父页事件按原序等最新主题。原生隐藏确认有独立的一秒期限，
+            // 不参与父页序号，必须允许它先交付。主题在入队时确认，无需 UI 先消费。
+            let index = if !can_show
+                && matches!(
+                    head,
+                    ReaderEvent::State {
+                        state: ReaderState::Shown { .. } | ReaderState::Degraded { .. },
+                        ..
+                    }
+                ) {
+                let Some(i) = self
+                    .events
+                    .iter()
+                    .position(|(e, _)| matches!(e, ReaderEvent::Layout { visible: false, .. }))
+                else {
+                    break;
+                };
+                i
+            } else {
+                0
+            };
+            let (event, len) = &self.events[index];
             let current = match event {
                 ReaderEvent::Layout { current, .. }
                 | ReaderEvent::Content { current, .. }
@@ -98,7 +125,7 @@ impl Queue {
             if used > BATCH_BYTES || batch.len() == MAX_BATCH {
                 break;
             }
-            let (event, len) = self.events.pop_front().ok_or(UNAVAILABLE)?;
+            let (event, len) = self.events.remove(index).ok_or(UNAVAILABLE)?;
             self.bytes -= len;
             batch.push(event);
         }
@@ -265,7 +292,10 @@ impl<A: Adapter> Runtime<A> {
             && v.binding.generation == generation
         {
             let n = batch.len();
-            if v.queue.take(&v.id, &mut batch).is_err() {
+            if v.queue
+                .take(&v.id, v.document.can_show(), &mut batch)
+                .is_err()
+            {
                 self.destroy(None);
                 return Err(UNAVAILABLE);
             }
@@ -275,7 +305,7 @@ impl<A: Adapter> Runtime<A> {
         }
         let result = self
             .sessions
-            .while_current(generation, source.as_deref(), || deliver(batch));
+            .while_registered(generation, source.as_deref(), || deliver(batch));
         if result.is_ok() {
             self.window.listening = true;
             self.window.closed.drain(..removed);

@@ -218,7 +218,7 @@ pub(crate) enum ReaderEvent {
     },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "phase", rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) enum ReaderState {
     Loading {},
@@ -227,21 +227,21 @@ pub(crate) enum ReaderState {
     Degraded { via: Via, reveal: Degraded },
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Via {
     Target,
     Confirm,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Shown {
     None,
     Found,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Degraded {
     NotFound,

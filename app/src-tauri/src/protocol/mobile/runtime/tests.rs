@@ -5,7 +5,10 @@ use serde_json::{Value, json};
 use std::task::Poll as Read;
 use tauri::http::{Request, StatusCode};
 
+mod lifecycle;
+
 struct Native {
+    destroy_attempts: usize,
     now: Instant,
     actions: Vec<Value>,
     url: String,
@@ -33,7 +36,10 @@ impl Adapter for Native {
             }
             Action::Rebind => json!({"kind":"rebind"}),
             Action::Hide => json!({"kind":"hide"}),
-            Action::Destroy => json!({"kind":"destroy"}),
+            Action::Destroy => {
+                self.destroy_attempts += 1;
+                json!({"kind":"destroy"})
+            }
             Action::Prepare { seq, layout } => json!({"kind":"prepare","seq":seq,"layout":layout}),
             Action::Apply { seq, layout } => json!({"kind":"apply","seq":seq,"layout":layout}),
             Action::Post(post) => {
@@ -62,6 +68,7 @@ fn fixture(platform: Platform) -> (Host, Arc<Session>) {
         Platform::Android => Sessions::for_platform("android", true),
     });
     let native = Native {
+        destroy_attempts: 0,
         now: Instant::now(),
         actions: vec![],
         url: String::new(),
@@ -485,8 +492,18 @@ fn unload_only_returns_current_in_time_position_with_corresponding_end() {
     }
     h.visible(&s);
     let rx = h.begin(true);
-    h.advance(1000);
+    h.advance(200);
+    h.upstream(Some(1), Parent::Unloaded(End::Timeout));
     assert_eq!(h.finish(rx), json!({"position":"timeout"}));
+    h.visible(&s);
+    let rx = h.begin(true);
+    h.advance(1000);
+    // 父页失联且外层期限已到，不能在未移除视图时返回一个成功值。
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Err(ApiError::ContentUnavailable))
+    ));
+    h.destroyed(h.binding());
     h.stop();
 }
 

@@ -223,6 +223,10 @@ struct Host {
 }
 
 pub(crate) struct Sessions {
+    // 后台事务与 close / clear 互斥。二者都先取此锁再短暂访问注册表。
+    // 视图线程和资源线程只取注册表锁，避免被 SQLite 或等待撤销的写者阻塞。
+    #[cfg(feature = "mobile-reader-runtime")]
+    operations: RwLock<()>,
     registry: Arc<RwLock<Host>>,
     content: TauriContent,
     dev_origin: Option<String>,
@@ -247,6 +251,8 @@ impl Sessions {
             TauriContent::Disabled
         };
         Self {
+            #[cfg(feature = "mobile-reader-runtime")]
+            operations: RwLock::new(()),
             registry: Arc::default(),
             content,
             dev_origin: None,
@@ -295,6 +301,24 @@ impl Sessions {
         source: Option<&Session>,
         work: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        {
+            let _operation = self.operations.read().map_err(|_| ApiError::Internal)?;
+            self.while_registered(generation, source, || Ok(()))?;
+            work()
+        }
+        #[cfg(not(feature = "mobile-reader-runtime"))]
+        self.while_registered(generation, source, work)
+    }
+
+    // 视图只在此锁内做身份检查或非阻塞交接。后台慢操作用 while_current，
+    // 撤销在其结束后取得注册表写锁，仍与每一次实际交付互斥。
+    fn while_registered<T>(
+        &self,
+        generation: u64,
+        source: Option<&Session>,
+        work: impl FnOnce() -> ApiResult<T>,
+    ) -> ApiResult<T> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
         registry.sessions.check(generation, source)?;
         work()
@@ -333,6 +357,8 @@ impl Sessions {
     }
 
     pub fn close(&self, token: &str) -> ApiResult<()> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        let _revoke = self.operations.write().map_err(|_| ApiError::Internal)?;
         let mut host = self.registry.write().map_err(|_| ApiError::Internal)?;
         #[cfg(any(
             test,
@@ -345,6 +371,8 @@ impl Sessions {
     }
 
     pub fn clear(&self) -> Option<u64> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        let _revoke = self.operations.write().ok()?;
         let mut host = self.registry.write().ok()?;
         let previous = host.sessions.generation;
         #[cfg(any(

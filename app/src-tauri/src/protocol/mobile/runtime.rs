@@ -23,7 +23,8 @@ const UNAVAILABLE: ApiError = ApiError::ContentUnavailable;
 
 /// 由平台在视图线程实施。发送成功指通道已接受，异步发送失败须回报 lost。
 /// Prepare 仅测量，收到 Apply 才同步提交裁剪、触摸和读屏树。Hide 同步停用三者。
-/// Hide、Rebind 和 Destroy 均须废弃旧布局任务。Destroy 完成后回报 destroyed。
+/// Hide、Rebind 和 Destroy 均须废弃旧布局任务。Destroy 按实例幂等，必须检查原绑定，
+/// 仅在确认移除后回报 destroyed。平台恢复后可通过 removal_ready 唤醒未完成的销毁。
 pub(crate) trait Adapter {
     fn dispatch(&mut self, binding: Binding, id: &ReaderId, action: Action<'_>) -> ApiResult<()>;
     /// 来自原生加载器的当前主文档地址，不能取自正文上报。
@@ -133,13 +134,51 @@ enum Phase {
     Attaching(Reply<ReaderId>, Instant),
     Active,
     Unloading(Capture),
-    Destroying(AfterDestroy),
+    Destroying(Removal),
 }
 
 enum AfterDestroy {
     Rejected,
     Closed,
     Unmount(Reply<ReaderUnload>, ReaderUnload),
+}
+
+// 交付调用结果与释放原生实例是两个不同的完成点。超时可以拒绝前者，
+// 只有从原生收到本实例的移除确认，才允许复用窗口的视图位置。
+struct Removal {
+    after: AfterDestroy,
+    deadline: Instant,
+    retry_at: Instant,
+    armed: bool,
+}
+
+impl Removal {
+    fn expire(&mut self, now: Instant) {
+        if now >= self.deadline
+            && let AfterDestroy::Unmount(reply, _) = &self.after
+        {
+            let _ = reply.try_send(Err(UNAVAILABLE));
+            self.after = AfterDestroy::Closed;
+        }
+    }
+
+    fn drive(&mut self, adapter: &mut impl Adapter, binding: Binding, id: &ReaderId) {
+        let now = adapter.now();
+        self.expire(now);
+        if !self.armed || now < self.retry_at {
+            return;
+        }
+        // 不补跑漏掉的定时器。拒收时最多每 100 ms 一次，已接收时留一秒等确认。
+        // 到期后至多再尝试一次，之后等待适配器主动报告恢复或实际移除。
+        let accepted = adapter.dispatch(binding, id, Action::Destroy).is_ok();
+        self.armed = now < self.deadline;
+        self.retry_at = now
+            + if accepted || !self.armed {
+                SECOND
+            } else {
+                Duration::from_millis(100)
+            };
+    }
 }
 
 struct Active {
@@ -202,7 +241,7 @@ impl<A: Adapter> Runtime<A> {
     /// 每次操作的 generation 来自可信主窗口入口，永远不从 request 取。
     fn check(&mut self, generation: u64) -> ApiResult<()> {
         self.tick();
-        self.sessions.while_current(generation, None, || Ok(()))
+        self.sessions.while_registered(generation, None, || Ok(()))
     }
 
     /// 成功仅代表开始握手。调用方异步等 attached 的单次结果。
@@ -262,7 +301,7 @@ impl<A: Adapter> Runtime<A> {
             || bridge != 1
             || self
                 .sessions
-                .while_current(binding.generation, Some(&v.session), || {
+                .while_registered(binding.generation, Some(&v.session), || {
                     reply.try_send(Ok(v.id.clone())).map_err(|_| UNAVAILABLE)
                 })
                 .is_err()
@@ -282,7 +321,7 @@ impl<A: Adapter> Runtime<A> {
             .filter(|v| v.id == *current && matches!(v.phase, Phase::Active))
             .ok_or(ApiError::SessionClosed)?;
         self.sessions
-            .while_current(generation, Some(&v.session), || Ok(()))
+            .while_registered(generation, Some(&v.session), || Ok(()))
     }
 
     /// 接受的序号跨文档递增。返回预留身份，布局与文档确认另经 poll。
@@ -312,7 +351,7 @@ impl<A: Adapter> Runtime<A> {
         v.update_seq = request.seq.0;
         let result = self
             .sessions
-            .while_current(generation, Some(&v.session), || Ok(v.id.clone()));
+            .while_registered(generation, Some(&v.session), || Ok(v.id.clone()));
         if result.is_err() {
             self.destroy(None);
         }
@@ -397,7 +436,7 @@ impl<A: Adapter> Runtime<A> {
         }
     }
 
-    /// 先停止交付。注销结果仅在实际销毁确认后交付。
+    /// 先停止交付。仅在实际移除确认后交付成功结果，外层一秒内未确认则返回失败。
     pub(crate) fn unmount(
         &mut self,
         generation: u64,
@@ -452,25 +491,48 @@ impl<A: Adapter> Runtime<A> {
         self.reader.unbind(v.binding);
         v.queue = Queue::default();
         let _ = v.hide(&mut self.adapter);
-        let pending =
-            match std::mem::replace(&mut v.phase, Phase::Destroying(AfterDestroy::Rejected)) {
-                Phase::Attaching(reply, _) => {
-                    let _ = reply.try_send(Err(UNAVAILABLE));
-                    AfterDestroy::Rejected
-                }
-                Phase::Active => AfterDestroy::Closed,
-                Phase::Unloading(capture) => {
-                    AfterDestroy::Unmount(capture.reply, result.unwrap_or(ReaderUnload::Aborted {}))
-                }
-                Phase::Destroying(_) => return,
-            };
-        v.phase = Phase::Destroying(pending);
-        let _ = v.send(&mut self.adapter, Action::Destroy);
+        let now = self.adapter.now();
+        let deadline = match &v.phase {
+            Phase::Unloading(c) => c.deadline,
+            _ => now + SECOND,
+        };
+        let removal = Removal {
+            after: AfterDestroy::Rejected,
+            deadline,
+            retry_at: now,
+            armed: true,
+        };
+        let previous = std::mem::replace(&mut v.phase, Phase::Destroying(removal));
+        let Phase::Destroying(removal) = &mut v.phase else {
+            return;
+        };
+        removal.after = match previous {
+            Phase::Attaching(reply, _) => {
+                let _ = reply.try_send(Err(UNAVAILABLE));
+                AfterDestroy::Rejected
+            }
+            Phase::Active => AfterDestroy::Closed,
+            Phase::Unloading(capture) => {
+                AfterDestroy::Unmount(capture.reply, result.unwrap_or(ReaderUnload::Aborted {}))
+            }
+            Phase::Destroying(_) => return,
+        };
+        removal.drive(&mut self.adapter, v.binding, &v.id);
+    }
+
+    /// 平台恢复可接收销毁请求时调用。即使反复通知，也不能越过重试间隔或影响新实例。
+    pub(crate) fn removal_ready(&mut self, binding: Binding) {
+        if let Some(v) = &mut self.active
+            && v.binding == binding
+            && let Phase::Destroying(removal) = &mut v.phase
+        {
+            removal.armed = true;
+            removal.drive(&mut self.adapter, binding, &v.id);
+        }
     }
 
     /// 仅当监听、端口、视图已实际移除时调用。迟到的确认不能释放下一实例。
     pub(crate) fn destroyed(&mut self, binding: Binding) {
-        self.tick();
         if !self
             .active
             .as_ref()
@@ -481,16 +543,20 @@ impl<A: Adapter> Runtime<A> {
         let Some(v) = self.active.take() else {
             return;
         };
-        match v.phase {
-            Phase::Destroying(AfterDestroy::Closed)
-                if self.window.generation == binding.generation =>
-            {
+        // 先摘下原实例，避免在处理真实确认的同一轮 tick 重投 Destroy。
+        self.tick();
+        let Phase::Destroying(mut removal) = v.phase else {
+            return;
+        };
+        removal.expire(self.adapter.now());
+        match removal.after {
+            AfterDestroy::Closed if self.window.generation == binding.generation => {
                 self.window.removed(v.id);
             }
-            Phase::Destroying(AfterDestroy::Unmount(reply, result)) => {
+            AfterDestroy::Unmount(reply, result) => {
                 let sent =
                     self.sessions
-                        .while_current(binding.generation, Some(&v.session), || {
+                        .while_registered(binding.generation, Some(&v.session), || {
                             let _ = reply.try_send(Ok(result));
                             Ok(())
                         });
@@ -505,6 +571,12 @@ impl<A: Adapter> Runtime<A> {
     /// 由原生定时器、会话关闭和窗口 clear 后的通知驱动。无视图时仍须驱动。
     pub(crate) fn tick(&mut self) {
         let now = self.adapter.now();
+        // 逻辑会话或窗口先撤销也不能中断移除、超时通知和后续重试。
+        if let Some(v) = &mut self.active
+            && let Phase::Destroying(removal) = &mut v.phase
+        {
+            removal.drive(&mut self.adapter, v.binding, &v.id);
+        }
         let Ok(generation) = self.sessions.generation() else {
             self.destroy(None);
             return;
@@ -514,9 +586,12 @@ impl<A: Adapter> Runtime<A> {
         }
         self.window.expire(&mut self.adapter, now);
         let Some(v) = &self.active else { return };
+        if matches!(v.phase, Phase::Destroying(_)) {
+            return;
+        }
         if self
             .sessions
-            .while_current(v.binding.generation, Some(&v.session), || Ok(()))
+            .while_registered(v.binding.generation, Some(&v.session), || Ok(()))
             .is_err()
         {
             self.destroy(None);

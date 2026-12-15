@@ -19,9 +19,16 @@
 1. 每个主窗口保留一份 Runtime。iOS 与 Android 各实现 `Adapter`，将入口、计时器和原生回调串行送回视图线程。每次都带原始身份，禁止在回调时改取当前身份。不得在 `dispatch` 内重入。调用方从已授权主窗口取得 generation。mount、update、poll、unmount 使用下文的主窗口契约。mount 和 unmount 立即返回一次性结果接收端，在视图线程外等待。主窗口交接 poll 批次时只能做非阻塞投递，失败须返回错误。原生独立定时驱动 `tick`，停轮询、失焦或无视图时也要执行。
 2. `Action::Init` 在隐藏视图中完成平台隔离和一次性 init。核对实例、主帧、来源和信封后回调 `attached`。每份 `Action::Post` 只序列化规定载荷，由原生添加固定父页信封和对应的 doc、load。原生在解析前限长，按信道逐条校验 bind 和序号，向 `parent` 传入原始 doc、可选 load、上行序号和类型化事件。解析失败、异步发送失败或渲染进程退出调用 `lost`。原生用加载器实际观察到的正文主文档实现 `document_url`，以便 Rust 在 ready、confirm 和显示前复核。
 3. `Hide` 同步隐藏并停用触摸与读屏。`Prepare` 只测量，不改变可见性。带原绑定和 seq 回调 `layout_ready`。当前版本收到 `Apply` 后必须同步提交视口换算、覆盖区裁剪和输入状态，成功返回才算布局实际生效。不能同步确认就返回失败。Rust 只在有效隐藏布局生效后发一次 load。
-4. 原生识别同一 iframe 自行导航起始时立即调用 `navigating`。同一目标先通过 `Rebind` 换掉私有资源绑定，让新的主文档能在 iframe load 前读取。主窗口身份等相邻 loading 才推进。没有提前通知时，收到 loading 再切换。注销中单独推进待收尾的 load，始终禁止资源领取。原生先移除监听、端口和视图，再用原绑定回调 `destroyed`。Rust 此后才交付卸载结果或 closed，并允许新挂载。
-5. 将 `Init` 的 `Weak<Resources>` 与原生实例关联，单次操作才升级为强引用。沿用 [Reader](../app/src-tauri/src/protocol/mobile.rs) 的 submit、Pending::wait_ready、claim_head、read_chunk、cancel 和 release。每次实际交付前再按任务和绑定复核。等待和后台 join 均不得阻塞视图线程。关闭会话或重载主窗口走已有 `Sessions::close / clear`，同一写锁内立即撤销视图和票据，随后通知视图线程执行 tick。服务退出前先完成销毁，再调用 shutdown，后台 join 完成后才重建。
+4. 原生识别同一 iframe 自行导航起始时立即调用 `navigating`。同一目标先通过 `Rebind` 换掉私有资源绑定，让新的主文档能在 iframe load 前读取。主窗口身份等相邻 loading 才推进。没有提前通知时，收到 loading 再切换。注销中单独推进待收尾的 load，始终禁止资源领取。原生先移除监听、端口和视图，再用原绑定回调 `destroyed`。Rust 此后才交付卸载成功值或 closed，并允许新挂载。
+5. 将 `Init` 的 `Weak<Resources>` 与原生实例关联，单次操作才升级为强引用。沿用 [Reader](../app/src-tauri/src/protocol/mobile.rs) 的 submit、Pending::wait_ready、claim_head、read_chunk、cancel 和 release。每次实际交付前再按任务和绑定复核。等待和后台 join 均不得阻塞视图线程。关闭会话或重载主窗口在后台调用已有 `Sessions::close / clear`，在同一注册表写锁内撤销视图和票据，随后通知视图线程执行 tick。服务退出前先完成销毁，再调用 shutdown，后台 join 完成后才重建。
 6. 失焦和恢复调用 `focus`。提交系统返回、生命周期保存时分别调用 `back / save`，传平台剩余时限。按窗口代次接收 `Adapter::system`，仅 DefaultBack 允许默认返回，Disconnected 表示本次已超时，禁止补退。保存状态和首次阅读写入仍由主窗口处理。
+
+### 生命周期交错与平台恢复
+
+- **揭页与换色。** 父页只报告一次揭页。Rust 分别记录本次 doc、load 的揭页结果和主题确认。某个已下发的旧主题回执可以证明该加载已启动初始定位，不能结算新主题。若先收到合法的 shown 或 degraded，保留原始上行序号，将此事件和后续父页事件留在有界队列内，收到最新主题确认后按原序放行。重复揭页不重复交付。窗口返回、保存及原生隐藏确认照常轮询。每次加载至多保留 128 个未确认的主题编号，满时返回 busy。最新主题超过 5 秒未确认即撤销。
+- **何时可见。** 父页揭页和最新主题确认都具备后才允许可见布局。换色时正在测量的可见布局失效，主窗口应在新主题确认后带新 seq 重测。只有对应的可见 Apply 实际完成才交付可见布局确认。首次阅读仍要求这一确认和同页位置。
+- **销毁恢复。** Destroy 按原生实例和绑定幂等。首次派发前已撤销资源。拒收后由 tick 每隔至少 100 ms 再试，已接收的请求至少等待 1 秒才重投。卸载的外层 1 秒从 unmount 起算，包含父页收尾和原生确认。到期仍未确认移除就向调用方返回一次 `content_unavailable`，丢弃待交付位置。父页取位超时但按期确认移除时仍可返回 `position: "timeout"`。到期后至多自动再投一次，不循环追赶。平台恢复时调用 `removal_ready(binding)` 唤醒原绑定的未完成销毁。只有实际移除才能调用 `destroyed(binding)`。确认前新挂载始终返回 busy，迟到确认只解除对应实例的占用，并在原窗口仍有效时补发 closed。旧回调不能移除新视图。
+- **首次写入与撤销。** runtime 构建中，后台 `while_current` 在操作锁的读锁内短暂核对注册表，释放注册表后执行事务。close 和 clear 先等操作锁的写锁，再进注册表撤销。视图调度、轮询交接和资源领取只使用短时注册表锁，禁止在锁内调用平台或等待数据库。撤销与响应头、每段字节的领取仍通过同一注册表锁互斥。关闭会话和清空窗口可能等待已提交的首次写入，平台不得在视图线程同步等它们。
 
 ### Rust 验收
 
@@ -32,11 +39,15 @@ export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target/wp41r"
 export CHIMERA_STATE_DIR="$PWD/target/wp41r-state" CHIMERA_CACHE_DIR="$PWD/target/wp41r-cache"
 export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
 cargo clippy -p chimera-app --all-targets --features mobile-reader-runtime -- -D warnings
+cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::mobile::runtime::tests::lifecycle::
 cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::
+cargo test -p chimera-app --lib --features mobile-reader-runtime,mobile-reader-test-host protocol::
 cargo test -p chimera-app --lib protocol::tests::mobile_content
 cargo test -p chimera-app --lib --features mobile-reader-test-host protocol::
 cargo test -p chimera-app --doc --features mobile-reader-test-host
 ```
+
+[生命周期回归](../app/src-tauri/src/protocol/mobile/runtime/tests/lifecycle.rs)先在 `5bdcccb` 上加入 10 项，结果为 0 通过、10 失败。主题交错 5 项复现提前销毁或过期布局生效，销毁 3 项复现拒收后无重试或到期未结算，慢事务 2 项复现视图阻塞。修复中另用 1 项回归复现主题等待挡住了原生隐藏确认。修复后这 11 项及新增的有限重试、实际 SQLite 首次提交与撤销交错共 13 项通过。业务期限由可控时钟驱动，慢事务用同步屏障放行。
 
 ## 主窗口调用
 
@@ -113,7 +124,7 @@ cargo test -p chimera-app --doc --features mobile-reader-test-host
 - 切页前按需取位。换书、换标签、移除视图时先停止旧视图的更新与输入，令旧显示确认失效。Rust 串行核对 unmount 的 current，暂停新资源并取消在途任务。预留期间按上表直接销毁。已下发 load 时进入卸载态，只保留父页收尾信道。取位上限沿用父页 200 ms，外层卸载上限 1 秒。主窗口不要先停止轮询或先关闭会话。
 - **卸载与重载竞态。** 对齐 Android `de73ea7`。发 unload 时另存待收尾的 unloadLoad，活动 load 保持不变。若父页已收到 unload，之后 iframe load 可直接产生 unloaded。若已收到首次 loading，随后在卸载中收到同 bind、同 doc 且 load 紧邻 unloadLoad 的 loading，仅推进 unloadLoad 和已接收序号。忽略跳号和旧回执。此后旧、新 load 的 position 和显示通知均弃用，只接受匹配最新 unloadLoad 的一次 unloaded 或 failed。绝不换绑资源、确认新文档、恢复交互或重新显示。仅首载且首次 iframe load 前的 failed / unloaded 允许省略 load。超时强制销毁。未发起卸载就已换代时，旧请求不得撤销新视图，主窗口以当前身份收尾。
 - 仅原加载当前端口的合法 position 且收齐对应 `unloaded(captured)` 才随结果返回 PageLocator。v1 没有位置请求编号，captured 仅说明限时内收到了位置。主窗口按发起时的标签、会话、页和查询复核后补 book。无请求或无可取位置为 none，超时为 timeout，撤销或被重载打断为 aborted。其余结果都保留旧快照。
-- 正常结束或超时均先在注册表注销、取消票据、禁止领取，再移除监听与端口、销毁原生视图，最后才完成 unmount。释放和取消幂等。销毁未确认时禁止挂载下一份。窗口重载、close_session、进程退出或失去后端时强制撤销优先，不等待取位。注销后的回调不能再交付。窗口重载还清空会话并推进窗口代次。
+- 正常结束或超时均先在注册表注销、取消票据、禁止领取，再移除监听与端口、销毁原生视图。unmount 成功值必须等待真实移除确认，外层超时失败后仍继续收尾。释放和取消幂等。销毁未确认时禁止挂载下一份。窗口重载、close_session、进程退出或失去后端时强制撤销优先，不等待取位。注销后的回调不能再交付。窗口重载还清空会话并推进窗口代次。
 - 恢复先核对书籍身份，按需用 `open_book(expectedBook, locator)` 重新开书，位置失败仍保留 expectedBook，再解析原始查询并用新绑定定位。禁止恢复原生 WebView 历史。地址、凭证、端口、句柄和握手信息不进入快照或日志。
 
 ## 验收与启用缺口
