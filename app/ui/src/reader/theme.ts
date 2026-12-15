@@ -5,7 +5,7 @@
  */
 import { useSyncExternalStore } from "react";
 import { resolvedMode, systemDark } from "../app/appearance";
-import { buildThemePayload, pageCssVars, resolvePageColors, resolveVariant, type ThemePayload } from "../design";
+import { buildThemePayload, pageCssVars, resolvePageColors, resolveVariant, type ContentThemeOptions, type ThemePayload } from "../design";
 import { sendToTab } from "../state/actions";
 import { effectiveScheme, readingSettings, useSettings, type Settings, type SchemeDraft } from "../state/settings";
 import { tabById, useTabs } from "../state/tabs";
@@ -13,11 +13,29 @@ import { zoomCss } from "./zoom";
 
 type ThemeInputs = Pick<Settings, "pageScheme" | "reading" | "scheme" | "customSchemes" | "mode" | "zoom"> & { draft: SchemeDraft | null };
 
+/**
+ * 外壳给出的版面参数（手机阅读页的页末空白，DESIGN §5.3）。宽屏外壳不设置，书页主题与原来完全相同。
+ */
+let layoutOptions: ContentThemeOptions = {};
+
+/** 设置版面参数并下发给所有已就绪的书页（值未变时不下发）。 */
+export function setThemeLayout(options: ContentThemeOptions) {
+  const next = options.endSpacePx ? { endSpacePx: Math.max(0, Math.round(options.endSpacePx)) } : {};
+  if ((next.endSpacePx ?? 0) === (layoutOptions.endSpacePx ?? 0)) return;
+  layoutOptions = next;
+  broadcastTheme();
+}
+
+/** 当前版面参数（测试与诊断用）。 */
+export function themeLayout(): ContentThemeOptions {
+  return layoutOptions;
+}
+
 /** 由设置与系统明暗生成 theme 消息的 payload。 */
-export function themePayloadFor(state: ThemeInputs, dark: boolean): ThemePayload {
+export function themePayloadFor(state: ThemeInputs, dark: boolean, options: ContentThemeOptions = layoutOptions): ThemePayload {
   const ctx = { scheme: effectiveScheme(state), mode: resolvedMode(state.mode, dark) };
   const settings = readingSettings(state);
-  const payload = buildThemePayload(settings, ctx);
+  const payload = buildThemePayload(settings, ctx, options);
   const zoom = zoomCss(state.zoom, settings.refineTypography ? settings.fontSize : null);
   return zoom ? { css: payload.css + "\n" + zoom, remap: payload.remap } : payload;
 }

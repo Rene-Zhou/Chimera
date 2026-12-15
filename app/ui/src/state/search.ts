@@ -23,6 +23,11 @@ export interface SearchContext {
   session: string | null;
   chapterNode: number | null;
   countOnly: boolean;
+  /**
+   * 手机书库首页的“搜索所有书”：不绑定任何标签会话，打开另一本书的结果后仍保留（不随前台标签切换失效）。
+   * 宽屏外壳不设置。
+   */
+  detached?: boolean;
 }
 
 interface SearchState {
@@ -70,8 +75,23 @@ const MAX_RETRY_MS = 640;
 
 let current: { job: string | null; token: number } = { job: null, token: 0 };
 
+/**
+ * 结果列表的滚动位置：记下列表顶部那一项的键（逐处命中或页面），两套外壳的结果列表都按它恢复，
+ * 宽窄切换后仍停在同一条结果（行高不同，不能按像素恢复）。
+ */
+let resultAnchor: { report: SearchReport; key: string } | null = null;
+
+export function setResultAnchor(report: SearchReport, key: string | null) {
+  resultAnchor = key ? { report, key } : null;
+}
+
+export function resultAnchorFor(report: SearchReport | null): string | null {
+  return report && resultAnchor?.report === report ? resultAnchor.key : null;
+}
+
 /** 清除结果（切换书或标签后，旧结果不再对应当前会话）。 */
 export function clearResults() {
+  resultAnchor = null;
   cancelSearch();
   useSearch.setState({ status: "idle", report: null, progress: null, error: null, selected: null, collapsed: new Set(), ran: null });
 }
@@ -136,9 +156,10 @@ export function contextOf(input: SearchInput, book: string | null): SearchContex
   };
 }
 
-/** 核对来源会话。无标签时的全库搜索在打开书后也要重新绑定。 */
+/** 核对来源会话。无标签时的全库搜索在打开书后也要重新绑定；手机书库首页发起的全库搜索不绑定标签。 */
 export function resultsValidFor(ran: SearchContext | null, tab: { bookId: string; session: string } | null): boolean {
   if (!ran) return true;
+  if (ran.detached && ran.scope === "library" && ran.session === null) return true;
   if (!tab) return ran.scope === "library" && ran.session === null && ran.book === null;
   return ran.book === tab.bookId && ran.session === tab.session;
 }
@@ -149,7 +170,8 @@ export function watchSearchContext(): () => void {
     const { ran, status, query, exact, scope, subtree, countOnly } = useSearch.getState();
     if (!ran || status === "idle") return;
     const tab = activeTab();
-    if (tab?.closing || !resultsValidFor(ran, tab) || ran.query !== query || ran.scope !== (tab ? scope : "library") || ran.exact !== exact || ran.countOnly !== countOnly) {
+    const effectiveScope = tab || ran.detached ? scope : "library";
+    if ((tab?.closing && !ran.detached) || !resultsValidFor(ran, tab) || ran.query !== query || ran.scope !== effectiveScope || ran.exact !== exact || ran.countOnly !== countOnly) {
       clearResults();
       return;
     }
@@ -198,11 +220,14 @@ async function startSearch(input: SearchInput, token: number) {
   return null;
 }
 
-export async function runSearch(input: SearchInput, book: string | null) {
+export async function runSearch(input: SearchInput, book: string | null, opts: { detached?: boolean } = {}) {
   cancelSearch();
   const token = current.token;
+  const ran = contextOf(input, book);
+  if (opts.detached && ran.scope === "library" && ran.session === null) ran.detached = true;
+  resultAnchor = null;
   // 新查询运行期间不显示旧结果（旧结果可能来自另一本书或另一个标签的会话）。
-  useSearch.setState({ status: "running", progress: null, error: null, selected: null, collapsed: new Set(), report: null, ran: contextOf(input, book) });
+  useSearch.setState({ status: "running", progress: null, error: null, selected: null, collapsed: new Set(), report: null, ran });
   try {
     const job = await startSearch(input, token);
     if (job === null) return;

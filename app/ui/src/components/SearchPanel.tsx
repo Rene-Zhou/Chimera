@@ -19,6 +19,7 @@ import { Icon } from "./Icon";
 import { Relocate } from "./LibraryPanel";
 import { SubtreePicker } from "./SubtreePicker";
 import { useCurrentNode } from "./TocPanel";
+import { useResultAnchor } from "./useResultAnchor";
 
 const DEBOUNCE_MS = 250;
 
@@ -35,6 +36,7 @@ export function SearchPanel({ book }: { book: string | null }) {
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const focusReq = useUi((st) => st.focusRequest);
+  useResultAnchor(listRef, s.report);
 
   useEffect(() => {
     if (focusReq?.view !== "search") return;
@@ -332,7 +334,7 @@ function HitButton({ hit }: { hit: SearchHit }) {
   const more = matches.length - shown.length;
   return (
     <div className="hit-page">
-      <button className="hit" aria-current={selected === pageKey} {...handlers(hit.locator, pageKey)}>
+      <button className="hit" data-anchor={pageKey} aria-current={selected === pageKey} {...handlers(hit.locator, pageKey)}>
         <span className="st">
           <Icon icon={FileText} size="sm" />
           <span className="t">{hit.title}</span>
@@ -347,7 +349,7 @@ function HitButton({ hit }: { hit: SearchHit }) {
       {shown.map((m, i) => {
         const key = pageKey + "\u0001" + i;
         return (
-          <button key={i} ref={i === MATCHES_SHOWN ? firstExtra : undefined} className="hit match" aria-current={selected === key} aria-label={t("search.matchLabel", { n: i + 1, title: hit.title })} {...handlers(m.locator, key)}>
+          <button key={i} ref={i === MATCHES_SHOWN ? firstExtra : undefined} className="hit match" data-anchor={key} aria-current={selected === key} aria-label={t("search.matchLabel", { n: i + 1, title: hit.title })} {...handlers(m.locator, key)}>
             <span className="sn">
               <Snippet text={m.snippet.text} highlights={m.snippet.highlights} />
             </span>

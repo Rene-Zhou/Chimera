@@ -612,6 +612,23 @@ export function confirmDocument(tab: Tab, readyPath: string, query: string | nul
   return pageUrl(s.contentBase, path, null, query);
 }
 
+/**
+ * 外壳切换（宽屏 ⇄ 手机）前调用：两套外壳各自放置阅读容器，切换后书页 iframe 重新加载。为每个书页标签记下当前的
+ * 语义位置（Locator，C9），新文档就绪时按它定位，字号与宽度改变后仍回到同一段落。
+ */
+export function prepareFramesForRemount() {
+  const tabs = useTabs.getState();
+  for (const tab of tabs.tabs) {
+    if (tab.kind !== "page" || tab.closing || !tab.path) continue;
+    const pos = tab.position;
+    const locator: PageLocator | null = pos && pos.book === tab.bookId && pos.path === tab.path
+      ? stripBook(pos)
+      : tab.pendingReveal?.path === tab.path ? tab.pendingReveal.locator : tab.fragment ? { path: tab.path, fragment: tab.fragment } : null;
+    lastRecorded.delete(tab.id);
+    tabs.update(tab.id, { ready: false, scroll: null, selection: null, pendingReveal: locator ? { path: tab.path, locator, highlight: false } : null });
+  }
+}
+
 /** 书页自己导航（不经主界面）或同路径重载：该标签的位置去重记录失效。 */
 export function forgetRecordedPosition(tabId: string) {
   lastRecorded.delete(tabId);
@@ -655,18 +672,26 @@ export async function openExternal(session: string, url: string, binding?: Frame
 
 // ───────────── 系统打开请求（文件关联、单实例、深链接） ─────────────
 
+/** 系统打开请求成功打开书后通知外壳（手机外壳据此进入阅读页）。宽屏外壳不需要。 */
+let openedExternally: (() => void) | null = null;
+
+export function onExternalOpen(fn: (() => void) | null) {
+  openedExternally = fn;
+}
+
 export async function handleOpenRequests() {
   const requests = await invokeCommand("take_open_requests");
   for (const r of requests) {
     if (r.type === "rejected") {
       notify(i18n.t(`errors.open.${r.error.code}`, { defaultValue: i18n.t("errors.open.default") }), "danger");
     } else if (r.type === "file") {
-      await openBookFile(r.path);
+      if (await openBookFile(r.path)) openedExternally?.();
     } else {
       await useLibrary.getState().refresh();
       const book = useLibrary.getState().books.find((b) => b.book === r.locator.book);
-      if (book) await openBookFile(book.file, { expectedBook: book.book, locator: r.locator });
-      else notify(i18n.t("errors.deepLinkMissing"));
+      if (book) {
+        if (await openBookFile(book.file, { expectedBook: book.book, locator: r.locator })) openedExternally?.();
+      } else notify(i18n.t("errors.deepLinkMissing"));
     }
   }
 }

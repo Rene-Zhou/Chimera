@@ -1,0 +1,264 @@
+/**
+ * 手机外壳的动作：打开书籍主页、继续阅读、打开目录项与定位（搜索命中、书签、最近页面），以及宽窄外壳切换时的状态映射
+ * （DESIGN §5.1：宽屏 → 手机时激活标签成为阅读页当前页，其余标签按最近激活顺序进入“最近页面”；手机 → 宽屏时
+ * 当前页仍是激活标签，标签一直保留）。
+ *
+ * 手机上一本书只用一个阅读上下文：同一本书已有标签时激活并在其中导航（算一步阅读历史），不再像桌面那样新开标签。
+ */
+import type { Locator } from "../../../bridge/protocol";
+import type { LibraryBook } from "../ipc/client";
+import { entryPath } from "../lib/paths";
+import { ancestors, chapterOf } from "../lib/sitemap";
+import { peekHistory } from "../reader/history";
+import { savedPosition } from "../reader/positions";
+import { tocNodeFor } from "../reader/tocSync";
+import { currentFragment } from "../reader/tocSync";
+import { documentQuery } from "../lib/paths";
+import { openBookFile, openDefaultPage, openLibraryBook, openPage } from "../state/actions";
+import { tocModel } from "../state/books";
+import { leftVisible, showLeft, useLayout } from "../state/layout";
+import { useLibrary } from "../state/library";
+import { useRecent, type RecentItem } from "../state/recent";
+import { useSearch } from "../state/search";
+import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
+import { notify } from "../state/ui";
+import i18n from "../i18n";
+import { beginReading, enterReader, push, readerIndex, resetStack, topScreen, usePhoneNav, type Screen } from "./nav";
+
+/** 一本书在手机上的阅读上下文：前台标签属于这本书时用它，否则取最近激活过的这本书的标签。 */
+export function tabForBook(book: string): Tab | null {
+  const { tabs, activeId } = useTabs.getState();
+  const live = tabs.filter((t) => t.bookId === book && !t.closing);
+  const active = live.find((t) => t.id === activeId);
+  if (active) return active;
+  const rank = useRecent.getState().activated;
+  return [...live].sort((a, b) => (rank[b.id] ?? 0) - (rank[a.id] ?? 0))[0] ?? null;
+}
+
+function activate(tab: Tab) {
+  if (useTabs.getState().activeId !== tab.id) useTabs.getState().activate(tab.id);
+}
+
+/** 书库中点一本书：进入书籍主页；这本书没有打开时按身份打开（恢复上次位置，书页在后台加载）。 */
+export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
+  push({ kind: "book", book: book.book });
+  const tab = tabForBook(book.book);
+  if (tab) {
+    activate(tab);
+    return;
+  }
+  await openLibraryBook(book);
+}
+
+/** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
+export function resumeBook(book: string): Promise<boolean> {
+  return enterReader(async () => {
+    const tab = tabForBook(book);
+    if (!tab) return false;
+    activate(tab);
+    if (tab.kind === "page") return true;
+    const saved = await savedPosition(book);
+    const current = tabById(tab.id);
+    if (!current || current.closing || useTabs.getState().activeId !== tab.id) return false;
+    if (saved?.book === book) {
+      const { book: _b, ...locator } = saved;
+      if (await openPage(tab.id, { path: saved.path, fragment: saved.fragment ?? null, reveal: { locator, highlight: false } })) return true;
+    }
+    openDefaultPage(tab.id);
+    return true;
+  });
+}
+
+/** 书库首页的“继续阅读”卡片：栈为“书库 › 书籍主页 › 阅读页”（DESIGN §5.3）。 */
+export async function resumeFromLibrary(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
+  await openBookHome(book);
+  if (!tabForBook(book.book)) return;
+  await resumeBook(book.book);
+}
+
+/** 在这本书的阅读上下文中打开一个目录项、关键词目标等书内地址。 */
+export function openInBook(book: string, target: { path: string; query?: string | null; fragment?: string | null }): Promise<boolean> {
+  return enterReader(async () => {
+    const tab = tabForBook(book);
+    if (!tab) return false;
+    activate(tab);
+    return (await openPage(tab.id, { path: target.path, query: target.query ?? null, fragment: target.fragment ?? null })) !== null;
+  });
+}
+
+/**
+ * 打开一个 Locator（搜索命中、书签、最近页面）：同一本书在它的阅读上下文中导航；另一本已打开的书激活它的标签后导航；
+ * 书库中未打开的书按身份打开。返回是否打开。
+ */
+export async function openLocatorHere(locator: Locator, opts: { highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<boolean> {
+  const { book: _book, ...page } = locator;
+  const target = {
+    path: locator.path,
+    fragment: locator.fragment ?? null,
+    query: opts.query ?? null,
+    reveal: { locator: page, highlight: opts.highlight },
+    ...(opts.valid && { valid: opts.valid }),
+  };
+  const tab = tabForBook(locator.book);
+  if (tab) {
+    activate(tab);
+    return (await openPage(tab.id, target)) !== null;
+  }
+  let book = useLibrary.getState().books.find((b) => b.book === locator.book);
+  if (!book) {
+    await useLibrary.getState().refresh();
+    if (opts.valid && !opts.valid()) return false;
+    book = useLibrary.getState().books.find((b) => b.book === locator.book);
+  }
+  if (!book) {
+    notify(i18n.t("errors.deepLinkMissing"));
+    return false;
+  }
+  return openBookFile(book.file, { locator, expectedBook: book.book, query: opts.query ?? null, ...(opts.valid && { valid: opts.valid }) });
+}
+
+/** 打开定位并进入（或回到）阅读页。 */
+export function readLocator(locator: Locator, opts: { highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<boolean> {
+  return enterReader(() => openLocatorHere(locator, opts));
+}
+
+/** 最近页面中点一项：仍打开的标签切换为当前阅读上下文；记录按保存的位置打开，都算一步。 */
+export function openRecent(item: RecentItem): Promise<boolean> {
+  return enterReader(async () => {
+    if (item.current) return true;
+    const tab = item.tabId ? tabById(item.tabId) : null;
+    if (tab && !tab.closing) {
+      activate(tab);
+      return true;
+    }
+    const locator = item.locator ?? { book: item.book, path: item.path };
+    return openLocatorHere(locator, { highlight: false, query: item.query });
+  });
+}
+
+// ───────────── 目录 ─────────────
+
+/** 阅读页当前页对应的目录节点。 */
+export function currentNode(tab: Tab | null): number | null {
+  if (!tab || tab.kind !== "page" || !tab.path) return null;
+  const model = tocModel(tab.bookId);
+  return model ? tocNodeFor(model, tab.path, currentFragment(tab), documentQuery(tab.docUrl)) : null;
+}
+
+/** 阅读页工具栏“目录”：当前页父级的目录层级页；当前页不在目录中时打开整页目录。 */
+export function tocScreenForReading(tab: Tab): Screen {
+  const model = tocModel(tab.bookId);
+  const node = currentNode(tab);
+  if (!model || node === null) return { kind: "toc", book: tab.bookId, node: null };
+  return { kind: "toc", book: tab.bookId, node: model.nodes[node]?.parent_id ?? null };
+}
+
+/** 当前页在指定目录层级中所在的那一项（“在读”标记）：当前节点或它的某个祖先恰好是这一层的子项。 */
+export function readingChild(book: string, children: readonly number[]): number | null {
+  const tab = activeTab();
+  if (!tab || tab.bookId !== book) return null;
+  const node = currentNode(tab);
+  const model = tocModel(book);
+  if (node === null || !model) return null;
+  const chain = new Set([...ancestors(model, node), node]);
+  return children.find((c) => chain.has(c)) ?? null;
+}
+
+/** 当前页所在的顶层章节（搜索“本章”）。 */
+export function readingChapter(tab: Tab | null): number | null {
+  const node = currentNode(tab);
+  const model = tab ? tocModel(tab.bookId) : null;
+  return model && node !== null ? chapterOf(model, node) : null;
+}
+
+/** 目录节点的子节点（先序中的直接子项）。 */
+export function childrenOf(book: string, node: number | null): number[] {
+  const model = tocModel(book);
+  if (!model) return [];
+  if (node === null) return [...model.roots];
+  const out: number[] = [];
+  const end = model.end[node]!;
+  for (let i = node + 1; i < end; ) {
+    out.push(i);
+    i = model.end[i]!;
+  }
+  return out;
+}
+
+/** 页面在目录中的标题；不在目录中时用文件名。 */
+export function pageTitle(book: string, path: string, query: string | null = null, fragment: string | null = null): string {
+  const model = tocModel(book);
+  const node = model ? tocNodeFor(model, path, fragment, query) : null;
+  if (model && node !== null) return model.nodes[node]!.title;
+  return entryPath(path).split("/").pop() || path;
+}
+
+// ───────────── 外壳切换 ─────────────
+
+/** 手机外壳上次的活动标签快照：切回手机时据此判断原来的栈是否仍然对应同一处阅读。 */
+let lastPhone: { activeId: string | null; session: string | null; kind: Tab["kind"] | null; bookId: string | null; tabs: number } | null = null;
+
+/** 由宽屏状态建立手机导航栈：激活标签成为阅读页当前页（整段阅读历史保留），左栏正在搜索时盖上搜索页。 */
+export function stackFromWide(): Screen[] {
+  const tab = activeTab();
+  if (!tab) return [{ kind: "library" }];
+  const screens: Screen[] = [{ kind: "library" }, { kind: "book", book: tab.bookId }];
+  if (tab.kind === "page") screens.push({ kind: "reader" });
+  const layout = useLayout.getState();
+  if (leftVisible(layout) && layout.leftView === "search" && useSearch.getState().query.trim()) screens.push({ kind: "search" });
+  return screens;
+}
+
+/** 进入手机外壳。原来的栈仍对应同一处阅读时保留（来回切换不丢位置），否则按宽屏状态重建。 */
+export function enterPhone() {
+  const { activeId, tabs } = useTabs.getState();
+  const active = tabs.find((t) => t.id === activeId) ?? null;
+  const nav = usePhoneNav.getState();
+  const reader = readerIndex(nav.stack) >= 0;
+  const topCtx = nav.trail.at(-1);
+  const keep = lastPhone !== null &&
+    lastPhone.activeId === activeId &&
+    lastPhone.session === (active?.session ?? null) &&
+    lastPhone.kind === (active?.kind ?? null) &&
+    lastPhone.bookId === (active?.bookId ?? null) &&
+    lastPhone.tabs === tabs.length &&
+    (!reader || (topCtx?.tabId === activeId && topCtx?.session === (active?.session ?? null)));
+  if (keep) {
+    if (reader && active && topCtx) {
+      const h = peekHistory(active.id);
+      if (h && h.session === active.session && topCtx.base > h.index) {
+        const trail = [...nav.trail.slice(0, -1), { ...topCtx, base: Math.max(0, h.index) }];
+        usePhoneNav.setState({ sheet: null, trail });
+        return;
+      }
+    }
+    usePhoneNav.setState({ sheet: null });
+    return;
+  }
+  resetStack(stackFromWide());
+  if (readerIndex(usePhoneNav.getState().stack) >= 0) beginReading(true);
+}
+
+/** 离开手机外壳：记下状态；栈顶是搜索、目录、关键词或书签时在宽屏左栏显示同一视图。 */
+export function leavePhone() {
+  const { activeId, tabs } = useTabs.getState();
+  const active = tabs.find((t) => t.id === activeId) ?? null;
+  lastPhone = {
+    activeId,
+    session: active?.session ?? null,
+    kind: active?.kind ?? null,
+    bookId: active?.bookId ?? null,
+    tabs: tabs.length,
+  };
+  const top = topScreen(usePhoneNav.getState().stack);
+  const view = top.kind === "search" ? "search" : top.kind === "toc" ? "toc" : top.kind === "index" ? "index" : top.kind === "bookmarks" ? "bookmarks" : null;
+  if (view && (view === "search" || activeTab())) showLeft(view);
+}
+
+/** 系统打开请求在手机上打开了书：栈为“书库 › 书籍主页 › 阅读页”。 */
+export function showExternallyOpened() {
+  const tab = activeTab();
+  if (!tab) return;
+  resetStack([{ kind: "library" }, { kind: "book", book: tab.bookId }, { kind: "reader" }]);
+  beginReading();
+}

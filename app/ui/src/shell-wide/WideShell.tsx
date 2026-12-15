@@ -4,6 +4,7 @@
  * 手机外壳（shell-phone）在第 4 阶段实现；窄于 600 的窗口暂时也用本外壳的浮层模式。
  */
 import { useEffect, useRef } from "react";
+import { breakpoints } from "../design";
 import { closeOverlayPanel, docking, leftVisible, rightVisible, useLayout } from "../state/layout";
 import { ActivityBar } from "./ActivityBar";
 import { AgentPanel } from "./AgentPanel";
@@ -19,7 +20,10 @@ export function WideShell() {
     const el = main.current;
     if (!el) return;
     const ro = new ResizeObserver(([entry]) => {
-      if (entry) useLayout.getState().setWidth(Math.round(entry.contentRect.width));
+      if (!entry) return;
+      const width = Math.round(entry.contentRect.width);
+      // 宽度低于中屏断点时将切到手机外壳；防抖期间保持上次宽屏宽度，避免折叠切壳前收起停靠的搜索栏。
+      if (width >= breakpoints.medium) useLayout.getState().setWidth(width);
     });
     ro.observe(el);
     return () => ro.disconnect();

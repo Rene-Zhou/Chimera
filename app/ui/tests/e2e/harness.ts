@@ -466,6 +466,8 @@ export interface SetupOptions {
   metadata?: Pick<BookDef, "toc" | "index">;
   /** 预置的设置（模拟上次运行留下的设置）。 */
   settings?: Record<string, unknown>;
+  /** 打开书后等待的界面：宽屏标签（默认）或手机阅读页。 */
+  shell?: "wide" | "phone";
 }
 
 export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harness> {
@@ -544,7 +546,10 @@ export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harnes
     ipc: () => page.evaluate(() => (window as unknown as { __ipcLog: { command: string; args: unknown }[] }).__ipcLog),
   };
   if (opts.open !== false) {
-    await expect(page.getByRole("tab", { name: "Signal Station" })).toBeVisible();
+    if (opts.shell === "phone") {
+      await expect(page.getByTestId("phone-reader")).toHaveAttribute("data-pos", "top");
+      await expect(page.locator('iframe[data-testid="content-frame"]:not([hidden])')).not.toHaveAttribute("data-staged", /.*/);
+    } else await expect(page.getByRole("tab", { name: "Signal Station" })).toBeVisible();
     await expect(h.frame().locator("h1")).toHaveText("Signal Station");
   }
   return h;

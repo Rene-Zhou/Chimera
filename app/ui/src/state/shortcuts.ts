@@ -15,6 +15,8 @@ import { requestFocus, useUi } from "./ui";
 
 export type ShellAction =
   | ContentShortcut
+  /** 只供外壳路由：Esc（没有对话框、命令面板与有内容的输入框时）。 */
+  | "escape"
   | "sidebar.toggle"
   | "agent.toggle"
   | "focus.toggle"
@@ -63,7 +65,15 @@ const VIEW: Partial<Record<ShellAction, LeftView>> = {
   "view.library": "library",
 };
 
+/** 外壳接管的快捷键（手机外壳把视图类动作映射为整页，历史动作按返回规则处理）。返回 true 表示已处理。 */
+let router: ((action: ShellAction) => boolean) | null = null;
+
+export function setShortcutRouter(fn: ((action: ShellAction) => boolean) | null) {
+  router = fn;
+}
+
 export function runShortcut(action: ShellAction): boolean {
+  if (router?.(action)) return true;
   const ui = useUi.getState();
   const view = VIEW[action];
   if (view) {

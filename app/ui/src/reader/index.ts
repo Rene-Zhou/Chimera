@@ -20,7 +20,7 @@ import { historyFor, peekHistory, pruneHistories } from "./history";
 import { migrateLegacySettings } from "./migrate";
 import { flushPositions, rememberPosition, savedPosition } from "./positions";
 import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
-import { updateSwipe, wheelSwipe } from "./swipe";
+import { overrideSwipe, updateSwipe, wheelSwipe } from "./swipe";
 import { sendTheme, watchTheme } from "./theme";
 import { watchTocSync } from "./tocSync";
 import { maybePromptV1Import } from "./v1Import";
@@ -106,6 +106,7 @@ export function installReader(): () => void {
     },
     onSwipe(tab, payload) {
       if (useTabs.getState().activeId !== tab.id) return;
+      if (overrideSwipe(tab.id, payload.deltaX, payload.end, Boolean(payload.wheel))) return;
       const allowed = (d: -1 | 1) => canGo(tab, d);
       const dir = payload.wheel
         ? wheel(tab.id, tab.session, payload.deltaX, payload.end, allowed, performance.now())

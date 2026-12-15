@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { ArrowLeft, ArrowRight, Bookmark, ChevronRight, Copy, Ellipsis, LocateFixed, Plus, TextSearch } from "lucide-react";
+import { citationLink } from "../lib/citation";
 import { documentQuery, entryPath } from "../lib/paths";
 import { formatShortcut } from "../lib/platform";
 import { ancestors } from "../lib/sitemap";
@@ -28,13 +29,7 @@ function tip(label: string, action: ShellAction) {
   return s ? `${label} ${formatShortcut(s)}` : label;
 }
 
-/** 引用链接（与 CLI 相同的 `chimera://open?loc=<base64url(JSON)>`）。 */
-export function citationLink(locator: object): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(locator));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return "chimera://open?loc=" + btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
+export { citationLink } from "../lib/citation";
 
 export function PageBar({ tab }: { tab: Tab }) {
   const { t } = useTranslation();
