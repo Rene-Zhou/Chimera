@@ -41,7 +41,83 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 应用禁止使用 `tauri::ipc::Channel` 和 `tauri::ipc::JavaScriptChannelId`。检索用轮询。若将来引入 Channel，必须先确保 frame 级隔离，再做安全评审。
 
-## 验证
+## WP4.1a 移动端书页隔离（待独立评审，未启用）
+
+**当前行为**　iOS 和 Android 的 `CONTENT_ENABLED` 仍为假。`open_book` 在登记书库操作前返回 `content_unavailable`。Tauri 主窗口的 `chm` 回调直接返回空的 501（`text/plain`），不进入工作队列。[协议层](src/protocol.rs)另行拒绝移动端创建会话、内容导航和资源请求，地址映射、开发 origin 均不能授权。移动目标编译时断言主窗口开关保持关闭。以下为后续实现提案，本包没有原生视图、跨语言调用或新命令。
+
+### 建议采用一个独立的系统 WebView
+
+保留 Tauri 2.13.0 / tauri-runtime-wry 2.13.0 / Wry 0.58.2 的 `main` 作为唯一移动应用界面。在相同原生容器里按需创建一个同级阅读视图，只显示当前会话。它用原生构造器创建，不加入 Tauri WebView 列表，不复制主视图配置、初始化脚本、消息处理器、插件、IPC 或 capability。两视图可以共享系统渲染进程，隔离依据是独立的加载器、授权与文档上下文。
+
+| 层 | 可持有的数据和职责 |
+| --- | --- |
+| 主界面与 Rust | 主界面持有现有应用命令权限。Rust 管理书、会话、视图绑定、路径解析和交付，主界面保留标签、历史、定位、主题和全部操作判定。移动端 `main` 永远不呈现书页。 |
+| 原生阅读视图的固定顶层 | 包内最小 HTML 和固定转发脚本，只承载一个 `sandbox="allow-scripts"`、`referrerpolicy="no-referrer"` 的 iframe。只接收本次绑定的正文地址、布局及桥接数据，不能发出应用命令。 |
+| 书页和子框架 | 只读取本次绑定的 CHM 和 `_chimera/bridge.js`。沿用 [bridge v1](../bridge/protocol.ts) 的不透明 origin 和每次加载独立的 MessagePort。书页能看到自己的地址，不能选择原生视图、会话或消息接收方。 |
+
+这样可以复用现有 HTML/CSS 改写、框架相对地址和握手。代价是多一个系统视图、一层消息转交和原生布局同步。复用主窗口的 iframe 或再建 Tauri 窗口仍需处理上表的 Local 分类和 Android 初始化回退。只要求 `DOCUMENT_START_SCRIPT` 无法解决前者。将正文直接作为顶层还会失去现有父帧握手和 iframe 沙箱。本方案不启动本机监听服务，不解包到磁盘，不使用文件 URL 或将正文送入 UI。
+
+### 两端的最小原生实现
+
+宿主在 `main` 就绪后用锁定版本的 `with_webview` 取得挂载位置。iOS 用 `PlatformWebview::inner()`、`view_controller()` 定位父容器，Android 用 `jni_handle().exec` 在视图线程取得 Activity 和主视图。仅在回调内借用平台对象，原生侧负责同级视图的创建、裁剪、销毁。后续平台工作包需接入 Swift 和 Kotlin 源文件及其 Rust 链接入口，不能替换主视图的 delegate、WebViewClient 或 IPC 实现。
+
+**iOS / iPadOS 17+**
+
+1. 新建 `WKWebViewConfiguration`、[非持久数据存储](https://developer.apple.com/documentation/webkit/wkwebsitedatastore/nonpersistent%28%29)和独立 `WKUserContentController`。先确认自定义 scheme 未被系统占用，再分别注册 [WKURLSchemeHandler](https://developer.apple.com/documentation/webkit/wkurlschemehandler)。`chimera-reader://localhost/index.html` 只返回固定顶层，`chm://localhost/<BookId>/<会话凭证>/…` 只交给绑定的 Rust 内容服务。主视图不注册阅读外壳。
+2. 在首次加载前编译并安装 [WKContentRuleList](https://developer.apple.com/documentation/webkit/wkcontentruleliststore/compilecontentrulelist%28foridentifier%3Aencodedcontentrulelist%3Acompletionhandler%3A%29) 阻断 HTTP(S) 等网络加载。导航 delegate 限定首个顶层和本会话子框架，拒绝新窗口、下载、系统跳转和权限请求。自定义 scheme handler 只负责自定义协议，不能拦截系统的 HTTPS。
+3. 固定转发脚本用 [仅主帧的 WKUserScript](https://developer.apple.com/documentation/webkit/wkuserscript/init%28source%3Ainjectiontime%3Aformainframeonly%3Ain%3A%29) 在单独的 `WKContentWorld` 运行。只在该世界注册[专用消息处理器](https://developer.apple.com/documentation/webkit/wkusercontentcontroller/add%28_%3Acontentworld%3Aname%3A%29)，仍逐次核对视图对象、`frameInfo.isMainFrame`、固定文档地址和代次。原生下行用同一世界主帧的固定函数和结构化参数，禁止把数据拼进脚本。销毁时移除处理器。
+4. [WKURLSchemeTask](https://developer.apple.com/documentation/webkit/wkurlschemetask) 的 start 在主线程登记任务后异步读书。回到主线程按任务身份取回已复核的响应，交付 `HTTPURLResponse`、数据、完成，错误只结束一次。stop 同步移除任务并取消 Rust 请求，已停止的任务不再接收任何回调。每次发送前检查任务仍存活，不能把已排入主线程视为交付。
+
+**Android API 29+**
+
+1. 新建 `android.webkit.WebView` 和专属 client，启用脚本供 bridge 使用。[WebSettings](https://developer.android.com/reference/android/webkit/WebSettings) 关闭文件和 content 访问、DOM 存储、网络加载与缓存复用，禁止混合内容、下载、外部 Intent、新窗口和权限授予。保留系统安全设置，不改全局 Cookie、Service Worker、缓存或其他视图。不得加入 `addJavascriptInterface`、Wry 初始化脚本或 HTML 回退。
+2. [shouldInterceptRequest](https://developer.android.com/reference/android/webkit/WebViewClient#shouldInterceptRequest%28android.webkit.WebView,%20android.webkit.WebResourceRequest%29) 仅在初始主帧请求提供包内 `http://reader.localhost/index.html`。子资源沿用 `http://chm.localhost/<BookId>/<会话凭证>/…`，在本视图内精确匹配后按 `chm://localhost` 语义解析。两者均为进程内虚拟地址，不做 DNS、套接字、重定向或网络兜底。其他交给回调的请求返回本地拒绝响应，不能返回 `null`。顶层导航还由 `shouldOverrideUrlLoading` 和宿主发起加载前的校验限制。该回调和资源拦截各自覆盖有限，仍需沙箱、CSP 与 `blockNetworkLoads=true`。若某版本在此配置下不能加载虚拟地址，保持关闭。
+3. 初始顶层加载成功、尚未创建 iframe 时，用 [createWebMessageChannel 和 postWebMessage](https://developer.android.com/reference/android/webkit/WebView#postWebMessage%28android.webkit.WebMessage,%20android.net.Uri%29) 把一个端口仅交给精确的 `http://reader.localhost`。顶层只接受这一次初始化，关闭窗口消息监听后才挂载 iframe。原生端口与书页端口分离，均随视图失效。重建 Activity 时重新创建，不恢复 WebView 历史。
+4. 资源回调在非 UI 线程限时等待 Rust 处理，返回 [WebResourceResponse](https://developer.android.com/reference/android/webkit/WebResourceResponse)，分开设置 MIME、字符集、状态码、固定非空原因短语、响应头和只读流。超时取消并返回空 503。流关闭、视图销毁或失去绑定时释放原生句柄，后续读取终止。禁止 UI 线程同步等待队列或调用 JavaScript 等待响应。
+
+### 宿主和 Rust 边界
+
+下表是待编排者确认的最小操作集，名称用于设计讨论。书页不持有这些入口。现有 `open_book`、`fork_session`、`resolve_open_book`、`resolve_page_target` 和关闭会话的语义保持不变。
+
+| 边界 | 输入与输出 | 校验和归属 |
+| --- | --- | --- |
+| 已授权的 `main` → Rust | 挂载（会话、已解析页面）、更新（视图编号、递增序号、布局或页面）、卸载、发送 `HostToContent`、轮询有限批次的 `ContentToHost` 与布局确认 | 复用主窗口授权，按窗口代次检查会话和页面前缀。宿主分配视图编号、文档代次，调用方不能指定加载器、目标窗口或任意脚本。沿用轮询，不引入 Tauri Channel。 |
+| Rust ↔ 原生视图 | 创建、放置、隐藏、释放，收发带文档代次的类型化消息。宿主仅把绑定的 URL 交给固定顶层设置 iframe。 | 绑定来自原生实例和宿主注册表。布局、系统返回等原生事件与正文消息分队列。阅读视图无命令分派器，不能转交任意 invoke。 |
+| Swift / Kotlin ↔ Rust 资源适配器 | 请求（原生绑定句柄、请求编号、方法、原始 URI、Range）、取消、领取响应（状态、头、只读字节）、释放 | iOS 通过私有 C ABI，Android 通过私有 JNI。句柄只在原生侧使用。传入数据有长度上限，异步使用前复制。响应由 Rust 持有，按句柄限量读取、显式释放一次，取消及释放幂等。禁止传文件路径、任意头、IPC 授权值或任意回调地址。 |
+
+**主窗口协议和阅读会话分别授权**　移动主窗口的内容协议和正文导航始终关闭。将来的独立阅读后端须经评审后单独接入，不能翻转 `CONTENT_ENABLED` 或把原生请求伪装成 `MAIN`。由宿主把 `open_book` 和派生会话的前置条件改为“该平台有已评审且就绪的阅读后端”，保留主窗口协议、导航和工作队列的独立限制。每个平台默认无移动后端。先在不可见视图中确认原生适配器、离线规则、固定顶层、原生端口和随包 bridge 就绪，之后才允许打开或派生移动会话。未评审、能力缺失、初始化失败或失去就绪状态均返回 `content_unavailable`，释放未完成的绑定和会话，不退回应用 iframe、网络或文件加载。资源错误与单页 404 不改变应用权限。
+
+**绑定与顺序**　宿主保存 `(窗口代次, 容器实例, 会话对象, 文档代次)`。每条消息在 v1 载荷之外由发送适配器附加本次绑定编号和单向递增序号，接收端用本地登记的完整绑定复核。两方向分别计数，过期、重复、倒序或属于旧端口的消息直接丢弃。丢失必要握手或控制确认则隐藏并重新绑定。布局另用单调版本号，延迟到达的显示确认不能覆盖后发的隐藏。原生请求编号在绑定内唯一，不能用 URL 取代任务身份。切换代次时废弃全部旧序列，编号耗尽时重建绑定，不循环复用。
+
+**会话、切书与撤销**
+
+1. Rust 在现有注册表内把一个原生绑定关联到窗口代次、原生实例代次、唯一的 `Arc<Session>` 和 BookId。路径里的凭证只用于匹配该会话。无论是否同书，不能仅按凭证查找另一个活跃会话。新标签仍用 `fork_session`，跨书仍由 `resolve_open_book` 在登记时复核来源。每次文档替换都关闭旧端口、推进文档代次并取消旧任务。
+2. 切书前限时请求位置，隐藏视图并撤销旧绑定，销毁旧 WebView 后再绑定新实例。后台标签仅保留逻辑会话和阅读状态，不能继续读资源或提交消息。切回时重新绑定、重新握手，用 Locator 和原始 query 恢复。同一文档正常调整尺寸不换会话。
+3. 读取前和交付时都核对实例、代次、会话对象、前缀及未取消的请求。复用 `Sessions::prepare` 和 `complete` 的读取与复核逻辑时，先拆出不依赖 Tauri 标签的公共部分。工作线程只发布待领取结果，不能把入队作为交付。原生端实际领取头或每段字节时在注册表读锁内复核并完成有限复制，再解锁调用平台 API。平台侧将失效通知和发送串行化，发送前再次检查任务。锁内不执行 UI、阻塞 I/O 或重入 Rust。
+4. 关闭会话、窗口重载、视图销毁或渲染进程退出时，写锁内撤销对应绑定、取消待交付结果，窗口重载另调用 `clear` 推进代次。撤销先完成则未交付响应为空 403，已停止的任务直接丢弃，已开始的流不再交付后续字节。已交付的页面随旧视图移除。进程或 Activity 重建后只按 BookId、Locator 和 query 重新打开，禁止持久化内容 URL、握手值或端口。
+
+**资源和消息**
+
+- 虚拟地址先核对完整 scheme、authority 和本次会话前缀，保留原始转义、空查询与无查询的区别，片段只供定位。Rust 统一调用 `address`、`request_range`、`ContentService` 和响应构造逻辑，路径只解码一次。仅允许 GET / HEAD，其他方法 405。HTML、CSS 全量改写并忽略 Range。二进制资源支持单段 206、无效区间 416，保留 `Content-Range`、`Accept-Ranges`、`Content-Length`。HEAD 只交付对应 GET 的头。保留资源仅提供随包 bridge，禁止冒烟资源及任意文件读取。
+- 固定顶层的 CSP 只允许包内固定脚本、样式和平台对应的精确内容 origin，禁止连接、表单、对象、worker 及外部嵌入。完成绑定前不创建 iframe，绑定后由加载器逐请求限定本会话前缀。正文保留本文的响应头、`sandbox allow-scripts`、会话级资源和嵌套框架前缀、`connect-src 'none'`，再禁用 worker。iOS 的 `frame-ancestors` 使用阅读外壳和内容 origin，排除应用和开发 origin。Android 沿用上文 Chromium 的不透明祖先处理，依靠父帧限定、沙箱和每次请求的原生绑定。拒绝响应为空且不可缓存，不开放 CORS。
+- 固定顶层每次 iframe load 都重新执行 v1 握手。只转发当前端口、当前代次的白名单消息，不转发普通窗口消息。转发前限制结构、长度、频率和队列总字节，合并连续位置及滚动状态。主界面仍走 [结构校验](../ui/src/bridge/validate.ts) 和 [contentHost](../ui/src/state/contentHost.ts)，复核活动绑定、请求编号和权限，按会话补 BookId。跨书、KLink、同书和外链继续按协议顺序判定，外链仅经既有原生确认流程。书页消息不能充当原生布局确认、系统返回事件或挂载指令。
+
+### 与主界面的布局和输入同步
+
+- **放置**　UI 保留一个空白阅读矩形。尺寸观察、滚动、键盘、安全区或 `visualViewport` 变化后，每帧最多发送一份视口原点、尺寸、阅读矩形、裁剪区、可见性和布局序号。原生用主视图实际可见范围按两个方向分别换算 CSS 像素到点或物理像素，扣除视口偏移，安全区只计一次。拒绝非有限值、空区域和过期序号。先隐藏，待当前代次的布局与文档均确认后再显示并允许触摸。
+- **遮罩**　原生同级视图位于应用 DOM 上方，CSS 层级不能遮住它。顶栏、工具栏、页末卡片和返回对话按钮由主界面绘制，按实际覆盖矩形裁剪原生容器并同步命中区域。页末按主题预留空白，裁剪不改变内部滚动视口，避免反复触发 `atEnd`。无法矩形裁剪的浮层、模态框、转场或失焦先请求隐藏，收到原生隐藏和禁用输入的确认后再展示遮罩。恢复时重测，超时保持隐藏。
+- **手势与返回**　垂直滚动、文本选择和可横滚表格归正文，沿用 v1 的 `scroll` 和 `swipe`。宿主独占系统边缘手势，取消相应正文滑动，每次手势只提交一次历史操作。禁用 WebView 自带历史手势，按 [DESIGN §5.3](../../docs/DESIGN.md) 先关浮层，再处理引用返回对话、阅读历史和上层路由。左上角直接返回上一层，预测性返回只在提交时更新。v1 没有空白点击消息，最小实现保留主界面的显隐按钮，不根据任意原生点按猜测链接或选区。空白点击需后续单独确定适配方式。
+- **旋转与辅助功能**　旋转、分屏或折叠时先隐藏，保存 Locator 和活动页，等待新布局序号确认。外壳切换不恢复旧的原生历史。可见时给正文容器设置阅读标签和合理的焦点顺序，隐藏时关闭交互并从 VoiceOver / TalkBack 的可访问树移除，焦点交还主界面的触发控件或对话框。恢复时只让当前正文参加遍历，支持系统字号、外接键盘和可见的返回控件。
+
+### 开销与启用条件
+
+包内新增的是平台适配代码和最小顶层资源。复用系统 WebView、现有 Rust 内容服务与单份 bridge，无新浏览器内核、服务进程或第二份 UI。按相同架构及发布配置对比 IPA / 分架构 APK 大小。运行时多一份视图、文档树和渲染缓冲，按一个活动阅读视图预算，禁止每个标签常驻一个实例。既有 HTML 缓存上限为每会话 1 MiB，64 个会话合计可达 64 MiB。单份改写结果或资源上限也是 64 MiB，两个工作线程和队列长度不能约束已完成、尚未领取的总字节。移动端应先限制并发与在途总字节，使用分块交付，后台清空非活动页缓存，内存压力下释放视图并用 Locator 重建。禁止通过 JSON 或 Base64 复制整份正文。
+
+**独立评审和分端验收后才可启用**，一端通过不自动启用另一端。需核对主窗口仍禁用、阅读视图无应用入口、离线规则与队列就绪、关闭与取消顺序，再在各端最低支持版本和当前版本验证。以 A 层 `basic-utf8`、`anchors`、`cross-book-a/b` 核对脚本握手、图片及单段 Range、同书双开、切书、重载、取消与恢复。嵌套框架需另备合成样本。另验收遮罩无穿透、边缘返回、旋转、折叠、键盘和读屏。按 [PRD §8](../../docs/PRD.md) 记录冷启动到可读时间（< 3 s）、稳定阅读内存（< 300 MB）及连续切书峰值，分别列出宿主与可归属的渲染开销。只记录汇总值。当前没有移动端实测值。
+
+当前在桌面用 `cargo test -p chimera-app --lib protocol::tests::mobile_content` 运行合成样本。它覆盖两种移动策略的关闭行为和桌面协议对照，不运行原生 WebView，也不构成启用依据。
+
+## 桌面验证
 
 `--features smoke` 且 `CHIMERA_SMOKE=1` 时，Rust 按固定阶段统计协议的会话判定及 HTTP 状态、命令是否进入应用 handler 及授权判定、导航决定。统计不含书名、URL、请求参数、凭证或内容。同书 script、iframe 和 fetch 各有成功对照，跨书负例要求 Rust 收到请求并返回 403。导航检查同时要求书页的站外 CSP 拒绝，以及 Rust 拒绝合成的顶层导航并允许主界面重载。重载后复核原会话已经失效。
 
