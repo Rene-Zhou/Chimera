@@ -20,6 +20,6 @@ export default defineConfig({
     timeout: 30_000,
   },
   // macOS WebKit 单进程累计超过 ~60 个上下文后易在 page.goto 卡住；用 3 个 worker 将每进程分摊到 ~35 个用例。
-  workers: 3,
+  workers: process.platform === "darwin" ? 3 : 2,
   reporter: "list",
 });

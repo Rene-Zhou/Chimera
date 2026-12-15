@@ -20,6 +20,8 @@ for (const source of ["打开", "添加"]) {
         if (!sessionStorage.getItem("mock-library")) sessionStorage.setItem("mock-library", JSON.stringify(books));
       }, initial);
       const h = await setup(page, { open: false });
+      // 无初始书时 setup 只等待页面加载，需等外壳装好快捷键并应用保存的面板状态。
+      await expect.poll(async () => (await h.ipc()).some(c => c.command === "library_list")).toBe(true);
       await page.keyboard.press(`${MOD}+Shift+L`);
       await expect(panel(page).getByTitle(p)).toBeVisible();
       // 只在首次移出进入宿主前暂停。放行后仍由原 IPC 记录参数、写入并返回。
