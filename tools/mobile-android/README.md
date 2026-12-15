@@ -56,11 +56,15 @@ Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）�
 
 以上 `android build` 直接嵌入已构建的前端，不需要开发服务器。主清单过滤 Tauri 调试库附加的本地网络权限。不要使用依赖开发服务器的 `android dev` 验证离线包。
 
-在专用空白模拟器上，可从 `app` 目录另建一次性验收包。只在设置以下属性时，Gradle 才将本目录的 smoke 源码、应用入口与单个合成样本加入 debug 变体。
+在专用模拟器上，可从 `app` 目录另建一次性验收包。只在设置以下属性时，Gradle 才将本目录的 smoke 源码、应用入口与单个合成样本加入 debug 变体，并启用选择器回归测试。
 
 ```sh
 ORG_GRADLE_PROJECT_chimeraSafSmoke=true WRY_ANDROID_LIBRARY=chimera_app_lib \
   pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
+cd src-tauri/gen/android
+./gradlew --no-watch-fs -PchimeraSafSmoke=true :app:testArm64DebugUnitTest
 ```
 
-点击“Chimera SAF”后，从下载目录选择此次生成的 `Chimera-basic-utf8.chm`。程序校验只读模式、长度、定位读取、完整字节和重建后的重开。日志标签 `ChimeraSAF` 的两条 PASS 分别对应首次选择和重建。测试仅移除自身新建的 MediaStore 测试条目。验收后重新安装无该属性的常规调试包。
+`MainActivity.bindHost` 只有一组回调，保留给 `AndroidFileHost`。验收入口在每次 Activity 创建后、启动前以专属键 `chimera.saf.smoke` 注册结果接收器，继续通过 `BookSelection.pickerIntent()` 和 `BookSelection.picked()` 请求系统选择并解析授权。JVM 用例检查两路结果分发、取消和缺少读授权后的重试。
+
+点击“Chimera SAF”后，从下载目录按时间选择本轮生成的 `Chimera-basic-utf8.chm`（重名时系统可能添加序号）。取消后可重试。验收要求本次新取得持久读授权，在独立的 `noBackupFilesDir/smoke` 下登记句柄。首次及 Activity 重建后均检查直接读取、只读模式、长度、完整字节和非零偏移定位读取。按本次进程查看 `ChimeraSAF` 日志，第一条 PASS 表示首次选择及提交成功，第二条表示重开比对通过、句柄和授权已释放、样本已清理。清理仅使用本轮 MediaStore 插入返回的 URI。验收后覆盖安装无该属性的常规调试包。
