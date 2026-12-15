@@ -91,11 +91,13 @@ test("iOS 替身：init 只接受一次完整合法的信封，下行序号与�
     { prefix: PREFIX, timeouts: { other: 100 } },
     { prefix: PREFIX, label: "" },
   ];
-  for (const fields of bad) expect(await native.send("init", fields), JSON.stringify(fields)).toBe(false);
-  expect(await native.send("init", { prefix: PREFIX }, { bind: "short" })).toBe(false);
+  for (const fields of bad) expect(await native.send("init", fields, { seq: 1 }), JSON.stringify(fields)).toBe(false);
+  expect(await native.send("init", { prefix: PREFIX }, { seq: 2 })).toBe(false);
+  expect(await native.send("init", { prefix: PREFIX }, { seq: 1, bind: "short" })).toBe(false);
   expect(await native.raw("not json")).toBe(false);
   expect(await native.raw(JSON.stringify({ r: 2, bind: "test-binding-000000000001", seq: 1, kind: "init", prefix: PREFIX }))).toBe(false);
-  expect(await native.send("load", { doc: 1, url: PREFIX + "index.htm" })).toBe(false);
+  expect(await native.send("load", { doc: 1, url: PREFIX + "index.htm" }, { seq: 1 })).toBe(false);
+  native.seq = 0;
   await native.init();
   expect(native.log.filter(m => m.kind === "attached")).toEqual([{ r: 1, bind: "test-binding-000000000001", seq: 1, kind: "attached", bridge: 1 }]);
   expect(await native.send("init", { prefix: PREFIX })).toBe(false);
@@ -328,6 +330,139 @@ test("定位超时降级显示，并与成功揭页分开上报", async ({ page 
   await native.send("load", { doc: 2, url: PREFIX + "index.htm", theme: theme(103),
     reveal: { requestId: 104, locator: { path: "/index.htm", fragment: "missing" }, highlight: false } });
   expect(await shown(native, 2)).toMatchObject({ phase: "degraded", reveal: "not-found" });
+});
+
+test("P1：初始定位进行中切换主题 B，必须等待 B 确认后再统一揭页或超时销毁", async ({ page }, info) => {
+  const native = setup(info, page);
+  await native.route("ios");
+  await native.init({ timeouts: { revealMs: 150, themeMs: 450 } });
+
+  // 1) 定位成功 × 主题 B 迟到：定位先回时仍隐藏，B 确认后才揭页一次。
+  await native.send("load", {
+    doc: 1, url: PREFIX + "p1-ok-ack.htm", theme: theme(201),
+    reveal: { requestId: 202, locator: { path: "/p1-ok-ack.htm", fragment: "a" }, highlight: false },
+  });
+  await native.wait(m => m.doc === 1 && m.message?.type === "themeApplied" && m.message.payload.requestId === 201);
+  expect(await native.send("theme", { doc: 1, theme: theme(203), background: "#101820" })).toBe(true);
+  await native.wait(m => m.doc === 1 && m.message?.type === "revealResult" && m.message.payload.requestId === 202);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 1 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+  expect(await native.frames()).toMatchObject([{ state: "hidden", inert: true }]);
+  const shown1 = await shown(native, 1);
+  expect(shown1).toMatchObject({ phase: "shown", reveal: "found", via: "target" });
+  const themeB1 = native.log.findIndex(m => m.doc === 1 && m.message?.type === "themeApplied" && m.message.payload.requestId === 203);
+  expect(themeB1).toBeGreaterThan(-1);
+  expect(themeB1).toBeLessThan(native.log.indexOf(shown1));
+  await page.waitForTimeout(150);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 1 && (m.phase === "shown" || m.phase === "degraded"))).toHaveLength(1);
+
+  // 2) 定位成功 × 主题 B 始终不回：定位先回后保持隐藏，主题超时后失败并销毁，永不揭页。
+  await native.send("load", {
+    doc: 2, url: PREFIX + "p1-ok-noack.htm", theme: theme(211),
+    reveal: { requestId: 212, locator: { path: "/p1-ok-noack.htm", fragment: "a" }, highlight: false },
+  });
+  await native.wait(m => m.doc === 2 && m.message?.type === "themeApplied" && m.message.payload.requestId === 211);
+  expect(await native.send("theme", { doc: 2, theme: theme(213) })).toBe(true);
+  await native.wait(m => m.doc === 2 && m.message?.type === "revealResult" && m.message.payload.requestId === 212);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 2 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+  expect(await native.frames()).toMatchObject([{ state: "hidden", inert: true }]);
+  expect(await shown(native, 2)).toMatchObject({ phase: "failed", reason: "theme-timeout" });
+  expect(await native.frames()).toEqual([]);
+  expect(native.log.filter(m => m.doc === 2 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+
+  // 3) 定位超时 × 主题 B 迟到：定位超时后仍隐藏，B 确认后才降级显示一次（不算 shown）。
+  await native.send("load", {
+    doc: 3, url: PREFIX + "p1-timeout-ack.htm", theme: theme(221),
+    reveal: { requestId: 222, locator: { path: "/p1-timeout-ack.htm", fragment: "a" }, highlight: false },
+  });
+  await native.wait(m => m.doc === 3 && m.message?.type === "themeApplied" && m.message.payload.requestId === 221);
+  expect(await native.send("theme", { doc: 3, theme: theme(223) })).toBe(true);
+  await page.waitForTimeout(220);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 3 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+  expect(await native.frames()).toMatchObject([{ state: "hidden", inert: true }]);
+  const shown3 = await shown(native, 3);
+  expect(shown3).toMatchObject({ phase: "degraded", reveal: "timeout", via: "target" });
+  const themeB3 = native.log.findIndex(m => m.doc === 3 && m.message?.type === "themeApplied" && m.message.payload.requestId === 223);
+  expect(themeB3).toBeGreaterThan(-1);
+  expect(themeB3).toBeLessThan(native.log.indexOf(shown3));
+  expect(native.log.filter(m => m.doc === 3 && m.phase === "shown")).toEqual([]);
+  expect(native.log.filter(m => m.doc === 3 && m.phase === "degraded")).toHaveLength(1);
+
+  // 4) 定位超时 × 主题 B 始终不回：定位超时后仍隐藏，最终因主题超时失败并销毁。
+  await native.send("load", {
+    doc: 4, url: PREFIX + "p1-timeout-noack.htm", theme: theme(231),
+    reveal: { requestId: 232, locator: { path: "/p1-timeout-noack.htm", fragment: "a" }, highlight: false },
+  });
+  await native.wait(m => m.doc === 4 && m.message?.type === "themeApplied" && m.message.payload.requestId === 231);
+  expect(await native.send("theme", { doc: 4, theme: theme(233) })).toBe(true);
+  await page.waitForTimeout(220);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 4 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+  expect(await native.frames()).toMatchObject([{ state: "hidden", inert: true }]);
+  expect(await shown(native, 4)).toMatchObject({ phase: "failed", reason: "theme-timeout" });
+  expect(await native.frames()).toEqual([]);
+  expect(native.log.filter(m => m.doc === 4 && (m.phase === "shown" || m.phase === "degraded"))).toEqual([]);
+});
+
+test("P2：初始定位超时后终止 pending，迟到回执不上送不重揭页，后续定位重载卸载正常", async ({ page }, info) => {
+  const native = setup(info, page);
+  await native.route("ios");
+  await native.init({ timeouts: { revealMs: 120, captureMs: 300 } });
+
+  await native.send("load", {
+    doc: 1, url: PREFIX + "p2-late-reveal.htm", theme: theme(300),
+    reveal: { requestId: 301, locator: { path: "/p2-late-reveal.htm", fragment: "a" }, highlight: true },
+  });
+  expect(await shown(native, 1)).toMatchObject({ phase: "degraded", reveal: "timeout", via: "target" });
+  // 等迟到的 301 revealResult（260ms）到达并确认被丢弃。
+  await page.waitForTimeout(260);
+  await native.pull();
+  expect(native.content("revealResult", 1)).toEqual([]);
+  expect(native.log.filter(m => m.doc === 1 && m.phase === "shown")).toEqual([]);
+  expect(native.log.filter(m => m.doc === 1 && m.phase === "degraded")).toHaveLength(1);
+
+  // 后续正常定位不受影响。
+  expect(await native.send("content", {
+    doc: 1, load: 1,
+    message: { type: "reveal", payload: { requestId: 302, locator: { path: "/p2-late-reveal.htm", css: "p" }, highlight: false } },
+  })).toBe(true);
+  expect((await native.wait(m => m.doc === 1 && m.message?.type === "revealResult")).message!.payload)
+    .toEqual({ requestId: 302, found: true, resolvedBy: "css" });
+
+  // 后续文档内重新加载与确认不受影响，且不重放 301/302。
+  await native.contentFrame().evaluate(() => location.reload());
+  expect(await native.wait(m => m.doc === 1 && m.load === 2 && m.phase === "ready")).toMatchObject({ match: false });
+  await native.wait(m => m.doc === 1 && m.load === 2 && m.message?.type === "themeApplied" && m.message.payload.requestId === 300);
+  expect(await native.send("confirm", { doc: 1, load: 2 })).toBe(true);
+  expect(await native.wait(m => m.doc === 1 && m.load === 2 && m.phase === "shown")).toMatchObject({ via: "confirm", reveal: "none" });
+  expect(native.content("revealResult", 1).filter(m => m.load === 2)).toEqual([]);
+
+  // 后续卸载取位不受影响。
+  expect(await native.send("unload", { doc: 1, capture: true })).toBe(true);
+  expect(await native.state(1, "unloaded")).toMatchObject({ load: 2, position: "captured" });
+  expect(native.content("position", 1).map(m => (m.message!.payload.locator as { progress: number }).progress)).toEqual([0.88]);
+});
+
+test("真实 bridge 正向导航：点击正文链接收到 navigate，iframe 本身不跳转", async ({ page }, info) => {
+  const native = setup(info, page);
+  await native.route("ios");
+  await native.init();
+  await native.send("load", { doc: 1, url: PREFIX + "index.htm", theme: theme(350) });
+  expect(await shown(native, 1)).toMatchObject({ phase: "shown", load: 1, via: "target" });
+
+  await native.contentFrame().locator('a[href="chapter.htm#after-image"]').click();
+  const nav = await native.wait(m => m.doc === 1 && m.message?.type === "navigate");
+  expect(nav).toMatchObject({
+    doc: 1, load: 1,
+    message: { type: "navigate", payload: { href: PREFIX + "chapter.htm#after-image", newTab: false } },
+  });
+  await page.waitForTimeout(200);
+  await native.pull();
+  expect(native.log.filter(m => m.doc === 1 && m.load === 2)).toEqual([]);
+  expect(await native.frames()).toMatchObject([{ src: PREFIX + "index.htm", state: "shown", inert: false }]);
 });
 
 test("正文伪造的 window 消息、原生入口和父页 DOM 都不可达", async ({ page }, info) => {

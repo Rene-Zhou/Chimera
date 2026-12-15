@@ -104,6 +104,74 @@ const pages: Record<string, string | (() => string)> = {
       }
     };
   }`),
+  // P1 四种组合：首个主题立即确认触发初始定位，第二个主题按模式延迟确认或永不确认；定位按模式成功或永不回执。
+  "p1-ok-ack.htm": stubPage("/p1-ok-ack.htm", `self => {
+    let themes = 0;
+    self.onMessage = m => {
+      if (m.type === "theme") {
+        themes += 1;
+        const id = m.payload.requestId;
+        if (themes === 1) self.port.postMessage({ type: "themeApplied", payload: { requestId: id, large: false } });
+        else setTimeout(() => self.port.postMessage({ type: "themeApplied", payload: { requestId: id, large: false } }), 220);
+      }
+      if (m.type === "reveal") {
+        const id = m.payload.requestId;
+        setTimeout(() => self.port.postMessage({ type: "revealResult", payload: { requestId: id, found: true, resolvedBy: "fragment" } }), 60);
+      }
+    };
+  }`),
+  "p1-ok-noack.htm": stubPage("/p1-ok-noack.htm", `self => {
+    let themes = 0;
+    self.onMessage = m => {
+      if (m.type === "theme") {
+        themes += 1;
+        if (themes === 1) self.port.postMessage({ type: "themeApplied", payload: { requestId: m.payload.requestId, large: false } });
+      }
+      if (m.type === "reveal") {
+        const id = m.payload.requestId;
+        setTimeout(() => self.port.postMessage({ type: "revealResult", payload: { requestId: id, found: true, resolvedBy: "fragment" } }), 60);
+      }
+    };
+  }`),
+  "p1-timeout-ack.htm": stubPage("/p1-timeout-ack.htm", `self => {
+    let themes = 0;
+    self.onMessage = m => {
+      if (m.type === "theme") {
+        themes += 1;
+        const id = m.payload.requestId;
+        if (themes === 1) self.port.postMessage({ type: "themeApplied", payload: { requestId: id, large: false } });
+        else setTimeout(() => self.port.postMessage({ type: "themeApplied", payload: { requestId: id, large: false } }), 320);
+      }
+    };
+  }`),
+  "p1-timeout-noack.htm": stubPage("/p1-timeout-noack.htm", `self => {
+    let themes = 0;
+    self.onMessage = m => {
+      if (m.type === "theme") {
+        themes += 1;
+        if (themes === 1) self.port.postMessage({ type: "themeApplied", payload: { requestId: m.payload.requestId, large: false } });
+      }
+    };
+  }`),
+  // P2：首个定位延迟至超时后才返回成功；后续定位、位置请求与重载照常响应。
+  "p2-late-reveal.htm": stubPage("/p2-late-reveal.htm", `self => {
+    let firstReveal = true;
+    self.onMessage = m => {
+      if (m.type === "theme") self.port.postMessage({ type: "themeApplied", payload: { requestId: m.payload.requestId, large: false } });
+      if (m.type === "reveal") {
+        const id = m.payload.requestId;
+        if (firstReveal) {
+          firstReveal = false;
+          setTimeout(() => self.port.postMessage({ type: "revealResult", payload: { requestId: id, found: true, resolvedBy: "fragment" } }), 260);
+        } else {
+          self.port.postMessage({ type: "revealResult", payload: { requestId: id, found: true, resolvedBy: "css" } });
+        }
+      }
+      if (m.type === "requestPosition") {
+        self.port.postMessage({ type: "position", payload: { locator: { path: self.path, progress: 0.88 } } });
+      }
+    };
+  }`),
   // 正文自行导航：首个文档不含 bridge，脚本把 iframe 导航到另一页。
   "wander.htm": "<!doctype html><html><head><meta charset='utf-8'></head><body><script>setTimeout(() => { location.href = 'next.htm' }, 50)</script></body></html>",
   // 正文尝试越权：向父页发伪造的 init 和 bridge 消息，读取父页的原生入口。

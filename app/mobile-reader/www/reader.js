@@ -258,7 +258,7 @@
   function acceptInit(text, post) {
     if (S.bind !== null || S.frame || stage.childElementCount || window.length) return false;
     const m = envelope(text);
-    if (!m || m.kind !== "init" || !onlyKeys(m, [...ENVELOPE, "prefix", "label", "timeouts"])) return false;
+    if (!m || m.kind !== "init" || m.seq !== 1 || !onlyKeys(m, [...ENVELOPE, "prefix", "label", "timeouts"])) return false;
     if (!str(m.prefix, 256) || !m.prefix.startsWith(CONTENT + "/")) return false;
     const rest = m.prefix.slice(CONTENT.length);
     if (!/^\/[0-9a-f]{64}\/[A-Za-z0-9_-]{43}\/$/.test(rest)) return false;
@@ -603,8 +603,10 @@
       track(frame.reveals, requestId);
       frame.port.postMessage({ type: "reveal", payload: { requestId, locator, highlight } });
       arm(frame, "reveal", S.t.revealMs, () => {
+        frame.reveals.delete(requestId);
+        frame.reveal = null;
         frame.revealState = "timeout";
-        show(frame);
+        advance(frame);
       });
       return;
     }
@@ -696,8 +698,9 @@
         forward(frame, message);
         if (frame.revealState === "pending" && frame.reveal?.requestId === id && frame.timers.has("reveal")) {
           disarm(frame, "reveal");
+          frame.reveal = null;
           frame.revealState = p.found ? "found" : "not-found";
-          show(frame);
+          advance(frame);
         }
         return;
       }

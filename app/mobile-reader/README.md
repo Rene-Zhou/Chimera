@@ -31,7 +31,7 @@
 除 iOS 的 `boot` 外，原生上下行消息均为 JSON 文本信封 `{ r: 1, bind, seq, kind, ... }`：
 
 - `bind`：本次原生视图绑定实例的唯一随机标识（16–128 位 URL 安全字符），由一次性 `init` 确立，后续逐条核对。
-- `seq`：上下行各自独立、从 1 起单调递增的安全整数；过期、重复、倒序或超出 `Number.MAX_SAFE_INTEGER` 一律拒绝，不循环复用。
+- `seq`：上下行各自独立、从 1 起单调递增的安全整数；下行首条 `init` 必须使用 `seq: 1`，后续下行严格大于上一条已接受序号，上行除 iOS 的 `boot` 外从 `attached`（`seq: 1`）起逐条递增；过期、重复、倒序或超出 `Number.MAX_SAFE_INTEGER` 一律拒绝，耗尽时重建绑定，不循环复用。
 - `doc`：宿主每次 `load` 递增的文档代次。每次 `load` 先关闭旧端口并销毁旧 iframe，再创建新 iframe；旧 `doc` 的上下行消息全部丢弃。
 - `load`：同一 iframe 内的加载次数（从 1 起）。书页自行导航或调用 `location.reload()` 时递增，用于隔离同一 `doc` 内的新旧文档实例。
 
@@ -39,7 +39,7 @@
 
 | `kind` | 关键字段 | 行为 |
 | --- | --- | --- |
-| `init` | `prefix`、`label?`、`timeouts?` | 仅接受一次；`prefix` 须匹配平台精确内容源 + `/<64 位小写 hex BookId>/<43 位凭证>/`；成功后回传 `attached` |
+| `init` | `prefix`、`label?`、`timeouts?` | 仅接受一次且 `seq` 必须为 `1`；`prefix` 须匹配平台精确内容源 + `/<64 位小写 hex BookId>/<43 位凭证>/`；成功后回传 `attached`（上行 `seq: 1`） |
 | `load` | `doc`、`url`、`theme?`、`background?`、`reveal?` | 递增 `doc`、重建隐藏 iframe；`url` 规范化后须仍位于本会话前缀内且非 `_chimera/`；不合法时直接上报 `failed(bad-load)` |
 | `theme` | `doc`、`theme`、`background?` | 更新当前文档主题与纸色；若已 `ready` 立即下发，揭页前重设 `theme` 超时 |
 | `confirm` | `doc`、`load` | 宿主确认与初始目标不符或书页自行重载/导航后的文档可以揭页；仅对当前 `load` 有效，不重放旧 `reveal` |
@@ -58,9 +58,14 @@
 ### 关键时序与安全边界
 
 1. **目标核对与意外文档**：仅当 `load === 1` 且 `ready.path` 与 `ready.query` 均与宿主已解析目标一致（严格区分 `null`、`""` 与缺失的 `undefined`）时标记 `match: true` 并允许自动揭页；其余情况（路径或查询串不符、旧式无 `query`、书页自行导航或 `location.reload()`）一律保持隐藏，待宿主显式 `confirm`，超时则销毁并报 `confirm-timeout`。
-2. **文档内重新加载**：书页自身重载或导航时立即隐藏并关闭旧端口，重新握手后**重发当前最新主题**，清空并**不重放**旧 `reveal`、`find` 等请求，等待宿主确认。
-3. **主题与位置分离**：`themeApplied` 必须匹配当前最新 `theme.requestId`，过期或重复回执丢弃；初始 `reveal` 仅在 `found` 或无定位（`none`）时上报 `phase: "shown"`，`not-found` 与 `timeout` 均上报 `phase: "degraded"`，严禁把超时当作成功可读测量；卸载取位同样区分 `captured`、`timeout`、`none`、`aborted`。
-4. **失败与限流**：任意超时（`ready-timeout`、`theme-timeout`、`confirm-timeout`）、加载限频（`load-limit`）或非法 `load` 均立即销毁 iframe、保持隐藏并上报 `failed`，由宿主决定是否重试。父页对 `position`、`scroll`、`selection` 做 100 ms 合并，对 `navigate`、`key`、`swipe` 及总字节做令牌桶限流（`requestPosition` 与卸载取位应答不合并、不计预算）。父页检查仅作纵深防御，最终授权仍由主界面 `validate.ts` 与 `contentHost.ts` 执行。
+2. **文档内重新加载与隐藏边界**：因沙箱正文与父页跨域，父页无法拦截或感知子框架导航起始（`beforeunload` / `pagehide`），只能在新文档完成加载、iframe 触发 `load` 事件时立即隐藏并设 `inert`，随后关闭旧端口、重新握手并**重发当前最新主题**，清空且**不重放**旧 `reveal`、`find` 等请求，等待宿主确认。在脚本发起重载/跳转至 `load` 触发之间的窗口期内旧画面仍可见；若原生侧需要更早阻断或隐藏，须由原生导航回调处理。
+3. **主题 `requestId` 规则与统一揭页**：
+   - 移动适配器为 `load.theme` 与 `theme` 命令分配的 `requestId` 必须落在 `1..=2^31-1`（`MAX_ID`，正 32 位有符号整数；`0` 仅保留给 `bridge v1` 未指定回退）。同一绑定（`bind`）或同一文档（`doc`）内应单调递增分配，**禁止复用**仍可能有在途回执的旧编号（快速连续切换主题时，父页仅靠 `requestId` 匹配最新主题并丢弃过期回执）；仅在文档销毁新建或重建绑定时结束旧编号周期（文档内重载时父页在新建端口上重发当前保存的最新主题）。
+   - 所有揭页路径统一经 `advance()` 同时核对 `ready`、最新主题已确认（`themeAcked`）、目标一致或已确认（`matched || confirmed`）以及初始定位已结束四项条件。即便初始定位进行中又切换了新主题，定位成功或超时也不会绕过最新主题确认或取消主题期限；最新主题未到前持续隐藏，超时则失败销毁，正常回执到达后只揭页一次。
+4. **位置确认、超时终止与 `captured` 语义**：
+   - 初始 `reveal` 仅在 `found` 或无定位（`none`）时上报 `phase: "shown"`，`not-found` 与 `timeout` 均上报 `phase: "degraded"`，不得将降级或超时当作成功可读测量；初始定位超时时同步从待回执集合移除该 `requestId` 并终止 pending，之后迟到的 `revealResult` 不上送、不重揭页，且不影响后续正常定位、重载与卸载。
+   - `bridge v1` 的 `position` 消息不携带 `requestId`，无法在协议层一对一区分该消息是对 `requestPosition` 的应答还是书页刚上报的滚动位置；因此 `unload({ capture: true })` 上报的 `position: "captured"` 仅表示在 `captureMs` 时限内从当前活动端口收到了最新一条有效 `position`（跳过合并与字节预算立即转发），与 `timeout`、`none`、`aborted` 分开报告。
+5. **失败与限流**：任意超时（`ready-timeout`、`theme-timeout`、`confirm-timeout`）、加载限频（`load-limit`）或非法 `load` 均立即销毁 iframe、保持隐藏并上报 `failed`，由宿主决定是否重试。父页对 `position`、`scroll`、`selection` 做 100 ms 合并，对 `navigate`、`key`、`swipe` 及总字节做令牌桶限流（`requestPosition` 与卸载取位应答不合并、不计预算）。父页检查仅作纵深防御，最终授权仍由主界面 `validate.ts` 与 `contentHost.ts` 执行。
 
 ## 独立检查与测试
 
