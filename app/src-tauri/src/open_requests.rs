@@ -62,6 +62,23 @@ impl OpenRequests {
         }
     }
 
+    /// 只接受 Android 文件宿主校验过的句柄，不解析外部 URI。
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    pub(crate) fn android_view(&self, result: ApiResult<PathBuf>) {
+        self.record(result.map(|path| OpenRequest::File { path }));
+    }
+
+    /// 按原始字节撤回未消费的请求。锁内不调用文件服务。
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    pub(crate) fn withdraw_android_view(&self, handle: &std::path::Path) {
+        if let Ok(mut queue) = self.0.lock() {
+            queue.retain(|request| {
+                !matches!(request, OpenRequest::File { path }
+                if path.as_os_str() == handle.as_os_str())
+            });
+        }
+    }
+
     fn record(&self, result: ApiResult<OpenRequest>) {
         self.push(result.unwrap_or_else(|error| OpenRequest::Rejected { error }));
     }
@@ -117,6 +134,26 @@ fn file_request(path: PathBuf) -> ApiResult<OpenRequest> {
 mod tests {
     use super::*;
     use chimera_locator::BookId;
+
+    #[cfg(unix)]
+    #[test]
+    fn android_withdrawal_only_removes_the_exact_handle() {
+        let queue = OpenRequests::default();
+        let handle = Path::new("android-saf:c204c3fe-93f1-48d6-8677-9868d06c8d5f.chm");
+        let alias = handle.join("");
+        queue.android_view(Ok(handle.into()));
+        queue.android_view(Ok(handle.into()));
+        queue.android_view(Err(ApiError::Book));
+        queue.withdraw_android_view(&alias);
+        assert_eq!(queue.0.lock().unwrap().len(), 2);
+        queue.withdraw_android_view(handle);
+        assert!(matches!(
+            queue.drain().as_slice(),
+            [OpenRequest::Rejected {
+                error: ApiError::Book
+            }]
+        ));
+    }
 
     #[test]
     fn queues_cli_citations_and_resolves_second_instance_relative_paths() {

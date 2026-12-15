@@ -21,6 +21,9 @@ internal class AndroidFileHost(activity: MainActivity) : Application.ActivityLif
 
     private external fun picked(token: Long, selection: BookSelection?)
 
+    private external fun viewed(selection: BookSelection)
+    private external fun closeViews()
+
     private fun bind(activity: MainActivity) {
         check(Looper.myLooper() == Looper.getMainLooper())
         current = WeakReference(activity)
@@ -29,7 +32,9 @@ internal class AndroidFileHost(activity: MainActivity) : Application.ActivityLif
                 val selection = activity.consumePicked()
                 if (current.get() === activity) finish(selection)
             },
-            view = {},
+            view = { selection ->
+                if (BuildConfig.ACCEPT_VIEW && current.get() === activity) viewed(selection)
+            },
             save = {},
         )
     }
@@ -62,7 +67,10 @@ internal class AndroidFileHost(activity: MainActivity) : Application.ActivityLif
     override fun onActivityDestroyed(activity: Activity) {
         if (activity === current.get()) {
             current.clear()
-            if (!activity.isChangingConfigurations) finish(null)
+            if (!activity.isChangingConfigurations) {
+                finish(null)
+                if (BuildConfig.ACCEPT_VIEW) closeViews()
+            }
         }
     }
 

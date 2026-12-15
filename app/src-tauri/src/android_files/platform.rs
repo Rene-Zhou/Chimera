@@ -15,6 +15,7 @@ type PickResult = ApiResult<Option<Selection>>;
 type Bridge = (JavaVM, GlobalRef);
 
 static HOST: OnceLock<Weak<mpsc::Sender<Task>>> = OnceLock::new();
+static VIEWS: OnceLock<Arc<Views>> = OnceLock::new();
 static BRIDGE: OnceLock<ApiResult<Bridge>> = OnceLock::new();
 static REQUEST: Mutex<Option<(i64, mpsc::Sender<PickResult>)>> = Mutex::new(None);
 static NEXT: AtomicI64 = AtomicI64::new(1);
@@ -86,7 +87,10 @@ fn frame<T>(
     })
 }
 
-pub(crate) fn bind(store: Arc<Store>) -> anyhow::Result<Host> {
+pub(crate) fn bind(store: Arc<Store>, pending: Arc<crate::OpenRequests>) -> anyhow::Result<Host> {
+    VIEWS
+        .set(Views::new(pending))
+        .map_err(|_| ApiError::Internal)?;
     let files = Host::start(store, Box::new(Android))?;
     HOST.set(Arc::downgrade(&files.0))
         .map_err(|_| ApiError::Internal)?;
@@ -100,11 +104,23 @@ pub(crate) fn bind(store: Arc<Store>) -> anyhow::Result<Host> {
             // 实例 native 方法，签名与下方 extern "system" 及 Kotlin 声明一致。
             env.register_native_methods(
                 &class,
-                &[NativeMethod {
-                    name: "picked".into(),
-                    sig: "(JLio/github/rene/chimera/debug/BookSelection;)V".into(),
-                    fn_ptr: picked as *const () as *mut _,
-                }],
+                &[
+                    NativeMethod {
+                        name: "picked".into(),
+                        sig: "(JLio/github/rene/chimera/debug/BookSelection;)V".into(),
+                        fn_ptr: picked as *const () as *mut _,
+                    },
+                    NativeMethod {
+                        name: "viewed".into(),
+                        sig: "(Lio/github/rene/chimera/debug/BookSelection;)V".into(),
+                        fn_ptr: viewed as *const () as *mut _,
+                    },
+                    NativeMethod {
+                        name: "closeViews".into(),
+                        sig: "()V".into(),
+                        fn_ptr: close_views as *const () as *mut _,
+                    },
+                ],
             )?;
             let bridge = env.new_object(
                 class,
@@ -134,6 +150,26 @@ extern "system" fn picked(mut env: JNIEnv, _this: JObject, token: i64, selection
         frame(&mut env, |env| env.new_global_ref(&selection)).map(Some)
     };
     finish(token, result);
+}
+
+extern "system" fn viewed(mut env: JNIEnv, _this: JObject, selection: JObject) {
+    let Some(views) = VIEWS.get() else { return };
+    let Some(request) = views.begin() else { return };
+    match host().and_then(|files| {
+        let selection = frame(&mut env, |env| env.new_global_ref(&selection))?;
+        Ok((files, selection))
+    }) {
+        Ok((files, selection)) => {
+            tauri::async_runtime::spawn_blocking(move || request.import(&files, selection));
+        }
+        Err(error) => request.reject(error),
+    }
+}
+
+extern "system" fn close_views(_: JNIEnv, _this: JObject) {
+    if let (Some(views), Ok(files)) = (VIEWS.get(), host()) {
+        views.close(&files);
+    }
 }
 
 pub(crate) fn pick(app: tauri::AppHandle) -> ApiResult<Option<PathBuf>> {

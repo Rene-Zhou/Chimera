@@ -24,6 +24,8 @@ struct Files {
     discarded: Vec<String>,
     broken_snapshot: bool,
     fail_commit: bool,
+    fail_discard: bool,
+    staging: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 #[derive(Clone, Default)]
@@ -32,7 +34,12 @@ struct Provider(Arc<Mutex<Files>>);
 impl NativeFiles for Provider {
     fn stage(&mut self, selection: Selection) -> ApiResult<String> {
         let (id, path) = selection;
-        self.0.lock().unwrap().paths.insert(id.into(), path);
+        let mut files = self.0.lock().unwrap();
+        files.paths.insert(id.into(), path);
+        if let Some((entered, resume)) = files.staging.take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         Ok(id.into())
     }
 
@@ -54,6 +61,9 @@ impl NativeFiles for Provider {
     fn discard(&mut self, handle: &str) -> ApiResult<()> {
         let mut files = self.0.lock().unwrap();
         assert!(!files.kept.contains(handle));
+        if files.fail_discard {
+            return Err(ApiError::Io);
+        }
         files.paths.remove(handle);
         files.discarded.push(handle.into());
         Ok(())
@@ -339,4 +349,222 @@ fn readding_while_old_snapshot_is_alive_keeps_the_new_selection() {
     flush(&host);
     assert_eq!(provider.0.lock().unwrap().forgotten, [A]);
     assert_eq!(host.open(&second).unwrap().id, id);
+}
+
+fn view_queue() -> (Arc<Views>, Arc<crate::OpenRequests>) {
+    let queue = Arc::new(crate::OpenRequests::default());
+    (Views::new(queue.clone()), queue)
+}
+
+fn take_file(queue: &crate::OpenRequests) -> PathBuf {
+    let requests = queue.drain();
+    assert!(queue.drain().is_empty());
+    let [crate::open_requests::OpenRequest::File { path }] = requests.as_slice() else {
+        panic!("应只交付一次文件请求")
+    };
+    assert_eq!(
+        serde_json::to_value(&requests[0]).unwrap(),
+        serde_json::json!({"type":"file","path":format!("android-saf:{A}.chm")})
+    );
+    path.clone()
+}
+
+#[test]
+fn view_checks_before_delivery_and_binds_identity_without_registering() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    let path = take_file(&queue);
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .paths
+        .insert(A.into(), sample("anchors.chm"));
+    assert!(matches!(host.open(&path), Err(ApiError::InvalidInput)));
+    flush(&host);
+    assert!(host.open(&path).is_err());
+    assert!(library.snapshot().unwrap().0.is_empty());
+    assert_eq!(provider.0.lock().unwrap().discarded, [A]);
+
+    // 模拟正文关闭时 open_book 的 abandon 分支。
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    let path = take_file(&queue);
+    host.abandon(&path);
+    flush(&host);
+    assert!(host.open(&path).is_err());
+    assert!(provider.0.lock().unwrap().kept.is_empty());
+    assert_eq!(provider.0.lock().unwrap().discarded, [A, A]);
+}
+
+#[test]
+fn view_failures_only_report_error_codes_and_reclaim_staged_files() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    let invalid = temp.path().join("private.chm");
+    std::fs::write(&invalid, b"invalid CHM").unwrap();
+    for (file, code) in [(invalid, "book"), (temp.path().join("absent"), "not_found")] {
+        views.begin().unwrap().import(&host, (A, file));
+        flush(&host);
+        assert_eq!(
+            serde_json::to_value(queue.drain()).unwrap(),
+            serde_json::json!([{"type":"rejected","error":{"code":code}}])
+        );
+        assert!(provider.0.lock().unwrap().paths.is_empty());
+    }
+}
+
+#[test]
+fn view_expiry_reclaims_queued_evicted_and_drained_requests() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    for case in 0..3 {
+        views
+            .begin()
+            .unwrap()
+            .import(&host, (A, sample("basic-utf8.chm")));
+        if case == 1 {
+            for i in 0..64 {
+                queue.url(&format!("file:///tmp/{i}.chm"));
+            }
+        } else if case == 2 {
+            take_file(&queue);
+        }
+        host.call(|worker| {
+            worker.expire(Instant::now() + PICK_TTL);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(queue.drain().len(), if case == 1 { 64 } else { 0 });
+        assert!(provider.0.lock().unwrap().paths.is_empty());
+    }
+}
+
+#[test]
+fn closing_views_preserves_picks_and_committed_books() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    let picked = host.stage((B, sample("anchors.chm"))).unwrap();
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    views.close(&host);
+    assert!(queue.drain().is_empty());
+    let saved = add(&host, &library, &picked, None).unwrap();
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    let drained = take_file(&queue);
+    views.close(&host);
+    assert!(host.open(&drained).is_err());
+    assert_eq!(host.open(&picked).unwrap().id, saved.id);
+    assert_eq!(provider.0.lock().unwrap().discarded, [A, A]);
+}
+
+#[test]
+fn close_before_or_during_stage_invalidates_only_that_generation() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    let late = views.begin().unwrap();
+    views.close(&host);
+    late.import(&host, (A, sample("anchors.chm")));
+    assert!(provider.0.lock().unwrap().discarded.is_empty());
+
+    let (entered, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    provider.0.lock().unwrap().staging = Some((entered, paused));
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            views
+                .begin()
+                .unwrap()
+                .import(&host, (A, sample("anchors.chm")))
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        views.close(&host);
+        resume.send(()).unwrap();
+    });
+    assert!(queue.drain().is_empty());
+    assert_eq!(provider.0.lock().unwrap().discarded, [A]);
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    let path = take_file(&queue);
+    let book = host.open(&path).unwrap();
+    assert!(host.open(&path).is_err());
+    views.close(&host);
+    assert!(book.source_unchanged());
+    drop(book);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().discarded, [A, A]);
+}
+
+#[test]
+fn late_verification_after_close_or_expiry_cannot_publish_or_restore_a_handle() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    for close in [true, false] {
+        let import = views.begin().unwrap();
+        let staged = import.stage(&host, (A, sample("basic-utf8.chm"))).unwrap();
+        assert!(queue.drain().is_empty());
+        if close {
+            views.close(&host);
+        } else {
+            host.call(|worker| {
+                worker.expire(Instant::now() + PICK_TTL);
+                Ok(())
+            })
+            .unwrap();
+        }
+        flush(&host);
+        assert!(provider.0.lock().unwrap().paths.is_empty());
+        import.verify(&host, staged);
+        assert!(queue.drain().is_empty());
+        assert!(host.open(&Handle::new(A).unwrap().path()).is_err());
+    }
+    assert_eq!(provider.0.lock().unwrap().discarded, [A, A]);
+}
+
+#[test]
+fn failed_discard_retries_without_reauthorizing_the_view() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    provider.0.lock().unwrap().fail_discard = true;
+    views.close(&host);
+    assert!(queue.drain().is_empty());
+    assert!(host.open(&Handle::new(A).unwrap().path()).is_err());
+    provider.0.lock().unwrap().fail_discard = false;
+    host.call(|worker| {
+        worker.expire(Instant::now() + PICK_TTL);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(provider.0.lock().unwrap().discarded, [A]);
 }
