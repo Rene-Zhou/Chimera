@@ -7,6 +7,8 @@ import android.content.res.AssetFileDescriptor
 import android.database.Cursor
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.OsConstants
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Rule
@@ -17,9 +19,12 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowSystemClock
 import java.io.File
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -28,10 +33,12 @@ class FixtureProvider : ContentProvider() {
     lateinit var book: File
     var available = true
     var declaredLength = AssetFileDescriptor.UNKNOWN_LENGTH
+    var asset: (() -> AssetFileDescriptor)? = null
     override fun onCreate() = true
     override fun openAssetFile(uri: Uri, mode: String): AssetFileDescriptor {
         if (!available) throw SecurityException()
         check(mode == "r")
+        asset?.let { return it() }
         val file = ParcelFileDescriptor.open(book, ParcelFileDescriptor.MODE_READ_ONLY)
         return AssetFileDescriptor(file, 0, declaredLength)
     }
@@ -77,6 +84,202 @@ class AndroidBookFilesTest {
 
     private fun copies() = root.listFiles()!!.filter { it.extension in setOf("chm", "part") }
     private fun granted() = resolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+
+    private fun pipe(offset: Long = 0, length: Long = AssetFileDescriptor.UNKNOWN_LENGTH) {
+        PipeOs.flags = 0
+        PipeOs.mode = OsConstants.S_IFIFO
+        PipeOs.onPoll = { 0 }
+        PipeOs.onRead = { _, _ -> error("unexpected read") }
+        provider.asset = {
+            val source = ParcelFileDescriptor.open(provider.book, ParcelFileDescriptor.MODE_READ_ONLY)
+            PipeOs.pipe = source.fileDescriptor
+            AssetFileDescriptor(source, offset, length)
+        }
+    }
+
+    @Test fun regularSliceKeepsAndroidOffsetAndLength() {
+        provider.asset = {
+            val source = ParcelFileDescriptor.open(provider.book, ParcelFileDescriptor.MODE_READ_ONLY)
+            AssetFileDescriptor(source, 7, 3)
+        }
+        files(seek = false, limit = 3).use { books ->
+            val id = books.stage(picked)
+            assertArrayEquals(provider.book.readBytes().copyOfRange(7, 10), books.open(id).bytes())
+            books.discard(id)
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun silentPicksRollBackOnlyTheirOwnGrantsAndCloseEveryReader() {
+        pipe()
+        files(seek = false).use { books ->
+            repeat(10) {
+                val error = assertThrows(IOException::class.java) { books.stage(picked) }
+                assertEquals("Book stream timed out", error.message)
+                assertFalse(PipeOs.pipe.valid())
+                assertEquals(0, PipeOs.flags)
+                assertFalse(granted())
+                assertTrue(copies().isEmpty())
+            }
+            resolver.takePersistableUriPermission(uri, grant)
+            assertThrows(IOException::class.java) { books.stage(picked) }
+            assertTrue(granted())
+            resolver.releasePersistableUriPermission(uri, grant)
+        }
+        provider.asset = null
+        val kept = keptSource()
+        pipe()
+        files(seek = false).use { books ->
+            assertThrows(IOException::class.java) { books.stage(picked) }
+            assertTrue(granted())
+            assertArrayEquals(arrayOf(kept), books.keptHandles())
+            books.forget(kept)
+            assertFalse(granted())
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun slowUnknownStreamResetsOnlyOnProgressAndDrainsHangup() {
+        pipe()
+        val input = byteArrayOf(1, 2, 3)
+        var index = 0
+        PipeOs.flags = OsConstants.O_NONBLOCK
+        PipeOs.onPoll = { wait ->
+            assertEquals(30_000, wait)
+            ShadowSystemClock.advanceBy(20, TimeUnit.SECONDS)
+            if (index >= 2) OsConstants.POLLHUP else OsConstants.POLLIN
+        }
+        PipeOs.onRead = { bytes, _ ->
+            if (index == input.size) 0 else {
+                bytes[0] = input[index++]
+                1
+            }
+        }
+        files(seek = false, limit = 3).use { books ->
+            val id = books.stage(picked)
+            assertArrayEquals(input, books.open(id).bytes())
+            assertFalse(granted())
+            assertEquals(OsConstants.O_NONBLOCK, PipeOs.flags)
+            books.discard(id)
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun retriesWithoutBytesDoNotExtendDeadline() {
+        pipe()
+        PipeOs.mode = OsConstants.S_IFSOCK
+        val waits = mutableListOf<Int>()
+        PipeOs.onPoll = { wait ->
+            waits.add(wait)
+            check(waits.size <= 3)
+            ShadowSystemClock.advanceBy(10, TimeUnit.SECONDS)
+            if (waits.size == 1) throw ErrnoException("poll", OsConstants.EINTR)
+            OsConstants.POLLIN
+        }
+        PipeOs.onRead = { _, _ -> throw ErrnoException("read", OsConstants.EAGAIN) }
+        files(seek = false).use { books ->
+            val error = assertThrows(IOException::class.java) { books.stage(picked) }
+            assertEquals("Book stream timed out", error.message)
+            assertEquals(listOf(30_000, 20_000, 10_000), waits)
+            assertFalse(PipeOs.pipe.valid())
+            assertTrue(copies().isEmpty())
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun pipeCopiesOnlyDeclaredSliceWithoutWaitingForEof() {
+        pipe(offset = 2, length = 3)
+        val input = byteArrayOf(0, 0, 1, 2, 3, 0)
+        var index = 0
+        PipeOs.onPoll = { OsConstants.POLLIN }
+        PipeOs.onRead = { bytes, length ->
+            check(index < 5)
+            val count = minOf(2, length)
+            input.copyInto(bytes, 0, index, index + count)
+            index += count
+            count
+        }
+        files(seek = false, limit = 3).use { books ->
+            val id = books.stage(picked)
+            assertArrayEquals(byteArrayOf(1, 2, 3), books.open(id).bytes())
+            assertEquals(5, index)
+            books.discard(id)
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun invalidStreamsNeverPublishPartialCopies() {
+        files(seek = false, limit = 3).use { books ->
+            fun reject() {
+                assertThrows(IOException::class.java) { books.stage(picked) }
+                assertFalse(PipeOs.pipe.valid())
+                assertTrue(copies().isEmpty())
+                assertFalse(granted())
+            }
+            pipe()
+            PipeOs.onPoll = { OsConstants.POLLIN }
+            PipeOs.onRead = { _, _ -> 4 }
+            reject()
+            pipe(length = 3)
+            PipeOs.onPoll = { OsConstants.POLLHUP }
+            PipeOs.onRead = { _, _ -> 0 }
+            reject()
+            pipe(offset = 1, length = 2)
+            reject()
+            pipe()
+            PipeOs.onPoll = { OsConstants.POLLERR }
+            reject()
+        }
+    }
+
+    @Config(shadows = [PipeOs::class])
+    @Test fun stalledReopenDoesNotBlockUnrelatedBook() {
+        val id = keptSource()
+        val other = files().use { books ->
+            books.stage(BookSelection.viewed(view, true)!!).also(books::commit)
+        }
+        val stalled = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        pipe()
+        var sent = false
+        PipeOs.onPoll = { wait ->
+            assertEquals(30_000, wait)
+            if (!sent) OsConstants.POLLIN else {
+                stalled.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                0
+            }
+        }
+        PipeOs.onRead = { bytes, _ ->
+            sent = true
+            provider.book.readBytes().copyInto(bytes, endIndex = 7)
+            7
+        }
+        files(seek = false).use { books ->
+            val worker = Executors.newSingleThreadExecutor()
+            try {
+                val first = worker.submit { books.open(id).close() }
+                assertTrue(stalled.await(5, TimeUnit.SECONDS))
+                val next = worker.submit<ByteArray> { books.open(other).bytes() }
+                assertFalse(next.isDone)
+                assertEquals(7L, File(root, "$id.part").length())
+                release.countDown()
+                val error = assertThrows(ExecutionException::class.java) { first.get(2, TimeUnit.SECONDS) }
+                assertTrue(error.cause is IOException)
+                assertEquals("Book stream timed out", error.cause?.message)
+                assertArrayEquals(provider.book.readBytes(), next.get(2, TimeUnit.SECONDS))
+                assertFalse(PipeOs.pipe.valid())
+                assertTrue(granted())
+                assertFalse(File(root, "$id.part").exists())
+                provider.asset = null
+                assertArrayEquals(provider.book.readBytes(), books.open(id).bytes())
+            } finally {
+                release.countDown()
+                worker.shutdown()
+                assertTrue(worker.awaitTermination(5, TimeUnit.SECONDS))
+            }
+        }
+    }
 
     @Test fun pickerRequestsLocalReadOnlyAndHandlesCancellation() {
         val intent = BookSelection.pickerIntent()

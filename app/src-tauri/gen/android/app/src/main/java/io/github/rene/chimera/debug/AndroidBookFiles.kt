@@ -7,9 +7,11 @@ import android.content.res.AssetFileDescriptor
 import android.database.sqlite.SQLiteDatabase
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
+import android.system.StructPollfd
 import java.io.File
 import java.io.IOException
 import java.nio.file.Files
@@ -192,12 +194,12 @@ internal class AndroidBookFiles(
         try {
             val expected = asset.declaredLength
             if (expected > copyLimit) throw IOException("Book too large")
-            asset.createInputStream().use { input ->
+            asset.withBookReader(copyLimit) { read ->
                 tmp.outputStream().use { output ->
                     val buffer = ByteArray(64 * 1024)
                     var size = 0L
                     while (true) {
-                        val count = input.read(buffer)
+                        val count = read(buffer)
                         if (count < 0) break
                         if (count == 0 || count > copyLimit - size) throw IOException("Invalid book size")
                         output.write(buffer, 0, count)
@@ -215,6 +217,83 @@ internal class AndroidBookFiles(
 
     @Synchronized
     override fun close() = db.close()
+}
+
+private const val STREAM_IDLE_MS = 30_000L
+
+// 普通文件继续由 Android 处理切片。管道和套接字不能在 poll 后做阻塞读取，
+// 就绪状态可能在 read 前改变。全程复用文件工作线程，异常沿原路径关闭 asset。
+private fun AssetFileDescriptor.withBookReader(limit: Long, copy: ((ByteArray) -> Int) -> Unit) {
+    val fd = fileDescriptor
+    try {
+        val mode = Os.fstat(fd).st_mode
+        if (!OsConstants.S_ISFIFO(mode) && !OsConstants.S_ISSOCK(mode)) {
+            createInputStream().use { copy(it::read) }
+            return
+        }
+        val flags = Os.fcntlInt(fd, OsConstants.F_GETFL, 0)
+        val blocking = flags and OsConstants.O_NONBLOCK == 0
+        if (blocking) Os.fcntlInt(fd, OsConstants.F_SETFL, flags or OsConstants.O_NONBLOCK)
+        try {
+            if (startOffset !in 0..limit) throw IOException("Invalid book offset")
+            copy(BookStream(this)::read)
+        } finally {
+            // 提供方可能仍持有同一个打开文件描述的副本。
+            if (blocking) Os.fcntlInt(fd, OsConstants.F_SETFL, flags)
+        }
+    } catch (error: ErrnoException) {
+        throw IOException("Cannot read book", error)
+    }
+}
+
+private class BookStream(private val asset: AssetFileDescriptor) {
+    private val item = StructPollfd().apply {
+        fd = asset.fileDescriptor
+        events = OsConstants.POLLIN.toShort()
+    }
+    private val pollSet = arrayOf(item)
+
+    private var skip = asset.startOffset
+    private var remaining = asset.declaredLength
+
+    // 原始描述符包含整个资源，必须自行跳过前缀并在切片末尾停止。
+    fun read(buffer: ByteArray): Int {
+        while (skip > 0) {
+            val count = readSome(buffer, minOf(skip, buffer.size.toLong()).toInt())
+            if (count < 0) throw IOException("Short book offset")
+            skip -= count
+        }
+        if (remaining == 0L) return -1
+        val length = if (remaining < 0) buffer.size else minOf(remaining, buffer.size.toLong()).toInt()
+        val count = readSome(buffer, length)
+        if (remaining > 0 && count > 0) remaining -= count
+        return count
+    }
+
+    private fun readSome(buffer: ByteArray, length: Int): Int {
+        val start = SystemClock.elapsedRealtime()
+        while (true) {
+            val wait = STREAM_IDLE_MS - (SystemClock.elapsedRealtime() - start)
+            if (wait <= 0) throw IOException("Book stream timed out")
+            try {
+                if (Os.poll(pollSet, wait.toInt()) == 0 || SystemClock.elapsedRealtime() - start >= STREAM_IDLE_MS) {
+                    throw IOException("Book stream timed out")
+                }
+                val events = item.revents.toInt()
+                if (events and (OsConstants.POLLERR or OsConstants.POLLNVAL) != 0) {
+                    throw IOException("Book stream failed")
+                }
+                // HUP 也可能有未读的数据，读到 EOF 时再检查可靠管道的错误。
+                val count = Os.read(item.fd, buffer, 0, length)
+                if (count > 0) return count
+                val descriptor = asset.parcelFileDescriptor
+                if (descriptor.canDetectErrors()) descriptor.checkError()
+                return -1
+            } catch (error: ErrnoException) {
+                if (error.errno != OsConstants.EINTR && error.errno != OsConstants.EAGAIN) throw error
+            }
+        }
+    }
 }
 
 /** 只接受完整、只读、支持定位读取的文件，绝不把分段资源的底层文件交给宿主。 */
