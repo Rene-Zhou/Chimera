@@ -1,0 +1,43 @@
+name: ReaderProbe
+options:
+  deploymentTarget:
+    iOS: '17.0'
+targets:
+  ReaderProbe:
+    type: application
+    platform: iOS
+    sources:
+      - Adapter
+      - Probe
+      - ../composition/Layout/ReaderLayout.swift
+      - ../composition/Probe/App.swift
+      - path: ../../../app/mobile-reader/www/index.ios.html
+        buildPhase: resources
+      - path: ../../../app/mobile-reader/www/reader.css
+        buildPhase: resources
+      - path: ../../../app/mobile-reader/www/reader.js
+        buildPhase: resources
+      - path: ../../../app/bridge/dist/_chimera/bridge.js
+        buildPhase: resources
+      - path: ../../../fixtures/chm-src/anchors/index.htm
+        buildPhase: resources
+      - path: ../../../fixtures/chm-src/anchors/chapter.htm
+        buildPhase: resources
+    # Xcode 默认将 PNG 改为 UIKit 的 CgBI 格式，WebKit 需要原始网络字节。
+    postBuildScripts:
+      - name: 复制未转码的公开样本图片
+        inputFiles: ['$(ANCHOR_IMAGE)']
+        outputFiles: ['$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/tall.png']
+        script: cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.readerprobe
+        TARGETED_DEVICE_FAMILY: '1,2'
+        SUPPORTED_PLATFORMS: iphonesimulator
+        SWIFT_VERSION: '6.0'
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 离线阅读验证
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
