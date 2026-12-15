@@ -1,0 +1,253 @@
+//! 用 A 层 CHM 和可撤销的模拟文件服务覆盖真实书库、哈希和检索路径。
+
+use super::*;
+use crate::library::{Intent, Library};
+use crate::protocol::Sessions;
+use crate::search::{Jobs, Status};
+use std::io::{Seek, SeekFrom};
+use std::sync::Mutex;
+
+const A: &str = "c204c3fe-93f1-48d6-8677-9868d06c8d5f";
+const B: &str = "9a6482e4-f9be-4a20-bf80-e39610bbd0fd";
+
+fn sample(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/chm-built/chmcmd")
+        .join(name)
+}
+
+#[derive(Default)]
+struct Files {
+    paths: HashMap<String, PathBuf>,
+    kept: HashSet<String>,
+    forgotten: Vec<String>,
+    discarded: Vec<String>,
+    broken_snapshot: bool,
+    fail_commit: bool,
+}
+
+#[derive(Clone, Default)]
+struct Provider(Arc<Mutex<Files>>);
+
+impl NativeFiles for Provider {
+    fn stage(&mut self, selection: Selection) -> ApiResult<String> {
+        let (id, path) = selection;
+        self.0.lock().unwrap().paths.insert(id.into(), path);
+        Ok(id.into())
+    }
+
+    fn open(&mut self, handle: &str) -> ApiResult<File> {
+        let files = self.0.lock().unwrap();
+        let path = files.paths.get(handle).ok_or(ApiError::Io)?;
+        Ok(File::open(path)?)
+    }
+
+    fn commit(&mut self, handle: &str) -> ApiResult<()> {
+        let mut files = self.0.lock().unwrap();
+        if files.fail_commit {
+            return Err(ApiError::Io);
+        }
+        files.kept.insert(handle.into());
+        Ok(())
+    }
+
+    fn discard(&mut self, handle: &str) -> ApiResult<()> {
+        let mut files = self.0.lock().unwrap();
+        assert!(!files.kept.contains(handle));
+        files.paths.remove(handle);
+        files.discarded.push(handle.into());
+        Ok(())
+    }
+
+    fn forget(&mut self, handle: &str) -> ApiResult<()> {
+        let mut files = self.0.lock().unwrap();
+        assert!(files.kept.remove(handle));
+        files.paths.remove(handle);
+        files.forgotten.push(handle.into());
+        Ok(())
+    }
+
+    fn kept_handles(&mut self) -> ApiResult<Vec<String>> {
+        let files = self.0.lock().unwrap();
+        if files.broken_snapshot {
+            return Err(ApiError::Io);
+        }
+        Ok(files.kept.iter().cloned().collect())
+    }
+}
+
+fn setup(provider: &Provider, db: &Path, root: &Path) -> (Host, Library, Arc<Sessions>) {
+    let store = Arc::new(Store::open(db).unwrap());
+    let files = Host::start(store.clone(), Box::new(provider.clone())).unwrap();
+    let sessions = Arc::new(Sessions::default());
+    let library =
+        Library::new(store, sessions.clone(), root.to_owned()).with_android_files(files.clone());
+    (files, library, sessions)
+}
+
+fn add(host: &Host, library: &Library, path: &Path, expected: Option<BookId>) -> ApiResult<Book> {
+    let request = library.begin(Intent::Add(expected))?;
+    let book = host.open(path)?;
+    let prepared = library.prepare(request, book.saved(false)?)?;
+    library.commit(prepared)?;
+    Ok(book)
+}
+
+fn flush(host: &Host) {
+    host.call(|_| Ok(())).unwrap();
+}
+
+#[test]
+fn opaque_reference_is_exact_and_never_a_native_path() {
+    let path = format!("android-saf:{A}.chm");
+    assert_eq!(
+        Handle::parse(Path::new(&path)).unwrap().path(),
+        Path::new(&path)
+    );
+    for invalid in [
+        "content://some.provider/book".to_owned(),
+        "/data/local/private.chm".to_owned(),
+        format!("./{path}"),
+        format!("{path}/"),
+        path.to_uppercase(),
+        path.replace("-48d6", "-18d6"),
+        path.replace("-8677", "-0677"),
+        format!("{path}\0"),
+        format!("android-saf:{}.chm", "a".repeat(36)),
+    ] {
+        assert!(Handle::parse(Path::new(&invalid)).is_err());
+    }
+}
+
+#[test]
+fn positioned_reads_share_no_cursor_and_check_end_and_overflow() {
+    let path = sample("basic-utf8.chm");
+    let mut file = File::open(path).unwrap();
+    let mut observer = file.try_clone().unwrap();
+    file.seek(SeekFrom::Start(19)).unwrap();
+    let source = Source::new(file, None).unwrap();
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            threads.spawn(|| {
+                let mut bytes = [0; 4];
+                source.read_at(0, &mut bytes).unwrap();
+                assert_eq!(&bytes, b"ITSF");
+                for offset in [source.len() - 1, u64::MAX] {
+                    assert_eq!(
+                        source.read_at(offset, &mut bytes).unwrap_err().kind(),
+                        io::ErrorKind::UnexpectedEof
+                    );
+                }
+            });
+        }
+    });
+    assert_eq!(observer.stream_position().unwrap(), 19);
+}
+
+#[test]
+fn failed_or_unused_selections_never_register_or_replace_a_book() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let path = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+    let id = add(&host, &library, &path, None).unwrap().id;
+    let wrong = host.stage((B, sample("anchors.chm"))).unwrap();
+    assert!(matches!(
+        add(&host, &library, &wrong, Some(id.clone())),
+        Err(ApiError::InvalidInput)
+    ));
+    flush(&host);
+    assert!(host.open(&wrong).is_err());
+    assert_eq!(host.open(&path).unwrap().id, id);
+    let unused = host.stage((B, sample("anchors.chm"))).unwrap();
+    host.abandon(&unused);
+    flush(&host);
+    assert!(host.open(&unused).is_err());
+    provider.0.lock().unwrap().fail_commit = true;
+    let failed = host.stage((B, sample("anchors.chm"))).unwrap();
+    assert!(matches!(
+        add(&host, &library, &failed, None),
+        Err(ApiError::Io)
+    ));
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().discarded, [B, B, B]);
+    assert_eq!(library.snapshot().unwrap().0[0].path, path);
+}
+
+#[test]
+fn restart_reopens_verified_book_and_search_reports_changes_or_revocation() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("db");
+    let (path, id) = {
+        let (host, library, _) = setup(&provider, &db, temp.path());
+        let path = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+        let id = add(&host, &library, &path, None).unwrap().id;
+        flush(&host);
+        (path, id)
+    };
+    let (host, library, sessions) = setup(&provider, &db, temp.path());
+    assert_eq!(host.open(&path).unwrap().id, id);
+    let search = || {
+        let jobs = Arc::new(Jobs::default());
+        let generation = sessions.generation().unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "scope":{"type":"library"}, "query":"brass shutter", "exact":true, "limit":5
+        }))
+        .unwrap();
+        let job = jobs
+            .start(request, &sessions, &library, generation)
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            match jobs.status(&job, generation).unwrap() {
+                Status::Finished { result } => break serde_json::to_value(result).unwrap(),
+                Status::Running { .. } if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                _ => panic!("书库检索失败"),
+            }
+        }
+    };
+    assert_eq!(search()["groups"][0]["hits"][0]["path"], "/beacon.htm");
+    provider
+        .0
+        .lock()
+        .unwrap()
+        .paths
+        .insert(A.into(), sample("anchors.chm"));
+    assert!(matches!(host.open(&path), Err(ApiError::InvalidInput)));
+    assert_eq!(search()["unavailable_books"], serde_json::json!([id]));
+    provider.0.lock().unwrap().paths.remove(A);
+    assert!(matches!(host.open(&path), Err(ApiError::Io)));
+    assert_eq!(search()["unavailable_books"], serde_json::json!([id]));
+    assert!(provider.0.lock().unwrap().forgotten.is_empty());
+}
+
+#[test]
+fn relocation_and_removal_wait_for_reader_and_search_snapshot() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let first = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+    let reader = add(&host, &library, &first, None).unwrap();
+    let (books, search) = library.snapshot().unwrap();
+    let next = host.stage((B, sample("basic-utf8.chm"))).unwrap();
+    let second = add(&host, &library, &next, Some(reader.id.clone())).unwrap();
+    drop(reader);
+    flush(&host);
+    assert!(provider.0.lock().unwrap().forgotten.is_empty());
+    assert!(host.open(&first).is_err());
+    assert_eq!(search.open(&books[0]).unwrap().id, second.id);
+    drop(search);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A]);
+    library.remove(&second.id).unwrap();
+    flush(&host);
+    assert!(host.open(&next).is_err());
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A]);
+    drop(second);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A, B]);
+    assert!(sample("basic-utf8.chm").is_file());
+}

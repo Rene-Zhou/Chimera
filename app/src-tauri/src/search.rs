@@ -287,9 +287,9 @@ impl Jobs {
             let jobs = jobs.clone();
             let job_id = job_id.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let _usage = usage;
                 run_search(
                     &target,
+                    &usage,
                     request,
                     &index_root,
                     progress,
@@ -386,6 +386,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> ApiResult<()> {
 
 fn run_search(
     target: &Target,
+    usage: &crate::library::IndexUse,
     request: SearchInput,
     index_root: &Path,
     mut progress: Progress,
@@ -431,7 +432,7 @@ fn run_search(
             for saved in books {
                 check_cancelled(cancelled)?;
                 update(progress);
-                let result = match Book::open(&saved.path) {
+                let result = match usage.open(saved) {
                     Ok(book) if book.id == saved.id => {
                         find(&book, index_root, &query, cancelled, &|done, total| {
                             update(Progress {

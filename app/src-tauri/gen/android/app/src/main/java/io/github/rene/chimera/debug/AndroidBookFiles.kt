@@ -112,6 +112,16 @@ internal class AndroidBookFiles(
     @Synchronized
     fun forget(handle: String) = remove(handle)
 
+    /** 仅供宿主与完整书库快照对账。查询失败向上抛出，不能当作空集合。 */
+    @Synchronized
+    fun keptHandles(): Array<String> =
+        db.rawQuery("SELECT id FROM sources WHERE state='kept'", null).use { cursor ->
+            Array(cursor.count) {
+                check(cursor.moveToNext())
+                cursor.getString(0)
+            }
+        }
+
     private data class Entry(val uri: Uri?, val managed: Boolean, val pending: Boolean)
 
     private fun lookup(id: String, includeDropping: Boolean = false): Entry? =
