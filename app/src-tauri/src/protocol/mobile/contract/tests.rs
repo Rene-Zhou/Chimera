@@ -148,3 +148,154 @@ fn capture_and_reveal_must_use_bookless_page_locators() {
         .is_err()
     );
 }
+
+#[test]
+fn bridge_locators_agree_in_capture_reveal_position_selection_and_headings() {
+    let wire = samples();
+    let current = &wire["reader_mount"]["result"][0];
+    for (key, valid) in [("valid", true), ("invalid", false)] {
+        for locator in wire["bridge"][key]["locators"].as_array().unwrap() {
+            let capture = json!({"position":"captured","locator":locator});
+            assert_eq!(
+                serde_json::from_value::<ReaderUnload>(capture).is_ok(),
+                valid,
+                "capture {locator}"
+            );
+            let reveal = json!({"current":current,"seq":1,"change":{"kind":"content","message":{
+                "type":"reveal","payload":{"requestId":1,"locator":locator,"highlight":false}
+            }}});
+            assert_eq!(
+                serde_json::from_value::<Update>(reveal).is_ok(),
+                valid,
+                "reveal {locator}"
+            );
+            for message in [
+                json!({"type":"position","payload":{"locator":locator}}),
+                json!({"type":"selection","payload":{"text":"x","locator":locator}}),
+                json!({"type":"ready","payload":{"path":"/index.htm","query":null,"title":"",
+                    "headings":[{"level":1,"text":"x","locator":locator}]}}),
+            ] {
+                let event = json!({"kind":"content","current":current,"seq":1,"message":message});
+                assert_eq!(
+                    serde_json::from_value::<ReaderEvent>(event).is_ok(),
+                    valid,
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bridge_headings_require_css_and_levels_one_through_six() {
+    let wire = samples();
+    for (key, valid) in [("valid", true), ("invalid", false)] {
+        for heading in wire["bridge"][key]["headings"].as_array().unwrap() {
+            let ready = json!({"type":"ready","payload":{
+                "path":"/index.htm","query":null,"title":"","headings":[heading]
+            }});
+            assert_eq!(
+                serde_json::from_value::<FromContent>(ready).is_ok(),
+                valid,
+                "{heading}"
+            );
+        }
+    }
+}
+
+#[test]
+fn bridge_swipe_has_bounded_delta_and_only_accepts_wheel_true_or_absent() {
+    let wire = samples();
+    for (key, valid) in [("valid", true), ("invalid", false)] {
+        for payload in wire["bridge"][key]["swipes"].as_array().unwrap() {
+            let swipe = json!({"type":"swipe","payload":payload});
+            assert_eq!(
+                serde_json::from_value::<FromContent>(swipe).is_ok(),
+                valid,
+                "{payload}"
+            );
+        }
+    }
+}
+
+#[test]
+fn locator_progress_rejects_non_finite_values_before_json_conversion() {
+    use serde::de::value::F64Deserializer;
+    for n in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(progress(F64Deserializer::<serde_json::Error>::new(n)).is_err());
+    }
+}
+
+#[test]
+fn locator_length_limits_use_utf16_units() {
+    for (field, limit) in [("fragment", 1024), ("css", 1024), ("exact", 16384)] {
+        let value = "😀".repeat(limit / 2);
+        let mut locator = json!({"path":"/index.htm"});
+        let text = if field == "exact" {
+            &mut locator["quote"][field]
+        } else {
+            &mut locator[field]
+        };
+        *text = json!(value);
+        assert!(serde_json::from_value::<PageLocator>(locator.clone()).is_ok());
+        let text = if field == "exact" {
+            &mut locator["quote"][field]
+        } else {
+            &mut locator[field]
+        };
+        *text = json!(format!("{value}x"));
+        assert!(serde_json::from_value::<PageLocator>(locator).is_err());
+    }
+}
+
+#[test]
+fn unmount_before_load_destroys_the_reservation_without_messaging_the_parent() {
+    let wire = samples();
+    for current in [
+        &wire["reader_mount"]["result"][0],
+        &wire["reader_update"]["result"][0],
+    ] {
+        for capture in [true, false] {
+            let request =
+                serde_json::from_value(json!({"current":current, "capture":capture})).unwrap();
+            let mut delivery = DocumentDelivery::Reserved;
+            assert!(matches!(
+                delivery.begin_unmount(&request),
+                Ok(UnmountAction::Destroy(ReaderUnload::None {}))
+            ));
+            assert!(
+                delivery
+                    .send_load(|| panic!("迟到布局不可恢复已注销的文档"))
+                    .is_err()
+            );
+            assert!(delivery.begin_unmount(&request).is_err());
+        }
+    }
+}
+
+#[test]
+fn sent_load_allows_one_unload_even_before_ready_and_failed_send_is_terminal() {
+    let mut request: Unmount =
+        serde_json::from_value(samples()["reader_unmount"]["args"][0]["request"].clone()).unwrap();
+    for capture in [true, false] {
+        request.capture = capture;
+        let mut delivery = DocumentDelivery::Reserved;
+        delivery.send_load(|| Ok(())).unwrap();
+        assert!(delivery.send_load(|| panic!("不能重复发送 load")).is_err());
+        assert!(matches!(delivery.begin_unmount(&request),
+            Ok(UnmountAction::SendUnload { capture: flag }) if flag == capture));
+        assert!(delivery.begin_unmount(&request).is_err());
+    }
+
+    let mut failed = DocumentDelivery::Reserved;
+    assert_eq!(
+        failed.send_load(|| Err(ApiError::ContentUnavailable)),
+        Err(ApiError::ContentUnavailable)
+    );
+    assert!(
+        failed
+            .send_load(|| panic!("交付失败后不可重新发送"))
+            .is_err()
+    );
+    assert!(failed.begin_unmount(&request).is_err());
+}

@@ -254,6 +254,43 @@ struct Unmount {
     capture: bool,
 }
 
+/// 每次预留 doc 都从 Reserved 开始。视图线程先核对身份、版本和隐藏布局，
+/// 再串行执行发送或注销。此状态只决定能否下发命令，不改变资源授权。
+enum DocumentDelivery {
+    Reserved,
+    Sent,
+    Revoked,
+}
+
+enum UnmountAction {
+    Destroy(ReaderUnload),
+    SendUnload { capture: bool },
+}
+
+impl DocumentDelivery {
+    /// post 返回成功表示原生通道已接收 load，不等待父页 loading / ready。
+    fn send_load(&mut self, post: impl FnOnce() -> ApiResult<()>) -> ApiResult<()> {
+        if !matches!(self, Self::Reserved) {
+            return Err(ApiError::SessionClosed);
+        }
+        *self = Self::Revoked;
+        post()?;
+        *self = Self::Sent;
+        Ok(())
+    }
+
+    /// 先使布局回调失效。已下发的文档只保留独立的卸载回执身份。
+    fn begin_unmount(&mut self, request: &Unmount) -> ApiResult<UnmountAction> {
+        match std::mem::replace(self, Self::Revoked) {
+            Self::Reserved => Ok(UnmountAction::Destroy(ReaderUnload::None {})),
+            Self::Sent => Ok(UnmountAction::SendUnload {
+                capture: request.capture,
+            }),
+            Self::Revoked => Err(ApiError::SessionClosed),
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "position", rename_all = "lowercase", deny_unknown_fields)]
 enum ReaderUnload {
@@ -311,37 +348,76 @@ enum FindDirection {
     Prev,
 }
 
-// 省略可选字段与显式传 null 不等价。
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
+// 与 bridge/validate.ts 一致，长度按 UTF-16 码元计。可选字段缺失才走 default，
+// 显式 null 由字段反序列化器拒绝。PageLocator 不借用带 book 的 Locator 或收窄精度。
+fn page_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let path = String::deserialize(d)?;
+    if !path.starts_with('/')
+        || path.encode_utf16().count() > 4096
+        || path.bytes().any(|b| b == b'#' || b.is_ascii_control())
+    {
+        return Err(D::Error::custom("无效的正文路径"));
+    }
+    Ok(path)
+}
+
+fn locator_text<'de, D: Deserializer<'de>, const MIN: usize>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = String::deserialize(d)?;
+    if !(MIN..=1024).contains(&value.encode_utf16().count()) {
+        return Err(D::Error::custom("无效的定位文本长度"));
+    }
+    Ok(Some(value))
+}
+
+fn locator_quote<'de, D: Deserializer<'de>>(d: D) -> Result<Option<TextQuote>, D::Error> {
+    let quote = TextQuote::deserialize(d)?;
+    if quote.exact.is_empty()
+        || [&quote.prefix, &quote.exact, &quote.suffix]
+            .iter()
+            .any(|s| s.encode_utf16().count() > 16384)
+    {
+        return Err(D::Error::custom("无效的定位引用"));
+    }
+    Ok(Some(quote))
+}
+
+fn progress<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let n = f64::deserialize(d)?;
+    if !(0.0..=1.0).contains(&n) {
+        return Err(D::Error::custom("无效的阅读进度"));
+    }
+    Ok(Some(n))
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PageLocator {
+    #[serde(deserialize_with = "page_path")]
     path: String,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "locator_text::<_, 0>"
     )]
     fragment: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "locator_text::<_, 1>"
     )]
     css: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "locator_quote"
     )]
     quote: Option<TextQuote>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
+        deserialize_with = "progress"
     )]
     progress: Option<f64>,
 }
@@ -349,9 +425,42 @@ struct PageLocator {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Heading {
+    #[serde(deserialize_with = "heading_level")]
     level: u8,
     text: String,
+    #[serde(deserialize_with = "heading_locator")]
     locator: PageLocator,
+}
+
+fn heading_level<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let level = u8::deserialize(d)?;
+    if !(1..=6).contains(&level) {
+        return Err(D::Error::custom("无效的标题级别"));
+    }
+    Ok(level)
+}
+
+fn heading_locator<'de, D: Deserializer<'de>>(d: D) -> Result<PageLocator, D::Error> {
+    let locator = PageLocator::deserialize(d)?;
+    if locator.css.is_none() {
+        return Err(D::Error::custom("标题位置缺少 css"));
+    }
+    Ok(locator)
+}
+
+fn swipe_delta<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let n = f64::deserialize(d)?;
+    if !n.is_finite() || n.abs() > 100_000.0 {
+        return Err(D::Error::custom("无效的滑动距离"));
+    }
+    Ok(n)
+}
+
+fn swipe_wheel<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    if !bool::deserialize(d)? {
+        return Err(D::Error::custom("wheel 只能为 true 或省略"));
+    }
+    Ok(Some(true))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -381,6 +490,7 @@ enum ScrollDirection {
 )]
 enum FromContent {
     Ready {
+        #[serde(deserialize_with = "page_path")]
         path: String,
         #[serde(deserialize_with = "query")]
         query: Option<String>,
@@ -421,12 +531,13 @@ enum FromContent {
         alt: bool,
     },
     Swipe {
+        #[serde(deserialize_with = "swipe_delta")]
         delta_x: f64,
         end: bool,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
-            deserialize_with = "present"
+            deserialize_with = "swipe_wheel"
         )]
         wheel: Option<bool>,
     },

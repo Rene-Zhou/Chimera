@@ -8,7 +8,7 @@
 | --- | --- |
 | 主窗口 | 以 `c42e0d8` 的 `ReadingSurface.tsx`、`reader/surface.ts` 为放置入口。手机与宽屏共用一个适配器。接入 `native` 时不再创建 `ContentFrame`，保留桌面的 `web` 路径。主窗口持有标签、历史、命令判定和持久化。 |
 | Rust 宿主 | 沿用 [会话与窗口授权](../app/src-tauri/SECURITY.md)。持有唯一活动视图、原生实例、授权代次和有界队列。将已解析目标转成内部页面地址，复核交付与撤销。系统事件归主窗口。 |
-| iOS / Android | 分别参照 `153002a` 的 `ReaderAdapter / ReaderWire / RustBook` 和 `2f471d2` 的 `ReaderChannel / ReaderProbe / ChmResources`。实现同级原生视图、布局与输入、固定父页收发、系统事件和独立资源适配。验收包的固定书目和调试按钮不进入产品。 |
+| iOS / Android | 分别参照 `153002a` 的 `ReaderAdapter / ReaderWire / RustBook` 和 `de73ea7` 的 `ReaderChannel / ReaderProbe / ChmResources`。实现同级原生视图、布局与输入、固定父页收发、系统事件和独立资源适配。验收包的固定书目和调试按钮不进入产品。 |
 
 ## 主窗口调用
 
@@ -40,7 +40,17 @@
 | `theme` | 发 `theme{doc,theme,background}`。绑定内按递增 requestId 跟踪最新主题。 |
 | `confirm` | 仅同一目标自行重载并重新核对后，发 `confirm{doc,load}`。 |
 | `content` | 仅已 ready 的当前端口可收 `content{doc,load,message}`。message 限 [bridge v1](../app/bridge/protocol.ts) 的 reveal、find 和 requestPosition。reveal 只定位当前页，PageLocator 禁止 book。 |
-| unmount | 立即停用，发 `unload{doc,capture}`，限定时间完成销毁。 |
+| unmount | 立即停用。仅已向父页发出 load 的文档才发 `unload{doc,capture}`。预留期间直接销毁。 |
+
+### 文档预留、交付和失败
+
+原生在同一视图线程上串行处理布局回调、下发 load 和注销。主窗口收到的 doc 表示宿主已预留身份。父页只知道实际下发过的 doc。按以下顺序决定是否可以发送。
+
+| 状态 | 可执行动作与收尾 |
+| --- | --- |
+| 已预留 | 首次挂载或换页预留后，旧页立即失效。仅当前身份最新的非空隐藏布局实际生效，才能交付一次 load。仅排入队列、收到 `layout:null` 或返回更新结果都不能交付。此时收到 unmount，立即撤销预留、取消布局任务和待发消息，直接销毁视图，销毁后返回 `{position:"none"}`，即使请求了 capture 也不发 unload。不向父页补发旧 doc 的命令。 |
+| 已下发 | 在核对身份和布局版本后，将 load 交给原生发送通道。该通道接受发送时即进入此态，无需等到 loading 或 ready。先下发、后注销时按下文发送一次 unload 并限时收尾。重复布局确认不能再次发 load。 |
+| 失败或已撤销 | 下发失败、交付归属不明、布局超时或收到父页 failed，均隐藏并注销，销毁视图。已返回身份的失败经 closed 通知主窗口，尚未返回身份则拒绝该请求。不得猜测父页的 doc 来取位。所有迟到布局、发送回调和正文消息均失效，重试须用新 bind。 |
 
 **资源通路独立。** Swift / Kotlin 仅在本实例内经私有 C / JNI 适配器使用[资源宿主](../tools/mobile-reader-host/README.md)的 submit、wait、claim_head、read_chunk、cancel、release 语义。按身份和任务编号核对每次领取与实际交付。停止先移除任务再取消，流关闭幂等释放，已发头的流失效即中断。不得经 IPC、事件队列、JSON 或 Base64 交付书页字节。移动主窗口的协议、导航及工作队列保持关闭。
 
@@ -59,31 +69,40 @@
 2. **独立队列。** 单批至多 32 条、序列化后至多 256 KiB UTF-8。窗口控制优先，阅读队列保留父页先后次序，最多 128 条且合计 1 MiB。仅合并同身份连续的 position、scroll、selection，不越过确认或终态。当前身份在入队和取出时各核对一次。撤销时丢弃旧阅读事件，仅允许发该绑定的关闭通知，绝不清掉窗口事件。控制消息无法入队、单条过大或丢失影响顺序的批次时关闭对应视图，保留系统队列。父页本身的限流、原生解析前的长度限制和 UI 的限流继续生效。不使用 Channel、事件广播或正文可见的分派器。
 3. **系统事件独立应答。** 原生将已提交的返回、生命周期保存登记在当前主窗口代次，分别带一次性随机 id。每类至多一个待答，保存合并到最新快照，返回处理中不重复提交同一手势。轮询持续返回未结事件，主窗口按 id 只处理一次，缓存处理结果，在下一次 poll 的 reply 交回同类别及 id。两类同时就绪时先回返回，再回保存。Rust 只消费匹配的首份回执，重复、过期或跨代回执无副作用。视图销毁不注销系统事件。原生必须允许无视图的窗口接收系统操作。
 4. **返回。** 禁止阅读 WebView 的原生历史手势。宿主独占系统边缘手势，取消对应 swipe，预测性返回仅提交时发一次 back。主窗口走已有可取消 `chimera-back` / `systemBack()` **一次**，按对话框、浮层、手机路由或宽屏历史规则处理。回 `handled:true` 即结束，明确 `false` 才由原生执行一次平台默认行为。未建立窗口监听前由平台直接处理。已投递却无回执时不得再弹一次历史。超时解除等待并上报窗口失联，后续返回由系统接管至窗口恢复。阅读视图不能拦截、确认或吞掉系统返回。
-5. **保存。** 原生失焦立即隐藏并禁止触摸。主窗口保存标签、历史及已核对的 `BookId + Locator + query`。有活动页且时间允许时先用 requestPosition 限时取位，失败保留最近有效位置。无活动页也保存壳层状态。只有持久化成功才回 `saved:true`。独立的 `position_set` 只收 Locator，查询串跟随原有标签快照。系统可能直接挂起进程，继续沿用日常位置保存。系统回执等待上限为 1 秒或平台给出的更短时限，不阻塞 UI 线程。超时不宣称已保存。窗口重载使旧回执失效。
+5. **保存。** 原生失焦立即隐藏并禁止触摸。按下节排除预载会话后，主窗口保存标签、历史和已核对的位置，原始查询串跟随标签快照。有活动页且时间允许时用 requestPosition 限时取位，失败保留最近有效位置。无活动页也保存壳层状态。只有持久化成功才回 `saved:true`。系统可能直接挂起进程，继续沿用日常位置保存。系统回执等待上限为 1 秒或平台给出的更短时限，不阻塞 UI 线程。超时不宣称已保存，也不取消已提交的首次阅读写入。窗口重载使旧回执失效。
+
+### 书籍主页预载与首次阅读
+
+沿用 [cd48e17 的打开与位置命令](../app/ipc/commands.ts)，无需给四个候选命令添加保存参数。
+
+1. 只有书籍主页预载传 `open_book({ path, expectedBook, recordOpen:false, locator? })`，书须仍在库且路径匹配。位置失效时只去掉 locator，保留 `expectedBook` 和 `recordOpen:false`，不更新原时间和位置。迟到且不再需要的结果关闭会话。
+2. 加入标签前按 **session** 标记预载。同一 BookId 的正常阅读会话不受影响。首次写入成功前，预载会话不进入普通位置写入、最近页面或 `session.tabs` 快照。切换外壳、卸载取位、失焦、系统保存和退出均执行相同过滤。隐藏预排版、ready、父页 shown 和后台收到 position 都不能单独触发首次阅读。
+3. 当前阅读容器已收到有效的可见布局确认，且已取得对应标签、会话、doc、load、路径和原始查询的同页位置时，立即按 BookId 与普通写入共用串行队列提交 `position_set({ locator, firstReadSession: session })`。由主窗口补 book。短页主动请求位置，不等待滚动、节流或 pagehide。每会话首次提交至多一个在途，时间与位置一起写入。主动关闭会话前等待该写入结束，再调用 `close_session`。
+4. 成功后只解除该 session 的预载标记，刷新书库和标签快照。后续位置仅传 locator。保留排队期间更新的位置，不能让迟到回执清除其他会话的标记或覆盖新位置。失败时严禁删掉 firstReadSession 降级重发。`storage` 回滚后可用同一有效会话和最新位置重试。`session_closed` 终止旧会话，`not_found` 重新核对书库归属，`invalid_input` 复核位置、书籍及首次提交状态。
 
 ## 注销和恢复
 
-- 切页前按需取位。换书、换标签、移除视图时先停止旧视图的更新与输入，令旧显示确认失效。Rust 串行核对 unmount 的 current，进入卸载态，暂停新资源并取消在途任务。只保留父页收尾信道。取位上限沿用父页 200 ms，外层卸载上限 1 秒。主窗口不要先停止轮询或先关闭会话。
-- **卸载与重载竞态。** 若父页已收到 unload，之后 iframe load 可直接产生 unloaded。若 loading 已在路上，卸载态仅对同 bind、同 doc、紧邻的下一 load 推进待收尾身份，以便核对 unloaded。此时丢弃旧取位，绝不换绑资源、确认新文档、恢复交互或重新显示。首次 iframe load 前的 failed / unloaded 允许省略 load。不能核对则强制销毁。未发起卸载就已换代时，旧请求不得撤销新视图，主窗口以当前身份收尾。
+- 切页前按需取位。换书、换标签、移除视图时先停止旧视图的更新与输入，令旧显示确认失效。Rust 串行核对 unmount 的 current，暂停新资源并取消在途任务。预留期间按上表直接销毁。已下发 load 时进入卸载态，只保留父页收尾信道。取位上限沿用父页 200 ms，外层卸载上限 1 秒。主窗口不要先停止轮询或先关闭会话。
+- **卸载与重载竞态。** 对齐 Android `de73ea7`。发 unload 时另存待收尾的 unloadLoad，活动 load 保持不变。若父页已收到 unload，之后 iframe load 可直接产生 unloaded。若已收到首次 loading，随后在卸载中收到同 bind、同 doc 且 load 紧邻 unloadLoad 的 loading，仅推进 unloadLoad 和已接收序号。忽略跳号和旧回执。此后旧、新 load 的 position 和显示通知均弃用，只接受匹配最新 unloadLoad 的一次 unloaded 或 failed。绝不换绑资源、确认新文档、恢复交互或重新显示。仅首载且首次 iframe load 前的 failed / unloaded 允许省略 load。超时强制销毁。未发起卸载就已换代时，旧请求不得撤销新视图，主窗口以当前身份收尾。
 - 仅原加载当前端口的合法 position 且收齐对应 `unloaded(captured)` 才随结果返回 PageLocator。v1 没有位置请求编号，captured 仅说明限时内收到了位置。主窗口按发起时的标签、会话、页和查询复核后补 book。无请求或无可取位置为 none，超时为 timeout，撤销或被重载打断为 aborted。其余结果都保留旧快照。
 - 正常结束或超时均先在注册表注销、取消票据、禁止领取，再移除监听与端口、销毁原生视图，最后才完成 unmount。释放和取消幂等。销毁未确认时禁止挂载下一份。窗口重载、close_session、进程退出或失去后端时强制撤销优先，不等待取位。注销后的回调不能再交付。窗口重载还清空会话并推进窗口代次。
 - 恢复先核对书籍身份，按需用 `open_book(expectedBook, locator)` 重新开书，位置失败仍保留 expectedBook，再解析原始查询并用新绑定定位。禁止恢复原生 WebView 历史。地址、凭证、端口、句柄和握手信息不进入快照或日志。
 
 ## 验收与启用缺口
 
-下列命令只验证契约和现有回归。TS 验证正反类型，Node 比对样本，Rust 对相同样本反序列化并回写，使用 A 层合成书校验双端目标。测试没有驱动原生生命周期、队列或 UI。
+下列命令只验证契约和现有回归。TS 验证正反类型，Node 将同一批向量交给主窗口现有的 `parsePageLocator` 和 `parseContentMessage`，Rust 在取位、定位、选区、位置和标题中复用校验。两侧直接测试 JSON 不能表示的非有限进度。Rust 另用 A 层合成书校验双端目标，断言预留期间注销、发送失败和已发送但未 ready 时的收尾动作。测试没有驱动原生生命周期、队列或 UI。
 
 ```sh
 export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
-pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/mobile-reader.test.ts
-node --test app/ipc/mobile-reader.test.mjs
+pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts ../ipc/mobile-reader.test.ts
+node --test app/ipc/commands.test.mjs app/ipc/mobile-reader.test.mjs
 cargo test -j 2 -p chimera-app --lib protocol::mobile::contract::
 cargo fmt --check
 cargo clippy --workspace -j 2 -- -D warnings
 cargo test --workspace -j 2
 ```
 
-本包本地验收（基线 `36ae240`）通过严格类型检查、格式检查和 Clippy。Node 样本比对 1 项通过，Rust 定向测试 6 项通过。工作区含定向测试共 448 项通过、0 项失败、5 项忽略。调试构建使用既有 UI 占位页。
+本包合入 `cd48e17` 后通过严格类型检查、格式检查和 Clippy。新增回归在修复前分别复现负进度、零级标题和 `wheel:false` 被接受的问题。修复后 Node 契约测试 7 项通过（其中移动阅读 3 项），Rust 定向测试 13 项通过。工作区含定向测试共 464 项通过、0 项失败、5 项忽略。调试构建使用既有 UI 占位页。
 
 正式启用前需逐端独立安全评审和最低版本、当前版本实测。不得翻转移动主窗口的 `CONTENT_ENABLED`。后续分别接入已就绪的阅读后端、主窗口授权、原生打包和生命周期，任一缺失均保持关闭。
 

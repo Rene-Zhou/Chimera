@@ -84,12 +84,12 @@ export type ReaderUnload =
 
 /** 仅限获授权的本地主窗口。每个命令仅接收一个 request，失败沿用 CommandError。 */
 export interface MobileReaderCommands {
-  /** 建立唯一隐藏视图。返回身份不代表页面已可读。 */
+  /** 建立唯一隐藏视图并预留 doc。当前隐藏布局生效后才向父页下发 load。 */
   reader_mount: { args: { request: { session: SessionId; page: ReaderPage } }; result: ReaderId };
-  /** seq 在整个 bind 内递增。只有 load 成功才返回新的 doc。 */
+  /** seq 在整个 bind 内递增。仅接受换页请求时返回新预留的 doc。 */
   reader_update: { args: { request: { current: ReaderId; seq: number; change: ReaderChange } }; result: ReaderId };
   /** 按窗口单飞轮询，即使未挂载也继续接收和确认系统事件。 */
   reader_poll: { args: { request: { reply: WindowReply | null } }; result: ReaderEvent[] };
-  /** 限时取位后撤销并销毁。逻辑会话由 close_session 另行关闭。 */
+  /** 预留期取消布局并销毁，返回 none。已下发 load 时限时收尾。逻辑会话另行关闭。 */
   reader_unmount: { args: { request: { current: ReaderId; capture: boolean } }; result: ReaderUnload };
 }

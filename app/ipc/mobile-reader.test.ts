@@ -1,3 +1,4 @@
+import type { ContentToHost, Heading, PageLocator } from "../bridge/protocol";
 import type { Commands, SessionId } from "./commands";
 import type { MobileReaderCommands, ReaderChange, ReaderEvent, ReaderPage, ReaderUnload } from "./mobile-reader";
 
@@ -52,7 +53,9 @@ export const samples = {
     args: [
       { request: { current, seq: 1, change: { kind: "layout", layout } } },
       { request: { current, seq: 2, change: { kind: "layout", layout: null } } },
-      { request: { current, seq: 3, change: { kind: "load", page: { ...page, query, theme: { ...theme, requestId: 3 }, reveal: null } } } },
+      { request: { current, seq: 3, change: { kind: "load", page: {
+        ...page, query, locator: { book: page.locator.book, path: position.path }, theme: { ...theme, requestId: 3 }, reveal: null,
+      } } } },
       { request: { current: next, seq: 4, change: { kind: "theme", background: "#101010", theme: {
         css: "", requestId: 4, remap: { paper: "#101010", ink: "#dddddd", link: "#aaaaff", dark: true },
       } } } },
@@ -82,6 +85,38 @@ export const samples = {
   args: MobileReaderCommands[K]["args"][];
   result: MobileReaderCommands[K]["result"][];
 } };
+
+// Rust 和主窗口校验器共用的字段向量。NaN 和无穷值无法用 JSON 表示，另在两侧直接传值。
+const at = { path: position.path, css: "h1" };
+const heading = { level: 1, text: "Example", locator: at } as const;
+type Swipe = Extract<ContentToHost, { type: "swipe" }>["payload"];
+export const bridge = {
+  valid: {
+    locators: [{ ...at, progress: 0 }, { ...at, progress: 1, quote: { exact: "字" } }] satisfies PageLocator[],
+    headings: [heading, { ...heading, level: 6 }] satisfies Heading[],
+    swipes: [{ deltaX: -100000, end: true }, { deltaX: 100000, end: false, wheel: true }] satisfies Swipe[],
+  },
+  invalid: {
+    locators: [
+      { ...at, progress: -0.00000001 }, { ...at, progress: 1.00000001 }, { ...at, progress: null },
+      { ...at, quote: { exact: "" } }, { ...at, css: "" }, { ...at, path: "relative" },
+    ],
+    headings: [
+      // @ts-expect-error 标题级别只允许 1 到 6
+      { ...heading, level: 0 },
+      // @ts-expect-error 超过六级
+      { ...heading, level: 7 },
+      // @ts-expect-error 标题必须带 css
+      { ...heading, locator: { path: position.path } },
+      { ...heading, locator: { ...at, css: "" } },
+    ] satisfies Heading[],
+    swipes: [
+      // @ts-expect-error 触摸手势须省略 wheel
+      { deltaX: 1, end: false, wheel: false },
+      { deltaX: 100001, end: true },
+    ] satisfies Swipe[],
+  },
+};
 
 // @ts-expect-error 不向现有客户端增加命令
 const registered: keyof Commands = "reader_mount";
