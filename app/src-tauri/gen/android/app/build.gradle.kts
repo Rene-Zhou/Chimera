@@ -17,6 +17,10 @@ val tauriProperties = Properties().apply {
 val distribution = providers.gradleProperty("chimeraDistribution").orNull == "true"
 val safSmoke = providers.gradleProperty("chimeraSafSmoke").orNull == "true"
 val compositionSmoke = providers.gradleProperty("chimeraCompositionSmoke").orNull == "true"
+val readerSmoke = providers.gradleProperty("chimeraReaderSmoke").orNull == "true"
+require(!readerSmoke || (!safSmoke && !compositionSmoke && !distribution)) {
+    "chimeraReaderSmoke cannot be combined with chimeraSafSmoke, chimeraCompositionSmoke or chimeraDistribution"
+}
 require(!compositionSmoke || (!safSmoke && !distribution)) {
     "chimeraCompositionSmoke cannot be combined with chimeraSafSmoke or chimeraDistribution"
 }
@@ -34,6 +38,28 @@ android {
     }
     if (distribution) {
         sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
+    }
+    if (readerSmoke) {
+        val probe = file("../../../../../tools/mobile-android/reader")
+        val readerAssets = tasks.register<Sync>("copyReaderSmokeAssets") {
+            from("../../../../mobile-reader/www") {
+                include("index.android.html", "reader.js", "reader.css")
+            }
+            val bridge = file("../../../../bridge/dist/_chimera/bridge.js")
+            inputs.file(bridge)
+            from(bridge)
+            from(probe.resolve("sample"))
+            into(layout.buildDirectory.dir("readerSmokeAssets/reader"))
+        }
+        sourceSets["debug"].apply {
+            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
+            java.srcDir(probe.resolve("java"))
+            manifest.srcFile(probe.resolve("AndroidManifest.xml"))
+            assets.srcDir(layout.buildDirectory.dir("readerSmokeAssets").get().asFile)
+        }
+        sourceSets["testDebug"].java.srcDir(probe.resolve("test"))
+        tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn(readerAssets) }
+        buildTypes.getByName("debug").applicationIdSuffix = ".reader"
     }
     if (compositionSmoke) {
         sourceSets["debug"].apply {
