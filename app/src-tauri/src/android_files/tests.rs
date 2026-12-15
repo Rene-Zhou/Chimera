@@ -425,6 +425,51 @@ fn view_failures_only_report_error_codes_and_reclaim_staged_files() {
 }
 
 #[test]
+fn view_deadline_is_checked_while_the_next_copy_is_blocked() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let (views, queue) = view_queue();
+    views
+        .begin()
+        .unwrap()
+        .import(&host, (A, sample("basic-utf8.chm")));
+    let deadline = host
+        .call(|worker| Ok(worker.pending[&Handle::new(A)?].deadline))
+        .unwrap();
+    queue.url("file:///tmp/other.chm");
+
+    let (entered, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    provider.0.lock().unwrap().staging = Some((entered, paused));
+    let requests = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            views
+                .begin()
+                .unwrap()
+                .import(&host, (B, sample("anchors.chm")))
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        let batch = queue.drain_with_clock(|| deadline);
+        resume.send(()).unwrap();
+        batch
+    });
+    assert!(matches!(requests.as_slice(),
+        [crate::open_requests::OpenRequest::File { path }] if path == Path::new("/tmp/other.chm")));
+    host.call(move |worker| {
+        worker.expire(deadline);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(provider.0.lock().unwrap().discarded, [A]);
+    assert!(matches!(queue.drain().as_slice(),
+        [crate::open_requests::OpenRequest::File { path }] if path == &Handle::new(B).unwrap().path()));
+    views.close(&host);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().discarded, [A, B]);
+}
+
+#[test]
 fn view_expiry_reclaims_queued_evicted_and_drained_requests() {
     let provider = Provider::default();
     let temp = tempfile::tempdir().unwrap();

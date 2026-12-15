@@ -115,9 +115,7 @@ internal class AndroidBookFiles(
 
     /** 仅撤销本次没有被接纳的选择，不能意外释放已登记句柄。 */
     @Synchronized
-    fun discard(handle: String) {
-        if (lookup(handle)?.pending == true) remove(handle)
-    }
+    fun discard(handle: String) = remove(handle, allowKept = false)
 
     /** 宿主确认句柄无在读、搜索、重加等引用后才可调用。 */
     @Synchronized
@@ -133,16 +131,18 @@ internal class AndroidBookFiles(
             }
         }
 
-    private data class Entry(val uri: Uri?, val managed: Boolean, val pending: Boolean)
+    private data class Entry(val uri: Uri?, val managed: Boolean, val kept: Boolean)
 
     private fun lookup(id: String, includeDropping: Boolean = false): Entry? =
         db.rawQuery("SELECT uri, managed, state FROM sources WHERE id=?", arrayOf(id)).use {
             if (!it.moveToFirst() || (!includeDropping && it.getString(2) == "dropping")) null
-            else Entry(it.getString(0)?.let(Uri::parse), it.getInt(1) != 0, it.getString(2) == "pending")
+            else Entry(it.getString(0)?.let(Uri::parse), it.getInt(1) != 0, it.getString(2) == "kept")
         }
 
-    private fun remove(id: String) {
+    private fun remove(id: String, allowKept: Boolean = true) {
         val entry = lookup(id, includeDropping = true) ?: return
+        // 删除中断会留下 dropping，重试须继续清理，不能把已提交的句柄当作临时副本。
+        if (entry.kept && !allowKept) return
         db.execSQL("UPDATE sources SET state='dropping' WHERE id=?", arrayOf(id))
         for (file in listOf(partial(id), local(id))) {
             if (file.exists() && !file.delete()) throw IOException("Cannot remove book copy")

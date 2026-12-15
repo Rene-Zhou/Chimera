@@ -471,6 +471,31 @@ class AndroidBookFilesTest {
         }
     }
 
+    @Test fun discardRetriesFailedRemovalButLeavesKeptCopiesAlone() {
+        files(seek = false).use { books ->
+            val id = books.stage(picked)
+            val copy = File(root, "$id.chm")
+            val blocker = File(root, "$id.part/child")
+            check(blocker.parentFile!!.mkdir())
+            blocker.writeText("busy")
+            assertThrows(IOException::class.java) { books.discard(id) }
+            assertTrue(copy.isFile)
+            assertThrows(IOException::class.java) { books.open(id) }
+            check(blocker.delete())
+            books.discard(id)
+            assertFalse(copy.exists())
+            assertFalse(blocker.parentFile!!.exists())
+            books.discard(id)
+
+            val kept = books.stage(picked)
+            books.commit(kept)
+            books.discard(kept)
+            assertTrue(File(root, "$kept.chm").isFile)
+            assertTrue(kept in books.keptHandles())
+            books.forget(kept)
+        }
+    }
+
     @Test fun nonSeekableSourceAndInterruptedSelectionAreReclaimed() {
         val id = files(seek = false).use { it.stage(picked) }
         assertFalse(granted())

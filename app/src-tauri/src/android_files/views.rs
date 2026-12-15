@@ -136,7 +136,7 @@ impl Import {
             match result {
                 Ok(id) => {
                     *entry = Some(id);
-                    self.views.queue.android_view(Ok(handle.path()));
+                    self.views.queue.android_view(Ok((handle.path(), deadline)));
                     return;
                 }
                 Err(error) => self.views.queue.android_view(Err(error)),
