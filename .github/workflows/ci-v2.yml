@@ -89,6 +89,69 @@ jobs:
         run: pnpm typecheck
       - name: 测试
         run: pnpm test
+      - name: 移动阅读器独立检查与双浏览器测试
+        shell: bash
+        run: |
+          # pnpm test 已构建 bridge，移动阅读器不属于 pnpm workspace。
+          test -s app/bridge/dist/_chimera/bridge.js
+          cd app/mobile-reader
+          bin=../bridge/node_modules/.bin
+          "$bin/oxlint" --deny-warnings www/reader.js tests playwright.config.ts
+          "$bin/tsc" --noEmit -p tsconfig.json
+          export PLAYWRIGHT_JUNIT_OUTPUT_FILE="$RUNNER_TEMP/reader.xml"
+          "$bin/playwright" test -c playwright.config.ts --forbid-only --workers=1 \
+            --output "$RUNNER_TEMP/reader" --reporter=list,junit
+          python3 ../../tools/mobile-ci/check-tests.py reader "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"
+      - name: 移动性能工具单元测试
+        shell: bash
+        run: |
+          PYTHON_COLORS=0 python3 -B -m unittest discover -s tools/mobile-perf -v 2>&1 | tee "$RUNNER_TEMP/perf.log"
+          grep -E '^Ran [1-9][0-9]* tests? ' "$RUNNER_TEMP/perf.log"
+          grep -qE '\.\.\. ok$' "$RUNNER_TEMP/perf.log"
+
+  mobile:
+    name: 移动构建 (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Android
+            os: ubuntu-24.04
+          - platform: iOS
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CHIMERA_STATE_DIR: ${{ github.workspace }}/target/mobile-state
+      CHIMERA_CACHE_DIR: ${{ github.workspace }}/target/mobile-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 安装仓库固定的工具链与前端依赖
+        run: |
+          rustup toolchain install --no-self-update
+          pnpm install --frozen-lockfile
+      - name: Android ARM64 普通调试 APK 与 JVM 单元测试
+        if: matrix.platform == 'Android'
+        run: bash tools/mobile-ci/android.sh
+      - name: iOS ARM64 模拟器与真机未签名归档
+        if: matrix.platform == 'iOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: bash tools/mobile-ci/ios.sh
+      - name: 确认构建未改写依赖锁
+        run: git diff --exit-code -- Cargo.lock pnpm-lock.yaml
 
   app-smoke:
     strategy:
