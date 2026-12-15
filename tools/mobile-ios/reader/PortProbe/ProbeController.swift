@@ -13,6 +13,7 @@ final class ProbeController: UIViewController {
     private var stopping = false
     private var checks = 0, joins = 0, views = 0, observed = 0, layouts = 0, removed = 0
     private var phase = "初始化"
+    private var delayed = "等待迟到信封测试"
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -85,6 +86,7 @@ final class ProbeController: UIViewController {
             实例 \(views + (port?.created ?? 0))   ·   实际文档 \(observed + (port?.observed ?? 0))   ·   布局 \(layouts + (port?.applied ?? 0))   ·   移除 \(removed + (port?.destroyed ?? 0))   ·   后台退出 \(joins)
             系统超时  /  布局裁剪  /  Range  /  撤销  /  异步取位
             实测地址不符  /  换绑拒收  /  迟到销毁  /  重建
+            \(delayed)
             """
     }
 
@@ -117,6 +119,12 @@ final class ProbeController: UIViewController {
             try await system(first)
             try await reading(first)
             try await failures(first)
+            show("当前入口迟到信封")
+            let doc = try await first.delayedReady(reload: false)
+            let load = try await first.delayedReady(reload: true)
+            delayed = "旧 ready 约 320 KB · 换页 \(doc ? "seq 5" : "失败") · 重载 \(load ? "seq 5" : "失败")"
+            try expect(doc)
+            try expect(load)
             show("运行中断开窗口")
             try await first.mount()
             try await first.present()

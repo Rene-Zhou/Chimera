@@ -29,6 +29,8 @@ final class CheckedPort: ReaderPort {
     var rejectPartialInit = false
     var wrongDocument = false
     var holdRemoval = false
+    var holdContent = false
+    var heldURL: String?
     var held: ReaderKey?
     var oldOnRefusal: ReaderKey?
     var removed: ReaderKey?
@@ -38,6 +40,11 @@ final class CheckedPort: ReaderPort {
 
     override func deliver(_ key: ReaderKey, _ control: ReaderControl) -> Bool {
         onMain = onMain && Thread.isMainThread
+        // 迟到信封专项保留真实主帧握手。截住 load，避免真实正文与合成序列竞争。
+        if holdContent, control.kind == "post", let url = control.url {
+            heldURL = url
+            return true
+        }
         if rejectNext && control.kind == "rebind" {
             rejectNext = false
             oldOnRefusal = self.key
@@ -210,5 +217,61 @@ final class ProbeWindow {
         if let value = result as? String { return value }
         guard let value = (result as? Object)?["position"] as? String else { throw ReaderFailure.refused }
         return value
+    }
+}
+
+extension ProbeWindow {
+    /// 只排队原文。每次交付重新取当前入口，模拟 WebKit 在换绑后才通知同一处理器。
+    func delayedReady(reload: Bool) async throws -> Bool {
+        port.holdContent = true
+        defer {
+            port.holdContent = false
+            port.heldURL = nil
+        }
+        try await mount()
+        try layout(false)
+        try await until { $0["kind"] as? String == "layout" }
+        guard let initial = port.key, let bind = current["bind"] as? String,
+              let url = port.heldURL else { throw ReaderFailure.refused }
+        func envelope(_ seq: Int, _ fields: Object) throws -> String {
+            var event: Object = ["r": 1, "bind": bind, "seq": seq]
+            event.merge(fields) { _, new in new }
+            let data = try JSONSerialization.data(withJSONObject: event, options: .withoutEscapingSlashes)
+            return String(decoding: data, as: UTF8.self)
+        }
+        let heading: Object = ["level": 2, "text": String(repeating: "目录", count: 120),
+                               "locator": ["path": "/index.htm", "css": "body>h2"]]
+        let payload: Object = ["path": "/index.htm", "query": NSNull(), "title": "Anchors",
+                               "headings": Array(repeating: heading, count: 400)]
+        let ready = try envelope(3, ["kind": "content", "doc": 1, "load": 1,
+                                     "message": ["type": "ready", "payload": payload]])
+        let state = try envelope(4, ["kind": "state", "doc": 1, "load": 1, "phase": "ready", "match": true])
+        port.adapter?.onRaw?(try envelope(2, ["kind": "state", "doc": 1, "phase": "loading"]))
+        guard (310_000...330_000).contains(ready.utf8.count),
+              try poll().first?["seq"] as? Int == 2 else { throw ReaderFailure.refused }
+        var loading: Object = ["kind": "state", "doc": reload ? 1 : 2, "phase": "loading"]
+        if reload {
+            guard ReaderOp.navigating.send(initial, url) else { throw ReaderFailure.refused }
+            loading["load"] = 2
+        } else {
+            try update(["kind": "load", "page": page(chapter: true)])
+            try layout(false)
+            try await until { $0["kind"] as? String == "layout" }
+        }
+        guard let next = port.key, next.instance == initial.instance,
+              next.document == (reload ? 1 : 2), next.load == (reload ? 2 : 1),
+              port.adapter?.onRaw != nil else { throw ReaderFailure.refused }
+        port.adapter?.onRaw?(ready)
+        port.adapter?.onRaw?(state)
+        port.adapter?.onRaw?(try envelope(5, loading))
+        let batch = try poll()
+        let event = batch.first
+        let id = event?["current"] as? Object
+        let passed = batch.count == 1 && event?["seq"] as? Int == 5 &&
+            (event?["state"] as? Object)?["phase"] as? String == "loading" &&
+            id?["doc"] as? UInt64 == next.document && id?["load"] as? UInt64 == next.load
+        if port.adapter != nil { _ = ReaderOp.lost.send(next) }
+        try await until { $0["kind"] as? String == "closed" }
+        return passed
     }
 }
