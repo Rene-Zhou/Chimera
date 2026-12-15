@@ -145,6 +145,59 @@ class ReaderLayerTest {
         tap(834, 1110, false)
     }
 
+    @Test fun paddedContentFrameDoesNotCountInsetsTwice() {
+        val shell = View(context)
+        val content = FrameLayout(context).apply {
+            setPadding(12, 64, 24, 52)
+            addView(shell)
+        }
+        val sibling = ReaderLayer(shell, View(context)) {}
+        fun layout() {
+            content.measure(MeasureSpec.makeMeasureSpec(436, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(916, MeasureSpec.EXACTLY))
+            content.layout(0, 0, 436, 916)
+        }
+        layout()
+        assertEquals(Rect(12, 64, 412, 864), shell.bounds())
+        assertTrue(sibling.place(1, Rect(0, 0, 400, 800), viewport, page, page))
+        layout()
+        assertTrue(sibling.confirm(1, true))
+        assertEquals(Rect(32, 114, 392, 814), sibling.bounds())
+        content.setPadding(12, 32, 24, 84)
+        layout()
+        assertEquals(View.INVISIBLE, sibling.visibility)
+        assertTrue(sibling.place(2, Rect(0, 0, 400, 800), viewport, page, page))
+        layout()
+        assertTrue(sibling.confirm(2, true))
+        assertEquals(Rect(32, 82, 392, 782), sibling.bounds())
+    }
+
+    @Test fun repeatedGeometryAdvancesSequenceWithoutInterruptingDragOrFocus() {
+        show()
+        assertTrue(reader.requestFocus())
+        touch(ACTION_DOWN, 200, 600)
+        touch(ACTION_MOVE, 200, 450)
+        val px = Rect(0, 0, 400, 800)
+        for (n in 2L..5L) {
+            assertTrue(layer.place(n, px, viewport, page, RectF(page)))
+            assertTrue(layer.confirm(n, true))
+            assertFalse(layer.hide(n - 1))
+            assertSame(reader, host.findFocus())
+        }
+        touch(ACTION_MOVE, 200, 200)
+        assertTrue(reader.scrollY > 0)
+        assertEquals(listOf(ACTION_DOWN, ACTION_MOVE, ACTION_MOVE), readerEvents)
+        assertTrue(layer.place(6, px, viewport, page, RectF(21f, 50f, 380f, 750f)))
+        assertEquals(ACTION_CANCEL, readerEvents.last())
+        assertEquals(View.INVISIBLE, layer.visibility)
+        assertFalse(layer.confirm(5, true))
+        measure()
+        assertTrue(layer.confirm(6, true))
+        touch(ACTION_UP, 200, 180)
+        assertEquals(1, readerEvents.count { it == ACTION_CANCEL })
+        assertTrue(mainEvents.isEmpty())
+    }
+
     @Test fun modalCancelsAnActualScrollAndConsumesTheOldTailEvenAfterRestore() {
         show()
         assertTrue(reader.canScrollVertically(1))
