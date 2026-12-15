@@ -10,10 +10,10 @@ pnpm install --frozen-lockfile
 cd app
 WRY_ANDROID_LIBRARY=chimera_app_lib pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
 cd src-tauri/gen/android
-./gradlew :app:testArm64DebugUnitTest
+./gradlew --no-watch-fs :app:testArm64DebugUnitTest
 ```
 
-首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行，注入可寻址性判断，不验证设备的真实提供方、`pread`、系统文件选择器或折叠事件。
+首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行。API 29 和 35 的兼容性用例替换系统调用及 JNI 方法，保留实际的读取路径选择、授权和回滚逻辑。JVM 测试不验证设备上的原生库、真实提供方、系统文件选择器或折叠事件。
 
 默认应用标识和 Kotlin/JNI 命名空间均为 `io.github.rene.chimera.debug`。默认构建不声明文件关联，显式发送的 VIEW 也会被忽略。仅正式发布流程可向 Gradle 传入 `-PchimeraDistribution=true`，仅 release 变体改用 `io.github.rene.chimera` 并合并 `src/distribution/AndroidManifest.xml`。保持 Wry 生成类的命名空间不变。关联限于 `content` 和 `application/vnd.ms-htmlhelp`，未知 MIME 用选择器打开。尚未接入宿主确认流程或发布签名。
 
@@ -28,6 +28,8 @@ cd src-tauri/gen/android
 
 文件操作在宿主文件工作线程串行执行。进程内只创建一个 `AndroidBookFiles(context: Context)`，进程重启重新创建。它只保留 ContentResolver 和私有目录。
 
+Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）在首次使用时通过 `BookFdNative.register` 注册私有 JNI 方法，独立于宿主绑定。适配器通过 NDK `fcntl` 检查打开模式和切换非阻塞位，同步借用当前描述符，不转移所有权。恢复时重新读取其他标志位。库尚不可用或注册失败时，本次操作按 I/O 失败回滚，后续访问可重试。SAF 验收包与普通包共用只读检查。
+
 1. `stage(selection: BookSelection): String` 生成随机 UUID 句柄并预留来源。只尝试保留选择器授予的读取权。首次选择时遇到临时授权、管道、切片及不适合直接读取的描述符，会流式复制到 noBackupFilesDir 下，单份上限 512 MiB，检查实际长度并同步后原子改名。副本上限不限制可直接定位的来源。
 2. `open(handle: String): ParcelFileDescriptor` 重新打开，只交付独占、只读、完整文件描述符。由宿主在出错时关闭，成功交接时只 detach 一次，Rust 接管后使用定位读取并负责最终关闭。持久授权被撤销时要求用户重新选择。每次打开按实际内容哈希验证 BookId 和 expectedBook，句柄不代表内容不变。
 3. 校验失败、取消或错书调用 `discard(handle: String): Unit`。它只撤销未确认记录。启动自动回收未确认记录、中断写入和待回收记录。
@@ -37,6 +39,10 @@ cd src-tauri/gen/android
 已登记的 URI 在重开时变为不可定位的流，`open` 会沿用同一复制上限和长度检查。它以只读方式打开本次临时副本，在返回前删除目录项，保留原 URI、持久读取授权和登记记录。每次重开都重新访问提供方。多个读者可以同时持有不同快照，最后一个指向该快照的描述符关闭后，系统回收其空间。进程在删除目录项前中断，下次初始化清理残留的 `.part` 文件。
 
 若提供方声明的长度与实际长度不符，复制会失败。若流没有声明长度，提前结束或错书仍须由宿主按内容哈希判定。拒绝时关闭描述符即可，不能对原登记句柄调用 `forget`。提供方恢复后可以用原句柄再次打开。
+
+首次复制和重开复制遇到管道或套接字时，每次等待首字节、后续字节或流结束最多 **30 秒**。选择器只请求本地文件，取宿主待确认句柄 120 秒有效期的四分之一作为单次停滞预算，给慢提供方留出准备时间，也限制一条停滞流占用整个文件队列的时间。收到字节后重新计时，复制总时长可以超过 30 秒。未知长度读到 EOF，已声明的切片只取指定区间。流中跳过的前缀和实际副本各有 512 MiB 上限。普通文件切片仍由 Android 处理。
+
+文件工作线程直接以非阻塞方式读取，用单调时钟计算 `poll` 的剩余时间。中断和虚假就绪不重置计时。超时沿原失败路径关闭读端、清理临时文件，首次选择回滚本次预留，重开保留原句柄和授权。没有后台复制任务。此时限不覆盖提供方返回描述符之前的调用、普通文件 I/O 或本地写入。JVM 测试用 `PipeOs` 模拟管道和套接字，覆盖写入 7 字节后停滞时同队列的下一本书、连续超时回收、授权归属、慢流、切片和长度检查。
 
 不要将 URI、路径、描述符、平台异常原文或授权交给 WebView。错误由宿主转换为既有错误类别。尚未接入 Rust 的 pick_book、随机读取、状态保存与返回分发。
 

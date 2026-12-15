@@ -2,6 +2,7 @@
 
 use super::*;
 use jni::objects::{GlobalRef, JObject, JObjectArray, JString, JValue};
+use jni::sys::{jboolean, jint};
 use jni::{JNIEnv, JavaVM, NativeMethod};
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -17,6 +18,55 @@ static HOST: OnceLock<Weak<mpsc::Sender<Task>>> = OnceLock::new();
 static BRIDGE: OnceLock<ApiResult<Bridge>> = OnceLock::new();
 static REQUEST: Mutex<Option<(i64, mpsc::Sender<PickResult>)>> = Mutex::new(None);
 static NEXT: AtomicI64 = AtomicI64::new(1);
+
+// API 29 未公开 Os.fcntlInt。只允许查询、开启和清除 O_NONBLOCK，返回操作前的标志。
+// 每次变更（包括还原）都重新读取，避免把先前的其他状态位写回。
+#[allow(unsafe_code)]
+extern "system" fn fd_flags(_: JNIEnv, _: JObject, fd: jint, operation: jint) -> jint {
+    if fd < 0 {
+        return -1;
+    }
+    // SAFETY: Kotlin 在 AssetFileDescriptor.use 内同步借用尚未关闭的描述符。
+    // F_GETFL 无附加参数，不获取所有权，不保存 fd，也不改变文件游标。
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return -1;
+    }
+    let updated = match operation {
+        0 => flags,
+        1 => flags | libc::O_NONBLOCK,
+        2 => flags & !libc::O_NONBLOCK,
+        _ => return -1,
+    };
+    // SAFETY: 同一借用仍有效，F_SETFL 的可变参数为 c_int，仅改变非阻塞位。
+    if updated != flags && unsafe { libc::fcntl(fd, libc::F_SETFL, updated) } < 0 {
+        return -1;
+    }
+    flags
+}
+
+// SAFETY: 唯一的注册入口对应 @Keep BookFdNative.register() 实例方法。
+// fdFlags(II)I 的签名和实例接收者与上方函数一致。未保存任何 JNI 引用。
+#[allow(unsafe_code)]
+#[unsafe(no_mangle)]
+extern "system" fn Java_io_github_rene_chimera_debug_BookFdNative_register(
+    mut env: JNIEnv,
+    this: JObject,
+) -> jboolean {
+    frame(&mut env, |env| {
+        let class = env.get_object_class(this)?;
+        env.register_native_methods(
+            class,
+            &[NativeMethod {
+                name: "fdFlags".into(),
+                sig: "(II)I".into(),
+                fn_ptr: fd_flags as *const () as *mut _,
+            }],
+        )
+    })
+    .is_ok()
+    .into()
+}
 
 pub(crate) fn host() -> ApiResult<Host> {
     HOST.get()
