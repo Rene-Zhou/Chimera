@@ -16,7 +16,7 @@ smoke = ["dep:webkit2gtk"]
 
 [build-dependencies]
 serde_json.workspace = true
-tauri-build = "=2.8.0"
+tauri-build = { version = "=2.8.0", features = [] }
 
 [dependencies]
 anyhow.workspace = true
@@ -31,7 +31,7 @@ percent-encoding = "=2.3.2"
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
-tauri = "=2.13.0"
+tauri = { version = "=2.13.0", features = [] }
 tauri-plugin-dialog = "=2.9.0"
 tauri-plugin-opener = "=2.7.3"
 thiserror.workspace = true
