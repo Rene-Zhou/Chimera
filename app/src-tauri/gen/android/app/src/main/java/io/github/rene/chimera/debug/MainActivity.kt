@@ -3,11 +3,14 @@ package io.github.rene.chimera.debug
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.ViewModel
 
 /** 仅在原生层传递选择结果，不把 URI 放入 WebView 或书库。 */
@@ -69,6 +72,17 @@ class MainActivity : TauriActivity() {
         val incoming = intent
         if (incoming.action == Intent.ACTION_VIEW) setIntent(Intent(Intent.ACTION_MAIN))
         super.onCreate(savedInstanceState)
+        // Tauri 将 WebView 挂在系统内容容器内。折叠、分屏和键盘变化时重新计算安全区域。
+        val content = findViewById<View>(android.R.id.content)
+        ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
+            val safe = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                    WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+            WindowInsetsCompat.CONSUMED
+        }
+        ViewCompat.requestApplyInsets(content)
         onBackPressedDispatcher.addCallback(this, back)
         if (savedInstanceState == null) acceptView(incoming)
     }

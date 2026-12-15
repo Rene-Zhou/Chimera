@@ -23,6 +23,7 @@ class BookSmoke : Application(), Application.ActivityLifecycleCallbacks {
     private var published: Uri? = null
     private var selected: String? = null
     private var started = false
+    private var restored = false
 
     override fun onCreate() {
         super.onCreate()
@@ -43,7 +44,7 @@ class BookSmoke : Application(), Application.ActivityLifecycleCallbacks {
                     }
                 }
             }
-            activity.addContentView(button, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+            (activity.window.decorView as FrameLayout).addView(button, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
             activity.bindHost(picked = {
                 val selection = activity.consumePicked()
                 worker.execute {
@@ -53,20 +54,22 @@ class BookSmoke : Application(), Application.ActivityLifecycleCallbacks {
                             try {
                                 verify(files, id)
                                 files.commit(id)
-                                selected = id
                             } finally {
                                 files.discard(id)
                             }
+                            activity.runOnUiThread {
+                                selected = id
+                                activity.recreate()
+                            }
                         }
                         Log.i("ChimeraSAF", "PASS pick, read-only pread, commit")
-                        activity.runOnUiThread { activity.recreate() }
                     } else {
                         cleanup()
                         activity.runOnUiThread { button.isEnabled = true }
                     }
                 }
             }, view = {}, save = {})
-        } else {
+        } else if (restored) {
             val id = selected ?: return
             selected = null
             worker.execute {
@@ -111,7 +114,9 @@ class BookSmoke : Application(), Application.ActivityLifecycleCallbacks {
         published = null
     }
 
-    override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+    override fun onActivityCreated(activity: Activity, state: Bundle?) {
+        if (activity is MainActivity) restored = state != null && selected != null
+    }
     override fun onActivityStarted(activity: Activity) {}
     override fun onActivityResumed(activity: Activity) {}
     override fun onActivityPaused(activity: Activity) {}
