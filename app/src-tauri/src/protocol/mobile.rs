@@ -1,4 +1,4 @@
-//! 移动阅读视图的资源服务原型。只在协议单元测试中编译。
+//! 移动阅读视图的资源服务原型。仅在协议测试和显式测试宿主构建中编译。
 //!
 //! 宿主串行分配绑定，原生在每份文档内按递增编号登记请求。工作线程只通知
 //! “可以领取”，原生在实际发送前领取头和每段数据，平台回调均在返回后执行。
@@ -13,6 +13,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::Poll;
 use std::thread::JoinHandle;
 
+#[cfg(all(test, feature = "mobile-reader-test-host"))]
+mod host_tests;
+#[cfg(feature = "mobile-reader-test-host")]
+pub mod test_host;
+#[cfg(test)]
 mod tests;
 
 const MAX_REQUESTS: usize = 32;
@@ -23,9 +28,12 @@ const MAX_RETAINED: usize = 16 * 1024 * 1024;
 const MAX_METHOD: usize = 16;
 const MAX_RANGE: usize = 128;
 
+/// 独立阅读视图的虚拟地址和内容策略。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Platform {
+pub enum Platform {
+    /// WKWebView 自定义协议。
     Ios,
+    /// Android WebView 进程内 HTTP 映射。
     Android,
 }
 
@@ -41,21 +49,26 @@ impl Platform {
     }
 }
 
+/// 原生持有的资源绑定，包含窗口、视图、文档和本次 iframe 加载的身份。
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Binding {
+pub struct Binding {
     generation: u64,
     instance: u64,
     document: u64,
+    load: u64,
 }
 
+/// 一项资源请求的身份。允许取消方独立于等待方持有副本。
 #[derive(Clone, Copy)]
-struct Ticket {
+pub struct Ticket {
     binding: Binding,
     number: u64,
 }
 
-struct Pending {
-    ticket: Ticket,
+/// 仅接收就绪信号的等待端，丢弃它不会自动取消请求。
+pub struct Pending {
+    /// 用于领取和释放本请求。
+    pub ticket: Ticket,
     // 无正文或头。停止或撤销时断开，原生只可在非 UI 线程限时等待。
     ready: mpsc::Receiver<()>,
 }
@@ -68,7 +81,7 @@ struct Reader {
 }
 
 // 绑定和逻辑会话共用一把注册表锁。只在持有读锁时再锁当前文档的请求表。
-// 原型的会话由合成测试登记，不走主窗口的会话创建或协议授权入口。
+// 原型只登记合成书会话，不走主窗口的会话创建或协议授权入口。
 #[derive(Default)]
 struct Host {
     sessions: Registry,
@@ -217,6 +230,7 @@ impl Reader {
             generation,
             instance,
             document: 1,
+            load: 1,
         };
         host.view = Some(View {
             binding,
@@ -227,12 +241,23 @@ impl Reader {
     }
 
     fn replace_document(&self, previous: Binding) -> ApiResult<Binding> {
+        self.replace(
+            previous,
+            Binding {
+                document: previous.document.checked_add(1).ok_or(ApiError::Internal)?,
+                load: 1,
+                ..previous
+            },
+        )
+    }
+
+    fn replace(&self, previous: Binding, binding: Binding) -> ApiResult<Binding> {
+        const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+        if binding.document > MAX_SAFE_INTEGER || binding.load > MAX_SAFE_INTEGER {
+            return Err(ApiError::InvalidInput);
+        }
         let mut host = self.host.write().map_err(|_| ApiError::Internal)?;
         let view = host.current(previous).ok_or(ApiError::SessionClosed)?;
-        let binding = Binding {
-            document: previous.document.checked_add(1).ok_or(ApiError::Internal)?,
-            ..previous
-        };
         host.view = Some(View {
             binding,
             session: view.session.clone(),

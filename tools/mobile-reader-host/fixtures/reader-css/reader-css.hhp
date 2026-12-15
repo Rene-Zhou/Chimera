@@ -1,0 +1,11 @@
+[OPTIONS]
+Compiled file=reader-css.chm
+Title=Reader stylesheet
+Default topic=index.htm
+Language=0x409 English (United States)
+Contents file=contents.hhc
+
+[FILES]
+index.htm
+reader.css
+tall.png

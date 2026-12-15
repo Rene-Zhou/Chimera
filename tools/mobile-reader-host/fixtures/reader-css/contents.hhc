@@ -1,0 +1,9 @@
+<!DOCTYPE HTML PUBLIC "-//IETF//DTD HTML//EN">
+<HTML><HEAD></HEAD><BODY>
+<UL>
+<LI><OBJECT type="text/sitemap">
+<param name="Name" value="Paint sample">
+<param name="Local" value="index.htm?color=%23blue#sample">
+</OBJECT>
+</UL>
+</BODY></HTML>

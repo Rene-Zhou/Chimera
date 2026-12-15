@@ -13,6 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
 smoke = ["dep:webkit2gtk"]
+mobile-reader-test-host = []
 
 [build-dependencies]
 serde_json.workspace = true

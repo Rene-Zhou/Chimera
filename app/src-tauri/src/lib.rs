@@ -16,6 +16,9 @@ mod session_writes;
 mod smoke;
 include!("command_names.rs");
 
+#[cfg(feature = "mobile-reader-test-host")]
+pub use protocol::mobile::test_host as mobile_reader_test_host;
+
 #[cfg(test)]
 mod tests;
 
