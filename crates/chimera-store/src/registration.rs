@@ -53,6 +53,15 @@ fn latest_revision(connection: &Connection) -> Result<i64> {
 
 impl LibraryRevision {
     pub(super) fn current(self, connection: &Connection, book: &Book) -> Result<bool> {
+        self.current_at(connection, &book.id, &book.path)
+    }
+
+    pub(super) fn current_at(
+        self,
+        connection: &Connection,
+        id: &BookId,
+        path: &Path,
+    ) -> Result<bool> {
         connection
             .query_row(
                 "SELECT NOT EXISTS (
@@ -60,7 +69,7 @@ impl LibraryRevision {
                     WHERE revision > ?1 AND (book_id = ?2 OR path_hash = ?3 OR book_id = '')
                       AND NOT (shared_open = 1 AND book_id = ?2 AND path_hash = ?3)
                  )",
-                params![self.0, book.id.as_str(), path_hash(&book.path)],
+                params![self.0, id.as_str(), path_hash(path)],
                 |row| row.get(0),
             )
             .map_err(database_error)

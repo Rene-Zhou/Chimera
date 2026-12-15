@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::time::Duration;
 
 use chimera_index::BookIndex;
@@ -35,6 +35,8 @@ struct Shared {
 #[derive(Default)]
 struct Activity {
     users: HashMap<BookId, usize>,
+    // 不延长会话或文件的生命周期。仅持有仍待提交的预载会话，下一次预载时清除已释放项。
+    previews: Vec<(Weak<Session>, LibraryRevision)>,
     // 只有一个清理线程。磁盘 I/O 期间只需拦住同 ID 的重新登记。
     cleaning: Option<BookId>,
 }
@@ -42,6 +44,7 @@ struct Activity {
 /// 此次登记的来源。打开与重定位都可指定 ID，但只有后者可主动更换已登记路径。
 pub(crate) enum Intent {
     Open(Option<BookId>),
+    Preview(BookId),
     Add(Option<BookId>),
     CrossBook,
 }
@@ -56,14 +59,22 @@ impl Registration {
     pub fn expected(&self) -> Option<&BookId> {
         match &self.intent {
             Intent::Open(id) | Intent::Add(id) => id.as_ref(),
+            Intent::Preview(id) => Some(id),
             Intent::CrossBook => None,
         }
+    }
+
+    pub fn is_preview(&self) -> bool {
+        matches!(self.intent, Intent::Preview(_))
     }
 
     fn follows_identity(&self) -> bool {
         // 主动按路径打开也可能带历史 Locator。只有明确绑定 ID 的打开和跨书导航
         // 必须服从已有路径；重定位用 ID 校验文件，但允许主动改变路径和可见性。
-        matches!(self.intent, Intent::Open(Some(_)) | Intent::CrossBook)
+        matches!(
+            self.intent,
+            Intent::Open(Some(_)) | Intent::Preview(_) | Intent::CrossBook
+        )
     }
 }
 
@@ -195,7 +206,7 @@ impl Library {
             None
         } else {
             match self.shared.store.book_location(&book.id)? {
-                BookLocation::Unregistered => None,
+                BookLocation::Unregistered if !request.is_preview() => None,
                 BookLocation::Visible(path)
                     if path == book.path
                         || crate::book::local_file(&path).ok().as_ref() == Some(&book.path) =>
@@ -219,20 +230,30 @@ impl Library {
     }
 
     pub fn commit(&self, prepared: Prepared) -> ApiResult<Book> {
-        self.commit_with_toc(prepared, None)
+        self.commit_with_toc(prepared, None, None)
     }
 
-    pub fn commit_with_toc(&self, prepared: Prepared, expanded: Option<&[u32]>) -> ApiResult<Book> {
+    pub fn commit_with_toc(
+        &self,
+        prepared: Prepared,
+        expanded: Option<&[u32]>,
+        session: Option<&Arc<Session>>,
+    ) -> ApiResult<Book> {
         let Prepared {
             request,
             book,
             verified_path,
         } = prepared;
-        let _activity = self.wait_for_cleanup(&book.id)?;
+        let preview = if request.is_preview() {
+            Some(Arc::downgrade(session.ok_or(ApiError::Internal)?))
+        } else {
+            None
+        };
+        let mut activity = self.wait_for_cleanup(&book.id)?;
         let kind = match request.intent {
             Intent::Add(_) => RegistrationKind::Add,
             Intent::Open(None) => RegistrationKind::Open(verified_path.as_deref()),
-            Intent::Open(Some(_)) | Intent::CrossBook => {
+            Intent::Open(Some(_)) | Intent::Preview(_) | Intent::CrossBook => {
                 RegistrationKind::Follow(verified_path.as_deref())
             }
         };
@@ -249,10 +270,43 @@ impl Library {
         if let Some(files) = &self.files {
             files.collect();
         }
+        if let Some(session) = preview {
+            activity
+                .previews
+                .retain(|(session, _)| session.strong_count() > 0);
+            activity.previews.push((session, request.revision));
+        }
         if !registration.replaced.is_empty() {
             self.retry();
         }
         Ok(registration.book)
+    }
+
+    // 与清理、检索一致，先取活动锁再检查会话。会话撤销与首次提交互斥，
+    // 并发请求只允许一次成功；写入回滚后原会话仍可重试。
+    pub fn consume_preview(
+        &self,
+        token: &str,
+        book: &BookId,
+        write: impl FnOnce(LibraryRevision, &Path) -> ApiResult<()>,
+    ) -> ApiResult<()> {
+        let mut activity = self.shared.lock()?;
+        let sessions = &self.shared.sessions;
+        let generation = sessions.generation()?;
+        let session = sessions.get(token)?;
+        if &session.book.id != book {
+            return Err(ApiError::InvalidInput);
+        }
+        sessions.while_current(generation, Some(&session), || {
+            let index = activity
+                .previews
+                .iter()
+                .position(|(pending, _)| std::ptr::eq(pending.as_ptr(), Arc::as_ptr(&session)))
+                .ok_or(ApiError::InvalidInput)?;
+            write(activity.previews[index].1, &session.book.file)?;
+            activity.previews.swap_remove(index);
+            Ok(())
+        })
     }
 
     pub fn remove(&self, book: &BookId) -> ApiResult<()> {
