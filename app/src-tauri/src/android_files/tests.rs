@@ -26,6 +26,8 @@ struct Files {
     fail_commit: bool,
     fail_discard: bool,
     staging: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    #[cfg(feature = "mobile-reader-runtime")]
+    committing: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 
 #[derive(Clone, Default)]
@@ -51,6 +53,11 @@ impl NativeFiles for Provider {
 
     fn commit(&mut self, handle: &str) -> ApiResult<()> {
         let mut files = self.0.lock().unwrap();
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some((entered, resume)) = files.committing.take() {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
         if files.fail_commit {
             return Err(ApiError::Io);
         }
@@ -105,6 +112,21 @@ fn add(host: &Host, library: &Library, path: &Path, expected: Option<BookId>) ->
 
 fn flush(host: &Host) {
     host.call(|_| Ok(())).unwrap();
+}
+
+#[cfg(feature = "mobile-reader-runtime")]
+impl Host {
+    pub(crate) fn test_picker(store: Arc<Store>) -> Self {
+        Self::start(store, Box::new(Provider::default())).unwrap()
+    }
+
+    pub(crate) fn test_pick(&self, id: &'static str) -> ApiResult<PathBuf> {
+        self.stage((id, sample("basic-utf8.chm")))
+    }
+
+    pub(crate) fn test_pending(&self) -> usize {
+        self.call(|worker| Ok(worker.pending.len())).unwrap()
+    }
 }
 
 #[test]
@@ -612,4 +634,161 @@ fn failed_discard_retries_without_reauthorizing_the_view() {
     })
     .unwrap();
     assert_eq!(provider.0.lock().unwrap().discarded, [A]);
+}
+
+#[cfg(feature = "mobile-reader-runtime")]
+#[test]
+fn transaction_lost_while_committing_saf_does_not_publish_and_collects_orphan() {
+    blocked_saf_commit(false);
+}
+
+#[cfg(feature = "mobile-reader-runtime")]
+#[test]
+fn transaction_source_closed_while_committing_saf_rejects_cross_book_registration() {
+    blocked_saf_commit(true);
+}
+
+#[cfg(feature = "mobile-reader-runtime")]
+fn blocked_saf_commit(close_source: bool) {
+    let provider = Provider::default();
+    let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+    let host = Host::start(store.clone(), Box::new(provider.clone())).unwrap();
+    let sessions = Sessions::mobile_test_window();
+    let stop = sessions.connect_test_reader();
+    let library = Library::new(store.clone(), sessions.clone(), PathBuf::new())
+        .with_android_files(host.clone());
+    let path = host.test_pick(A).unwrap();
+    let permit = sessions.open_permit().unwrap();
+    let source = close_source.then(|| {
+        sessions
+            .open(crate::tests::sample("anchors.chm"), permit.clone(), None)
+            .unwrap()
+    });
+    let request = library
+        .begin(if close_source {
+            Intent::CrossBook
+        } else {
+            Intent::Open(None)
+        })
+        .unwrap();
+    let book = host.open(&path).unwrap();
+    let pending = library.prepare(request, book.saved(true).unwrap()).unwrap();
+    let session = sessions
+        .open(Arc::new(book), permit.clone(), source.as_deref())
+        .unwrap();
+    let (entered, wait) = mpsc::channel();
+    let (resume, paused) = mpsc::channel();
+    provider.0.lock().unwrap().committing = Some((entered, paused));
+    std::thread::scope(|scope| {
+        let open = scope.spawn(|| {
+            library.commit_open(
+                pending,
+                None,
+                &crate::protocol::Opening {
+                    session: &session,
+                    permit,
+                    source: source.as_deref(),
+                },
+            )
+        });
+        wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        if let Some(source) = &source {
+            sessions.close(&source.token).unwrap();
+        } else {
+            sessions.lose_test_reader();
+        }
+        resume.send(()).unwrap();
+        assert_eq!(
+            open.join().unwrap().err(),
+            Some(if close_source {
+                ApiError::SessionClosed
+            } else {
+                ApiError::ContentUnavailable
+            })
+        );
+    });
+    stop();
+    drop(session);
+    flush(&host);
+    assert!(
+        store.books().unwrap().is_empty(),
+        "文件提交期间失联却仍登记"
+    );
+    let files = provider.0.lock().unwrap();
+    assert!(files.kept.is_empty());
+    assert_eq!(files.forgotten, [A]);
+    assert!(files.discarded.is_empty());
+}
+
+#[cfg(feature = "mobile-reader-runtime")]
+#[test]
+fn transaction_rechecks_after_activity_before_saf_commit() {
+    use crate::protocol::Opening;
+    let provider = Provider::default();
+    let store = Arc::new(Store::open(Path::new(":memory:")).unwrap());
+    let host = Host::start(store.clone(), Box::new(provider.clone())).unwrap();
+    let sessions = Sessions::mobile_test_window();
+    let stop = sessions.connect_test_reader();
+    let library = Library::new(store.clone(), sessions.clone(), PathBuf::new())
+        .with_android_files(host.clone());
+    let first = host.test_pick(A).unwrap();
+    let book = add(&host, &library, &first, None).unwrap();
+    let permit = sessions.open_permit().unwrap();
+    let request = library.begin(Intent::Preview(book.id.clone())).unwrap();
+    let prepared = library
+        .prepare(request, book.saved(false).unwrap())
+        .unwrap();
+    let home = sessions.open(Arc::new(book), permit.clone(), None).unwrap();
+    library
+        .commit_open(
+            prepared,
+            None,
+            &Opening {
+                session: &home,
+                permit: permit.clone(),
+                source: None,
+            },
+        )
+        .unwrap();
+    let request = library.begin(Intent::Open(None)).unwrap();
+    let other = host.stage((B, sample("anchors.chm"))).unwrap();
+    let book = host.open(&other).unwrap();
+    let pending = library.prepare(request, book.saved(true).unwrap()).unwrap();
+    let target = sessions.open(Arc::new(book), permit.clone(), None).unwrap();
+    let opening = Opening {
+        session: &target,
+        permit,
+        source: None,
+    };
+    let page = chimera_locator::Locator::page(home.book.id.clone(), "/index.htm");
+    let (reached, wait) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let mut task = None;
+        library
+            .consume_preview(&home.token, &home.book.id, |revision, path| {
+                task = Some(scope.spawn(|| {
+                    sessions.check_open(&opening)?;
+                    reached.send(()).unwrap();
+                    library.commit_open(pending, None, &opening)
+                }));
+                wait.recv_timeout(Duration::from_secs(5)).unwrap();
+                sessions.lose_test_reader();
+                assert!(store.set_first_read_position(revision, path, &page)?);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            task.unwrap().join().unwrap().err(),
+            Some(ApiError::ContentUnavailable)
+        );
+    });
+    stop();
+    drop(target);
+    flush(&host);
+    assert_eq!(store.position(&home.book.id).unwrap(), Some(page));
+    assert_eq!(store.books().unwrap().len(), 1);
+    let files = provider.0.lock().unwrap();
+    assert_eq!(files.kept, HashSet::from([A.into()]));
+    assert_eq!(files.discarded, [B]);
+    assert!(files.forgotten.is_empty());
 }
