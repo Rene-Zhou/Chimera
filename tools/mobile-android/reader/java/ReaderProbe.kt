@@ -25,16 +25,15 @@ internal class ReaderProbe(
     private var released: Int,
     var page: Trail,
     var dark: Boolean,
+    private val resources: ReaderResources,
+    private val switch: (Trail) -> Unit,
     onRelease: () -> Unit,
 ) : ViewTreeObserver.OnPreDrawListener {
     private val host = main.parent as FrameLayout
     private val reader = WebView(activity)
-    private val channel = ReaderChannel()
+    private val channel = resources.channel
     private val ui = Handler(Looper.getMainLooper())
-    private val resources = SampleResources(activity.assets, channel.prefix,
-        pending = { doc -> ui.post { if (!closed && waiting && !unloading && doc == channel.doc) unload(false) } },
-        finished = { doc, code -> ui.post { if (!closed && doc == channel.doc) { cancellation = code; report() } } },
-    )
+    private var diagnostic = ""
     private var port: WebMessagePort? = null
     private val layer = ReaderLayer(main, reader) {
         reader.destroy()
@@ -68,8 +67,10 @@ internal class ReaderProbe(
     private val timeout = Runnable { fail("$phase · 超时") }
 
     init {
+        resources.pending = { doc -> ui.post { if (!closed && waiting && !unloading && doc == channel.doc) unload(false) } }
+        resources.finished = { doc, code -> ui.post { if (!closed && doc == channel.doc) { cancellation = code; report() } } }
         controls.addView(status)
-        val buttons = LinearLayout(activity)
+        var buttons = LinearLayout(activity)
         fun button(label: String, afterRelease: Boolean = false, action: () -> Unit) {
             buttons.addView(Button(activity).apply {
                 text = label
@@ -91,6 +92,31 @@ internal class ReaderProbe(
         button("重建", afterRelease = true) { activity.recreate() }
         button("释放") { release() }
         controls.addView(buttons)
+        if (page.options.isNotEmpty()) {
+            status.setLines(5)
+            buttons = LinearLayout(activity)
+            for ((label, next) in page.options) button(label) {
+                if (shown) {
+                    if (page.book != next.book) switch(next)
+                    else { page = next; load() }
+                }
+            }
+            button("Range") {
+                if (shown) {
+                    val doc = channel.doc
+                    val load = channel.load
+                    resources.diagnostics { result ->
+                        ui.post {
+                            if (!closed && shown && channel.doc == doc && channel.load == load) {
+                                diagnostic = result
+                                report()
+                            }
+                        }
+                    }
+                }
+            }
+            controls.addView(buttons)
+        }
         host.addView(controls, FrameLayout.LayoutParams(-1, -2))
         host.viewTreeObserver.addOnPreDrawListener(this)
         report()
@@ -129,7 +155,8 @@ internal class ReaderProbe(
             request.isForMainFrame || request.method != "GET" || !resources.allowsFrame(request.url.toString())
 
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest) =
-            resources.respond(request.url.toString(), request.method, request.isForMainFrame)
+            resources.respond(request.url.toString(), request.method, request.isForMainFrame,
+                request.requestHeaders.entries.firstOrNull { it.key.equals("Range", ignoreCase = true) }?.value)
 
         override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
             if (request.isForMainFrame) fail("主帧错误 ${error.errorCode}")
@@ -166,6 +193,7 @@ internal class ReaderProbe(
         val ink = if (dark) "#eff4fc" else "#213544"
         val link = if (dark) "#8edacc" else "#006b66"
         val css = "html,body{color:$ink;background:$paper} a{color:$link} " +
+            (if (page.options.isEmpty()) "" else "body{font-size:24px;padding:24px} a{display:block;padding:12px} ") +
             "mark[data-chimera-hit=current]{background:#ffcf63;color:#352609}"
         return msg.put("background", paper).put("theme", JSONObject()
             .put("css", css).put("remap", JSONObject.NULL).put("requestId", ++themeId))
@@ -184,16 +212,17 @@ internal class ReaderProbe(
         located = false
         position = false
         waiting = stall
-        val target = if (stall) WAIT else page.target
+        diagnostic = ""
+        val target = if (stall) page.stallTarget else page.target
         val msg = channel.load(target)
-        resources.select(target, channel.doc)
+        if (!resources.select(target, channel.doc, stall)) return fail("宿主目标不符")
         if (stall) {
             cancellation = 0
             phase = "等待挂起请求"
         } else {
             phase = "等待 ready"
             val quote = JSONObject().put("exact", page.quote)
-            val locator = JSONObject().put("path", PATH).put("quote", quote)
+            val locator = JSONObject().put("path", page.path).put("quote", quote)
             withTheme(msg).put("reveal", JSONObject().put("requestId", channel.doc)
                 .put("locator", locator).put("highlight", true))
         }
@@ -218,17 +247,32 @@ internal class ReaderProbe(
         when (msg.opt("kind")) {
             "attached" -> load()
             "state" -> when (msg.opt("phase")) {
+                "loading" -> if (channel.load > 1) {
+                    layer.hide(++layoutId)
+                    shown = false
+                    ready = false
+                    located = false
+                    matched = false
+                    position = false
+                    acknowledged = 0
+                    diagnostic = ""
+                    if (!resources.reload(channel.load)) return fail("重载换绑失败")
+                    phase = "等待重载核对"
+                    deadline()
+                }
                 "ready" -> {
-                    matched = ready && msg.opt("match") == true
+                    matched = ready && msg.opt("match") == (channel.load == 1)
+                    if (matched && channel.load > 1) send(channel.confirm())
                     if (!matched) return fail("父页目标不符")
                     phase = "等待主题与定位"
                 }
                 "shown" -> {
-                    if (!matched || !located || acknowledged != themeId || unloading ||
-                        msg.opt("reveal") != "found" || msg.opt("via") != "target"
-                    ) return fail("揭页条件不符")
+                    val initial = channel.load == 1
+                    val valid = if (initial) located && msg.opt("reveal") == "found" && msg.opt("via") == "target"
+                        else msg.opt("reveal") == "none" && msg.opt("via") == "confirm"
+                    if (!matched || !valid || acknowledged != themeId || unloading) return fail("揭页条件不符")
                     shown = true
-                    phase = "shown · quote 命中"
+                    phase = if (initial) "shown · quote 命中" else "shown · 重载确认"
                     ui.removeCallbacks(timeout)
                 }
                 "unloaded" -> {
@@ -255,10 +299,10 @@ internal class ReaderProbe(
                     }
                     "revealResult" -> located = payload.opt("requestId") == channel.doc &&
                         payload.opt("found") == true && payload.opt("resolvedBy") == "quote"
-                    "position" -> position = payload.optJSONObject("locator")?.opt("path") == PATH
-                    "navigate" -> if (shown && page.matchesLink(payload, channel.prefix)) {
+                    "position" -> position = payload.optJSONObject("locator")?.opt("path") == page.path
+                    "navigate" -> if (shown) page.link(payload, channel.prefix)?.let { next ->
                         clicks++
-                        page = page.next
+                        page = next
                         load()
                     }
                 }
@@ -283,11 +327,11 @@ internal class ReaderProbe(
         val query = when (page.query) { null -> "无查询"; "" -> "空查询"; else -> page.query }
         val connection = when { closed -> "端口已关"; channel.attached -> "attached"; else -> "等待端口" }
         status.text = """
-            Android #$generation · WebView ${WebView.getCurrentWebViewPackage()?.versionName} · 释放 $released
-            $connection · doc ${channel.doc} · $phase · 主题 $acknowledged/$themeId
+            Android #$generation · ${page.book} · WebView ${WebView.getCurrentWebViewPackage()?.versionName} · 释放 $released
+            $connection · doc ${channel.doc} / ${channel.load} · $phase · 主题 $acknowledged/$themeId
             ${if (matched) "匹配" else "目标"} $query · 链接 $clicks · 取位 $position · 取消 ${cancellation.takeIf { it != 0 } ?: "—"}
             ${resources.counts()}
-        """.trimIndent()
+        """.trimIndent() + if (diagnostic.isEmpty()) "" else "\n$diagnostic"
         host.invalidate()
     }
 
