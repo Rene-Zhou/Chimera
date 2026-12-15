@@ -14,13 +14,14 @@ export function useRecentItems(): RecentItem[] {
   const pages = useRecent((s) => s.pages);
   const activated = useRecent((s) => s.activated);
   const activatedAt = useRecent((s) => s.activatedAt);
+  const unviewed = useRecent((s) => s.unviewed);
   const tabs = useTabs((s) => s.tabs);
   const activeId = useTabs((s) => s.activeId);
   const data = useBooks((s) => s.data);
   return useMemo(() => {
     void data;
-    return mergeRecent(pages, liveTabPages(tabs, { activated, activatedAt }), activeId);
-  }, [pages, activated, activatedAt, tabs, activeId, data]);
+    return mergeRecent(pages, liveTabPages(tabs, { activated, activatedAt, unviewed }), activeId);
+  }, [pages, activated, activatedAt, unviewed, tabs, activeId, data]);
 }
 
 /** 一本书的书名（已打开的会话优先，其次书库记录）。 */

@@ -48,6 +48,10 @@ export interface Tab {
   selection: { text: string; locator: Locator | null } | null;
   scroll: ScrollState | null;
   pendingReveal: PendingReveal | null;
+  /** 正在执行程序化定位（reveal 尚未收到 revealResult），供手机沉浸模式区分程序滚动与用户滚动。 */
+  revealing: boolean;
+  /** 最近一次 reveal 结束后的短稳定截止时间戳（performance.now()）；0 表示本次加载无程序化定位。 */
+  revealSettledAt: number;
   error: TabError | null;
   /** 正在关闭（等待位置采集）：不再接受导航、新标签与跨书结果。 */
   closing: boolean;
@@ -83,6 +87,8 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
     selection: null,
     scroll: null,
     pendingReveal: null,
+    revealing: false,
+    revealSettledAt: 0,
     error: null,
     closing: false,
     ...p,

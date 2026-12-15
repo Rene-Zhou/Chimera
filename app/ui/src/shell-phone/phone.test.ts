@@ -3,21 +3,24 @@ import { systemBack } from "../app/back";
 import { isDesktopMac, isMobilePlatform, runtimePlatform } from "../lib/platform";
 import { buildTree } from "../lib/sitemap";
 import { historyFor, resetHistories } from "../reader/history";
+import { closeFind, openFind, useFind } from "../reader/find";
 import { neighbors, readingOrder } from "../reader/sequence";
+import { publishSurface } from "../reader/surface";
 import { useV1Import } from "../reader/v1Import";
 import { prepareFramesForRemount } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, type RecentPage } from "../state/recent";
+import { liveTabPages, mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, useRecent, watchRecent, type RecentPage } from "../state/recent";
 import { clearResults, runSearch, useSearch, watchSearchContext } from "../state/search";
 import { parseRecentPages } from "../state/settings";
 import { nextShell, useShell } from "../state/shell";
+import { handleKeydown, setShortcutRouter } from "../state/shortcuts";
 import { makeTab, useTabs } from "../state/tabs";
 import { useUi } from "../state/ui";
 import { installIpc } from "../test/ipc";
-import { handlePhoneCrossBook, openBookHome } from "./flows";
-import { backDecision, captureOrigin, contextBase, entry, inReaderContext, navUp, openSheet, push, readerIndex, resetPhoneNav, resetStack, topScreen, usePhoneNav } from "./nav";
+import { handlePhoneCrossBook, openBookHome, relocateBook } from "./flows";
+import { backDecision, beginReading, canReaderForward, captureOrigin, contextBase, entry, inReaderContext, navUp, openSheet, phoneBack, push, readerIndex, resetPhoneNav, resetStack, topScreen, usePhoneNav } from "./nav";
 
 const BOOK_A = "a".repeat(64);
 const BOOK_B = "b".repeat(64);
@@ -172,14 +175,15 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
     const withReader = [entry({ kind: "library" }), entry({ kind: "book", book: BOOK_A }), entry({ kind: "reader" })];
     const overReader = [...withReader, entry({ kind: "search" })];
 
-    expect(backDecision({ stack: withReader, sheet: { kind: "reading" }, trail: [] }, true, true)).toBe("sheet");
-    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true)).toBe("history");
-    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, true)).toBe("trail");
-    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, false)).toBe("pop");
-    // 盖在阅读页上的整页直接回上一层，不退阅读历史
-    expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true)).toBe("pop");
+    expect(backDecision({ stack: withReader, sheet: { kind: "reading" }, trail: [] }, true, true, true)).toBe("sheet");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, true)).toBe("find");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, false)).toBe("history");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, true, false)).toBe("trail");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, false, false)).toBe("pop");
+    // 盖在阅读页上的整页直接回上一层，不绕过顶层关底下的页内查找
+    expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true, true)).toBe("pop");
     // 书库首页交给系统
-    expect(backDecision({ stack: libOnly, sheet: null, trail: [] }, false, false)).toBe("exit");
+    expect(backDecision({ stack: libOnly, sheet: null, trail: [] }, false, false, false)).toBe("exit");
   });
 
   it("阅读页在栈中最多出现一次；离开阅读页清空上下文；contextBase 换会话归零", () => {
@@ -390,6 +394,146 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
       expect(useSearch.getState().report).toBeNull();
     } finally {
       off();
+    }
+  });
+
+  it("① 新阅读上下文截断旧前进分支，切壳保留完整前进分支", () => {
+    const tab = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/a.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tab);
+    const h = historyFor(tab.id, "SA");
+    h.push("/a.htm", null, null);
+    h.push("/b.htm", null, null);
+    h.go(-1);
+    expect(canReaderForward()).toBe(true);
+    // 切壳（all = true）保留前进分支
+    beginReading(true);
+    expect(canReaderForward()).toBe(true);
+    // 全新进入阅读页（all = false）截断旧前进分支
+    beginReading(false);
+    expect(canReaderForward()).toBe(false);
+    expect(h.entries.map((e) => e.path)).toEqual(["/a.htm"]);
+  });
+
+  it("② 页内查找被目录或底部弹层遮住时，系统返回先关顶层再关查找", () => {
+    const tab = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/a.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tab);
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }, { kind: "reader" }], [{ tabId: tab.id, session: "SA", base: 0 }]);
+    openFind(tab.id);
+    expect(useFind.getState().open).toBe(true);
+    // 底部弹层盖住查找条
+    openSheet({ kind: "reading" });
+    expect(systemBack()).toBe(true);
+    expect(usePhoneNav.getState().sheet).toBeNull();
+    expect(useFind.getState().open).toBe(true);
+    // 目录页盖住查找条
+    push({ kind: "toc", book: BOOK_A, node: null });
+    expect(systemBack()).toBe(true);
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("reader");
+    expect(useFind.getState().open).toBe(true);
+    // 回到阅读页栈顶后先关查找条
+    expect(systemBack()).toBe(true);
+    expect(useFind.getState().open).toBe(false);
+    closeFind();
+  });
+
+  it("③ 手机主页后台预加载的标签不进入最近页面，真正可见阅读后才纳入", () => {
+    const win = globalThis as unknown as {
+      window?: { addEventListener?: () => void; removeEventListener?: () => void } | undefined;
+    };
+    const prevWin = win.window;
+    win.window = { ...prevWin, addEventListener: () => {}, removeEventListener: () => {} };
+    publishSurface({ shell: "phone", visible: false, tabId: null, rect: null });
+    const off = watchRecent(() => 2000);
+    try {
+      const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/a.htm", ready: true, nav: 1 });
+      useTabs.getState().add(tabA);
+      // 模拟真正进入阅读页可见
+      publishSurface({ shell: "phone", visible: true, tabId: tabA.id, rect: { x: 0, y: 0, width: 390, height: 800 } });
+      expect(useRecent.getState().unviewed.has(tabA.id)).toBe(false);
+      // 退出阅读页，查看 B 主页在后台预加载 B
+      publishSurface({ shell: "phone", visible: false, tabId: null, rect: null });
+      const tabB = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", path: "/b.htm", ready: true, nav: 1 });
+      useTabs.getState().add(tabB);
+      expect(useRecent.getState().unviewed.has(tabB.id)).toBe(true);
+      const live = liveTabPages(useTabs.getState().tabs, useRecent.getState());
+      expect(live.map((x) => x.tabId)).toEqual([tabA.id]);
+    } finally {
+      off();
+      if (prevWin === undefined) {
+        delete win.window;
+      } else {
+        win.window = prevWin;
+      }
+      publishSurface({ shell: null, visible: false, tabId: null, rect: null });
+    }
+  });
+
+  it("④ 主页重定位成功后仍在同页按 expectedBook 重试打开，离开则不打开", async () => {
+    const bookA = { book: BOOK_A, file: "/old/a.chm", title: "Book A", size: 1, mtime: 1, added_at: 1, last_opened_at: null };
+    useLibrary.setState({ books: [bookA], status: "ready", unavailable: new Set([BOOK_A]) });
+    const ipc = installIpc({
+      pick_book: () => "/moved/a.chm",
+      library_add: () => ({ ...bookA, file: "/moved/a.chm" }),
+      library_list: () => ({ schema_version: 1, books: [{ ...bookA, file: "/moved/a.chm" }] }),
+      position_get: () => null,
+      open_book: (args) => {
+        const a = args as { path: string; expectedBook?: string };
+        const base = `https://chm.test/${BOOK_A}/S_RELOC/`;
+        return {
+          info: { schema_version: 1, book: a.expectedBook ?? BOOK_A, file: a.path, title: "Book A", default_topic: "/index.htm", lcid: 1033, encoding: "utf-8", entry_count: 1, keyword_count: 0 },
+          session: "S_RELOC",
+          content_base: base,
+          url: `${base}index.htm`,
+          locator: null,
+        };
+      },
+      book_toc: () => ({ schema_version: 1, book: BOOK_A, nodes: [] }),
+    });
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }]);
+    await relocateBook(BOOK_A);
+    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([{ path: "/moved/a.chm", expectedBook: BOOK_A }]);
+    expect(useTabs.getState().tabs.map((t) => t.bookId)).toEqual([BOOK_A]);
+  });
+
+  it("⑤ 手机 Esc 路由：对话框与非空输入框优先，其余交给手机返回", () => {
+    class FakeElement { closest() { return null; } }
+    class FakeInput extends FakeElement { value = ""; }
+    class FakeTextarea extends FakeElement { value = ""; }
+    const g = globalThis as unknown as Record<string, unknown>;
+    const saved = { Element: g.Element, HTMLInputElement: g.HTMLInputElement, HTMLTextAreaElement: g.HTMLTextAreaElement };
+    g.Element = FakeElement;
+    g.HTMLInputElement = FakeInput;
+    g.HTMLTextAreaElement = FakeTextarea;
+    setShortcutRouter((action) => (action === "escape" ? phoneBack() : false));
+    try {
+      resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }]);
+      const esc = (target: unknown = null) =>
+        ({ key: "Escape", code: "Escape", isComposing: false, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, target }) as unknown as KeyboardEvent;
+
+      // 全局对话框优先
+      useUi.setState({ settings: "general" });
+      expect(handleKeydown(esc())).toBe(false);
+      useUi.setState({ settings: null });
+      useV1Import.setState({ open: true });
+      expect(handleKeydown(esc())).toBe(false);
+      useV1Import.setState({ open: false });
+
+      // 非空输入框优先
+      const input = new FakeInput();
+      input.value = "shutter";
+      expect(handleKeydown(esc(input))).toBe(false);
+      const area = new FakeTextarea();
+      area.value = "note";
+      expect(handleKeydown(esc(area))).toBe(false);
+      // 空输入框交由手机返回
+      input.value = "";
+      expect(handleKeydown(esc(input))).toBe(true);
+      expect(topScreen(usePhoneNav.getState().stack).kind).toBe("library");
+    } finally {
+      setShortcutRouter(null);
+      g.Element = saved.Element;
+      g.HTMLInputElement = saved.HTMLInputElement;
+      g.HTMLTextAreaElement = saved.HTMLTextAreaElement;
     }
   });
 });

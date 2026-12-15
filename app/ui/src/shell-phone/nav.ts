@@ -11,7 +11,9 @@
  */
 import { create } from "zustand";
 import { goHistory } from "../reader";
+import { closeFind, matchesFindSource, useFind } from "../reader/find";
 import { peekHistory } from "../reader/history";
+import { notifyReaderChanged } from "../state/readerHooks";
 import { useRecent } from "../state/recent";
 import { currentShell } from "../state/shell";
 import { activeTab, tabById, useTabs } from "../state/tabs";
@@ -126,17 +128,23 @@ export function topScreen(stack: readonly StackEntry[]): Screen {
   return stack[stack.length - 1]!.screen;
 }
 
-export type BackDecision = "sheet" | "history" | "trail" | "pop" | "exit";
+export type BackDecision = "sheet" | "find" | "history" | "trail" | "pop" | "exit";
 
 /**
- * 系统返回的决策（DESIGN §5.3 返回规则表）：
- * 有底部弹出层时先关闭弹出层；阅读页先退阅读历史，再回到上一个阅读上下文，最后回上一层；
- * 其他页面回上一层；书库首页交给系统。
+ * 系统返回与正文右滑的统一决策（DESIGN §5.3 返回规则表）：
+ * 底部弹出层最优先；盖在阅读页之上的整页先退回阅读页（不绕过顶层去关底下的页内查找）；
+ * 阅读页在栈顶时先关页内查找，再退阅读历史、回到上一阅读上下文，最后回上一层；书库首页交给系统。
  */
-export function backDecision(s: Pick<PhoneNavState, "stack" | "sheet" | "trail">, canHistoryBack: boolean, canTrailBack: boolean): BackDecision {
+export function backDecision(
+  s: Pick<PhoneNavState, "stack" | "sheet" | "trail">,
+  canHistoryBack: boolean,
+  canTrailBack: boolean,
+  findOpen = false,
+): BackDecision {
   if (s.sheet) return "sheet";
   const top = topScreen(s.stack);
   if (top.kind === "reader") {
+    if (findOpen) return "find";
     if (canHistoryBack) return "history";
     if (canTrailBack) return "trail";
   }
@@ -284,14 +292,18 @@ function backToContext(ctx: ReaderContext) {
 export function phoneBack(): boolean {
   const s = usePhoneNav.getState();
   const prev = previousContext();
-  switch (backDecision(s, canReaderBack(), prev !== null)) {
+  const tab = activeTab();
+  const find = useFind.getState();
+  const findOpen = Boolean(find.open && matchesFindSource(find.source, tab));
+  switch (backDecision(s, canReaderBack(), prev !== null, findOpen)) {
     case "sheet":
       openSheet(null);
       return true;
-    case "history": {
-      const tab = activeTab();
+    case "find":
+      closeFind();
+      return true;
+    case "history":
       return tab ? goHistory(tab.id, -1) : false;
-    }
     case "trail":
       backToContext(prev!);
       return true;
@@ -315,10 +327,14 @@ function historyIndexOf(tabId: string, session: string): number {
   return h && h.session === session ? Math.max(0, h.index) : 0;
 }
 
-/** 以当前标签开始一段新的阅读（起点为它此刻的历史位置）。`all` 为 true 时整段历史都可达（外壳切换）。 */
+/** 以当前标签开始一段新的阅读（起点为它此刻的历史位置）。`all` 为 true 时整段前后历史都保留（外壳切换），否则截断旧前进分支。 */
 export function beginReading(all = false) {
   const tab = activeTab();
   if (!tab) return;
+  if (!all) {
+    const h = peekHistory(tab.id);
+    if (h && h.session === tab.session && h.truncateForward()) notifyReaderChanged();
+  }
   set({ trail: [{ tabId: tab.id, session: tab.session, base: all ? 0 : historyIndexOf(tab.id, tab.session) }] });
 }
 

@@ -83,6 +83,8 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
         headings: message.payload.headings,
         error: null,
         pendingReveal: null,
+        revealing: false,
+        revealSettledAt: 0,
         position: null,
         selection: null,
         scroll: null,
@@ -125,6 +127,8 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     }
     case "position":
       if (!lim.state.take(now)) return;
+      // 隐藏后台标签（hidden / display:none）尺寸归零会触发 scrollTop=0 回报，不得覆盖已记录的阅读位置。
+      if (!isActive(tab) && tab.position !== null) return;
       recordPosition(tab.id, message.payload.locator);
       return;
     case "selection":
@@ -134,7 +138,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       });
       return;
     case "scroll":
-      if (!lim.state.take(now)) return;
+      if (!isActive(tab) || !lim.state.take(now)) return;
       useTabs.getState().update(tab.id, { scroll: message.payload });
       return;
     case "key": {
@@ -169,6 +173,8 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       callHooks("onFindResult", tab, message.payload);
       return;
     case "revealResult":
+      // 预留 bridge 400ms position 节流窗口（theme/realign 触发的二次位置上报），避免定位落地后误隐藏手机工具栏。
+      if (tab.revealing) useTabs.getState().update(tab.id, { revealing: false, revealSettledAt: now + 650 });
       callHooks("onRevealResult", tab, message.payload);
       return;
   }

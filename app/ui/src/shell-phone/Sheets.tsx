@@ -21,6 +21,7 @@ import { activeTab } from "../state/tabs";
 import { notify, toast, useUi } from "../state/ui";
 import { citationLink } from "../lib/citation";
 import { canReaderBack, canReaderForward, openSheet, phoneForward, popTo, usePhoneNav, type Sheet } from "./nav";
+import { relocateBook } from "./flows";
 import { goHistory } from "../reader";
 import { useBookTitle } from "./parts";
 
@@ -59,7 +60,10 @@ export function SheetLayer() {
   }, [sheet]);
 
   useEffect(() => {
-    if (open) panel.current?.querySelector<HTMLElement>('[aria-pressed="true"], input, button')?.focus({ preventScroll: true });
+    const el = panel.current;
+    if (open && el && !el.contains(document.activeElement)) {
+      el.querySelector<HTMLElement>('[aria-pressed="true"], input, button')?.focus({ preventScroll: true });
+    }
   }, [open]);
 
   if (!shown) return null;
@@ -330,8 +334,10 @@ function BookSheet({ book }: { book: string }) {
       <button
         className="ph-li-row"
         onClick={() => {
+          const top = usePhoneNav.getState().stack.at(-1);
+          const bookEntryId = top?.screen.kind === "book" && top.screen.book === book ? top.id : undefined;
           openSheet(null);
-          void useLibrary.getState().pick(book);
+          void relocateBook(book, bookEntryId);
         }}
       >
         {t("phone.book.relocate")}

@@ -65,6 +65,19 @@ export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Pr
   await openLibraryBook(book, { valid: origin.valid });
 }
 
+/**
+ * 书籍主页重定位：pick(book) 按契约只更新登记；成功后若仍停留在同一书籍主页，
+ * 自动按最新路径与 expectedBook 重试打开，避免主页卡在“正在打开……”。
+ */
+export async function relocateBook(book: string, entryId?: number): Promise<void> {
+  const origin = captureOrigin(entryId);
+  const ok = await useLibrary.getState().pick(book);
+  if (!ok || !origin.valid() || tabForBook(book)) return;
+  const entry = useLibrary.getState().books.find((b) => b.book === book);
+  if (!entry) return;
+  await openLibraryBook(entry, { valid: origin.valid });
+}
+
 /** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
 export function resumeBook(book: string, opts: { entryId?: number; origin?: NavOrigin } = {}): Promise<boolean> {
   return enterReader(async (valid) => {

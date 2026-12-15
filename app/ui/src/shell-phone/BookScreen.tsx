@@ -17,7 +17,7 @@ import { useRecent } from "../state/recent";
 import { useSearch } from "../state/search";
 import { useTabs } from "../state/tabs";
 import { openSheet, push, type StackEntry } from "./nav";
-import { openInBook, pageTitle, readingChild, resumeBook, tabForBook } from "./flows";
+import { openInBook, pageTitle, readingChild, relocateBook, resumeBook, tabForBook } from "./flows";
 import { TopBar, useBookTitle, useScrolled } from "./parts";
 
 /** 这本书在手机上的阅读上下文（随标签与激活顺序更新）。 */
@@ -93,7 +93,7 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
               <div className="ph-alert" role="alert">
                 <span>{issue ?? t("phone.book.unavailable")}</span>
                 {libraryEntry && (
-                  <button className="btn" onClick={() => void useLibrary.getState().pick(book)}>
+                  <button className="btn" onClick={() => void relocateBook(book, entry.id)}>
                     {t("phone.book.relocate")}
                   </button>
                 )}

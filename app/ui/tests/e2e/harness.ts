@@ -81,6 +81,18 @@ const COLORS = `<!doctype html><html><head><meta charset="utf-8"><title>Colors</
 <p><font id="font" color="black">font tag</font></p>
 </body></html>`;
 
+/** 连续正文长页：检验手机阅读页首个向下滚动立即隐藏工具栏，且任意滚动位置都呈现可读正文。 */
+const LONG = `<!doctype html><html><head><meta charset="utf-8"><title>Long reading</title></head><body>
+<h1>Long reading</h1>
+${Array.from({ length: 24 }, (_, i) => `${i % 6 === 0 ? `<h2>Section ${i / 6 + 1}</h2>` : ""}<p id="p${i + 1}">Paragraph ${i + 1}: The watchkeeper checks the signal shutter, logs the harbor bearing, and inspects the brass lamp glass before the evening fog settles across the outer breakwater.</p>`).join("\n")}
+</body></html>`;
+
+/** 跨书全库搜索用多处命中合成页（位于 Anchors 书中）。 */
+const ANCHOR_NOTES = `<!doctype html><html><head><meta charset="utf-8"><title>Anchor notes</title></head><body>
+<h1>Anchor notes</h1>
+${Array.from({ length: 5 }, (_, i) => `<p id="m${i + 1}">Entry ${i + 1} records lantern mark #${i + 1} along the harbor pier.</p><div style="height:260px"></div>`).join("\n")}
+</body></html>`;
+
 const BIG = "3".repeat(64);
 /** 9000 项目录：10 个一级章节，每章 899 个子项。 */
 function bigToc(): Node[] {
@@ -109,10 +121,10 @@ export const BOOKS: BookDef[] = [
           { title: "Logbook", path: "/log.htm", image_number: 11 },
         ],
       },
-      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
+      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Long reading", path: "/long.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
     ],
     index: [{ title: "Beacon", path: "/beacon.htm" }, { title: "Logbook", path: "/log.htm" }, { title: "Shutter", path: "/many.htm" }, { title: "Shutter", path: "/beacon.htm" }],
-    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/evil.htm": EVIL, "/colors.htm": COLORS },
+    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/long.htm": LONG, "/evil.htm": EVIL, "/colors.htm": COLORS },
   },
   {
     key: "anchors",
@@ -123,7 +135,7 @@ export const BOOKS: BookDef[] = [
     defaultPage: "/index.htm",
     toc: [{ title: "Introduction", path: "/index.htm", fragment: "intro" }, { title: "Photo notes", path: "/chapter.htm", fragment: "after-image" }],
     index: [{ title: "Topics", path: "/index.htm" }],
-    extra: {},
+    extra: { "/notes.htm": ANCHOR_NOTES },
   },
   {
     key: "big",

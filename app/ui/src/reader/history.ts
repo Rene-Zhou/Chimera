@@ -63,6 +63,13 @@ export class TabHistory {
     return this.current;
   }
 
+  /** 截断前进分支（开启新的阅读上下文时隔离旧的前进历史）。返回是否有变化。 */
+  truncateForward(): boolean {
+    if (this.index < 0 || this.index >= this.entries.length - 1) return false;
+    this.entries = this.entries.slice(0, this.index + 1);
+    return true;
+  }
+
   /**
    * 记录阅读位置：属于当前项时写入当前项；属于正在离开的项（跨文档导航前取回的位置）时写入那一项。
    * 当前项与离开项路径相同（同文档锚点跳转）时写入当前项。

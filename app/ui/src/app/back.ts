@@ -36,14 +36,14 @@ export function systemBack(): boolean {
     closeV1Import();
     return true;
   }
-  if (useFind.getState().open) {
-    closeFind();
-    return true;
-  }
   if (currentShell() === "phone") return phoneBack();
   const layout = useLayout.getState();
   if (layout.overlay) {
     closeOverlayPanel();
+    return true;
+  }
+  if (useFind.getState().open) {
+    closeFind();
     return true;
   }
   if (layout.focus) {

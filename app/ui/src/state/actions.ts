@@ -53,7 +53,9 @@ export function sendToTab(tabId: string, message: HostToContent): boolean {
 /** 让书页定位并（可选）闪烁高亮。返回 requestId；书页未就绪时返回 null。 */
 export function revealInTab(tabId: string, locator: PageLocator, highlight: boolean): number | null {
   const id = requestId();
-  return sendToTab(tabId, { type: "reveal", payload: { requestId: id, locator, highlight } }) ? id : null;
+  if (!sendToTab(tabId, { type: "reveal", payload: { requestId: id, locator, highlight } })) return null;
+  useTabs.getState().update(tabId, { revealing: true, revealSettledAt: 0 });
+  return id;
 }
 
 /**
@@ -531,6 +533,8 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     selection: null,
     scroll: null,
     error: null,
+    revealing: false,
+    revealSettledAt: 0,
     pendingReveal: target.reveal || fragment ? { path, locator, highlight } : null,
   }));
   return tabById(tab.id);
@@ -596,6 +600,8 @@ export function openDefaultPage(tabId: string) {
     path: null,
     fragment: null,
     pendingReveal: null,
+    revealing: false,
+    revealSettledAt: 0,
     error: null,
     position: null,
     selection: null,
@@ -652,6 +658,8 @@ export function prepareFramesForRemount() {
       ready: false,
       scroll: null,
       selection: null,
+      revealing: false,
+      revealSettledAt: 0,
       pendingReveal: locator ? { path: tab.path, locator, highlight: false } : null,
     });
   }

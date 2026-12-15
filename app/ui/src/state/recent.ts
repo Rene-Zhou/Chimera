@@ -18,6 +18,7 @@ import { useReadingSurface } from "../reader/surface";
 import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
 import { useSettings, type SavedRecentPage } from "./settings";
+import { currentShell } from "./shell";
 import { useTabs, type Tab } from "./tabs";
 
 /** 最近页面上限（DESIGN §10 决定 3）。 */
@@ -121,9 +122,11 @@ interface RecentState {
   activated: Readonly<Record<string, number>>;
   /** 标签最近一次激活的时间（毫秒），用于和记录一起排序。 */
   activatedAt: Readonly<Record<string, number>>;
+  /** 仅在手机书籍主页后台预加载、尚未在阅读容器可见过的标签：不进入最近页面，也不取代“继续阅读”。 */
+  unviewed: ReadonlySet<string>;
 }
 
-export const useRecent = create<RecentState>(() => ({ pages: [], activated: {}, activatedAt: {} }));
+export const useRecent = create<RecentState>(() => ({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set() }));
 
 /** 标签当前页的查询串（含会话凭证的查询不记录）。 */
 function tabQuery(tab: Tab): string | null | undefined {
@@ -145,10 +148,11 @@ export function pageOfTab(tab: Tab, at: number): RecentPage | null {
   return { book: tab.bookId, path: tab.path, query, title: tab.title, section, locator, at };
 }
 
-/** 仍打开的标签承载的页面（按最近激活排序用）。 */
-export function liveTabPages(tabs: readonly Tab[], state: Pick<RecentState, "activated" | "activatedAt">): LiveTabPage[] {
+/** 仍打开的标签承载的页面（按最近激活排序用；跳过手机主页后台预加载、尚未真正阅读的标签）。 */
+export function liveTabPages(tabs: readonly Tab[], state: Pick<RecentState, "activated" | "activatedAt"> & { unviewed?: ReadonlySet<string> }): LiveTabPage[] {
   const out: LiveTabPage[] = [];
   for (const tab of tabs) {
+    if (state.unviewed?.has(tab.id)) continue;
     const page = pageOfTab(tab, state.activatedAt[tab.id] ?? 0);
     if (page) out.push({ tabId: tab.id, page, activated: state.activated[tab.id] ?? 0 });
   }
@@ -260,10 +264,37 @@ export function watchRecent(now: () => number = Date.now): () => void {
     }
   };
   const offTabs = useTabs.subscribe((s, prev) => {
+    if (s.tabs !== prev.tabs) {
+      const prevIds = new Set(prev.tabs.map((t) => t.id));
+      const liveIds = new Set(s.tabs.map((t) => t.id));
+      const surface = useReadingSurface.getState();
+      const curUnviewed = useRecent.getState().unviewed;
+      let nextUnviewed: Set<string> | null = null;
+      for (const id of curUnviewed) {
+        if (!liveIds.has(id)) {
+          nextUnviewed ??= new Set(curUnviewed);
+          nextUnviewed.delete(id);
+        }
+      }
+      if (currentShell() === "phone") {
+        for (const t of s.tabs) {
+          if (!prevIds.has(t.id) && !(surface.visible && surface.tabId === t.id)) {
+            nextUnviewed ??= new Set(curUnviewed);
+            nextUnviewed.add(t.id);
+          }
+        }
+      }
+      if (nextUnviewed) useRecent.setState({ unviewed: nextUnviewed });
+    }
     if (s.activeId !== prev.activeId) activate(s.activeId);
     if (s.tabs !== prev.tabs || s.activeId !== prev.activeId) check();
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {
+    if (s.visible && s.tabId && useRecent.getState().unviewed.has(s.tabId)) {
+      const next = new Set(useRecent.getState().unviewed);
+      next.delete(s.tabId);
+      useRecent.setState({ unviewed: next });
+    }
     if (s.visible !== prev.visible || s.tabId !== prev.tabId) check();
   });
   const offHide = () => flushRecent();
@@ -284,5 +315,5 @@ export function resetRecent() {
   persistTimer = null;
   lastPersisted = "";
   activationSeq = 0;
-  useRecent.setState({ pages: [], activated: {}, activatedAt: {} });
+  useRecent.setState({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set() });
 }

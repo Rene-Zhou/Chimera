@@ -30,8 +30,8 @@ import { currentNode, pageTitle, tocScreenForReading } from "./flows";
 import { PHONE_SWIPE_THRESHOLD, usePhoneSwipe } from "./gestures";
 import { BackButton, useBelow, useRecentItems, useScreenLabel } from "./parts";
 
-/** 导航或页面就绪后这段时间内的滚动视为程序滚动，不隐藏界面。 */
-const SETTLE_MS = 900;
+/** 程序化 reveal 落地后继续向下滚动超过该进度增量时，即使 bridge 边沿方向未变也隐藏工具栏。 */
+const REVEAL_SCROLL_DELTA = 0.02;
 
 export function ReaderScreen({ entry }: { entry: StackEntry }) {
   const { t } = useTranslation();
@@ -44,23 +44,95 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
   const findOpen = Boolean(page && find.open && matchesFindSource(find.source, page));
   const pageVars = usePageVars();
   const below = useBelow(entry.id);
-  const settled = useRef(0);
+  const hadReveal = useRef(false);
+  const baseProgress = useRef<number | null>(null);
+  const resumedUntil = useRef(0);
+  const lastScroll = useRef<Tab["scroll"]>(null);
+  const scroll = page?.scroll ?? null;
+  const progress = page?.position?.progress ?? null;
 
-  // 新文档或导航：显示界面，并忽略随后的程序滚动。
+  // 新文档或导航：先显示界面，重置本次程序化定位追踪（普通打开不做固定时长屏蔽）。
+  // 切换回已加载且已向下滚动的标签时，忽略取消隐藏触发的 resize/scroll 恢复回报，直到用户继续下滑。
   useEffect(() => {
-    settled.current = performance.now() + SETTLE_MS;
+    const pos = typeof page?.position?.progress === "number" && page.position.progress > 0 ? page.position.progress : null;
+    const resumedScrolled = Boolean(page?.ready && (pos !== null || (page.scroll && !page.scroll.atTop)));
+    hadReveal.current = Boolean(page?.revealing || page?.revealSettledAt || page?.pendingReveal || resumedScrolled);
+    baseProgress.current = resumedScrolled ? pos : null;
+    resumedUntil.current = resumedScrolled ? performance.now() + 500 : 0;
+    lastScroll.current = page?.scroll ?? null;
     setChrome(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page?.id, page?.nav, page?.ready, page?.fragment]);
 
-  // 沉浸模式：随书页滚动方向显示或隐藏（bridge `scroll`）。
-  const scroll = page?.scroll ?? null;
+  // 触发程序化定位（含同文档锚点跳转）时记录状态，避免定位落地瞬间误隐藏界面。
   useEffect(() => {
-    if (!scroll || !top) return;
-    if (scroll.atTop || scroll.direction === "up") setChrome(true);
-    else if (scroll.direction === "down" && performance.now() > settled.current && !findOpen && !usePhoneNav.getState().sheet) setChrome(false);
-  }, [scroll, top, findOpen]);
+    if (page?.revealing) {
+      hadReveal.current = true;
+      baseProgress.current = null;
+      lastScroll.current = page?.scroll ?? null;
+      setChrome(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page?.revealing]);
+
+  // 沉浸模式：随书页滚动方向显示或隐藏（bridge `scroll` 为边沿触发）。
+  // 普通打开立即响应用户首个向下滚动；有程序化定位、返回阅读页或手动展开工具栏时保持显示，继续下滑仍可隐藏。
   useEffect(() => {
-    if (findOpen || sheet) setChrome(true);
+    if (!top) {
+      lastScroll.current = scroll;
+      if (progress !== null) baseProgress.current = progress;
+      return;
+    }
+    if (!scroll) {
+      lastScroll.current = null;
+      return;
+    }
+    const scrollChanged = scroll !== lastScroll.current;
+    lastScroll.current = scroll;
+    if (scroll.atTop || scroll.direction === "up") {
+      if (scrollChanged) setChrome(true);
+      if (scroll.atTop) {
+        hadReveal.current = false;
+        baseProgress.current = null;
+      }
+      return;
+    }
+    if (scroll.direction !== "down" || findOpen || usePhoneNav.getState().sheet) return;
+    const now = performance.now();
+    const settling = Boolean(
+      page?.revealing || (page?.revealSettledAt && now < page.revealSettledAt) || (resumedUntil.current > 0 && now < resumedUntil.current),
+    );
+    if (settling) {
+      if (progress !== null) baseProgress.current = progress;
+      return;
+    }
+    if (hadReveal.current) {
+      if (progress === null) return;
+      if (baseProgress.current === null) {
+        baseProgress.current = progress;
+        return;
+      }
+      if (progress - baseProgress.current < REVEAL_SCROLL_DELTA) return;
+      hadReveal.current = false;
+      baseProgress.current = null;
+      setChrome(false);
+      return;
+    }
+    if (scrollChanged) {
+      baseProgress.current = null;
+      setChrome(false);
+    } else if (baseProgress.current !== null && progress !== null && progress - baseProgress.current >= REVEAL_SCROLL_DELTA) {
+      baseProgress.current = null;
+      setChrome(false);
+    }
+  }, [scroll, progress, top, findOpen, page?.revealing, page?.revealSettledAt]);
+  useEffect(() => {
+    if (findOpen || sheet) {
+      baseProgress.current = progress;
+      lastScroll.current = scroll;
+      setChrome(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [findOpen, sheet]);
 
   const topRef = useRef<HTMLElement>(null);
@@ -79,7 +151,16 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
         </div>
       )}
       {page && <EndNav tab={page} show={Boolean(scroll?.atEnd)} innerRef={endRef} />}
-      <button className="ph-rfoot" tabIndex={chrome ? -1 : 0} aria-label={t("phone.reader.showChrome")} onClick={() => setChrome(true)}>
+      <button
+        className="ph-rfoot"
+        tabIndex={chrome ? -1 : 0}
+        aria-label={t("phone.reader.showChrome")}
+        onClick={() => {
+          baseProgress.current = progress;
+          lastScroll.current = scroll;
+          setChrome(true);
+        }}
+      >
         <span className="t">{page?.title ?? ""}</span>
         {typeof page?.position?.progress === "number" && (
           <span className="p">{Math.round(Math.max(0, Math.min(1, page.position.progress)) * 100)}%</span>
@@ -109,7 +190,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
           <span>{t("phone.reader.more")}</span>
         </button>
       </nav>
-      <SwipeHint below={below} />
+      <SwipeHint below={below} findOpen={findOpen} />
     </div>
   );
 }
@@ -198,8 +279,8 @@ function EndNav({ tab, show, innerRef }: { tab: Tab; show: boolean; innerRef: Re
   );
 }
 
-/** 横滑提示胶囊（“上一页：…”“返回搜索”），超过阈值时高亮。 */
-function SwipeHint({ below }: { below: ReturnType<typeof useBelow> }) {
+/** 横滑提示胶囊（“上一页：…”“返回搜索”或“关闭查找”），超过阈值时高亮。 */
+function SwipeHint({ below, findOpen }: { below: ReturnType<typeof useBelow>; findOpen: boolean }) {
   const { t } = useTranslation();
   const { dx, active } = usePhoneSwipe();
   useReaderSignal((s) => s.version);
@@ -210,7 +291,9 @@ function SwipeHint({ below }: { below: ReturnType<typeof useBelow> }) {
   if (active && tab && Math.abs(dx) >= 12) {
     const h = peekHistory(tab.id);
     if (dx < 0) {
-      if (canReaderBack() && h) {
+      if (findOpen) {
+        label = t("find.close");
+      } else if (canReaderBack() && h) {
         const e = h.entries[h.index - 1];
         label = e ? t("phone.reader.swipeBack", { title: pageTitle(tab.bookId, e.path, e.query, e.fragment) }) : null;
       } else {
