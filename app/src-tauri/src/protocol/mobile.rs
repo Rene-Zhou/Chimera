@@ -1,4 +1,4 @@
-//! 移动阅读视图的资源服务原型。仅在协议测试和显式测试宿主构建中编译。
+//! 移动阅读视图的资源服务。仅在协议测试和显式 feature 中编译。
 //!
 //! 宿主串行分配绑定，原生在每份文档内按递增编号登记请求。工作线程只通知
 //! “可以领取”，原生在实际发送前领取头和每段数据，平台回调均在返回后执行。
@@ -15,10 +15,12 @@ use std::thread::JoinHandle;
 
 #[cfg(all(target_os = "android", feature = "mobile-reader-test-host"))]
 mod android;
-#[cfg(test)]
-mod contract;
+#[cfg(any(test, feature = "mobile-reader-runtime"))]
+pub(crate) mod contract;
 #[cfg(all(test, feature = "mobile-reader-test-host"))]
 mod host_tests;
+#[cfg(feature = "mobile-reader-runtime")]
+pub(crate) mod runtime;
 #[cfg(feature = "mobile-reader-test-host")]
 pub mod test_host;
 #[cfg(test)]
@@ -79,23 +81,28 @@ pub struct Pending {
 
 struct Reader {
     platform: Platform,
-    host: Arc<RwLock<Host>>,
-    wake: mpsc::SyncSender<()>,
+    resources: Arc<Resources>,
     worker: JoinHandle<()>,
 }
 
-// 绑定和逻辑会话共用一把注册表锁。只在持有读锁时再锁当前文档的请求表。
-// 原型只登记合成书会话，不走主窗口的会话创建或协议授权入口。
-#[derive(Default)]
-struct Host {
-    sessions: Registry,
-    view: Option<View>,
+/// 原生资源线程的非阻塞入口。视图仅保存弱引用，等待通知时不得持有强引用。
+pub(crate) struct Resources {
+    host: Arc<RwLock<Host>>,
+    wake: mpsc::SyncSender<()>,
 }
 
-struct View {
+impl std::ops::Deref for Reader {
+    type Target = Resources;
+    fn deref(&self) -> &Resources {
+        &self.resources
+    }
+}
+
+pub(super) struct View {
     binding: Binding,
     session: Arc<Session>,
     requests: Mutex<Requests>,
+    accepting: bool,
 }
 
 #[derive(Default)]
@@ -165,6 +172,12 @@ impl Delivery {
 }
 
 impl Host {
+    pub(super) fn revoke(&mut self, token: &str) {
+        if self.view.as_ref().is_some_and(|v| v.session.token == token) {
+            self.view = None;
+        }
+    }
+
     fn current(&self, binding: Binding) -> Option<&View> {
         let view = self.view.as_ref().filter(|v| v.binding == binding)?;
         self.sessions
@@ -175,28 +188,44 @@ impl Host {
 }
 
 impl Reader {
+    #[cfg(any(test, feature = "mobile-reader-test-host"))]
     fn start(platform: Platform) -> std::io::Result<Self> {
-        let host = Arc::new(RwLock::new(Host::default()));
+        Self::with_host(platform, Arc::default())
+    }
+
+    fn with_host(platform: Platform, host: Arc<RwLock<Host>>) -> std::io::Result<Self> {
         // 队列中只放一个唤醒信号。请求只存在于当前文档，取消不留下排队副本。
         let (wake, receiver) = mpsc::sync_channel(1);
-        let weak = Arc::downgrade(&host);
+        let resources = Arc::new(Resources { host, wake });
+        let weak = Arc::downgrade(&resources);
+        // 同一主窗口的第二个运行时不能越过原生销毁确认，或用另一平台策略取走任务。
+        #[cfg(feature = "mobile-reader-runtime")]
+        {
+            let mut owner = resources
+                .host
+                .write()
+                .map_err(|_| std::io::ErrorKind::Other)?;
+            if owner.reader.strong_count() != 0 || owner.view.is_some() {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            owner.reader = weak.clone();
+        }
         let worker = std::thread::Builder::new()
             .name("chimera-reader".into())
             .spawn(move || {
                 while receiver.recv().is_ok() {
-                    while let Some(job) = weak.upgrade().and_then(|host| Job::take(&host)) {
+                    while let Some(job) = weak.upgrade().and_then(|port| Job::take(&port.host)) {
                         let ticket = job.ticket;
                         let response = job.read(platform);
-                        if let Some(host) = weak.upgrade() {
-                            Job::publish(ticket, &host, response);
+                        if let Some(port) = weak.upgrade() {
+                            Job::publish(ticket, &port.host, response);
                         }
                     }
                 }
             })?;
         Ok(Self {
             platform,
-            host,
-            wake,
+            resources,
             worker,
         })
     }
@@ -204,12 +233,21 @@ impl Reader {
     // 断开唤醒通道并释放注册表。已开始的 I/O 可自行结束，线程只持弱引用，
     // 返回的句柄交给后台宿主 join，不能在 UI 线程等待或提前重建。
     fn shutdown(self) -> JoinHandle<()> {
-        drop(self.host);
-        drop(self.wake);
+        drop(self.resources);
         self.worker
     }
 
+    #[cfg(any(test, feature = "mobile-reader-test-host"))]
     fn bind(&self, generation: u64, session: &Arc<Session>) -> ApiResult<Binding> {
+        self.reserve(generation, session, true)
+    }
+
+    fn reserve(
+        &self,
+        generation: u64,
+        session: &Arc<Session>,
+        accepting: bool,
+    ) -> ApiResult<Binding> {
         let mut host = self.host.write().map_err(|_| ApiError::Internal)?;
         host.sessions.check(generation, Some(session))?;
         if host.view.is_some() {
@@ -239,6 +277,7 @@ impl Reader {
         host.view = Some(View {
             binding,
             session: session.clone(),
+            accepting,
             requests: Mutex::default(),
         });
         Ok(binding)
@@ -265,9 +304,26 @@ impl Reader {
         host.view = Some(View {
             binding,
             session: view.session.clone(),
+            accepting: view.accepting,
             requests: Mutex::default(),
         });
         Ok(binding)
+    }
+
+    // 预留即暂停接收并同步取消所有旧任务。卸载直接 unbind。
+    #[cfg(feature = "mobile-reader-runtime")]
+    fn accepting(&self, binding: Binding, enabled: bool) -> ApiResult<()> {
+        let mut host = self.host.write().map_err(|_| ApiError::Internal)?;
+        let view = host
+            .view
+            .as_mut()
+            .filter(|v| v.binding == binding)
+            .ok_or(ApiError::SessionClosed)?;
+        if !enabled {
+            view.requests = Mutex::default();
+        }
+        view.accepting = enabled;
+        Ok(())
     }
 
     fn unbind(&self, binding: Binding) {
@@ -278,21 +334,17 @@ impl Reader {
         }
     }
 
+    #[cfg(any(test, feature = "mobile-reader-test-host"))]
     fn close(&self, session: &Arc<Session>) {
         if let Ok(mut host) = self.host.write()
             && host.sessions.contains(session)
         {
-            if host
-                .view
-                .as_ref()
-                .is_some_and(|v| Arc::ptr_eq(&v.session, session))
-            {
-                host.view = None;
-            }
+            host.revoke(&session.token);
             host.sessions.records.remove(&session.token);
         }
     }
 
+    #[cfg(any(test, feature = "mobile-reader-test-host"))]
     fn clear(&self) -> ApiResult<u64> {
         let mut host = self.host.write().map_err(|_| ApiError::Internal)?;
         let previous = host.sessions.generation;
@@ -303,9 +355,23 @@ impl Reader {
         drop(records);
         Ok(previous)
     }
+}
 
+#[cfg(feature = "mobile-reader-runtime")]
+#[cfg(not(feature = "mobile-reader-test-host"))]
+impl Pending {
+    /// 仅限后台等待。断开或超时后先移除原生任务再取消票据。
+    pub(crate) fn wait_ready(
+        &self,
+        limit: std::time::Duration,
+    ) -> Result<(), mpsc::RecvTimeoutError> {
+        self.ready.recv_timeout(limit)
+    }
+}
+
+impl Resources {
     // Err 由适配器转换成 empty(status)，不产生需释放的句柄。
-    fn submit(
+    pub(crate) fn submit(
         &self,
         binding: Binding,
         number: u64,
@@ -315,6 +381,9 @@ impl Reader {
     ) -> Result<Pending, StatusCode> {
         let host = self.host.read().map_err(|_| StatusCode::FORBIDDEN)?;
         let view = host.current(binding).ok_or(StatusCode::FORBIDDEN)?;
+        if !view.accepting {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let request = parse_request(&view.session, method, uri, range)?;
         let mut requests = view
             .requests
@@ -346,7 +415,7 @@ impl Reader {
     }
 
     // 原生完成领取后再调用平台 API。None 表示未就绪、已停止或已经领过。
-    fn claim_head(&self, ticket: Ticket) -> Option<Response<()>> {
+    pub(crate) fn claim_head(&self, ticket: Ticket) -> Option<Response<()>> {
         self.with_slot(ticket, |slot| match &mut slot.state {
             State::Ready(delivery) => delivery.head.take(),
             _ => None,
@@ -356,7 +425,7 @@ impl Reader {
 
     // 仅复制已就绪的字节。Pending 时等下次 ready 通知再领取，不在这里等 I/O。
     // Ready(0) 是 EOF。None 或通知通道断开表示停止，不能把读错当成正常结束。
-    fn read_chunk(&self, ticket: Ticket, out: &mut [u8]) -> Option<Poll<usize>> {
+    pub(crate) fn read_chunk(&self, ticket: Ticket, out: &mut [u8]) -> Option<Poll<usize>> {
         if out.is_empty() {
             return None;
         }
@@ -420,11 +489,11 @@ impl Reader {
         Some(take(slot))
     }
 
-    fn cancel(&self, ticket: Ticket) {
+    pub(crate) fn cancel(&self, ticket: Ticket) {
         self.release(ticket);
     }
 
-    fn release(&self, ticket: Ticket) {
+    pub(crate) fn release(&self, ticket: Ticket) {
         if let Ok(host) = self.host.read()
             && let Some(view) = host.current(ticket.binding)
             && let Ok(mut requests) = view.requests.lock()

@@ -208,8 +208,22 @@ enum TauriContent {
     Desktop { mapped: bool },
 }
 
+// 独立阅读视图与会话共用注册表写锁。桌面和默认移动构建均不创建阅读服务。
+#[derive(Default)]
+struct Host {
+    sessions: Registry,
+    #[cfg(any(
+        test,
+        feature = "mobile-reader-test-host",
+        feature = "mobile-reader-runtime"
+    ))]
+    view: Option<mobile::View>,
+    #[cfg(feature = "mobile-reader-runtime")]
+    reader: std::sync::Weak<mobile::Resources>,
+}
+
 pub(crate) struct Sessions {
-    registry: RwLock<Registry>,
+    registry: Arc<RwLock<Host>>,
     content: TauriContent,
     dev_origin: Option<String>,
 }
@@ -233,7 +247,7 @@ impl Sessions {
             TauriContent::Disabled
         };
         Self {
-            registry: RwLock::default(),
+            registry: Arc::default(),
             content,
             dev_origin: None,
         }
@@ -251,6 +265,7 @@ impl Sessions {
             .registry
             .read()
             .map_err(|_| ApiError::Internal)?
+            .sessions
             .generation)
     }
 
@@ -269,6 +284,7 @@ impl Sessions {
         self.registry
             .write()
             .map_err(|_| ApiError::Internal)?
+            .sessions
             .register(generation, source, &session)?;
         Ok(session)
     }
@@ -280,7 +296,7 @@ impl Sessions {
         work: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
-        registry.check(generation, source)?;
+        registry.sessions.check(generation, source)?;
         work()
     }
 
@@ -288,6 +304,7 @@ impl Sessions {
         self.registry
             .read()
             .map_err(|_| ApiError::Internal)?
+            .sessions
             .records
             .get(token)
             .cloned()
@@ -299,6 +316,7 @@ impl Sessions {
         let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
         Ok(registry
+            .sessions
             .records
             .keys()
             .any(|key| query.contains(key) || decoded.contains(key)))
@@ -307,6 +325,7 @@ impl Sessions {
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
         Ok(registry
+            .sessions
             .records
             .values()
             .find(|session| &session.book.id == id)
@@ -314,19 +333,30 @@ impl Sessions {
     }
 
     pub fn close(&self, token: &str) -> ApiResult<()> {
-        self.registry
-            .write()
-            .map_err(|_| ApiError::Internal)?
-            .records
-            .remove(token);
+        let mut host = self.registry.write().map_err(|_| ApiError::Internal)?;
+        #[cfg(any(
+            test,
+            feature = "mobile-reader-test-host",
+            feature = "mobile-reader-runtime"
+        ))]
+        host.revoke(token);
+        host.sessions.records.remove(token);
         Ok(())
     }
 
     pub fn clear(&self) -> Option<u64> {
-        let mut registry = self.registry.write().ok()?;
-        let previous = registry.generation;
-        registry.generation = previous.wrapping_add(1);
-        registry.records.clear();
+        let mut host = self.registry.write().ok()?;
+        let previous = host.sessions.generation;
+        #[cfg(any(
+            test,
+            feature = "mobile-reader-test-host",
+            feature = "mobile-reader-runtime"
+        ))]
+        {
+            host.view = None;
+        }
+        host.sessions.records.clear();
+        host.sessions.generation = previous.checked_add(1)?;
         Some(previous)
     }
 
@@ -403,7 +433,7 @@ impl Sessions {
         let registry = self.registry.read();
         if registry
             .as_ref()
-            .is_ok_and(|guard| guard.contains(&session))
+            .is_ok_and(|guard| guard.sessions.contains(&session))
         {
             // 保持读锁直到调用 responder。撤销在获得同一把锁的写锁后生效。
             deliver(prepared.verdict, prepared.response)
@@ -715,7 +745,13 @@ impl WorkerQueue {
     }
 }
 
-#[cfg(any(test, feature = "mobile-reader-test-host"))]
+#[cfg(any(
+    test,
+    feature = "mobile-reader-test-host",
+    feature = "mobile-reader-runtime"
+))]
+// 尚无产品调用方。独立 feature 只让后续平台适配器能链接内部入口。
+#[cfg_attr(all(feature = "mobile-reader-runtime", not(test)), allow(dead_code))]
 pub(crate) mod mobile;
 
 #[cfg(test)]
@@ -904,7 +940,15 @@ mod tests {
         for open in opens {
             assert!(matches!(open.join().unwrap(), Err(ApiError::SessionClosed)));
         }
-        assert!(sessions.registry.read().unwrap().records.is_empty());
+        assert!(
+            sessions
+                .registry
+                .read()
+                .unwrap()
+                .sessions
+                .records
+                .is_empty()
+        );
     }
 
     #[test]
@@ -988,6 +1032,7 @@ mod tests {
             .registry
             .write()
             .unwrap()
+            .sessions
             .records
             .insert(session.token.clone(), session.clone());
         let mut request = request(&session, "large.png");

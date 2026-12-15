@@ -1,6 +1,6 @@
 # WP4.1p 移动阅读视图接入契约
 
-**状态为待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 模块仅随测试编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
+**Rust 宿主核心已实现，产品和原生平台待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 契约仅随测试或显式的 `mobile-reader-runtime` 编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
 
 ## 工作包边界
 
@@ -9,6 +9,34 @@
 | 主窗口 | 以 `c42e0d8` 的 `ReadingSurface.tsx`、`reader/surface.ts` 为放置入口。手机与宽屏共用一个适配器。接入 `native` 时不再创建 `ContentFrame`，保留桌面的 `web` 路径。主窗口持有标签、历史、命令判定和持久化。 |
 | Rust 宿主 | 沿用 [会话与窗口授权](../app/src-tauri/SECURITY.md)。持有唯一活动视图、原生实例、授权代次和有界队列。将已解析目标转成内部页面地址，复核交付与撤销。系统事件归主窗口。 |
 | iOS / Android | 分别参照 `153002a` 的 `ReaderAdapter / ReaderWire / RustBook` 和 `de73ea7` 的 `ReaderChannel / ReaderProbe / ChmResources`。实现同级原生视图、布局与输入、固定父页收发、系统事件和独立资源适配。验收包的固定书目和调试按钮不进入产品。 |
+
+## WP4.1r Rust 宿主实现
+
+[Runtime](../app/src-tauri/src/protocol/mobile/runtime.rs) 是 crate 内部的视图线程调度器。显式 feature 只编译宿主，不暴露命令、C ABI 或 JNI，也不包含测试书目。它只接受主窗口内容协议已禁用的 `Arc<Sessions>`，并检查随包 bridge 存在。测试用 A 层样本直接登记真实 `Arc<Session>`。移动产品的 `Sessions::open` 仍拒绝创建会话。以后接入通过评审的后端时，需在已有打开和派生流程中按平台构造 Session，在同一注册表内用 `Registry::register` 复核来源与代次。不得复制会话表或把阅读视图当成 main。
+
+### 平台适配顺序
+
+1. 每个主窗口保留一份 Runtime。iOS 与 Android 各实现 `Adapter`，将入口、计时器和原生回调串行送回视图线程。每次都带原始身份，禁止在回调时改取当前身份。不得在 `dispatch` 内重入。调用方从已授权主窗口取得 generation。mount、update、poll、unmount 使用下文的主窗口契约。mount 和 unmount 立即返回一次性结果接收端，在视图线程外等待。主窗口交接 poll 批次时只能做非阻塞投递，失败须返回错误。原生独立定时驱动 `tick`，停轮询、失焦或无视图时也要执行。
+2. `Action::Init` 在隐藏视图中完成平台隔离和一次性 init。核对实例、主帧、来源和信封后回调 `attached`。每份 `Action::Post` 只序列化规定载荷，由原生添加固定父页信封和对应的 doc、load。原生在解析前限长，按信道逐条校验 bind 和序号，向 `parent` 传入原始 doc、可选 load、上行序号和类型化事件。解析失败、异步发送失败或渲染进程退出调用 `lost`。原生用加载器实际观察到的正文主文档实现 `document_url`，以便 Rust 在 ready、confirm 和显示前复核。
+3. `Hide` 同步隐藏并停用触摸与读屏。`Prepare` 只测量，不改变可见性。带原绑定和 seq 回调 `layout_ready`。当前版本收到 `Apply` 后必须同步提交视口换算、覆盖区裁剪和输入状态，成功返回才算布局实际生效。不能同步确认就返回失败。Rust 只在有效隐藏布局生效后发一次 load。
+4. 原生识别同一 iframe 自行导航起始时立即调用 `navigating`。同一目标先通过 `Rebind` 换掉私有资源绑定，让新的主文档能在 iframe load 前读取。主窗口身份等相邻 loading 才推进。没有提前通知时，收到 loading 再切换。注销中单独推进待收尾的 load，始终禁止资源领取。原生先移除监听、端口和视图，再用原绑定回调 `destroyed`。Rust 此后才交付卸载结果或 closed，并允许新挂载。
+5. 将 `Init` 的 `Weak<Resources>` 与原生实例关联，单次操作才升级为强引用。沿用 [Reader](../app/src-tauri/src/protocol/mobile.rs) 的 submit、Pending::wait_ready、claim_head、read_chunk、cancel 和 release。每次实际交付前再按任务和绑定复核。等待和后台 join 均不得阻塞视图线程。关闭会话或重载主窗口走已有 `Sessions::close / clear`，同一写锁内立即撤销视图和票据，随后通知视图线程执行 tick。服务退出前先完成销毁，再调用 shutdown，后台 join 完成后才重建。
+6. 失焦和恢复调用 `focus`。提交系统返回、生命周期保存时分别调用 `back / save`，传平台剩余时限。按窗口代次接收 `Adapter::system`，仅 DefaultBack 允许默认返回，Disconnected 表示本次已超时，禁止补退。保存状态和首次阅读写入仍由主窗口处理。
+
+### Rust 验收
+
+[调度测试](../app/src-tauri/src/protocol/mobile/runtime/tests.rs)使用可控时钟、双端地址策略、合成书和真实资源工作线程。显式测试需要同版既有的 `app/bridge/dist/_chimera/bridge.js`，可与独立测试宿主共用。下面的命令在仓库根目录执行。
+
+```sh
+export CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$PWD/target/wp41r"
+export CHIMERA_STATE_DIR="$PWD/target/wp41r-state" CHIMERA_CACHE_DIR="$PWD/target/wp41r-cache"
+export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
+cargo clippy -p chimera-app --all-targets --features mobile-reader-runtime -- -D warnings
+cargo test -p chimera-app --lib --features mobile-reader-runtime protocol::
+cargo test -p chimera-app --lib protocol::tests::mobile_content
+cargo test -p chimera-app --lib --features mobile-reader-test-host protocol::
+cargo test -p chimera-app --doc --features mobile-reader-test-host
+```
 
 ## 主窗口调用
 
@@ -90,7 +118,7 @@
 
 ## 验收与启用缺口
 
-下列命令只验证契约和现有回归。TS 验证正反类型，Node 将同一批向量交给主窗口现有的 `parsePageLocator` 和 `parseContentMessage`，Rust 在取位、定位、选区、位置和标题中复用校验。两侧直接测试 JSON 不能表示的非有限进度。Rust 另用 A 层合成书校验双端目标，断言预留期间注销、发送失败和已发送但未 ready 时的收尾动作。测试没有驱动原生生命周期、队列或 UI。
+WP4.1p 的下列命令只验证契约和现有回归。TS 验证正反类型，Node 将同一批向量交给主窗口现有的 `parsePageLocator` 和 `parseContentMessage`，Rust 在取位、定位、选区、位置和标题中复用校验。两侧直接测试 JSON 不能表示的非有限进度。Rust 另用 A 层合成书校验双端目标，断言预留期间注销、发送失败和已发送但未 ready 时的收尾动作。测试没有驱动原生生命周期、队列或 UI。
 
 ```sh
 export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
