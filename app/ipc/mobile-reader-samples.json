@@ -86,6 +86,7 @@
     },
     "invalid": {
       "locators": [
+        ["/index.htm","part","h1",{"exact":"x"},0.25],
         {"path":"/index.htm","css":"h1","progress":-1e-8},
         {"path":"/index.htm","css":"h1","progress":1.00000001},
         {"path":"/index.htm","css":"h1","progress":null},
@@ -94,6 +95,7 @@
         {"path":"relative","css":"h1"}
       ],
       "headings": [
+        [1,"x",{"path":"/index.htm","css":"h1"}],
         {"level":0,"text":"Example","locator":{"path":"/index.htm","css":"h1"}},
         {"level":7,"text":"Example","locator":{"path":"/index.htm","css":"h1"}},
         {"level":1,"text":"Example","locator":{"path":"/index.htm"}},

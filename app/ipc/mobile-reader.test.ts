@@ -98,10 +98,13 @@ export const bridge = {
   },
   invalid: {
     locators: [
+      [position.path, "part", "h1", { exact: "x" }, 0.25],
       { ...at, progress: -0.00000001 }, { ...at, progress: 1.00000001 }, { ...at, progress: null },
       { ...at, quote: { exact: "" } }, { ...at, css: "" }, { ...at, path: "relative" },
     ],
     headings: [
+      // @ts-expect-error 按字段顺序排列的数组不能代替标题对象
+      [1, "x", at],
       // @ts-expect-error 标题级别只允许 1 到 6
       { ...heading, level: 0 },
       // @ts-expect-error 超过六级

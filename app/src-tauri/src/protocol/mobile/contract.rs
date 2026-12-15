@@ -391,9 +391,38 @@ fn progress<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     Ok(Some(n))
 }
 
+// serde 的结构体派生实现还接受按字段排列的数组，bridge v1 只接受对象。
+#[derive(Serialize)]
+#[serde(transparent)]
+struct MapOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapOnly<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Object<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Object<T> {
+            type Value = MapOnly<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON 对象")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapOnly)
+            }
+        }
+        d.deserialize_map(Object(std::marker::PhantomData))
+    }
+}
+
+type PageLocator = MapOnly<PageLocatorFields>;
+type Heading = MapOnly<HeadingFields>;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct PageLocator {
+struct PageLocatorFields {
     #[serde(deserialize_with = "page_path")]
     path: String,
     #[serde(
@@ -424,7 +453,7 @@ struct PageLocator {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Heading {
+struct HeadingFields {
     #[serde(deserialize_with = "heading_level")]
     level: u8,
     text: String,
@@ -442,7 +471,7 @@ fn heading_level<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
 
 fn heading_locator<'de, D: Deserializer<'de>>(d: D) -> Result<PageLocator, D::Error> {
     let locator = PageLocator::deserialize(d)?;
-    if locator.css.is_none() {
+    if locator.0.css.is_none() {
         return Err(D::Error::custom("标题位置缺少 css"));
     }
     Ok(locator)
