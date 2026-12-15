@@ -1,12 +1,84 @@
 # Android 独立阅读验收包
 
-两个 debug 包共享[固定父页](../../../app/mobile-reader/README.md)、原生端口和布局。正文数据源由 Gradle 源集决定，运行时不能切换。两者都使用 Wry 主视图和独立、禁止联网的系统 WebView。移动端产品正文继续禁用。
+三个 debug 包共享[固定父页](../../../app/mobile-reader/README.md)和原生布局。正文数据源由 Gradle 源集决定，运行时不能切换。三个包都使用 Wry 主视图和独立、禁止联网的系统 WebView。移动端产品正文继续禁用。
 
 | 构建选项 | 包名 | 正文来源 |
 | --- | --- | --- |
 | 默认 | `io.github.rene.chimera.debug` | 无验收入口、阅读资源或验收 JNI |
 | `chimeraReaderSmoke=true` | `io.github.rene.chimera.debug.reader` | Kotlin 合成响应和构建的 bridge |
 | `chimeraReaderChmSmoke=true` 与 Rust feature `mobile-reader-test-host` | `io.github.rene.chimera.debug.readerchm` | [Rust 测试宿主](../../mobile-reader-host/README.md)读取 A 层 CHM 并交付改写结果和内嵌 bridge |
+| `chimeraReaderRuntimeSmoke=true` 与 Rust 双 feature | `io.github.rene.chimera.debug.readerport` | [Runtime](../../../docs/WP4_READER.md) 与真实 Android 系统 WebView，仅打开 A 层 anchors |
+
+## Runtime 原生端口验收包（WP4.1y）
+
+### 构建与隔离
+
+沿用下节的 Android 环境、独立 Gradle 缓存和已构建的同版 bridge。以下在仓库根目录执行。使用调试构建自带的主界面占位页，跳过前端构建。Tauri CLI 间接运行 Gradle 时关闭文件监听，直接运行时传 `--no-watch-fs`。
+
+```sh
+source ~/.local/share/chimera/dev-env/android.sh
+export CARGO_TARGET_DIR="$PWD/target" CARGO_BUILD_JOBS=2
+export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
+export CHIMERA_STATE_DIR="$PWD/target/wp41y-state" CHIMERA_CACHE_DIR="$PWD/target/wp41y-cache"
+export GRADLE_USER_HOME="$PWD/target/gradle-home" GRADLE_OPTS="-Dorg.gradle.vfs.watch=false -Dorg.gradle.workers.max=2"
+export WRY_ANDROID_LIBRARY=chimera_app_lib
+(
+  cd app
+  ORG_GRADLE_PROJECT_chimeraReaderRuntimeSmoke=true pnpm dlx @tauri-apps/cli@2.13.0 \
+    android build --debug --target aarch64 --apk --features mobile-reader-runtime,mobile-reader-test-host \
+    --config '{"build":{"beforeBuildCommand":"","frontendDist":"../../tools/mobile-android/composition/shell"}}'
+)
+bash tools/mobile-android/reader/check-apk.sh runtime
+(
+  export JAVA_TOOL_OPTIONS="-Dmaven.repo.local=$PWD/target/maven"
+  cd app/src-tauri/gen/android
+  ./gradlew --no-watch-fs --max-workers=2 -PchimeraReaderRuntimeSmoke=true :app:testArm64DebugUnitTest
+  grep -h '<testsuite ' app/build/test-results/testArm64DebugUnitTest/TEST-*.xml | cut -d' ' -f1-6
+)
+```
+
+专用开关与 SAF、组合、合成阅读、旧 CHM 验收和分发开关互斥。release 的 preBuild 拒绝执行。固定父页复制到独立的 `readerRuntimeAssets`。Rust [验收入口](../../../app/src-tauri/src/protocol/mobile/runtime/native/android/fixture.rs)受 Android、两个 feature、debug_assertions、指定包名和 FLAG_DEBUGGABLE 限制。没有匹配的 JNI 时启动失败。主窗口原有命令、权限、产品启动和移动正文开关均保持原状。
+
+[检查脚本](check-apk.sh)使用 NDK 的 llvm-nm 检查实际 ARM64 动态导出，按完整字节检查 test-host 的全部六份样本。CI 的 Android 任务完整检出仓库并设置 NDK_HOME。任何样本缺失或为空都会失败。六份为 anchors、basic-utf8、cross-book-a/b、path-tolerance 和 reader-css。既有 test-host 的 Fixture 枚举使两种带它的调试库均内嵌六份。可打开范围由各自的独立原生入口决定。表中的 JNI 数量只统计阅读验收的两个注册符号，assets 只统计 `assets/reader/`。
+
+| APK 检查模式 | 内嵌 CHM | 旧 / 新 JNI | DEX 阅读入口 | 阅读 assets |
+| --- | --- | --- | --- | --- |
+| runtime | 6 | 1 / 1 | 仅 RuntimeSmoke，固定 anchors | 3 件固定父页文件 |
+| chm | 6 | 1 / 0 | ReaderSmoke + ChmNative | 3 件父页文件与逐字节核对的 anchors、reader-css |
+| reader | 0 | 0 / 0 | ReaderSmoke + SampleResources | 3 件父页文件、bridge、样式、插图 |
+| ordinary | 0 | 0 / 0 | 无 | 0 |
+
+### 视图交接
+
+- [原生适配器](../../../app/src-tauri/mobile-reader-android/AndroidPort.kt)与[私有 JNI](../../../app/src-tauri/src/protocol/mobile/runtime/native/android.rs)解耦于测试引导。主线程独占一个 `Runtime<Native<AndroidPort>>`。原生对象随窗口持有，绑定以私有数组按原值传递，窗口编号区分 Activity。同步控制期间拒绝重入，Handler 回传原绑定、原始上行文本或布局序号。独立 40 ms 计时器在失焦、没有视图、停轮询时仍调 tick。
+- [专用 Application](runtime/RuntimeSmoke.kt)定位 Wry 主视图。后台核对内嵌 anchors 的 BookId，主线程先检查普通打开和主视图正文导航仍拒绝，再按当前代次在传给 Runtime 的同一个 Sessions 登记该书。没有第二个 TestHost、会话表或新命令。[主窗口替身](runtime/Probe.kt)用现有 mount、update、poll、unmount 走完整回路，后台等待挂载、卸载和 join。窗口退出先发失效，确认移除后才 shutdown，后台 clear 和 join 完成后才接下一窗口。
+- 单独系统 WebView 不注册 JS 接口。仅第一次固定主帧 GET 和启动期的两个静态文件由本地 assets 提供。确认主帧完成后仅向精确的父页 origin 发送一次初始化文本与端口。随后只传 Control.text。禁止网络、文件、content、缓存、混合内容、下载、新窗口与权限授予。正文经 [BodyLoader](../../../app/src-tauri/mobile-reader-android/BodyLoader.kt) 和 [Source / Stream](../../../app/src-tauri/src/protocol/mobile/runtime/native/android/transfer.rs) 读取。头与每段均复核，等待最多 3 秒，只在后台进行。换绑、销毁先使交付对象失效，Rust 随后摘除并取消旧请求。
+- Android 的拦截接口不提供子帧 ID。每次绑定仅接受一次成功的目标 HTML GET，按实际请求地址记录 document_url。额外 HTML 被拒绝。若系统先通知同目标导航，切换资源绑定后才允许继续。无法获得可信实际地址时保持关闭。验收未覆盖嵌套 HTML 或 iframe 自行重载。
+- [放置](../../../app/src-tauri/mobile-reader-android/Placement.kt)复用 ReaderLayer。Prepare 只测量，Apply 复核尺寸并同步完成测量、布局及显示。每块遮挡取剩余面积最大的一侧作为保守矩形，可能多隐藏部分正文。隐藏同时撤销触摸与读屏。卸载取位仅在端口关闭、视图移除、销毁确认之后完成。
+
+### 本次验收
+
+正文可见时点“停轮询”，提交一次系统返回，等待显示 `disconnected`。此时不得补退。再点“停轮询”，成功收到下一批事件后显示“轮询已恢复”。再次提交系统返回应收到 `handled`，页面保持可见。无正文时“停轮询”仍自动暂停 1.6 秒，用于验证保存超时。
+
+补充的两项 JVM 回归分别验证返回监听恢复及 HTML 区间请求。Rust 对 HTML 忽略 Range，加载器接受目标首次 GET 的完整 200 响应，仍拒绝错误目标和第二次 HTML。
+
+在同一独立工作树按 runtime、chm、reader、ordinary 顺序分别构建 ARM64 调试 APK，运行上表四种模式的检查和各自的 `:app:testArm64DebugUnitTest`。四组实测分别通过 76、76、78、67 项，均无失败、错误和跳过。runtime 含 [9 项新增 Robolectric 测试](runtimeTest/RuntimePortTest.kt)，覆盖原绑定和查询、拒绝响应、后台等待中撤销、读取完成后撤销、EOF、关闭、主线程不得等待、同步布局与过期版本。五个互斥开关逐一与专用开关组合执行 `:app:tasks`，均在配置阶段拒绝。单开专用开关执行 `:app:preArm64ReleaseBuild` 同样拒绝。
+
+使用 T3 绑定的 Chimera_API_37_ARM64（Android 17）仅安装并打开 `io.github.rene.chimera.debug.readerport`。以下 9 次观测均来自系统 WebView 与真实 JNI。主窗口用调试占位页，验收按钮模拟可信主窗口，不接用户书库。
+
+| 操作 | 观测 |
+| --- | --- |
+| 首次打开 | Anchors 高亮，doc 1、load 1、上行 8、主题 1/1、首次显示 10 段，收到可见布局确认 |
+| 点击正文 Photo notes | doc 2、上行 18、主题 2/2、首次显示 12 段，固定目标的原始查询 `a=+%2B&b=%2523` 通过核对 |
+| Range | 原生经同一加载器读取图片 7–789 字节，206、5 段、783 B，SHA-256 与 HEAD 206 通过，倒序区间 416 |
+| 取消流 | 读完 64 B 换绑，旧流中断，旧绑定直接调用 JNI 返回 403。人工补送旧绑定 lost 后，doc 3、上行 25、主题 3/3 正常显示 |
+| 系统返回 | 主窗口替身回执 handled，当前页保持可见 |
+| 取位卸载 | 收到 captured，阅读层移除 |
+| 停轮询 | 无视图且暂停轮询 1.6 秒时，独立 tick 触发保存超时，未回报保存成功 |
+| 重挂 | 同一窗口重新握手，doc 1、上行 8 |
+| 重建 | Activity 窗口 2、后台 join 1，重新显示首页与高亮 |
+
+本次仅验证该模拟器和固定 A 层样本。系统返回只验证提交与回执。产品授权、就绪租约、真实持久化、最低系统版本和真机验收仍待后续接入。
 
 ## CHM 验收包（WP4.1o）
 

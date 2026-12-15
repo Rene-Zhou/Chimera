@@ -1,7 +1,7 @@
 #!/bin/bash
 # 在仓库根目录检查 Tauri 刚输出的 debug APK，不读取或修改设备。
 set -euo pipefail
-mode=${1:?reader, chm or ordinary}
+mode=${1:?reader, chm, runtime or ordinary}
 apk=app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 base=io.github.rene.chimera.debug
 id=$(apkanalyzer manifest application-id "$apk")
@@ -19,23 +19,63 @@ fi
 # 直接检查实际 APK 的 ARM64 库，防止误用上一种构建遗留的库。
 python3 - "$apk" "$mode" <<'PYTHON'
 from pathlib import Path
-import sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as apk:
-    lib = apk.read('lib/arm64-v8a/libchimera_app_lib.so')
-    samples = ['fixtures/chm-built/chmcmd/anchors.chm', 'tools/mobile-reader-host/fixtures/reader-css/reader-css.chm']
-    chm = sys.argv[2] == 'chm'
-    for blob in [b'Java_io_github_rene_chimera_debug_reader_ChmNative_register', *(Path(p).read_bytes() for p in samples)]:
-        if (blob in lib) != chm:
-            sys.exit('Rust JNI 或内嵌样本与验收模式不符')
-    if chm:
-        bridge = Path('app/bridge/dist/_chimera/bridge.js').read_bytes()
-        if not bridge or bridge not in lib:
-            sys.exit('Rust 未嵌入同版 bridge')
-        for name in samples:
-            if apk.read('assets/reader/' + Path(name).name) != Path(name).read_bytes():
+import mmap, os, shutil, subprocess, sys, tempfile, zipfile
+
+# 显式列出 test_host::Fixture::package 的全集。任何一份缺失都使普通包排除检查失败。
+names = ['anchors', 'basic-utf8', 'cross-book-a', 'cross-book-b', 'path-tolerance']
+paths = [Path('fixtures/chm-built/chmcmd') / (name + '.chm') for name in names]
+paths.append(Path('tools/mobile-reader-host/fixtures/reader-css/reader-css.chm'))
+samples = {p.name: p.read_bytes() for p in paths}
+if len(samples) != 6 or any(not b.startswith(b'ITSF') for b in samples.values()):
+    sys.exit('固定 A 层样本不完整')
+mode = sys.argv[2]
+chm = mode in ('chm', 'runtime')
+nm, = Path(os.environ['NDK_HOME']).glob('toolchains/llvm/prebuilt/*/bin/llvm-nm')
+with zipfile.ZipFile(sys.argv[1]) as apk, tempfile.TemporaryDirectory() as tmp:
+    path = Path(tmp) / 'libchimera_app_lib.so'
+    with apk.open('lib/arm64-v8a/' + path.name) as src, path.open('wb') as out:
+        shutil.copyfileobj(src, out)
+    symbols = subprocess.check_output([nm, '-D', '--defined-only', path], text=True)
+    exports = {line.split()[-1] for line in symbols.splitlines() if line.strip()}
+    old = 'Java_io_github_rene_chimera_debug_reader_ChmNative_register'
+    new = 'Java_io_github_rene_chimera_debug_readerport_RuntimeFixture_register'
+    if (old in exports) != chm or (new in exports) != (mode == 'runtime'):
+        sys.exit('Rust 验收 JNI 导出与验收模式不符')
+    with path.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
+        for name, blob in samples.items():
+            if (lib.find(blob) >= 0) != chm:
+                sys.exit('Rust 内嵌样本与验收模式不符 ' + name)
+        if chm:
+            bridge = Path('app/bridge/dist/_chimera/bridge.js').read_bytes()
+            if not bridge or lib.find(bridge) < 0:
+                sys.exit('Rust 未嵌入同版 bridge')
+    if mode == 'chm':
+        for name in ['anchors.chm', 'reader-css.chm']:
+            if apk.read('assets/reader/' + name) != samples[name]:
                 sys.exit('CHM 与 A 层产物不符')
+    count = sum(name.startswith('assets/reader/') for name in apk.namelist())
+    if count != {'ordinary': 0, 'reader': 6, 'chm': 5, 'runtime': 3}[mode]:
+        sys.exit('阅读 assets 数量与验收模式不符')
+    print(f'ARM64 内嵌 CHM {6 if chm else 0}/6，旧 JNI {int(old in exports)}，新 JNI {int(new in exports)}，阅读 assets {count}')
 PYTHON
+if [[ $mode != runtime ]] && { grep -Fq '.readerport.' <<< "$manifest" ||
+    grep -Eq '\.debug\.(readerport|mobileport)\.' <<< "$classes"; }; then
+    echo '混入 Runtime 专用入口或适配类' >&2
+    exit 1
+fi
 case "$mode" in
+    runtime)
+        [[ $id == "$base.readerport" ]]
+        grep -Fq "android:name=\"$base.readerport.RuntimeSmoke\"" <<< "$manifest"
+        for name in readerport.RuntimeSmoke readerport.RuntimeFixture mobileport.AndroidPort composition.ReaderLayer; do
+            grep -Fqx "$base.$name" <<< "$classes"
+        done
+        if grep -Fq '.debug.reader.' <<< "$classes" || grep -Ei '[.]chm$' <<< "$entries"; then exit 1; fi
+        for name in index.android.html reader.js reader.css; do
+            unzip -p "$apk" "assets/reader/$name" | cmp "app/mobile-reader/www/$name" -
+        done
+        echo 'Runtime 包检查通过，父页三文件一致，DEX 无旧阅读验收，Rust 双 feature 含既有测试宿主'
+        ;;
     reader|chm)
         grep -Fq "android:name=\"$base.reader.ReaderSmoke\"" <<< "$manifest"
         for name in reader.ReaderSmoke reader.ReaderProbe reader.ReaderChannel composition.ReaderLayer; do
