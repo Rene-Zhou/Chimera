@@ -67,15 +67,12 @@ def launch_ms(platform, data, app, pid=None):
         if match and (pid is None or pid == match[1]) and Decimal(match[2]) > 0:
             return float(Decimal(match[2]) * 1000)
     else:
-        lines = [line.strip() for line in data.splitlines()]
-        if any(line.startswith(("Warning", "Error", "Exception")) for line in lines):
-            return None
-        fields = [line for line in lines if line.startswith(
-            ("Status:", "LaunchState:", "Activity:", "TotalTime:", "Complete")
-        )]
+        # 只允许一份完整回执。WaitTime 必须有效，但不能替代 TotalTime。
+        receipt = "\n".join(line.strip() for line in data.strip().splitlines())
         match = re.fullmatch(
+            rf"(?:Starting: Intent \{{ cmp={name}/\S+ \}}\n)?"
             rf"Status: ok\nLaunchState: COLD\nActivity: {name}/\S+\n"
-            r"TotalTime: ([1-9][0-9]{0,9})\nComplete", "\n".join(fields)
+            r"TotalTime: ([1-9][0-9]{0,9})\nWaitTime: [0-9]{1,10}\nComplete", receipt
         )
         if match:
             return int(match[1])
@@ -160,12 +157,12 @@ def main(argv=None):
 
     error = False
     try:
-        metrics = timings(_input(args.timings) if args.timings else "")
+        metrics = timings(_input(args.timings) if args.timings is not None else "")
     except (OSError, ValueError):
         metrics = timings("")
         error = True
     system = None
-    if args.launch:
+    if args.launch is not None:
         try:
             system = launch_ms(args.platform, _input(args.launch), args.app, args.reading_pid)
         except (OSError, ValueError):

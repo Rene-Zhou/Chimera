@@ -108,6 +108,31 @@ class Aggregation(unittest.TestCase):
 
 
 class Platform(unittest.TestCase):
+    def test_empty_paths_are_not_omitted(self):
+        for platform in ("ios", "android"):
+            for flag in ("--launch", "--timings"):
+                args = [platform, flag, ""]
+                if flag == "--launch":
+                    args.extend(["--timings", "-"])
+                with self.subTest(args=args), redirect_stdout(io.StringIO()) as out, \
+                        patch("sys.stdin", io.StringIO(batch(1, 2, 3))), \
+                        patch.object(perf, "_memory", return_value=perf.summarize("main_rss", [1] * 5, 0)):
+                    self.assertEqual(perf.main(args), 2)
+                    self.assertTrue(json.loads(out.getvalue())["input_error"])
+
+    def test_android_requires_one_complete_receipt(self):
+        short = ANDROID.split("\n", 1)[1]
+        self.assertEqual(perf.launch_ms("android", short, APP), 812)
+        for wait in ("", "WaitTime: bad\n", "WaitTime: -1\n", "WaitTime: 1.5\n",
+                     "WaitTime: 918\nWaitTime: 918\n", "WaitTime: 918\nunknown\n"):
+            data = ANDROID.replace("WaitTime: 918\n", wait)
+            with self.subTest(wait=wait), patch("pathlib.Path.read_text", return_value=data), \
+                    patch.object(perf, "_memory", return_value=perf.summarize("main_rss", [1] * 5, 0)):
+                code, result = report(batch(1, 2, 3), "android", "--launch", "receipt")
+                self.assertEqual(code, 2)
+                self.assertTrue(result["input_error"])
+                self.assertEqual(result["system_launch"]["status"], "unmeasured")
+
     @patch("subprocess.run")
     def test_no_implicit_device_or_pid(self, run):
         for args in (["--device", "emulator-5554"], ["--reading-pid", "73"],
