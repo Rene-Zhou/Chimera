@@ -10,7 +10,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
- * 测试用原生兄弟布局。主视图已在无内边距的 FrameLayout 内，阅读视图由调用方独立创建。
+ * 测试用原生兄弟布局。主视图已在 FrameLayout 内，阅读视图由调用方独立创建。
  * 外层负责绘制裁剪和命中边界，内层保持完整阅读尺寸。只在视图线程使用。
  */
 internal class ReaderLayer(
@@ -20,7 +20,8 @@ internal class ReaderLayer(
 ) : FrameLayout(main.context) {
     private val host = main.parent as FrameLayout
     private var version = 0L
-    private var pending = false
+    var pending = false
+        private set
     private var destroyed = false
     private var lastTouch: MotionEvent? = null
     private val mainLayout = OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
@@ -28,8 +29,6 @@ internal class ReaderLayer(
     }
 
     init {
-        require(host.paddingLeft == 0 && host.paddingTop == 0 &&
-            host.paddingRight == 0 && host.paddingBottom == 0)
         require(reader.parent == null && (0 until host.childCount).none { host.getChildAt(it) is ReaderLayer })
         clipChildren = true
         isMotionEventSplittingEnabled = false
@@ -43,12 +42,18 @@ internal class ReaderLayer(
 
     /**
      * visible 是主视图局部可见像素（已扣系统遮挡），其余三个矩形共用 CSS 坐标系。
-     * clip 是外壳扣除工具栏等遮挡后留下的矩形。新布局即使无效，也会使旧确认失效。
+     * clip 是外壳扣除工具栏等遮挡后留下的矩形。同一文档的相同像素布局允许连续确认。
+     * 换文档前必须先 hide。新布局即使无效，也会使旧确认失效。
      */
     fun place(sequence: Long, visible: Rect, viewport: RectF, page: RectF, clip: RectF): Boolean {
-        if (!hide(sequence)) return false
-        if (visible.isEmpty || !Rect(0, 0, main.width, main.height).contains(visible)) return false
-        if (!viewport.valid() || !page.valid() || !clip.valid()) return false
+        if (destroyed || sequence <= version) return false
+        version = sequence
+        fun reject(): Boolean {
+            conceal()
+            return false
+        }
+        if (visible.isEmpty || !Rect(0, 0, main.width, main.height).contains(visible)) return reject()
+        if (!viewport.valid() || !page.valid() || !clip.valid()) return reject()
 
         // 横纵比可能不同。相对可见原点映射，裁剪向内取整，避免多截走壳的一像素。
         val sx = visible.width() / viewport.width().toDouble()
@@ -61,22 +66,33 @@ internal class ReaderLayer(
         )
         // Android 的 measured size 只有低 24 位可表示尺寸。先在 Long 中检查跨度。
         if (frame.right.toLong() - frame.left !in 1L..MEASURED_SIZE_MASK.toLong() ||
-            frame.bottom.toLong() - frame.top !in 1L..MEASURED_SIZE_MASK.toLong()) return false
+            frame.bottom.toLong() - frame.top !in 1L..MEASURED_SIZE_MASK.toLong()) return reject()
         val window = Rect(
             ceil(x(maxOf(clip.left, page.left))).toInt(),
             ceil(y(maxOf(clip.top, page.top))).toInt(),
             floor(x(minOf(clip.right, page.right))).toInt(),
             floor(y(minOf(clip.bottom, page.bottom))).toInt(),
         )
-        if (window.isEmpty || !window.intersect(0, 0, visible.width(), visible.height())) return false
+        if (window.isEmpty || !window.intersect(0, 0, visible.width(), visible.height())) return reject()
 
+        val x0 = main.left + visible.left + window.left
+        val y0 = main.top + visible.top + window.top
+        if (visibility == VISIBLE && left == x0 && top == y0 &&
+            width == window.width() && height == window.height() &&
+            reader.left == frame.left - window.left && reader.top == frame.top - window.top &&
+            reader.width == frame.width() && reader.height == frame.height()) {
+            pending = true
+            return true
+        }
+        conceal()
         reader.layoutParams = LayoutParams(frame.width(), frame.height(), Gravity.TOP or Gravity.LEFT).apply {
             leftMargin = frame.left - window.left
             topMargin = frame.top - window.top
         }
         layoutParams = LayoutParams(window.width(), window.height(), Gravity.TOP or Gravity.LEFT).apply {
-            leftMargin = main.left + visible.left + window.left
-            topMargin = main.top + visible.top + window.top
+            // FrameLayout 在定位子视图时还会加上自身的安全区内边距。
+            leftMargin = x0 - host.paddingLeft
+            topMargin = y0 - host.paddingTop
         }
         pending = true
         return true

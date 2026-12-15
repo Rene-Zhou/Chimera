@@ -15,6 +15,11 @@ val tauriProperties = Properties().apply {
 }
 
 val distribution = providers.gradleProperty("chimeraDistribution").orNull == "true"
+val safSmoke = providers.gradleProperty("chimeraSafSmoke").orNull == "true"
+val compositionSmoke = providers.gradleProperty("chimeraCompositionSmoke").orNull == "true"
+require(!compositionSmoke || (!safSmoke && !distribution)) {
+    "chimeraCompositionSmoke cannot be combined with chimeraSafSmoke or chimeraDistribution"
+}
 
 android {
     compileSdk = 37
@@ -30,7 +35,15 @@ android {
     if (distribution) {
         sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
     }
-    if (providers.gradleProperty("chimeraSafSmoke").orNull == "true") {
+    if (compositionSmoke) {
+        sourceSets["debug"].apply {
+            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
+            java.srcDir("../../../../../tools/mobile-android/composition/java")
+            manifest.srcFile("../../../../../tools/mobile-android/composition/AndroidManifest.xml")
+        }
+        buildTypes.getByName("debug").applicationIdSuffix = ".composition"
+    }
+    if (safSmoke) {
         val fixture = tasks.register<Sync>("copySmokeFixture") {
             from("../../../../../fixtures/chm-built/chmcmd/basic-utf8.chm")
             into(layout.buildDirectory.dir("smokeAssets"))
