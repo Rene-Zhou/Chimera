@@ -195,6 +195,7 @@ final class ProbeController: UIViewController {
 
     private func beginNavigation() {
         guard let reader, presentation.documentReady else { return }
+        reader.beginReload()
         presentation.documentReady = false
         place()
         ready = false

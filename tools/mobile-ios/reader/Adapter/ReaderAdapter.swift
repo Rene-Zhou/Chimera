@@ -16,6 +16,10 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     var onFailure: ((String) -> Void)?
     var onNavigation: (() -> Void)?
 
+    func beginReload() {
+        wire.beginReload()
+    }
+
     init(loader: OfflineScheme) {
         self.loader = loader
         wire = ReaderWire(scope: loader.scope)

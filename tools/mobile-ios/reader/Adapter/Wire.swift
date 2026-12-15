@@ -89,11 +89,17 @@ struct ReaderWire {
     private(set) var attached = false
     private(set) var doc = 0
     private(set) var load = 0
+    private var awaitingReload = false
     private var incoming = 0
     private var outgoing = 0
     private let maxID = 9_007_199_254_740_991
 
     init(scope: ReaderScope) { self.scope = scope }
+
+    // WebKit 已开始重载，父页要等 iframe load 才能切换端口和加载代次。
+    mutating func beginReload() {
+        awaitingReload = true
+    }
 
     mutating func command(_ kind: String, _ fields: [String: Any]) -> String? {
         guard booted, outgoing < maxID else { return nil }
@@ -119,7 +125,7 @@ struct ReaderWire {
               let data = try? JSONSerialization.data(withJSONObject: object),
               let text = String(data: data, encoding: .utf8), text.utf16.count <= 1 << 20 else { return nil }
         outgoing += 1
-        if kind == "load" { doc += 1; load = 1 }
+        if kind == "load" { doc += 1; load = 1; awaitingReload = false }
         return text
     }
 
@@ -139,13 +145,14 @@ struct ReaderWire {
             guard doc > 0, e.doc == doc else { return nil }
             switch e.kind {
             case "content":
-                guard e.message != nil, e.load == load else { return nil }
+                guard !awaitingReload, e.message != nil, e.load == load else { return nil }
             case "state":
                 switch e.phase {
                 case "loading":
                     if let next = e.load {
                         guard next == load + 1 else { return nil }
                         load = next
+                        awaitingReload = false
                     } else if load != 1 { return nil }
                 case "failed", "unloaded":
                     guard e.load == nil || e.load == load else { return nil }
