@@ -369,28 +369,17 @@ impl Sessions {
                 };
             }
         };
-        let response = if matches!(*request.method(), Method::GET | Method::HEAD) {
-            let (range, invalid_range) = request_range(request);
-            let range = if invalid_range {
-                Some(ByteRange::Suffix(0))
-            } else {
-                range
-            };
-            let content = if path == "_chimera/bridge.js" {
-                bridge(smoke)
-            } else {
-                crate::smoke::resource(path, smoke)
-                    .unwrap_or_else(|| session.content(path, request.uri().query(), range))
-            };
-            respond(
+        let response = match read_resource(request, path, smoke, |query, range| {
+            session.content(path, query, range)
+        }) {
+            Ok(content) => respond(
                 content,
                 &session.base,
                 self.dev_origin.as_deref(),
                 request.method() == Method::HEAD,
                 smoke.then_some(path),
-            )
-        } else {
-            empty(StatusCode::METHOD_NOT_ALLOWED)
+            ),
+            Err(status) => empty(status),
         };
         Prepared {
             session: Some(session),
@@ -464,6 +453,27 @@ struct Prepared {
     verdict: Verdict,
 }
 
+fn read_resource(
+    request: &Request<Vec<u8>>,
+    path: &str,
+    smoke: bool,
+    read: impl FnOnce(Option<&str>, Option<ByteRange>) -> ContentResponse,
+) -> Result<ContentResponse, StatusCode> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if path == "_chimera/bridge.js" {
+        return Ok(bridge(smoke));
+    }
+    let (range, invalid) = request_range(request);
+    let range = if invalid {
+        Some(ByteRange::Suffix(0))
+    } else {
+        range
+    };
+    Ok(crate::smoke::resource(path, smoke).unwrap_or_else(|| read(request.uri().query(), range)))
+}
+
 fn bridge(smoke: bool) -> ContentResponse {
     #[cfg(feature = "smoke")]
     if smoke {
@@ -498,7 +508,13 @@ fn respond(
     head: bool,
     probe: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let policy = csp(&frame_ancestors(base, dev_origin)).replacen("'self'", base, 1);
+    let policy = content_policy(base, &frame_ancestors(base, dev_origin));
+    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    build_response(content, policy, cors, head)
+}
+
+fn content_policy(base: &str, ancestors: &[String]) -> String {
+    let policy = csp(ancestors).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
         // Chromium 不允许通过 frame-ancestors 匹配不透明的书页祖先。
         // 同书嵌入由父页 frame-src 和协议会话约束，所有响应仍使用 sandbox。
@@ -510,8 +526,15 @@ fn respond(
     } else {
         policy
     };
-    let policy = policy + "; sandbox allow-scripts";
-    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    policy + "; sandbox allow-scripts"
+}
+
+fn build_response(
+    content: ContentResponse,
+    policy: String,
+    cors: bool,
+    head: bool,
+) -> Response<Vec<u8>> {
     let mut response = Response::builder()
         .status(content.status)
         .header(header::CONTENT_TYPE, content.mime)
@@ -670,6 +693,9 @@ impl WorkerQueue {
         }
     }
 }
+
+#[cfg(test)]
+mod mobile;
 
 #[cfg(test)]
 mod tests {
