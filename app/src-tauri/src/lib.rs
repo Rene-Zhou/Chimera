@@ -11,6 +11,9 @@ mod ios;
 mod library;
 mod open_requests;
 mod protocol;
+#[cfg(feature = "mobile-reader-runtime")]
+#[cfg_attr(not(test), allow(dead_code))] // 独立平台和命令入口待逐端评审后安装。
+mod reader_commands;
 mod search;
 mod session_writes;
 mod smoke;
@@ -183,6 +186,17 @@ impl AppState {
             self.library.retry();
             self.external.clear(generation);
         }
+    }
+
+    fn reset_main(manager: &impl Manager<tauri::Wry>) {
+        let state = manager.state::<Self>();
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(reader) = manager.try_state::<reader_commands::Dispatch>()
+            && reader.reset(&state)
+        {
+            return;
+        }
+        state.reset_window();
     }
 }
 
@@ -444,7 +458,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .on_new_window(|_, _| NewWindowResponse::Deny)
                     .on_page_load(move |webview, payload| {
                         if payload.event() == PageLoadEvent::Started {
-                            webview.state::<AppState>().reset_window();
+                            AppState::reset_main(&webview);
                         }
                     })
                     .build()?;
@@ -520,7 +534,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
             if let Some(preferences) = app.get_webview_window("preferences") {
                 let _ = preferences.close();
             }
-            app.state::<AppState>().reset_window();
+            AppState::reset_main(app);
             if let Some(smoke) = &smoke_events
                 && smoke.fail(format_args!("window-destroyed"))
             {

@@ -381,12 +381,34 @@ fn finish_open(
     opened
 }
 
-#[tauri::command]
-pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
-    state.sessions.close(&session)?;
-    state.jobs.cancel_session(&session);
+fn close(state: &AppState, session: &str) -> ApiResult<()> {
+    state.sessions.close(session)?;
+    state.jobs.cancel_session(session);
     state.library.retry();
     Ok(())
+}
+
+#[cfg(not(all(feature = "mobile-reader-runtime", any(mobile, test))))]
+#[tauri::command]
+pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
+    close(&state, &session)
+}
+
+#[cfg(all(feature = "mobile-reader-runtime", any(mobile, test)))]
+#[tauri::command]
+pub(crate) async fn close_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session: String,
+) -> ApiResult<()> {
+    use tauri::Manager;
+    if let Some(reader) = app.try_state::<crate::reader_commands::Dispatch>()
+        && reader.owns(&state.sessions)
+    {
+        let state = state.inner().clone();
+        return reader.close(move || close(&state, &session)).await;
+    }
+    close(&state, &session)
 }
 
 #[derive(Deserialize)]

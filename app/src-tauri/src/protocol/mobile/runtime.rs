@@ -10,6 +10,7 @@ use serde::Serialize;
 use std::sync::{Arc, Weak, mpsc};
 use std::time::{Duration, Instant};
 
+pub(crate) mod dispatch;
 mod document;
 mod events;
 pub(crate) mod native;
