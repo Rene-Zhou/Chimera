@@ -1,0 +1,11 @@
+/Assets.xcassets/
+/Externals/
+/assets/
+/build/
+/chimera-app_iOS/
+/*.xcworkspace/
+/ExportOptions.plist
+/Pods/
+/Podfile.lock
+
+/.tauri/

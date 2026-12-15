@@ -1,0 +1,10 @@
+# 只在显式生成分发工程时使用。debug 永远指向不含关联声明的 Info.plist。
+include:
+  - project.yml
+targets:
+  chimera-app_iOS:
+    settings:
+      configs:
+        release:
+          PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera
+          INFOPLIST_FILE: chimera-app_iOS/DistributionInfo.plist
