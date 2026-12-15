@@ -1,8 +1,11 @@
 //! 将文件关联、命令行参数和 CLI 深链接归一为主界面可读取的请求。
 
 use std::collections::VecDeque;
+#[cfg(any(desktop, test))]
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+#[cfg(any(desktop, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use chimera_locator::Locator;
@@ -24,6 +27,7 @@ pub(crate) enum OpenRequest {
 pub(crate) struct OpenRequests(Mutex<VecDeque<OpenRequest>>);
 
 impl OpenRequests {
+    #[cfg(any(desktop, test))]
     pub fn args(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>, cwd: &Path) {
         for arg in args {
             let arg = arg.as_ref();
