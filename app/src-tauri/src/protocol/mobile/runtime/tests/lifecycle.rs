@@ -26,6 +26,84 @@ fn shown() -> Value {
     json!({"phase":"shown","via":"target","reveal":"none"})
 }
 
+fn rejected_rebind(reload: bool) {
+    let (mut h, s) = fixture(Platform::Android);
+    h.visible(&s);
+    let old = h.binding();
+    h.adapter.reject = Some("rebind");
+    if reload {
+        h.navigating(old, &h.adapter.url.clone());
+    } else {
+        assert!(matches!(
+            h.change(3, json!({"kind":"load","page":page(&s,2)})),
+            Err(ApiError::ContentUnavailable)
+        ));
+    }
+    assert_eq!(h.count("destroy"), 1);
+    assert!(h.reader.host.read().unwrap().view.is_none());
+    assert!(matches!(h.mount(0, mount(&s)), Err(ApiError::Busy)));
+    h.destroyed(old);
+    h.adapter.reject = None;
+    h.attach(mount(&s));
+    h.destroyed(old);
+    assert!(h.change(1, layout(false)).is_ok());
+    h.stop();
+}
+
+#[test]
+fn rejected_document_rebind_removes_original_view() {
+    rejected_rebind(false);
+}
+
+#[test]
+fn rejected_reload_rebind_removes_original_view() {
+    rejected_rebind(true);
+}
+
+#[test]
+fn focus_loss_keeps_completed_hide_while_waiting_for_theme() {
+    let (mut h, s) = fixture(Platform::Ios);
+    before_show(&mut h, &s, false);
+    h.change(2, theme(2)).unwrap();
+    h.content(ack(1));
+    h.state(shown());
+    let id = h.change(3, json!({"kind":"layout","layout":null})).unwrap();
+    h.layout_ready(h.binding(), 3);
+    h.focus(0, false).unwrap();
+    assert_eq!(
+        h.drain(),
+        json!([{"kind":"layout","current":id,"seq":3,"visible":false}])
+    );
+    assert_eq!(h.drain(), json!([]));
+    h.stop();
+}
+
+#[test]
+fn focus_loss_drops_visible_and_superseded_layouts() {
+    let (mut h, s) = fixture(Platform::Android);
+    h.visible(&s);
+    h.focus(0, false).unwrap();
+    let events = h.drain();
+    assert!(
+        events
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] != "layout")
+    );
+    for seq in [3, 4] {
+        h.change(seq, json!({"kind":"layout","layout":null}))
+            .unwrap();
+        h.layout_ready(h.binding(), seq);
+    }
+    h.focus(0, false).unwrap();
+    assert_eq!(
+        h.drain(),
+        json!([{"kind":"layout","current":h.id(),"seq":4,"visible":false}])
+    );
+    h.stop();
+}
+
 #[test]
 fn in_flight_parent_show_waits_for_latest_theme_once() {
     let (mut h, s) = fixture(Platform::Ios);

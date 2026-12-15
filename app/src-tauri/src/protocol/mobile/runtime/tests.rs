@@ -8,6 +8,7 @@ use tauri::http::{Request, StatusCode};
 mod lifecycle;
 
 struct Native {
+    accepted: Option<Binding>,
     destroy_attempts: usize,
     now: Instant,
     actions: Vec<Value>,
@@ -28,7 +29,11 @@ impl Adapter for Native {
         self.system.push(result);
     }
 
-    fn dispatch(&mut self, _: Binding, id: &ReaderId, action: Action<'_>) -> ApiResult<()> {
+    fn dispatch(&mut self, binding: Binding, id: &ReaderId, action: Action<'_>) -> ApiResult<()> {
+        let installs = matches!(action, Action::Init { .. } | Action::Rebind);
+        if !installs && self.accepted != Some(binding) {
+            return Err(UNAVAILABLE);
+        }
         let value = match action {
             Action::Init { prefix, resources } => {
                 self.resources = resources;
@@ -53,6 +58,9 @@ impl Adapter for Native {
         if self.reject.is_some_and(|kind| value["kind"] == kind) {
             return Err(UNAVAILABLE);
         }
+        if installs {
+            self.accepted = Some(binding);
+        }
         self.actions.push(json!({"id":id,"action":value}));
         Ok(())
     }
@@ -68,6 +76,7 @@ fn fixture(platform: Platform) -> (Host, Arc<Session>) {
         Platform::Android => Sessions::for_platform("android", true),
     });
     let native = Native {
+        accepted: None,
         destroy_attempts: 0,
         now: Instant::now(),
         actions: vec![],

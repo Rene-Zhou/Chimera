@@ -23,6 +23,7 @@ const UNAVAILABLE: ApiError = ApiError::ContentUnavailable;
 
 /// 由平台在视图线程实施。发送成功指通道已接受，异步发送失败须回报 lost。
 /// Prepare 仅测量，收到 Apply 才同步提交裁剪、触摸和读屏树。Hide 同步停用三者。
+/// Rebind 返回成功才切换绑定。拒收时保留旧绑定，以便按原身份隐藏和移除。
 /// Hide、Rebind 和 Destroy 均须废弃旧布局任务。Destroy 按实例幂等，必须检查原绑定，
 /// 仅在确认移除后回报 destroyed。平台恢复后可通过 removal_ready 唤醒未完成的销毁。
 pub(crate) trait Adapter {
@@ -202,7 +203,7 @@ impl Active {
 
     fn hide(&mut self, adapter: &mut impl Adapter) -> ApiResult<()> {
         self.placement = None;
-        self.queue.invalidate_layout();
+        self.queue.invalidate_layout(false);
         self.send(adapter, Action::Hide)
     }
 }

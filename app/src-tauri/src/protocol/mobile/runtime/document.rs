@@ -310,6 +310,22 @@ impl Document {
 }
 
 impl Active {
+    // 资源表已经换绑。原生拒收时撤销新资源，保留原生仍持有的身份用于销毁。
+    fn rebind(
+        &mut self,
+        adapter: &mut impl Adapter,
+        reader: &Reader,
+        binding: Binding,
+        next: &ReaderId,
+    ) -> ApiResult<()> {
+        if adapter.dispatch(binding, next, Action::Rebind).is_err() {
+            reader.unbind(binding);
+            return Err(UNAVAILABLE);
+        }
+        self.binding = binding;
+        Ok(())
+    }
+
     pub(super) fn change(
         &mut self,
         adapter: &mut impl Adapter,
@@ -334,15 +350,13 @@ impl Active {
                 let document = Document::reserve(page, &self.session, sessions)?;
                 self.hide(adapter)?;
                 reader.accepting(self.binding, false)?;
-                self.binding = reader.replace_document(self.binding)?;
+                let binding = reader.replace_document(self.binding)?;
                 let next = ReaderId {
                     doc,
                     load: Serial(1),
                     bind: self.id.bind.clone(),
                 };
-                adapter
-                    .dispatch(self.binding, &next, Action::Rebind)
-                    .map_err(|_| UNAVAILABLE)?;
+                self.rebind(adapter, reader, binding, &next)?;
                 self.id = next;
                 self.queue = Queue::default();
                 self.document = document;
@@ -358,6 +372,7 @@ impl Active {
                 // 连续测量不能不断推迟首次未确认的期限。
                 let deadline = self.placement.as_ref().map_or(now + SECOND, |p| p.deadline);
                 self.hide(adapter)?;
+                self.queue.invalidate_layout(true);
                 self.send(
                     adapter,
                     Action::Prepare {
@@ -471,7 +486,7 @@ impl Active {
     ) -> ApiResult<()> {
         let load = Serial::try_from(self.id.load.0 + 1)?;
         self.hide(adapter)?;
-        self.binding = reader.replace(
+        let binding = reader.replace(
             self.binding,
             Binding {
                 load: load.0.into(),
@@ -485,7 +500,7 @@ impl Active {
             load,
             ..self.id.clone()
         };
-        adapter.dispatch(self.binding, &next, Action::Rebind)
+        self.rebind(adapter, reader, binding, &next)
     }
 
     pub(super) fn receive(

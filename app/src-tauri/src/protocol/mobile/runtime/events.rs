@@ -68,9 +68,10 @@ impl Queue {
         Ok(())
     }
 
-    pub(super) fn invalidate_layout(&mut self) {
+    // 失焦等被动隐藏只使可见确认过期。新布局请求才取代上一份隐藏确认。
+    pub(super) fn invalidate_layout(&mut self, superseded: bool) {
         self.events.retain(|(event, len)| {
-            if matches!(event, ReaderEvent::Layout { .. }) {
+            if matches!(event, ReaderEvent::Layout { visible, .. } if superseded || *visible) {
                 self.bytes -= len;
                 return false;
             }
