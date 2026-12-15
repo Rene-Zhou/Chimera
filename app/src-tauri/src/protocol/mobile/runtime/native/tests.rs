@@ -774,3 +774,44 @@ fn missing_evidence_wrong_bind_and_downstream_exhaustion_close_the_view() {
         h.finish();
     }
 }
+
+#[test]
+fn preflight_requires_verified_attachment_removal_and_the_original_generation() {
+    for platform in [Platform::Android, Platform::Ios] {
+        for (valid, reload) in [(true, false), (false, false), (true, true)] {
+            let (mut host, session) = fixture(platform);
+            host.sessions.close(&session.token).unwrap();
+            let dispatch = dispatch::Dispatch::new(host.sessions.clone()).unwrap();
+            host.preflight(0, dispatch.clone(), |_| Err(UNAVAILABLE))
+                .unwrap();
+            let binding = host.binding();
+            assert_eq!(binding.instance, 0);
+            assert!(matches!(
+                host.sessions.open_permit(),
+                Err(ApiError::ContentUnavailable)
+            ));
+            assert!(matches!(
+                host.source().submit(1, "GET", &session.base, None),
+                Err(StatusCode::FORBIDDEN)
+            ));
+            let bind = if valid {
+                host.posted()["bind"].clone()
+            } else {
+                json!(random_token().unwrap())
+            };
+            let attached = json!({"r":1,"bind":bind,"kind":"attached","seq":1,"bridge":1});
+            host.checked(binding, Some(&attached.to_string())).unwrap();
+            assert_eq!(host.last()["kind"], "destroy");
+            assert!(host.sessions.open_permit().is_err());
+            if reload {
+                host.sessions.clear();
+            }
+            let accepted = valid && !reload;
+            assert_eq!(host.checked_removal(binding).is_ok(), accepted);
+            assert_eq!(host.sessions.open_permit().is_ok(), accepted);
+            assert!(!host.sessions.allows_navigation(&session.base));
+            host.sessions.clear();
+            host.shutdown().join().unwrap();
+        }
+    }
+}

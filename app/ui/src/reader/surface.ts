@@ -12,6 +12,7 @@
  * 在窗口启动时选择，按实际布局确认可见性。本模块不提供任何 IPC，
  * 原生视图的消息仍须经主界面的授权规则处理。
  */
+import type { ReaderEvent } from "../../../ipc/mobile-reader";
 import { create } from "zustand";
 
 export interface SurfaceRect {
@@ -33,7 +34,24 @@ export function nativeMarker(host: Window): boolean {
   return marker?.value === 1 && marker.writable === false && marker.configurable === false;
 }
 
+// 独立调试包先等宿主的就绪回执。普通构建没有此属性，仍同步启动。
+const startup = typeof window !== "undefined" && window === window.top
+  ? Object.getOwnPropertyDescriptor(window, "chimeraReaderStartup") : undefined;
+const handshake = startup?.writable === false && startup.configurable === false && startup.value instanceof Promise
+  ? startup.value as Promise<ReaderEvent[] | null> : null;
+let initialBatch = handshake ? await handshake : null;
+/** 只读标记在宿主预检结束后、首次选择渲染器时读取一次。 */
 export const nativeReader = typeof window !== "undefined" && nativeMarker(window);
+/** 真实同级 WebView 之间切换焦点不等同于应用退到后台。 */
+export const hostLifecycle = !!handshake;
+export const readerUnavailable = hostLifecycle && !nativeReader;
+
+/** 交出预检时已经取走的首批系统事件。 */
+export function takeStartupEvents() {
+  const events = initialBatch;
+  initialBatch = null;
+  return events ?? [];
+}
 
 export interface ReadingSurfaceState {
   /** 原生视图的实际呈现状态。pending 期间既不能提交阅读也不能展示遮罩。 */
@@ -105,6 +123,21 @@ export function setOverlay(key: string, rect: SurfaceRect | null) {
 /** 可以计入阅读的实际可见状态。 */
 export function surfaceShowing(s: ReadingSurfaceState): boolean {
   return s.visible && (s.renderer === "web" || (s.presentation === "shown" && surfaceInteractive(s)));
+}
+
+const popupStack = new Set<() => void>();
+
+/** 系统返回先关闭最近申请的弹层，包括等待隐藏回执的弹层。 */
+export function registerPopup(dismiss: () => void) {
+  popupStack.add(dismiss);
+  return () => { popupStack.delete(dismiss); };
+}
+
+/** 只消费当前最上层的一个弹层。 */
+export function dismissPopup() {
+  const dismiss = [...popupStack].at(-1);
+  dismiss?.();
+  return !!dismiss;
 }
 
 /** 遮罩只能在宿主确认隐藏或移除后呈现。 */

@@ -20,7 +20,11 @@ macro_rules! method {
 
 #[cfg(all(feature = "mobile-reader-test-host", debug_assertions))]
 mod fixture;
+#[cfg(chimera_reading_flow)]
+mod flow;
 mod transfer;
+#[cfg(chimera_reading_flow)]
+pub(crate) use flow::connect;
 
 type Host = Runtime<Native<AndroidPort>>;
 thread_local! {
@@ -223,6 +227,16 @@ extern "system" fn callback(
         return;
     };
     on_ui(owner, |host, _| {
+        #[cfg(chimera_reading_flow)]
+        if binding.instance == 0 {
+            return match kind {
+                1 => host
+                    .checked(binding, text(&mut env, &value, 65536).as_deref())
+                    .ok(),
+                3 => host.checked_removal(binding).ok(),
+                _ => host.checked(binding, None).ok(),
+            };
+        }
         match kind {
             1 => match text(&mut env, &value, 65_536) {
                 Some(raw) => host.receive(binding, &raw),
@@ -250,6 +264,8 @@ extern "system" fn callback(
 }
 
 extern "system" fn clock(_: JNIEnv, _: JObject, owner: jlong) {
+    #[cfg(chimera_reading_flow)]
+    flow::retire(owner);
     on_ui(owner, |h, _| {
         h.tick();
         Some(())

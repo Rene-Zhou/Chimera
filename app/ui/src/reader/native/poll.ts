@@ -1,4 +1,5 @@
 import type { ReaderEvent, WindowReply } from "../../../../ipc/mobile-reader";
+import { takeStartupEvents } from "../surface";
 import { invokeCommand } from "../../ipc/client";
 
 export type ViewEvent = Exclude<ReaderEvent, { kind: "back" | "save" }>;
@@ -56,6 +57,7 @@ export function startPolling(handlers: PollHandlers) {
   async function poll() {
     if (stopped || running) return;
     running = true;
+    for (const event of takeStartupEvents()) accept(event);
     const reply = (sendBack ? back : sendSave ? save : null) ?? null;
     // 不并发重发失联的 poll。恢复后继续轮询，原有视图须重新建立。
     watchdog = setTimeout(handlers.lost, 1000);

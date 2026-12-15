@@ -1,5 +1,16 @@
 //! Chimera 的 Tauri 宿主。
 
+#[cfg(all(
+    chimera_reading_flow,
+    not(all(
+        mobile,
+        debug_assertions,
+        feature = "mobile-reader-runtime",
+        feature = "custom-protocol"
+    ))
+))]
+compile_error!("reading flow is restricted to packaged mobile debug builds");
+
 #[cfg(any(target_os = "android", all(test, unix)))]
 mod android_files;
 mod book;
@@ -256,6 +267,15 @@ fn valid_key(headers: &HeaderMap, secret: &str) -> bool {
 fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) -> String {
     let dev = serde_json::to_string(&dev_origin).expect("serialize development origin");
     let order = session_writes::ORDER_HEADER;
+    // 预检超时后默认只显示书库。即使延迟的宿主稍后成功，也必须经重载重新选定渲染器。
+    // 实际开书许可仍由同一代 Sessions 核验。
+    let guard = if cfg!(chimera_reading_flow) {
+        r#"if (window.chimeraNativeReader !== 1 &&
+                        ["open_book", "fork_session", "resolve_open_book"].includes(command))
+                        return Promise.reject({code: "content_unavailable"});"#
+    } else {
+        ""
+    };
     format!(
         r#"(() => {{
             const origin = location.protocol + "//" + location.host;
@@ -264,6 +284,7 @@ fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) ->
             let tabOrder = 0;
             Object.defineProperty(window, "chimeraInvoke", {{
                 value: (command, args = {{}}) => {{
+                    {guard}
                     const headers = {{ "{IPC_HEADER}": "{secret}" }};
                     if (command === "settings_merge" && args.patch?.["session.tabs"] !== undefined) {{
                         headers["{order}"] = String(++tabOrder);
@@ -321,12 +342,17 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let mut context = tauri::generate_context!();
     #[cfg(mobile)]
     configure_mobile_window(context.config_mut())?;
-    let dev_origin = configure_dev_origin(context.config_mut(), tauri::is_dev() && smoke.is_none());
+    let dev_origin = configure_dev_origin(
+        context.config_mut(),
+        !cfg!(chimera_reading_flow) && tauri::is_dev() && smoke.is_none(),
+    );
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
     let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
+    #[cfg(chimera_reading_flow)]
+    let script = script + include_str!("reader_commands/bootstrap.js");
 
     #[cfg(target_os = "macos")]
     let preferences = desktop::Preferences::new(dev_origin.clone())?;
@@ -417,6 +443,10 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 request.resolver.reject(ApiError::Forbidden);
                 return true;
             }
+            #[cfg(chimera_reading_flow)]
+            let Some(request) = reader_commands::handle(request) else {
+                return true;
+            };
             invoke(request)
         })
         .setup(move |app| {
@@ -430,6 +460,8 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 state
                     .pending
                     .args(std::env::args_os().skip(1), &std::env::current_dir()?);
+                #[cfg(chimera_reading_flow)]
+                app.manage(reader_commands::Dispatch::new(sessions.clone())?);
                 app.manage(state);
                 let config = app
                     .config()
@@ -459,6 +491,13 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .on_page_load(move |webview, payload| {
                         if payload.event() == PageLoadEvent::Started {
                             AppState::reset_main(&webview);
+                        }
+                        #[cfg(chimera_reading_flow)]
+                        if payload.event() == PageLoadEvent::Finished
+                            && webview.label() == MAIN
+                            && is_shell_url(payload.url(), None)
+                        {
+                            reader_commands::connect(webview.clone());
                         }
                     })
                     .build()?;

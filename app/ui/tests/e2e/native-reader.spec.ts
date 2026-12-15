@@ -34,8 +34,18 @@ declare global {
 }
 
 /** 模拟单一宿主。只接受四个操作，记录实际布局应答、代次、遮挡和系统回执。 */
-function nativeHost() {
-  Object.defineProperty(window, "chimeraNativeReader", { value: 1 });
+function nativeHost(preflight = false) {
+  const mark = () => Object.defineProperty(window, "chimeraNativeReader", { value: 1 });
+  if (preflight) {
+    const host = window as unknown as { __preflight(): Promise<boolean> };
+    Object.defineProperty(window, "chimeraReaderStartup", {
+      value: host.__preflight().then(ready => {
+        if (!ready) return null;
+        mark();
+        return [{ kind: "back", id: "q".repeat(43) }];
+      }),
+    });
+  } else mark();
   let seq = 0, received = 0, polling = false, loaded = false;
   let page: ReaderPage;
   const r: Controls = window.reader = {
@@ -171,10 +181,53 @@ async function visible(page: Page, path = "/index.htm") {
   expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
 }
 
+// 宽屏挂载后还可能因侧栏、ResizeObserver 重排。要等当前矩形获确认，且 UI 已能接收操作。
+// 只有应用接纳可见确认后才会为该布局请求位置，单看宿主收到的 layout 会误认过渡帧。
+async function wideReady(page: Page) {
+  await expect(page.getByTestId("app")).toBeVisible();
+  await page.getByRole("button", { name: "添加书签", exact: true }).first().click({ trial: true });
+  await expect.poll(() => page.evaluate(() => {
+    const { current, updates, visible } = window.reader;
+    const rect = document.querySelector('[data-surface="wide"]')?.getBoundingClientRect();
+    if (!current || !rect || rect.width <= 420 || visible !== "/index.htm") return false;
+    const same = updates.filter(u => u.current.bind === current.bind &&
+      u.current.doc === current.doc && u.current.load === current.load);
+    const last = same.filter(u => u.change.kind === "layout").at(-1);
+    const layout = last?.change.kind === "layout" && last.change.layout;
+    return !!last && !!layout && layout.visible && layout.rect.width === rect.width &&
+      layout.rect.height === rect.height && layout.rect.x === rect.x && layout.rect.y === rect.y &&
+      same.some(u => u.seq > last.seq && u.change.kind === "content" && u.change.message.type === "requestPosition");
+  })).toBe(true);
+  await visible(page);
+}
+
 const toolbar = (page: Page) => page.getByRole("navigation", { name: "阅读工具" });
 
 test.describe.configure({ mode: "parallel" });
 test.use({ viewport: { width: 390, height: 844 } });
+
+test("预检失败保留书库且不挂正文，重试只接收一次预检首批系统事件", async ({ page }) => {
+  let starts = 0;
+  await page.exposeFunction("__preflight", () => ++starts === 2);
+  await page.addInitScript(nativeHost, true);
+  const h = await setup(page, { open: false });
+  const retry = page.getByRole("button", { name: /无法显示书页。 重试/ });
+  await expect(retry).toBeVisible();
+  await expect(page.getByTestId("phone-library")).toBeVisible();
+  await expect(page.locator("iframe")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
+  await retry.click();
+  await expect(retry).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.reader.replies)).toEqual([
+    { kind: "back", id: "q".repeat(43), handled: false },
+  ]);
+  await page.getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+  await page.getByTestId("phone-book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+  await visible(page);
+  expect(await page.evaluate(() => window.reader.replies)).toHaveLength(1);
+  expect(h.served).toEqual([]);
+  expect(starts).toBe(2);
+});
 
 test("预载不写入，真实显示后首次提交，翻页、搜索定位、取位退出并重启恢复", async ({ page }) => {
   const { h, resume } = await launch(page);
@@ -278,9 +331,7 @@ test("折叠展开后重载确认、查找、书签和系统保存失败回执",
   await resume.click();
   await visible(page);
   await page.setViewportSize({ width: 1120, height: 820 });
-  await expect(page.getByTestId("app")).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u =>
-    u.change.kind === "layout" && (u.change.layout?.rect.width ?? 0) > 420 && u.change.layout?.visible))).toBe(true);
+  await wideReady(page);
   await page.evaluate(() => {
     const r = window.reader;
     const old = r.current!;
@@ -308,9 +359,7 @@ test("同书双开，快速切换时等待移除，丢弃旧绑定并保留空�
   await resume.click();
   await visible(page);
   await page.setViewportSize({ width: 1220, height: 850 });
-  await expect(page.getByTestId("app")).toBeVisible();
-  await expect.poll(() => page.evaluate(() => window.reader.updates.some(u =>
-    u.change.kind === "layout" && (u.change.layout?.rect.width ?? 0) > 420 && u.change.layout?.visible))).toBe(true);
+  await wideReady(page);
   const base = ORIGIN + BOOKS[0]!.id + "/" + [...h.active.keys()][0] + "/";
   await page.evaluate(href => {
     window.reader.holdRemoval = true;

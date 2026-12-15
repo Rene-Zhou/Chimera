@@ -67,6 +67,10 @@ targets:
         script: |
           set -eu
           sh ./check-bundle.sh
+          unset TAURI_CHIMERA_READING_FLOW_ID
+          if [ "$PRODUCT_BUNDLE_IDENTIFIER" = io.github.rene.chimera.debug.readingflow ]; then
+            export TAURI_CHIMERA_READING_FLOW_ID="$PRODUCT_BUNDLE_IDENTIFIER"
+          fi
           pnpm dlx @tauri-apps/cli@2.13.0 ios xcode-script \
             --platform "${PLATFORM_DISPLAY_NAME:?}" --sdk-root "${SDKROOT:?}" \
             --framework-search-paths "${FRAMEWORK_SEARCH_PATHS:-}" \

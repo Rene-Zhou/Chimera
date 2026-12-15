@@ -6,6 +6,10 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 mod abi;
+#[cfg(chimera_reading_flow)]
+mod flow;
+#[cfg(chimera_reading_flow)]
+pub(crate) use flow::connect;
 #[cfg(all(
     target_abi = "sim",
     chimera_ios_port_probe,

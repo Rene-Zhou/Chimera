@@ -5,6 +5,9 @@ case "${1:-}" in
     "")
         xcodegen generate
         ;;
+    --reading-flow)
+        xcodegen generate --spec readingflow.yml
+        ;;
     --distribution)
         xcodegen generate --spec distribution.yml
         plist=chimera-app_iOS/DistributionInfo.plist
@@ -12,7 +15,7 @@ case "${1:-}" in
         /usr/libexec/PlistBuddy -c "Merge Distribution.plist" "$plist"
         ;;
     *)
-        echo "用法：prepare.sh [--distribution]" >&2
+        echo "用法：prepare.sh [--distribution|--reading-flow]" >&2
         exit 2
         ;;
 esac

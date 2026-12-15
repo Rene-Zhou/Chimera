@@ -8,7 +8,7 @@ import { activeTab, isPreviewTab, tabById, useTabs, type Tab } from "../../state
 import { flushTocExpansion } from "../../state/toc";
 import { flushPositions, rememberPosition, updateFirstReadPosition } from "../positions";
 import { canSaveTabs, saveTabsNow } from "../restore";
-import { nativeReader, surfaceShowing, useReadingSurface } from "../surface";
+import { hostLifecycle, nativeReader, surfaceShowing, useReadingSurface } from "../surface";
 import { NativeDocument, resolvePage } from "./document";
 import { measure, viewport } from "./layout";
 import { startPolling, type ViewEvent } from "./poll";
@@ -398,7 +398,9 @@ export function installNativeReader() {
         tab?.closing !== before?.closing || tab?.error !== before?.error) reader.request();
   });
   document.addEventListener("visibilitychange", reader.visibility);
-  window.addEventListener("blur", reader.blur);
+  // 平台在失活时同步隐藏并取消输入。点正文会使主 WebView 自身失焦，
+  // 不能据此取消刚刚交给同级 WebView 的触摸序列。
+  if (!hostLifecycle) window.addEventListener("blur", reader.blur);
   window.addEventListener("focus", reader.focus);
   window.visualViewport?.addEventListener("scroll", reader.measure);
   window.visualViewport?.addEventListener("resize", reader.measure);

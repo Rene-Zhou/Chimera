@@ -21,6 +21,11 @@ use serde::Serialize;
 
 use crate::{ApiError, ApiResult, MAX_LINK, SCHEMA_VERSION};
 
+/// 联调包唯一接受的 A 层输入，两个平台用相同的入库字节。
+#[cfg(chimera_reading_flow)]
+pub(crate) const SAMPLE: &[u8] =
+    include_bytes!("../../../fixtures/chm-built/chmcmd/basic-utf8.chm");
+
 const COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
@@ -143,8 +148,25 @@ impl Book {
         metadata: Metadata,
         source: Arc<dyn RandomAccess>,
     ) -> ApiResult<Self> {
-        let chm = Chm::open(source.clone())?;
-        let id = hash_source(source.as_ref())?;
+        // 专用联调包只接受经文件选择器交付的公开样本。逐字节匹配后仅用
+        // 这份不可变快照，防止提供方在核对后替换文件内容。
+        #[cfg(chimera_reading_flow)]
+        let verified: Arc<dyn RandomAccess> = {
+            if source.len() != SAMPLE.len() as u64 {
+                return Err(ApiError::Forbidden);
+            }
+            let mut data = vec![0; SAMPLE.len()];
+            source.read_at(0, &mut data)?;
+            if data != SAMPLE {
+                return Err(ApiError::Forbidden);
+            }
+            Arc::new(chimera_chm::BytesSource::new(data))
+        };
+        #[cfg(not(chimera_reading_flow))]
+        let verified = source.clone();
+        // source 继续持有原文件和 SAF 读取租约，登记提交与变更复核仍针对原来源。
+        let chm = Chm::open(verified.clone())?;
+        let id = hash_source(verified.as_ref())?;
         let title = chm
             .system()?
             .title
