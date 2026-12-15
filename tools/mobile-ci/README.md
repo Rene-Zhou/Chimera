@@ -1,0 +1,27 @@
+# v2 移动构建检查
+
+[CI 工作流](../../.github/workflows/ci-v2.yml)沿用原有触发条件。移动构建矩阵的两项各用一台 GitHub 托管 runner，各自串行执行。脚本从仓库根目录运行，依赖 Actions 环境。它们会准备工具链，勿在日常开发机上直接执行。手工构建请按 [Android](../mobile-android/README.md) 和 [iOS](../mobile-ios/README.md) 说明操作。
+
+两端沿用仓库的 Rust 工具链、Node 24、根目录指定的 pnpm 和冻结的依赖锁。外层与原生工程内层都调用 Tauri CLI 2.13.0。CLI 的构建钩子生成 bridge 和正式 UI 资源，保留调试标识。只检验普通调试构建，不运行设备、启动开发服务器、上传产物或使用发布凭据。
+
+[标准 runner 资源](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)有限。Cargo 限两个并发任务，关闭增量编译和开发配置的调试信息。各自复用当前任务的构建目录，不跨任务缓存原生工程、归档或测试报告。移动端只需仓库内容读权限。
+
+## Android
+
+[Ubuntu 24.04 镜像清单](https://github.com/actions/runner-images/blob/main/images/ubuntu/Ubuntu2404-Readme.md)列有 JDK 21、Android 命令行工具、SDK 36、37.0 和 Build Tools 36.0.0、37.0.0。应用编译目标为 37，构建依赖还用到 36。保留两版，API 37 的包名是 `platforms;android-37.0`。
+
+- [android.sh](android.sh) 选用预装 JDK 21 和 `apkanalyzer`，补装 Rust 的 `aarch64-linux-android`。镜像默认 NDK 与工程要求不同，固定选择 28.2.13676358。
+- 仅在组件缺失时调用 [sdkmanager](https://developer.android.com/tools/sdkmanager) 安装指定包，关闭标准输入并复核文件。若镜像缺少已接受的许可或 SDK 目录不可写，任务失败。先向编排者报告缺失项，不自动接受许可或提权。
+- 用 Gradle Wrapper 9.9.2 和 AGP 9.5.2 构建一次 ARM64 APK。检查 UI、bridge、[普通包清单、DEX 与资源](../mobile-android/reader/check-apk.sh)和 ARM64 库。随后执行 `:app:testArm64DebugUnitTest`，从本次 Gradle XML 中统计通过数。无需模拟器。
+
+## iOS
+
+[macOS 26 ARM64 镜像](https://github.com/actions/runner-images/blob/main/images/macos/macos-26-arm64-Readme.md)预装 Xcode，任务通过 `DEVELOPER_DIR` 选择 26.6。 [ios.sh](ios.sh) 在临时目录下载 [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/expanded_assets/2.49.1) 并校验 SHA-256，安装 Rust 的 `aarch64-apple-ios-sim` 和 `aarch64-apple-ios` 目标。
+
+[生成工程](../mobile-ios/prepare.sh)后先归档模拟器，再归档真机。两个目标共用静态库路径和归档名，每份产物先移出并核对 ARM64，再继续构建。最后用 [check.py](../mobile-ios/check.py) 同时检查两份归档的平台、调试标识、未签名状态和文档声明等，并要求归档用例实际通过。未签名归档只验证编译、链接和包结构。
+
+## 前端与工具测试
+
+前端任务复用原有 Chromium、WebKit 和 `pnpm test` 生成的 bridge，按[移动阅读器说明](../../app/mobile-reader/README.md)独立运行 lint、类型检查和无服务端口的 Playwright 测试。[报告检查](check-tests.py)要求两个浏览器都通过真实 bridge 正向导航用例，JVM 的文件服务、宿主和阅读布局三个测试类都要有通过记录。跳过项不计入。前端任务还执行[移动性能工具](../mobile-perf/README.md)的 Python 单测并核对非零计数。测试使用合成输入，不采集设备性能。
+
+首次阶段推送或 PR 时，核对两个移动任务的工具版本、APK 检查、JVM 通过数和两份未签名归档的检查结果，并在前端日志核对两种浏览器和 Python 的执行计数。

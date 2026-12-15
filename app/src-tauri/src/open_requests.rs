@@ -1,8 +1,11 @@
 //! 将文件关联、命令行参数和 CLI 深链接归一为主界面可读取的请求。
 
 use std::collections::VecDeque;
+#[cfg(any(desktop, test))]
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+#[cfg(any(desktop, test))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use chimera_locator::Locator;
@@ -24,6 +27,7 @@ pub(crate) enum OpenRequest {
 pub(crate) struct OpenRequests(Mutex<VecDeque<OpenRequest>>);
 
 impl OpenRequests {
+    #[cfg(any(desktop, test))]
     pub fn args(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>, cwd: &Path) {
         for arg in args {
             let arg = arg.as_ref();
@@ -40,9 +44,21 @@ impl OpenRequests {
         }
     }
 
+    #[cfg(any(not(target_os = "ios"), test))]
     pub fn url(&self, value: &str) {
         if value.starts_with("file:") || value.starts_with("chimera:") {
             self.record(parse_open_url(value));
+        }
+    }
+
+    /// iOS 只把已导入的书籍交给界面。系统交付的临时路径不可用于下次打开。
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    pub(crate) fn ios_url(&self, value: &str, import: impl FnOnce(PathBuf) -> ApiResult<PathBuf>) {
+        if value.starts_with("file:") || value.starts_with("chimera:") {
+            self.record(parse_open_url(value).and_then(|request| match request {
+                OpenRequest::File { path } => file_request(import(path)?),
+                other => Ok(other),
+            }));
         }
     }
 

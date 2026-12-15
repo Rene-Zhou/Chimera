@@ -21,6 +21,10 @@ const WORKERS: usize = 2;
 const QUEUE_CAPACITY: usize = 64;
 const HTTP_MAPPING: bool = cfg!(any(windows, target_os = "android"));
 
+// 移动端的独立阅读视图须另行评审，不能通过开启 main 的内容协议接入。
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const _: () = assert!(!CONTENT_ENABLED, "移动端主窗口必须禁用书页协议");
+
 pub(crate) fn random_token() -> ApiResult<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| ApiError::Internal)?;
@@ -94,6 +98,33 @@ pub(crate) struct PageTarget {
 }
 
 impl Session {
+    fn new(
+        book: Arc<Book>,
+        mapped: bool,
+        ancestors: impl FnOnce(&str) -> Vec<String>,
+    ) -> ApiResult<Arc<Self>> {
+        let token = random_token()?;
+        let base = base_url(&book.id, &token, mapped);
+        let service = ContentService::new(
+            book.chm.container().clone(),
+            ServeOptions {
+                book: book.id.clone(),
+                book_encoding: book.document_encoding,
+                path_encoding: book.path_encoding,
+                origin_base: base.clone(),
+                inject_theme: false,
+                frame_ancestors: ancestors(&base),
+            },
+        );
+        Ok(Arc::new(Self {
+            token,
+            base,
+            book,
+            service,
+            pages: Mutex::default(),
+        }))
+    }
+
     fn content(
         &self,
         path: &str,
@@ -171,9 +202,15 @@ struct Registry {
     records: HashMap<String, Arc<Session>>,
 }
 
+#[derive(Clone, Copy)]
+enum TauriContent {
+    Disabled,
+    Desktop { mapped: bool },
+}
+
 pub(crate) struct Sessions {
     registry: RwLock<Registry>,
-    mapped: bool,
+    content: TauriContent,
     dev_origin: Option<String>,
 }
 
@@ -185,9 +222,19 @@ impl Default for Sessions {
 
 impl Sessions {
     pub fn new(mapped: bool) -> Self {
+        Self::for_platform(std::env::consts::OS, mapped)
+    }
+
+    fn for_platform(os: &str, mapped: bool) -> Self {
+        // 映射只决定桌面地址的形式。即使桌面测试进程允许内容，也能走完整的移动端关闭路径。
+        let content = if CONTENT_ENABLED && !matches!(os, "ios" | "android") {
+            TauriContent::Desktop { mapped }
+        } else {
+            TauriContent::Disabled
+        };
         Self {
             registry: RwLock::default(),
-            mapped,
+            content,
             dev_origin: None,
         }
     }
@@ -213,39 +260,16 @@ impl Sessions {
         generation: u64,
         source: Option<&Session>,
     ) -> ApiResult<Arc<Session>> {
-        if !CONTENT_ENABLED {
+        let TauriContent::Desktop { mapped } = self.content else {
             return Err(ApiError::ContentUnavailable);
-        }
-        let token = random_token()?;
-        let base = base_url(&book.id, &token, self.mapped);
-        let service = ContentService::new(
-            book.chm.container().clone(),
-            ServeOptions {
-                book: book.id.clone(),
-                book_encoding: book.document_encoding,
-                path_encoding: book.path_encoding,
-                origin_base: base.clone(),
-                inject_theme: false,
-                frame_ancestors: frame_ancestors(&base, self.dev_origin.as_deref()),
-            },
-        );
-        let session = Arc::new(Session {
-            token: token.clone(),
-            base,
-            book,
-            service,
-            pages: Mutex::default(),
-        });
-        let mut registry = self.registry.write().map_err(|_| ApiError::Internal)?;
-        registry.check(generation, source)?;
-        let records = &mut registry.records;
-        if records.len() >= MAX_SESSIONS {
-            return Err(ApiError::Busy);
-        }
-        if records.contains_key(&token) {
-            return Err(ApiError::Internal);
-        }
-        records.insert(token, session.clone());
+        };
+        let session = Session::new(book, mapped, |base| {
+            frame_ancestors(base, self.dev_origin.as_deref())
+        })?;
+        self.registry
+            .write()
+            .map_err(|_| ApiError::Internal)?
+            .register(generation, source, &session)?;
         Ok(session)
     }
 
@@ -311,13 +335,13 @@ impl Sessions {
         webview: &str,
         uri: &'a Uri,
     ) -> Result<(Arc<Session>, &'a str), Verdict> {
-        if !CONTENT_ENABLED {
+        let TauriContent::Desktop { mapped } = self.content else {
             return Err(Verdict::Disabled);
-        }
+        };
         if webview != MAIN {
             return Err(Verdict::WrongWebview);
         }
-        let address = address(uri, self.mapped).ok_or(Verdict::Malformed)?;
+        let address = address(uri, mapped).ok_or(Verdict::Malformed)?;
         let session = self.get(address.token).map_err(|_| Verdict::Closed)?;
         if session.book.id.as_str() != address.book {
             return Err(Verdict::WrongBook);
@@ -326,10 +350,13 @@ impl Sessions {
     }
 
     pub fn allows_navigation(&self, url: &str) -> bool {
+        let TauriContent::Desktop { mapped } = self.content else {
+            return false;
+        };
         url.split('#')
             .next()
             .and_then(|url| url.parse().ok())
-            .is_some_and(|uri| CONTENT_ENABLED && address(&uri, self.mapped).is_some())
+            .is_some_and(|uri| address(&uri, mapped).is_some())
     }
 
     fn prepare(&self, webview: &str, request: &Request<Vec<u8>>, smoke: bool) -> Prepared {
@@ -346,28 +373,17 @@ impl Sessions {
                 };
             }
         };
-        let response = if matches!(*request.method(), Method::GET | Method::HEAD) {
-            let (range, invalid_range) = request_range(request);
-            let range = if invalid_range {
-                Some(ByteRange::Suffix(0))
-            } else {
-                range
-            };
-            let content = if path == "_chimera/bridge.js" {
-                bridge(smoke)
-            } else {
-                crate::smoke::resource(path, smoke)
-                    .unwrap_or_else(|| session.content(path, request.uri().query(), range))
-            };
-            respond(
+        let response = match read_resource(request, path, smoke, |query, range| {
+            session.content(path, query, range)
+        }) {
+            Ok(content) => respond(
                 content,
                 &session.base,
                 self.dev_origin.as_deref(),
                 request.method() == Method::HEAD,
                 smoke.then_some(path),
-            )
-        } else {
-            empty(StatusCode::METHOD_NOT_ALLOWED)
+            ),
+            Err(status) => empty(status),
         };
         Prepared {
             session: Some(session),
@@ -410,6 +426,23 @@ impl Sessions {
 }
 
 impl Registry {
+    fn register(
+        &mut self,
+        generation: u64,
+        source: Option<&Session>,
+        session: &Arc<Session>,
+    ) -> ApiResult<()> {
+        self.check(generation, source)?;
+        if self.records.len() >= MAX_SESSIONS {
+            return Err(ApiError::Busy);
+        }
+        if self.records.contains_key(&session.token) {
+            return Err(ApiError::Internal);
+        }
+        self.records.insert(session.token.clone(), session.clone());
+        Ok(())
+    }
+
     fn contains(&self, session: &Session) -> bool {
         self.records
             .get(&session.token)
@@ -439,6 +472,27 @@ struct Prepared {
     session: Option<Arc<Session>>,
     response: Response<Vec<u8>>,
     verdict: Verdict,
+}
+
+fn read_resource(
+    request: &Request<Vec<u8>>,
+    path: &str,
+    smoke: bool,
+    read: impl FnOnce(Option<&str>, Option<ByteRange>) -> ContentResponse,
+) -> Result<ContentResponse, StatusCode> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if path == "_chimera/bridge.js" {
+        return Ok(bridge(smoke));
+    }
+    let (range, invalid) = request_range(request);
+    let range = if invalid {
+        Some(ByteRange::Suffix(0))
+    } else {
+        range
+    };
+    Ok(crate::smoke::resource(path, smoke).unwrap_or_else(|| read(request.uri().query(), range)))
 }
 
 fn bridge(smoke: bool) -> ContentResponse {
@@ -475,7 +529,13 @@ fn respond(
     head: bool,
     probe: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let policy = csp(&frame_ancestors(base, dev_origin)).replacen("'self'", base, 1);
+    let policy = content_policy(base, &frame_ancestors(base, dev_origin));
+    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    build_response(content, policy, cors, head)
+}
+
+fn content_policy(base: &str, ancestors: &[String]) -> String {
+    let policy = csp(ancestors).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
         // Chromium 不允许通过 frame-ancestors 匹配不透明的书页祖先。
         // 同书嵌入由父页 frame-src 和协议会话约束，所有响应仍使用 sandbox。
@@ -487,8 +547,15 @@ fn respond(
     } else {
         policy
     };
-    let policy = policy + "; sandbox allow-scripts";
-    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    policy + "; sandbox allow-scripts"
+}
+
+fn build_response(
+    content: ContentResponse,
+    policy: String,
+    cors: bool,
+    head: bool,
+) -> Response<Vec<u8>> {
     let mut response = Response::builder()
         .status(content.status)
         .header(header::CONTENT_TYPE, content.mime)
@@ -648,6 +715,9 @@ impl WorkerQueue {
     }
 }
 
+#[cfg(any(test, feature = "mobile-reader-test-host"))]
+pub(crate) mod mobile;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +730,91 @@ mod tests {
             .uri(format!("{}{path}", session.base))
             .body(Vec::new())
             .unwrap()
+    }
+
+    #[test]
+    fn mobile_content_open_stays_unavailable_without_registering_a_session() {
+        let book = sample("anchors.chm");
+        for os in ["ios", "android"] {
+            for mapped in [false, true] {
+                let sessions = Sessions::for_platform(os, mapped);
+                let generation = sessions.generation().unwrap();
+                let error = sessions.open(book.clone(), generation, None).err().unwrap();
+                assert_eq!(error, ApiError::ContentUnavailable);
+                assert_eq!(
+                    serde_json::to_value(error).unwrap(),
+                    serde_json::json!({"code": "content_unavailable"})
+                );
+                assert!(sessions.book(&book.id).unwrap().is_none());
+                assert_eq!(sessions.generation().unwrap(), generation);
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_content_navigation_and_resource_requests_stay_disabled() {
+        let book = sample("anchors.chm");
+        for (os, mapped) in [("ios", false), ("android", true)] {
+            let mut sessions = Sessions::for_platform(os, mapped);
+            sessions.dev_origin = Some("http://localhost:5173".into());
+            let base = base_url(&book.id, &"a".repeat(43), mapped);
+            for (method, path, range) in [
+                (Method::GET, "index.htm", None),
+                (Method::GET, "_chimera/bridge.js", None),
+                (Method::GET, "tall.png", Some("bytes=1-2")),
+                (Method::HEAD, "tall.png", Some("bytes=-2")),
+            ] {
+                let url = format!("{base}{path}");
+                assert!(!sessions.allows_navigation(&url));
+                let mut request = Request::builder().method(method).uri(url);
+                if let Some(range) = range {
+                    request = request.header(header::RANGE, range);
+                }
+                let request = request.body(Vec::new()).unwrap();
+                assert!(address(request.uri(), mapped).is_some());
+                let prepared = sessions.prepare(MAIN, &request, false);
+                assert!(prepared.session.is_none());
+                sessions.complete(prepared, |verdict, response| {
+                    assert_eq!(verdict, Verdict::Disabled);
+                    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+                    assert!(response.body().is_empty());
+                    let headers = response.headers();
+                    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+                    assert_eq!(
+                        headers[header::CONTENT_SECURITY_POLICY],
+                        "default-src 'none'"
+                    );
+                    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+                    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_content_policy_preserves_desktop_documents_and_byte_ranges() {
+        let book = sample("anchors.chm");
+        for (os, mapped) in [("macos", false), ("linux", false), ("windows", true)] {
+            let sessions = Sessions::for_platform(os, mapped);
+            let session = sessions.open(book.clone(), 0, None).unwrap();
+            let page = request(&session, "index.htm");
+            assert!(sessions.allows_navigation(&page.uri().to_string()));
+            let html = sessions.serve(MAIN, &page, false);
+            assert_eq!(html.status(), StatusCode::OK);
+            assert!(!html.body().is_empty());
+            let mut image = request(&session, "tall.png");
+            image
+                .headers_mut()
+                .insert(header::RANGE, "bytes=1-2".parse().unwrap());
+            let partial = sessions.serve(MAIN, &image, false);
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(partial.body(), b"PN");
+            sessions.close(&session.token).unwrap();
+            let closed = sessions.serve(MAIN, &page, false);
+            assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+            assert!(closed.body().is_empty());
+        }
     }
 
     #[test]

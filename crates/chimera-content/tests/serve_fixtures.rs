@@ -148,6 +148,13 @@ fn ranges_use_inclusive_end_and_do_not_overflow() {
     ] {
         let r = service.serve("tall.png", None, Some(range));
         assert_eq!(r.status, 206);
+        let (mut prepared, stream) = service.prepare("TALL.png", None, Some(range));
+        let mut stream = stream.unwrap();
+        assert!(prepared.body.is_empty());
+        while stream.remaining() != 0 {
+            prepared.body.extend(stream.read_chunk(13).unwrap());
+        }
+        assert_eq!(prepared, r);
         assert_eq!(
             r.headers
                 .iter()
@@ -166,6 +173,9 @@ fn ranges_use_inclusive_end_and_do_not_overflow() {
     ] {
         let r = service.serve("tall.png", None, Some(range));
         assert_eq!(r.status, 416);
+        let (prepared, stream) = service.prepare("tall.png", None, Some(range));
+        assert!(stream.is_none());
+        assert_eq!(prepared, r);
         assert!(
             r.headers
                 .contains(&("Content-Range".into(), format!("bytes */{len}")))
