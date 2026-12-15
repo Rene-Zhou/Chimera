@@ -1,0 +1,119 @@
+import java.util.Properties
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+    id("rust")
+}
+
+val tauriProperties = Properties().apply {
+    val propFile = file("tauri.properties")
+    if (propFile.exists()) {
+        propFile.inputStream().use { load(it) }
+    }
+}
+
+val distribution = providers.gradleProperty("chimeraDistribution").orNull == "true"
+
+android {
+    compileSdk = 37
+    namespace = "io.github.rene.chimera.debug"
+    defaultConfig {
+        applicationId = "io.github.rene.chimera.debug"
+        buildConfigField("boolean", "ACCEPT_VIEW", "false")
+        minSdk = 29
+        targetSdk = 37
+        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
+        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+    }
+    if (distribution) {
+        sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
+    }
+    if (providers.gradleProperty("chimeraSafSmoke").orNull == "true") {
+        val fixture = tasks.register<Sync>("copySmokeFixture") {
+            from("../../../../../fixtures/chm-built/chmcmd/basic-utf8.chm")
+            into(layout.buildDirectory.dir("smokeAssets"))
+        }
+        sourceSets["debug"].apply {
+            java.srcDir("../../../../../tools/mobile-android/smoke/java")
+            manifest.srcFile("../../../../../tools/mobile-android/smoke/AndroidManifest.xml")
+            assets.srcDir(layout.buildDirectory.dir("smokeAssets").get().asFile)
+            tasks.matching { it.name == "preDebugBuild" || it.name == "preBuild" }.configureEach { dependsOn(fixture) }
+        }
+    }
+    sourceSets["test"].apply {
+        java.srcDir("../../../../../tools/mobile-android/test")
+    }
+    testOptions.unitTests.isIncludeAndroidResources = true
+    buildTypes {
+        getByName("debug") {
+            isDebuggable = true
+            isJniDebuggable = true
+            isMinifyEnabled = false
+            packaging {
+                jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
+                jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
+                jniLibs.keepDebugSymbols.add("*/x86/*.so")
+                jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
+            }
+        }
+        getByName("release") {
+            if (distribution) {
+                buildConfigField("boolean", "ACCEPT_VIEW", "true")
+            }
+            optimization {
+               enable = true
+            }
+            proguardFiles(
+                *fileTree(".") {
+                  include("**/*.pro")
+                  exclude("build/**")
+                }.files.toTypedArray()
+            )
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+}
+
+androidComponents {
+    if (distribution) {
+        onVariants(selector().withBuildType("release")) {
+            it.applicationId.set("io.github.rene.chimera")
+        }
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_1_8
+    }
+}
+
+rust {
+    rootDirRel = "../../../"
+}
+
+dependencies {
+    implementation("androidx.webkit:webkit:1.14.0")
+    implementation("androidx.appcompat:appcompat:1.7.1")
+    implementation("androidx.activity:activity-ktx:1.10.1")
+    implementation("com.google.android.material:material:1.12.0")
+    implementation("androidx.lifecycle:lifecycle-process:2.10.0")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+}
+
+apply(from = file("tauri.build.gradle.kts"))
+
+tasks.withType<Test>().configureEach {
+    val sample = file("../../../../../fixtures/chm-built/chmcmd/basic-utf8.chm")
+    inputs.file(sample)
+    systemProperty("chimera.fixture", sample.absolutePath)
+}

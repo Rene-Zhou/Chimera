@@ -1,0 +1,56 @@
+# Chimera Android 原生接入
+
+工程基于 Tauri CLI 2.13.0 的 Android 模板。Gradle Wrapper 使用 9.9.2，AGP 使用 9.5.2。构建需要 JDK 21、Android SDK 37、Build Tools 37、NDK 28.2.13676358 和 Rust 的 `aarch64-linux-android` 目标。最低 API 29。应用图标由同版 CLI 的 `icon` 命令从 `app/src-tauri/icons/icon.png` 生成，保留启动器与自适应前景资源。
+
+## 从仓库根目录构建
+
+```sh
+source ~/.local/share/chimera/dev-env/android.sh
+pnpm install --frozen-lockfile
+cd app
+WRY_ANDROID_LIBRARY=chimera_app_lib pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
+cd src-tauri/gen/android
+./gradlew :app:testArm64DebugUnitTest
+```
+
+首次构建由 Tauri 生成插件工程路径、Wry 源码和原生库链接。不要重新运行 `android init` 覆盖原生工程。单元测试在本机 JVM 上用 Robolectric 和 A 层 `basic-utf8.chm` 运行，注入可寻址性判断，不验证设备的真实提供方、`pread`、系统文件选择器或折叠事件。
+
+默认应用标识和 Kotlin/JNI 命名空间均为 `io.github.rene.chimera.debug`。默认构建不声明文件关联，显式发送的 VIEW 也会被忽略。仅正式发布流程可向 Gradle 传入 `-PchimeraDistribution=true`，仅 release 变体改用 `io.github.rene.chimera` 并合并 `src/distribution/AndroidManifest.xml`。保持 Wry 生成类的命名空间不变。关联限于 `content` 和 `application/vnd.ms-htmlhelp`，未知 MIME 用选择器打开。尚未接入宿主确认流程或发布签名。
+
+## 供后续宿主接入的 Kotlin 接口
+
+所有类型均在 `io.github.rene.chimera.debug`。这些方法仅供原生调用，本包不注册 JNI 或 IPC，不启用书页。系统 UI 相关方法在主线程调用。
+
+- `MainActivity.bindHost(picked: () -> Unit, view: () -> Unit, save: () -> Unit): Unit` 在可信壳就绪时绑定，分别通知选择完成、外部打开和停止前保存。每次新 Activity 都重新绑定，回调只投递工作。
+- `MainActivity.pick(): Boolean` 发起单选。已有请求或未取结果时返回 false。`MainActivity.consumePicked(): BookSelection?` 在 picked 回调中调用一次，null 表示取消或无效结果。
+- `MainActivity.consumeView(): BookSelection?` 取出最新外部打开请求。宿主须先确认用户意愿，再使用临时授权。未确认的请求仅驻留内存。不得把传入 URI 当成书籍身份。
+- `MainActivity.setReaderBack(handler: (() -> Unit)?): Unit` 仅在主界面可消费系统返回时传入回调，按 DESIGN §5.3 优先返回引用会话、阅读历史或导航层。退到根层、壳重载或失去绑定时传 null，由系统处理。不要用 WebView 的 goBack 回退书页。
+
+文件操作在宿主文件工作线程串行执行。进程内只创建一个 `AndroidBookFiles(context: Context)`，进程重启重新创建。它只保留 ContentResolver 和私有目录。
+
+1. `stage(selection: BookSelection): String` 生成随机 UUID 句柄并预留来源。只尝试保留选择器授予的读取权。临时授权、管道、切片及不适合直接读取的描述符，流式复制到 noBackupFilesDir 下，单份上限 512 MiB，检查实际长度并同步后原子改名。副本上限不限制可直接定位的来源。
+2. `open(handle: String): ParcelFileDescriptor` 重新打开，只交付独占、只读、完整文件描述符。由宿主在出错时关闭，成功交接时只 detach 一次，Rust 接管后使用定位读取并负责最终关闭。持久授权被撤销时要求用户重新选择。每次打开按实际内容哈希验证 BookId 和 expectedBook，句柄不代表内容不变。
+3. 校验失败、取消或错书调用 `discard(handle: String): Unit`。它只撤销未确认记录。启动自动回收未确认记录、中断写入和待回收记录。
+4. 校验成功调用 `commit(handle: String): Unit`，然后由宿主登记句柄。宿主须协调两处存储的崩溃恢复，在登记失败或启动对账确认无引用后回收孤立句柄。
+5. `forget(handle: String): Unit` 只供宿主在事务确认移出、替换或登记失败后调用。宿主须串行复核活跃标签、搜索、索引、重加等引用。重复选择使用独立句柄，最后一个同源引用才释放本模块持有的授权。仅删除应用自己的副本。文件服务关闭使用 `close(): Unit`。
+
+不要将 URI、路径、描述符、平台异常原文或授权交给 WebView。错误由宿主转换为既有错误类别。尚未接入 Rust 的 pick_book、随机读取、状态保存与返回分发。
+
+## 折叠与后续独立阅读视图
+
+当前 Activity 处理窗口尺寸、方向、密度、屏幕布局和键盘变化，支持分屏。配置变化优先保留现有壳，真正重建时沿用 Wry 的 Activity 标识，只从可信状态恢复书籍及语义位置。禁用 WebView 视图快照，不重放旧书页或会话凭证。
+
+后续经评审后可从 `MainActivity.onWebViewCreate` 获取壳视图，等它挂载后在同一原生容器内放置唯一的独立 Android WebView。固定父页只承载 sandbox iframe，不继承 Tauri 初始化脚本、插件或 JS 接口。用实际窗口坐标、系统栏和键盘 inset、显示密度及折痕换算正文可见矩形。配置变化和分屏后重新测量，矩形未确认时隐藏阅读视图。壳上的弹层或抽屉与正文相交时优先隐藏或裁切阅读视图，同步撤销对应触摸和无障碍焦点，避免透明层截获事件。停止时暂停并保存位置，销毁、壳重载或渲染进程退出时撤销会话并移除旧视图。以上为接入建议，当前 APK 没有第二个 WebView。
+
+## 专用模拟器验收
+
+以上 `android build` 直接嵌入已构建的前端，不需要开发服务器。主清单过滤 Tauri 调试库附加的本地网络权限。不要使用依赖开发服务器的 `android dev` 验证离线包。
+
+在专用空白模拟器上，可从 `app` 目录另建一次性验收包。只在设置以下属性时，Gradle 才将本目录的 smoke 源码、应用入口与单个合成样本加入 debug 变体。
+
+```sh
+ORG_GRADLE_PROJECT_chimeraSafSmoke=true WRY_ANDROID_LIBRARY=chimera_app_lib \
+  pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
+```
+
+点击“Chimera SAF”后，从下载目录选择此次生成的 `Chimera-basic-utf8.chm`。程序校验只读模式、长度、定位读取、完整字节和重建后的重开。日志标签 `ChimeraSAF` 的两条 PASS 分别对应首次选择和重建。测试仅移除自身新建的 MediaStore 测试条目。验收后重新安装无该属性的常规调试包。
