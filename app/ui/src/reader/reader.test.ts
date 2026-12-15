@@ -4,7 +4,7 @@ import type { FrameConnection } from "../bridge/connection";
 import { buildThemePayload, readingSchemes } from "../design";
 import { buildTree } from "../lib/sitemap";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { closeTab, recordPosition, registerConnection } from "../state/actions";
+import { closeTab, loadIndex, loadToc, recordPosition, registerConnection } from "../state/actions";
 import { installReader } from "./index";
 import { useBooks } from "../state/books";
 import { defaultSettings, parseSettings, SETTING_KEYS, useSettings } from "../state/settings";
@@ -640,6 +640,111 @@ describe("预载会话首次阅读提交（WP4.2c）", () => {
       commands: () => ipc.calls.map(c => c.command).filter(c => c === "position_set" || c === "close_session"),
     };
   }
+
+  it("书库刷新和其他书登记不撤销预载，同址重登记撤销旧回滚定时器，只提交新会话", async () => {
+    vi.useFakeTimers();
+    const log = writes(n => { if (n === 1) throw { code: "storage" }; });
+    const tab = setupPreviewTab("old");
+    const library = useLibrary.getState();
+    const entry = library.books[0]!;
+    await library.refresh();
+    library.registered({ ...entry, book: "b".repeat(64), file: "/other.chm" }, true);
+    await library.refresh();
+    expect(tabById(tab.id)?.previewSession).toBe("old");
+    show(tab);
+    await vi.advanceTimersByTimeAsync(0);
+    library.registered(entry, true);
+    expect(tabById(tab.id)).toBeNull();
+    await vi.advanceTimersByTimeAsync(2 * FIRST_READ_RETRY_MS);
+    expect(log.commands()).toEqual(["position_set", "close_session"]);
+    show(setupPreviewTab("new", { path: "/p.htm", progress: 0.7 }));
+    await flushPositions();
+    expect(log.positions()).toEqual([["old", 0], ["new", 0.7]]);
+    expect(snapshotTabs().tabs.map(t => t.locator?.progress)).toEqual([0.7]);
+  });
+
+  it("同址登记前发出的首次成功回执不能补写或解除新会话预载", async () => {
+    const old = gate();
+    const fresh = gate();
+    const log = writes(n => n === 1 ? old.wait : fresh.wait);
+    const tab = setupPreviewTab("old");
+    show(tab);
+    recordPosition(tab.id, { path: "/p.htm", progress: 0.6 });
+    const library = useLibrary.getState();
+    library.registered(library.books[0]!, true);
+    const replacement = setupPreviewTab("new", { path: "/p.htm", progress: 0.9 });
+    show(replacement);
+    old.release();
+    await flush();
+    expect(tabById(replacement.id)?.previewSession).toBe("new");
+    expect(snapshotTabs().tabs).toEqual([]);
+    expect(recentItems()).toEqual([]);
+    fresh.release();
+    await flushPositions();
+    expect(log.positions()).toEqual([["old", 0], ["new", 0.9]]);
+    expect(snapshotTabs().tabs.map(t => t.locator?.progress)).toEqual([0.9]);
+  });
+
+  it("登记已撤销且旧 IPC 超过关闭期限时，新会话可以提交，迟到回执不再改变结果", async () => {
+    vi.useFakeTimers();
+    const held = gate();
+    const log = writes(n => n === 1 ? held.wait : undefined);
+    show(setupPreviewTab("old"));
+    const library = useLibrary.getState();
+    library.registered(library.books[0]!, true);
+    show(setupPreviewTab("new", { path: "/p.htm", progress: 0.9 }));
+    await vi.advanceTimersByTimeAsync(POSITION_CLOSE_TIMEOUT_MS - 1);
+    expect(log.commands()).toEqual(["position_set"]);
+    await vi.advanceTimersByTimeAsync(1);
+    const beforeRelease = log.commands();
+    held.release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(beforeRelease).toEqual(["position_set", "close_session", "position_set"]);
+    expect(log.positions()).toEqual([["old", 0], ["new", 0.9]]);
+    expect(snapshotTabs().tabs.map(t => t.locator?.progress)).toEqual([0.9]);
+  });
+
+  it("撤销预载时放弃旧目录和关键词在途结果，保留正式会话发起的读取", async () => {
+    const held = gate();
+    const load = async (args: unknown) => {
+      const session = (args as { session: string }).session;
+      if (session !== "new") await held.wait;
+      if (session === "old") throw { code: "session_closed" };
+      return { schema_version: 1, book: BOOK, nodes: [] };
+    };
+    installIpc({ book_toc: load, book_index: load, settings_merge: () => null, close_session: () => null });
+    const ordinary = makeTab({ kind: "page", bookId: BOOK, session: "live", title: "Live" });
+    useTabs.getState().add(ordinary);
+    const tab = setupPreviewTab("old");
+    const pending = Promise.all([loadToc(tab), loadIndex(ordinary)]);
+    const library = useLibrary.getState();
+    library.registered(library.books[0]!, true);
+    const fresh = setupPreviewTab("new");
+    await loadToc(fresh);
+    held.release();
+    await pending;
+    expect(useBooks.getState().data[BOOK]).toMatchObject({ toc: { status: "ready" }, index: { status: "ready" } });
+    expect(tabById(ordinary.id)?.session).toBe("live");
+  });
+
+  it("书籍主页只切换操作上下文，展开宽屏实际显示后才切换阅读选择", async () => {
+    writes(() => {});
+    const a = setupPreviewTab("A", { path: "/p.htm", progress: 0.2 });
+    show(a);
+    await flushPositions();
+    const b = setupPreviewTab("B", { path: "/p.htm", progress: 0.7 });
+    show(b);
+    await flushPositions();
+    publishSurface({ shell: "phone", visible: false, tabId: null });
+    useTabs.getState().activate(a.id, { contextOnly: true });
+    expect(useTabs.getState().activeId).toBe(a.id);
+    expect(snapshotTabs().active).toBe(1);
+    expect(recentItems()[0]?.locator?.progress).toBe(0.7);
+    publishSurface({ shell: "wide", visible: true, tabId: a.id });
+    expect(snapshotTabs().active).toBe(0);
+    expect(recentItems()[0]?.locator?.progress).toBe(0.2);
+    await flushPositions();
+  });
 
   it("同书首次写在途时，已排队的普通位置让位于切回首读标签后的最新位置", async () => {
     const held = gate();

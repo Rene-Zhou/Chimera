@@ -37,6 +37,8 @@ interface FirstReadEntry extends FirstReadOptions {
   retryTimer: ReturnType<typeof setTimeout> | null;
   exiting: boolean;
   finalAttempt: boolean;
+  /** 仅用于登记已撤销并且关闭超时的请求，停止等待它的回执。 */
+  release?: () => void;
 }
 
 interface BookQueue {
@@ -75,7 +77,8 @@ async function writeFirst(queue: BookQueue, entry: FirstReadEntry) {
   const { session, latest: locator } = entry;
   entry.attempts++;
   try {
-    await invokeCommand("position_set", { locator, firstReadSession: session });
+    const revoked = new Promise<void>(resolve => { entry.release = resolve; });
+    await Promise.race([invokeCommand("position_set", { locator, firstReadSession: session }), revoked]);
   } catch (e) {
     if (queue.first.get(session) !== entry) return;
     const code = errorCode(e);
@@ -95,7 +98,7 @@ async function writeFirst(queue: BookQueue, entry: FirstReadEntry) {
     }
     removeFirst(queue, entry);
     finished.add(session);
-    if (code !== "storage") entry.onRejected?.(code);
+    if (code !== "storage" && entry.canCommit()) entry.onRejected?.(code);
     return;
   }
   if (queue.first.get(session) !== entry) return;
@@ -194,7 +197,7 @@ async function drain(queue: BookQueue, book: string) {
 }
 
 /** 主动关闭先完成本书提交，回滚等待中或在途失败时至多再试一次。超时后撤销本会话的排队资格。 */
-export async function waitForSessionPosition(book: string, session: SessionId): Promise<void> {
+export async function waitForSessionPosition(book: string, session: SessionId, opts?: { registrationRevoked: true }): Promise<void> {
   const queue = books.get(book);
   if (!queue) return;
   const entry = queue.first.get(session);
@@ -208,6 +211,8 @@ export async function waitForSessionPosition(book: string, session: SessionId): 
   } finally {
     clearTimeout(timeout);
     if (entry && queue.first.get(session) === entry) removeFirst(queue, entry);
+    // 宿主已确认新登记，旧会话不可能再提交。先撤销回调资格，再解除同书队列的等待。
+    if (opts?.registrationRevoked) entry?.release?.();
   }
 }
 

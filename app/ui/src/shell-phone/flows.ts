@@ -70,35 +70,58 @@ export function handlePhoneCrossBook(opened: OpenedBook, current: Tab): boolean 
   return true;
 }
 
-/** 书库中点一本书：进入书籍主页；这本书没有打开时按身份打开（绑定该主页栈项与代次，离开后迟到会话直接释放）。 */
+// 用户可能在原生选择器返回、登记仍在途时就点了章节。让最新的导航等待登记，
+// 再用当前路径获取会话；旧的主页操作仍由各自的 origin 拦截。
+const relocations = new Map<string, Promise<boolean>>();
+
+async function bookContext(book: string, valid: () => boolean): Promise<Tab | null> {
+  const pending = relocations.get(book);
+  if (pending) await pending;
+  if (!valid()) return null;
+  const tab = tabForBook(book);
+  if (tab) return tab;
+  const entry = useLibrary.getState().books.find(b => b.book === book);
+  if (!entry || !await openLibraryBook(entry, { valid, preview: true }) || !valid()) return null;
+  return tabForBook(book);
+}
+
+/** 进入书籍主页。已有会话只用作操作上下文，阅读选择保留到正文显示时再切换。 */
 export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
   push({ kind: "book", book: book.book });
   const origin = captureOrigin();
-  const tab = tabForBook(book.book);
-  if (tab) {
-    activate(tab);
-    return;
-  }
-  await openLibraryBook(book, { valid: origin.valid, preview: true });
+  const tab = await bookContext(book.book, origin.valid);
+  if (tab && origin.valid() && !isActiveTab(tab.id)) useTabs.getState().activate(tab.id, { contextOnly: true });
 }
 
-/**
- * 书籍主页重定位：pick(book) 按契约只更新登记；成功后若仍停留在同一书籍主页，
- * 自动按最新路径与 expectedBook 重试打开，避免主页卡在“正在打开……”。
- */
+/** 重新登记成功后，若仍在原主页则使用当前登记预载。正式阅读的标签继续复用。 */
 export async function relocateBook(book: string, entryId?: number): Promise<void> {
+  if (relocations.has(book)) return;
   const origin = captureOrigin(entryId);
-  const ok = await useLibrary.getState().pick(book);
-  if (!ok || !origin.valid() || tabForBook(book)) return;
-  const entry = useLibrary.getState().books.find((b) => b.book === book);
-  if (!entry) return;
-  await openLibraryBook(entry, { valid: origin.valid, preview: true });
+  const pending = useLibrary.getState().pick(book);
+  relocations.set(book, pending);
+  let ok: boolean;
+  try {
+    ok = await pending;
+  } finally {
+    relocations.delete(book);
+  }
+  if (ok && origin.valid()) await bookContext(book, origin.valid);
+}
+
+/** 搜本书和关键词使用目标书的当前会话，避免重定位正在提交时沿用旧标签。 */
+export async function openBookSection(book: string, kind: "search" | "index", entryId: number) {
+  const origin = captureOrigin(entryId);
+  const tab = await bookContext(book, origin.valid);
+  if (!tab || !origin.valid()) return;
+  if (!isActiveTab(tab.id)) useTabs.getState().activate(tab.id, { contextOnly: true });
+  if (kind === "search") useSearch.getState().set({ scope: "book", subtree: null });
+  push({ kind, book });
 }
 
 /** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
 export function resumeBook(book: string, opts: { entryId?: number; origin?: NavOrigin } = {}): Promise<boolean> {
   return enterReader(async (valid) => {
-    const tab = tabForBook(book);
+    const tab = await bookContext(book, valid);
     if (!tab || !valid()) return false;
     if (tab.kind === "page") {
       activate(tab);
@@ -127,18 +150,13 @@ export function resumeBook(book: string, opts: { entryId?: number; origin?: NavO
 export async function resumeFromLibrary(book: Pick<LibraryBook, "book" | "file">): Promise<void> {
   push({ kind: "book", book: book.book });
   const origin = captureOrigin();
-  if (!tabForBook(book.book)) {
-    const ok = await openLibraryBook(book, { valid: origin.valid, preview: true });
-    if (!ok || !origin.valid()) return;
-  }
-  if (!tabForBook(book.book) || !origin.valid()) return;
   await resumeBook(book.book, { origin });
 }
 
 /** 在这本书的阅读上下文中打开一个目录项、关键词目标等书内地址。 */
 export function openInBook(book: string, target: { path: string; query?: string | null; fragment?: string | null }, entryId?: number): Promise<boolean> {
   return enterReader(async (valid) => {
-    const tab = tabForBook(book);
+    const tab = await bookContext(book, valid);
     if (!tab || !valid()) return false;
     const opened = await openPage(tab.id, { path: target.path, query: target.query ?? null, fragment: target.fragment ?? null, valid });
     if (!opened || !valid()) return false;
@@ -160,7 +178,9 @@ export async function openLocatorHere(locator: Locator, opts: { highlight: boole
     reveal: { locator: page, highlight: opts.highlight },
     ...(opts.valid && { valid: opts.valid }),
   };
-  const tab = tabForBook(locator.book);
+  const pending = relocations.has(locator.book);
+  const tab = pending ? await bookContext(locator.book, opts.valid ?? (() => true)) : tabForBook(locator.book);
+  if ((pending && !tab) || (opts.valid && !opts.valid())) return false;
   if (tab) {
     const opened = await openPage(tab.id, target);
     if (!opened || (opts.valid && !opts.valid())) return false;
@@ -280,9 +300,10 @@ let lastPhone: {
 } | null = null;
 
 function historyIndexSnapshot(tab: Tab | null): number | null {
-  if (!tab) return null;
+  if (tab?.kind !== "page") return null;
   const h = peekHistory(tab.id);
-  return h && h.session === tab.session ? h.index : null;
+  // 首个 ready 只建立第 0 项。尚未收到它与位于第 0 项表示同一起点。
+  return h && h.session === tab.session ? Math.max(h.index, 0) : 0;
 }
 
 /** 由宽屏状态建立手机导航栈：激活标签成为阅读页当前页（整段阅读历史保留），左栏正在搜索时盖上搜索页。 */
@@ -309,7 +330,8 @@ export function enterPhone() {
     lastPhone.kind === (active?.kind ?? null) &&
     lastPhone.bookId === (active?.bookId ?? null) &&
     lastPhone.nav === (active?.nav ?? null) &&
-    lastPhone.path === (active?.path ?? null) &&
+    // 无定位的默认页在首次 ready 前还不知道规范路径，文档地址、会话和导航代次仍须相同。
+    (lastPhone.path === null || lastPhone.path === active?.path) &&
     lastPhone.docUrl === (active?.docUrl ?? null) &&
     lastPhone.fragment === (active?.fragment ?? null) &&
     lastPhone.historyIndex === historyIndexSnapshot(active) &&

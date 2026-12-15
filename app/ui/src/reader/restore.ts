@@ -14,7 +14,7 @@ import { restoreBookTab } from "../state/actions";
 import { libraryFile, useLibrary } from "../state/library";
 import { useRecent } from "../state/recent";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
-import { isPreviewTab, useTabs, type Tab } from "../state/tabs";
+import { isPreviewTab, readingTabId, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
 
 const SAVE_DEBOUNCE_MS = 800;
@@ -25,7 +25,9 @@ let lastSaved = "";
 
 /** 当前标签的快照。排除关闭中、仅预览书籍主页与已移出书库的标签（保留恢复中的合法后台标签）。 */
 export function snapshotTabs(): SavedTabs {
-  const { tabs, activeId } = useTabs.getState();
+  const state = useTabs.getState();
+  const { tabs } = state;
+  const activeId = readingTabId(state);
   // 关闭时还要向书页采集位置。按 remove 的规则预选右邻或最后一页，
   // 即使在采集结束前退出，也不恢复正在关闭的标签。
   const current = tabs.findIndex(t => t.id === activeId);
@@ -122,7 +124,7 @@ export function watchTabsForRestore(): () => void {
     }
     // 系统正常退出可能没有 pagehide。标签选择、增删及预览转真实阅读就绪时立即提交，
     // 位置等高频变化才防抖，到期时重新读取当前状态。
-    if (promotedNow || s.activeId !== prev.activeId || s.tabs.length !== prev.tabs.length ||
+    if (promotedNow || readingTabId(s) !== readingTabId(prev) || s.tabs.length !== prev.tabs.length ||
         s.tabs.some((t, i) => t.closing !== prev.tabs[i]?.closing)) saveTabsNow();
     else if (s.tabs !== prev.tabs) schedule();
   });
@@ -156,8 +158,10 @@ export async function restoreTabs(): Promise<number> {
   // restoreBookTab 只追加后台标签。仅 activate 保持 tabs 引用不变，
   // 因此可以区分用户选择和首个恢复标签的自动激活。
   const offSelection = useTabs.subscribe((s, prev) => {
-    if (s.tabs !== prev.tabs || !s.activeId || !useSettings.getState().loaded) return;
-    const index = ids.get(s.activeId);
+    const selectedId = readingTabId(s);
+    if (s.tabs !== prev.tabs || !selectedId || !useSettings.getState().loaded) return;
+    if (s.priorReadingId || (prev.priorReadingId && selectedId === prev.priorReadingId)) return;
+    const index = ids.get(selectedId);
     if (index === undefined) return;
     selected = true;
     commitTabs({ ...saved, active: index });

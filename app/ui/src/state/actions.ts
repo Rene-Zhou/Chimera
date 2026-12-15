@@ -20,7 +20,7 @@ import { forgetPositionSession, waitForSessionPosition } from "../reader/positio
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
-import { makeTab, tabById, useTabs, type Tab } from "./tabs";
+import { isPreviewTab, makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
 import { libraryFile, unavailableFile, useLibrary, withBookOperation } from "./library";
 import type { SavedTab } from "./settings";
@@ -98,32 +98,33 @@ export async function closeSession(session: string): Promise<void> {
   }
 }
 
-/** 加载目录（按 BookId 缓存）。 */
-export async function loadToc(tab: Tab) {
+// 完成的目录与关键词按书复用，加载中的请求只归发起它的会话所有。
+const loadingSessions = new WeakMap<object, string>();
+
+async function loadSitemap(tab: Tab, kind: "toc" | "index") {
   const books = useBooks.getState();
-  const st = books.data[tab.bookId]?.toc;
+  const st = books.data[tab.bookId]?.[kind];
   if (st && st.status !== "idle" && st.status !== "error") return;
-  books.setData(tab.bookId, "toc", { status: "loading" });
+  const loading = { status: "loading" } as const;
+  loadingSessions.set(loading, tab.session);
+  books.setData(tab.bookId, kind, loading);
+  const current = () => useBooks.getState().data[tab.bookId]?.[kind] === loading;
   try {
-    const sitemap = await invokeCommand("book_toc", { session: tab.session });
-    useBooks.getState().setData(tab.bookId, "toc", { status: "ready", value: treeFrom(sitemap) });
+    const sitemap = await invokeCommand(kind === "toc" ? "book_toc" : "book_index", { session: tab.session });
+    if (current()) books.setData(tab.bookId, kind, { status: "ready", value: treeFrom(sitemap) });
   } catch (e) {
-    useBooks.getState().setData(tab.bookId, "toc", { status: "error", code: errorCode(e) });
+    if (current()) books.setData(tab.bookId, kind, { status: "error", code: errorCode(e) });
   }
 }
 
+/** 加载目录（按 BookId 缓存）。 */
+export function loadToc(tab: Tab) {
+  return loadSitemap(tab, "toc");
+}
+
 /** 加载关键词索引（按 BookId 缓存）。 */
-export async function loadIndex(tab: Tab) {
-  const books = useBooks.getState();
-  const st = books.data[tab.bookId]?.index;
-  if (st && st.status !== "idle" && st.status !== "error") return;
-  books.setData(tab.bookId, "index", { status: "loading" });
-  try {
-    const sitemap = await invokeCommand("book_index", { session: tab.session });
-    useBooks.getState().setData(tab.bookId, "index", { status: "ready", value: treeFrom(sitemap) });
-  } catch (e) {
-    useBooks.getState().setData(tab.bookId, "index", { status: "error", code: errorCode(e) });
-  }
+export function loadIndex(tab: Tab) {
+  return loadSitemap(tab, "index");
 }
 
 function stripBook(locator: Locator): PageLocator {
@@ -606,12 +607,44 @@ export async function closeTab(id: string): Promise<void> {
   await waitForSessionPosition(final.bookId, final.session);
   const latest = tabById(id);
   if (!latest) return;
+  detachTab(id);
+  void closeSession(latest.session);
+}
+
+function detachTab(id: string) {
   useTabs.getState().remove(id);
   const conn = connections.get(id);
   if (conn) unregisterConnection(id, conn);
   lastRecorded.delete(id);
   forgetTab(id);
-  void closeSession(latest.session);
+}
+
+/**
+ * 主动重新登记会撤销同书预载资格，移出、改址和路径被其他书占用也会使旧预载失效。
+ * 同步解绑以阻止旧页面、搜索或位置回执进入新会话。普通刷新和正式阅读的标签不受影响。
+ */
+export function watchPreviewRegistrations(): () => void {
+  return useLibrary.subscribe((s, prev) => {
+    if (s.revision === prev.revision) return;
+    const change = s.registration !== prev.registration ? s.registration : null;
+    for (const tab of useTabs.getState().tabs) {
+      if (!isPreviewTab(tab)) continue;
+      const file = sessionOf(tab)?.info.file;
+      const registered = libraryFile(tab.bookId);
+      const replaced = file && (change?.file === file || (registered && registered !== file));
+      if (tab.bookId !== change?.book && !replaced) continue;
+      detachTab(tab.id);
+      // 已完成的目录和索引按内容身份复用。在途请求绑定旧会话，不能压住下次加载。
+      const books = useBooks.getState();
+      for (const kind of ["toc", "index"] as const) {
+        const request = books.data[tab.bookId]?.[kind];
+        if (request?.status === "loading" && loadingSessions.get(request) === tab.session) {
+          books.setData(tab.bookId, kind, { status: "idle" });
+        }
+      }
+      void waitForSessionPosition(tab.bookId, tab.session, { registrationRevoked: true }).then(() => closeSession(tab.session));
+    }
+  });
 }
 
 export function switchToIndex(i: number) {

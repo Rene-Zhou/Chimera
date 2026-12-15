@@ -14,10 +14,9 @@ import { useBookmarks } from "../state/bookmarks";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
 import { useRecent } from "../state/recent";
-import { useSearch } from "../state/search";
 import { useTabs } from "../state/tabs";
 import { openSheet, push, type StackEntry } from "./nav";
-import { openInBook, pageTitle, readingChild, relocateBook, resumeBook, tabForBook } from "./flows";
+import { openBookSection, openInBook, pageTitle, readingChild, relocateBook, resumeBook, tabForBook } from "./flows";
 import { TopBar, useBookTitle, useScrolled } from "./parts";
 
 /** 这本书在手机上的阅读上下文（随标签与激活顺序更新）。 */
@@ -105,13 +104,7 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
           <button
             className="ph-field big"
             disabled={!tab}
-            onClick={() => {
-              const target = tabForBook(book);
-              if (!target || target.closing) return;
-              if (useTabs.getState().activeId !== target.id) useTabs.getState().activate(target.id);
-              useSearch.getState().set({ scope: "book", subtree: null });
-              push({ kind: "search", book });
-            }}
+            onClick={() => void openBookSection(book, "search", entry.id)}
           >
             <Icon icon={Search} />
             {t("phone.book.searchBook")}
@@ -123,7 +116,7 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
             <Icon icon={ChevronRight} size="sm" />
           </button>
           <div className="ph-tiles">
-            <button className="ph-tile" disabled={!tab} onClick={() => push({ kind: "index", book })}>
+            <button className="ph-tile" disabled={!tab} onClick={() => void openBookSection(book, "index", entry.id)}>
               <Icon icon={BookA} />
               <span className="t">
                 {t("phone.book.keywords")}

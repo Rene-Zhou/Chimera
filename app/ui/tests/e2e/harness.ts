@@ -201,7 +201,9 @@ function mockIpc(data: {
   const positions: Record<string, unknown> = store("mock-positions", {});
   const expansion: Record<string, number[]> = store("mock-toc", {});
   const allBooks = data.books.map((b, i) => ({ book: b.id, file: b.file, title: b.title, size: 1, mtime: 1, added_at: 1_700_000_000 + i, last_opened_at: null as number | null }));
-  const library = store<typeof allBooks>("mock-library", data.emptyLibrary ? [] : allBooks);
+  // 目录、可见书库和移出后保留的元数据各自独立，移出不能从合成文件目录中删书。
+  const library = store<typeof allBooks>("mock-library", data.emptyLibrary ? [] : structuredClone(allBooks));
+  const removed = store<Record<string, (typeof allBooks)[number]>>("mock-removed", {});
   let seq = Number(sessionStorage.getItem("mock-seq") ?? "0");
   // 系统打开请求只在第一次加载时出现（重新加载页面模拟重启，不再重复）。
   let initial = sessionStorage.getItem("mock-initial-taken") ? null : data.initial;
@@ -223,7 +225,12 @@ function mockIpc(data: {
   const canonicalPath = (book: Book, path: string) =>
     book.pages.find(p => p === path) ?? book.pages.find(p => p.toLowerCase() === path.toLowerCase());
   function register(book: Book, reading: boolean) {
-    const old = library.find(b => b.book === book.id) ?? allBooks.find(b => b.book === book.id)!;
+    const old = library.find(b => b.book === book.id) ?? removed[book.id] ?? allBooks.find(b => b.book === book.id)!;
+    delete removed[book.id];
+    for (const other of library) {
+      if (other.book !== book.id && other.file === book.file) removed[other.book] = other;
+    }
+    save("mock-removed", removed);
     if (!reading || old.file !== book.file) invalidatePreviews(book.id, book.file);
     const updated = { ...old, file: book.file, last_opened_at: reading ? 1_800_000_000 + seq : old.last_opened_at };
     const keep = library.filter(b => b.book !== book.id && b.file !== book.file);
@@ -303,7 +310,10 @@ function mockIpc(data: {
     library_remove: (a) => {
       const i = library.findIndex((l) => l.book === a.book);
       if (i >= 0) {
-        invalidatePreviews(library[i]!.book, library[i]!.file);
+        const prior = library[i]!;
+        removed[prior.book] = prior;
+        save("mock-removed", removed);
+        invalidatePreviews(prior.book, prior.file);
         library.splice(i, 1);
       }
       save("mock-library", library);
@@ -476,6 +486,7 @@ function mockIpc(data: {
     const h = handlers[command];
     if (!h) throw { code: "internal" };
     if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
+    if (command === "library_add" && w.__holdRegistration) await w.__holdRegistration;
     if (command === "position_set" && w.__holdPosition) await w.__holdPosition;
     const delay = delays()[command];
     if (delay) await new Promise((r) => setTimeout(r, delay));

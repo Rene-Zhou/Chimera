@@ -233,7 +233,7 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
     resetHistories();
     clearResults();
     useBooks.setState({ sessions: {}, data: {} });
-    useTabs.setState({ tabs: [], activeId: null });
+    useTabs.setState({ tabs: [], activeId: null, priorReadingId: null });
     useLibrary.setState({ books: [], status: "ready", revision: 0, unavailable: new Set(), picking: false, issue: null });
     useShell.setState({ shell: "phone", width: 390, height: 844 });
   });
@@ -280,6 +280,19 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
     navUp();
     expect(topScreen(usePhoneNav.getState().stack)).toEqual({ kind: "book", book: BOOK_B });
     expect(useTabs.getState().activeId).toBe(tabB.id);
+  });
+
+  it("预览已有书籍主页后返回书库，随即展开宽屏应仍是上次阅读的书", async () => {
+    const a = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", ready: true, path: "/a.htm" });
+    const b = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", ready: true, path: "/b.htm" });
+    useTabs.getState().add(a);
+    useTabs.getState().add(b);
+    await openBookHome({ book: BOOK_A, file: "/a.chm" });
+    expect(useTabs.getState().activeId).toBe(a.id);
+    expect(navUp()).toBe(true);
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("library");
+    expect(useTabs.getState().activeId).toBe(b.id);
+    expect(useTabs.getState().priorReadingId).toBeNull();
   });
 
   it("异步打开绑定来源栈项与代次：离开 A 主页进入 B 后，A 迟到释放会话不覆盖 B", async () => {
@@ -584,6 +597,27 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
       title: "Beacon",
     });
     historyFor(tabA.id, "SA").push("/beacon.htm", null, null);
+    enterPhone();
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("reader");
+    resetPhoneFlows();
+  });
+
+  it.each([null, "/index.htm"])("恢复首个文档的 ready 不算导航（初始路径 %s），同文档跳转则算", path => {
+    resetPhoneFlows();
+    const tab = makeTab({
+      kind: "page", session: "SA", bookId: BOOK_A, title: "A", path,
+      docUrl: "https://chm.test/index.htm", nav: 1, ready: false,
+    });
+    useTabs.getState().add(tab);
+    resetStack([{ kind: "library" }]);
+    leavePhone();
+    useTabs.getState().update(tab.id, { ready: true, path: "/index.htm" });
+    const history = historyFor(tab.id, tab.session);
+    history.ready("/index.htm", null);
+    enterPhone();
+    expect(topScreen(usePhoneNav.getState().stack).kind).toBe("library");
+    leavePhone();
+    history.push("/index.htm", null, null, { path: "/index.htm", progress: 0.7 });
     enterPhone();
     expect(topScreen(usePhoneNav.getState().stack).kind).toBe("reader");
     resetPhoneFlows();

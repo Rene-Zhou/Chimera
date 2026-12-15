@@ -77,6 +77,8 @@ async function pretendMac(page: Page) {
 }
 
 test.describe("手机竖屏", () => {
+  // 各用例独享上下文。将长套件分配给现有 worker，避免后续 WebKit 用例集中在同一进程。
+  test.describe.configure({ mode: "parallel" });
   test.use({ viewport: PHONE, hasTouch: true });
 
   test("系统打开进入阅读页；系统返回先退阅读历史，退到头再逐层返回，书库首页交给系统", async ({ page }) => {
@@ -1169,6 +1171,226 @@ test.describe("手机竖屏", () => {
     expect((await h.ipc()).filter(c => c.command === "open_book")).toHaveLength(1);
   });
 
+  test.describe("预载登记与活动阅读", () => {
+    const anchors = BOOKS[1]!;
+    const pick = async (page: Page, file: string) => page.evaluate(path => {
+      (window as unknown as Record<string, unknown>).__pick = path;
+    }, file);
+    const snapshot = (page: Page) => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]);
+    const opens = async (h: Harness) => (await h.ipc()).filter(c => c.command === "open_book").map(c => c.args);
+    const closes = async (h: Harness) => (await h.ipc()).filter(c => c.command === "close_session").map(c => c.args);
+    const saved = (page: Page) => page.evaluate(id => ({
+      position: JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id]?.path,
+      time: JSON.parse(sessionStorage.getItem("mock-library") ?? "[]").find((b: { book: string }) => b.book === id)?.last_opened_at,
+    }), anchors.id);
+    async function toLibrary(page: Page) {
+      await page.getByRole("button", { name: /^返回(Anchors|Signal Station)$/ }).click();
+      await onTop(page, "book");
+      await page.getByRole("button", { name: "返回书库", exact: true }).click();
+      await onTop(page, "library");
+    }
+
+    for (const change of ["新路径", "同路径", "移出后原址重加"]) {
+      test(`主页预载后${change}，仅新会话可提交首次阅读，重启恢复 Chapter`, async ({ page }) => {
+        const h = await setup(page, { shell: "phone", open: false });
+        const resume = await previewHome(page);
+        const file = change === "新路径" ? anchors.file.replace("/books/", "/moved/") : anchors.file;
+        await pick(page, file);
+        await page.getByRole("button", { name: "书的操作" }).click();
+        if (change === "移出后原址重加") {
+          await page.getByRole("button", { name: "从书库移出" }).click();
+          await onTop(page, "library");
+          await expect(screen(page, "library").getByRole("button", { name: /^Anchors/ })).toHaveCount(0);
+          await page.getByRole("button", { name: "添加书籍", exact: true }).click();
+          await previewHome(page);
+        } else {
+          await page.getByRole("button", { name: "重新定位…", exact: true }).click();
+        }
+        await expect.poll(() => opens(h)).toEqual([
+          { expectedBook: anchors.id, path: anchors.file, recordOpen: false },
+          { expectedBook: anchors.id, path: file, recordOpen: false },
+        ]);
+        await expect.poll(() => closes(h)).toEqual([{ session: "S1" }]);
+        expect(await positionCalls(h)).toEqual([]);
+        expect((await snapshot(page))?.tabs ?? []).toEqual([]);
+        expect((await saved(page)).time).toBeNull();
+        await resume.click();
+        await shown(h, "Anchors");
+        await expect.poll(() => positionCalls(h)).toMatchObject([{ firstReadSession: "S2", locator: { path: "/index.htm" } }]);
+        await page.getByTestId("phone-endnav").getByRole("button", { name: /Photo notes/ }).click();
+        await shown(h, "Chapter");
+        await expect.poll(() => saved(page)).toEqual({ position: "/chapter.htm", time: expect.any(Number) });
+        await toLibrary(page);
+        await expect(page.getByTestId("phone-resume")).toContainText("Chapter");
+        await expect.poll(() => snapshot(page)).toMatchObject({ active: 0, tabs: [{ book: anchors.id, file, locator: { path: "/chapter.htm" } }] });
+        expect((await positionCalls(h)).filter(c => c.firstReadSession)).toHaveLength(1);
+        await page.reload();
+        await onTop(page, "library");
+        await expect.poll(() => opens(h)).toEqual([
+          { expectedBook: anchors.id, path: file, locator: expect.objectContaining({ path: "/chapter.htm" }) },
+        ]);
+        expect((await saved(page)).position).toBe("/chapter.htm");
+        await page.getByTestId("phone-resume").click();
+        await shown(h, "Chapter");
+      });
+    }
+
+    test("首次提交挂起时同路径重登记，迟到回执不能提升旧预载或占用新会话", async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false });
+      const resume = await previewHome(page);
+      const release = await holdPositions(page);
+      await resume.click();
+      await shown(h, "Anchors");
+      await expect.poll(() => positionCalls(h)).toMatchObject([{ firstReadSession: "S1" }]);
+      await page.getByRole("button", { name: "返回Anchors" }).click();
+      await onTop(page, "book");
+      await pick(page, anchors.file);
+      await page.getByRole("button", { name: "书的操作" }).click();
+      await page.getByRole("button", { name: "重新定位…" }).click();
+      await expect.poll(() => opens(h)).toHaveLength(2);
+      await expect(resume).toBeEnabled();
+      await screen(page, "book").getByRole("button", { name: "Photo notes" }).click();
+      await shown(h, "Chapter");
+      expect((await snapshot(page))?.tabs ?? []).toEqual([]);
+      await release();
+      await expect.poll(() => saved(page)).toEqual({ position: "/chapter.htm", time: expect.any(Number) });
+      expect((await positionCalls(h)).map(c => c.firstReadSession)).toEqual(["S1", "S2"]);
+      await expect.poll(() => closes(h)).toEqual([{ session: "S1" }]);
+      await expect.poll(() => snapshot(page)).toMatchObject({ tabs: [{ book: anchors.id, locator: { path: "/chapter.htm" } }] });
+    });
+
+    test("重定位未返回时点章节，等待新登记后在新预载会话里阅读", async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false });
+      await previewHome(page);
+      const file = anchors.file.replace("/books/", "/moved/");
+      await pick(page, file);
+      await page.evaluate(() => {
+        const w = window as unknown as Record<string, unknown>;
+        w.__holdRegistration = new Promise<void>(resolve => { w.__finishRegistration = resolve; });
+      });
+      await page.getByRole("button", { name: "书的操作" }).click();
+      await page.getByRole("button", { name: "重新定位…" }).click();
+      await expect.poll(async () => (await h.ipc()).find(c => c.command === "library_add")?.args)
+        .toEqual({ path: file, expectedBook: anchors.id });
+      await screen(page, "book").getByRole("button", { name: "Photo notes" }).click();
+      await page.evaluate(() => (window as unknown as { __finishRegistration(): void }).__finishRegistration());
+      await onTop(page, "reader");
+      await shown(h, "Chapter");
+      expect(await opens(h)).toEqual([
+        { expectedBook: anchors.id, path: anchors.file, recordOpen: false },
+        { expectedBook: anchors.id, path: file, recordOpen: false },
+      ]);
+      await expect.poll(() => positionCalls(h)).toMatchObject([{ firstReadSession: "S2", locator: { path: "/chapter.htm" } }]);
+      await expect.poll(() => snapshot(page)).toMatchObject({ tabs: [{ book: anchors.id, file, locator: { path: "/chapter.htm" } }] });
+    });
+
+    test("正式阅读后重定位保留标签和进度，移出重加原书也保留时间与位置", async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false });
+      await previewHome(page);
+      await screen(page, "book").getByRole("button", { name: "Photo notes" }).click();
+      await shown(h, "Chapter");
+      await expect.poll(() => saved(page)).toEqual({ position: "/chapter.htm", time: expect.any(Number) });
+      const before = await saved(page);
+      await page.getByRole("button", { name: "返回Anchors" }).click();
+      await onTop(page, "book");
+      const file = anchors.file.replace("/books/", "/moved/");
+      await pick(page, file);
+      await page.getByRole("button", { name: "书的操作" }).click();
+      await page.getByRole("button", { name: "重新定位…" }).click();
+      await expect.poll(() => snapshot(page)).toMatchObject({ tabs: [{ book: anchors.id, file, locator: { path: "/chapter.htm" } }] });
+      await page.getByRole("button", { name: "书的操作" }).click();
+      await page.getByRole("button", { name: "从书库移出" }).click();
+      await onTop(page, "library");
+      await expect.poll(async () => (await snapshot(page)).tabs).toEqual([]);
+      await page.getByRole("button", { name: "添加书籍", exact: true }).click();
+      await expect.poll(() => saved(page)).toEqual(before);
+      await (await previewHome(page)).click();
+      await shown(h, "Chapter");
+      expect(await opens(h)).toHaveLength(1);
+      expect(await closes(h)).toEqual([]);
+      expect((await positionCalls(h)).filter(c => c.firstReadSession)).toHaveLength(1);
+    });
+
+    test("查看已有标签的书籍主页与搜本书不改变继续阅读和快照，真正阅读才切换", async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false });
+      await (await previewHome(page)).click();
+      await shown(h, "Anchors");
+      await expect.poll(() => snapshot(page)).toMatchObject({ active: 0, tabs: [{ book: anchors.id }] });
+      await toLibrary(page);
+      await (await previewHome(page, signal.title)).click();
+      await shown(h, "Signal Station");
+      await expect.poll(() => snapshot(page)).toMatchObject({ active: 1, tabs: [{ book: anchors.id }, { book: signal.id }] });
+      await toLibrary(page);
+      await expect(page.getByTestId("phone-resume")).toContainText("Signal Station");
+      await previewHome(page);
+      await page.getByRole("button", { name: "返回书库", exact: true }).click();
+      await onTop(page, "library");
+      await expect(page.getByTestId("phone-resume")).toContainText("Signal Station");
+      expect((await snapshot(page)).active).toBe(1);
+      await page.setViewportSize({ width: 1100, height: 800 });
+      await expect(page.getByTestId("app")).toBeVisible();
+      await shown(h, "Signal Station");
+      await expect(page.getByRole("tab", { selected: true })).toHaveText("Signal Station");
+      await page.setViewportSize(PHONE);
+      await onTop(page, "library");
+      await previewHome(page);
+      await screen(page, "book").getByRole("button", { name: "搜本书" }).click();
+      await screen(page, "search").getByRole("searchbox").fill("chapter");
+      await expect.poll(async () => (await h.ipc()).find(c => c.command === "search_start")?.args)
+        .toMatchObject({ request: { scope: { type: "session", session: "S1" } } });
+      await screen(page, "search").getByRole("button", { name: "取消" }).click();
+      await onTop(page, "book");
+      expect((await snapshot(page)).active).toBe(1);
+      await screen(page, "book").getByRole("button", { name: "返回书库", exact: true }).click();
+      await onTop(page, "library");
+      await expect(page.getByTestId("phone-resume")).toContainText("Signal Station");
+      await (await previewHome(page)).click();
+      await onTop(page, "reader");
+      await shown(h, "Anchors");
+      await expect.poll(async () => (await snapshot(page)).active).toBe(0);
+      expect(await opens(h)).toHaveLength(2);
+      await toLibrary(page);
+      await expect(page.getByTestId("phone-resume")).toContainText("Anchors");
+    });
+
+    test("后台恢复首个文档未就绪就展开，初始化后折回仍在书库，宽屏真实导航后折回显示新页", async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false, settings: {
+        "session.tabs": { active: 0, tabs: [{ book: signal.id, file: signal.file, kind: "page", locator: { book: signal.id, path: "/index.htm" } }] },
+      } });
+      // 先确认初次启动的请求已完成，拦截的一定是随后重载的文档。
+      await expect(h.frame().locator("h1")).toHaveText("Signal Station");
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let blocked = false;
+      await page.route("**/index.htm", async route => {
+        blocked = true;
+        await held;
+        await route.fallback();
+      }, { times: 1 });
+      try {
+        await page.reload({ waitUntil: "domcontentloaded" });
+        await onTop(page, "library");
+        await expect.poll(() => blocked).toBe(true);
+        await page.setViewportSize({ width: 1100, height: 800 });
+        await expect(page.getByTestId("app")).toBeVisible();
+      } finally {
+        release();
+      }
+      await shown(h, "Signal Station");
+      await page.setViewportSize(PHONE);
+      await expect(page.getByTestId("phone-shell")).toBeVisible();
+      await onTop(page, "library");
+      await page.setViewportSize({ width: 1100, height: 800 });
+      await expect(page.getByTestId("app")).toBeVisible();
+      await shown(h, "Signal Station");
+      await openToc(page, "Signal Station", "Beacon");
+      await shown(h, "Beacon");
+      await page.setViewportSize(PHONE);
+      await onTop(page, "reader");
+      await shown(h, "Beacon");
+    });
+  });
+
   test("三轮回归 2：跨书连续系统返回裁掉 trail 后退出再重进，切回 Signal Station 前进不得回旧 Beacon", async ({ page }) => {
     const h = await setup(page, { shell: "phone" });
     await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
@@ -1228,9 +1450,12 @@ test.describe("手机横屏（宽 ≥ 600、高 < 480）", () => {
     await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
     await screen(page, "book").getByRole("button", { name: /^Tests/ }).click();
     await screen(page, "toc").getByRole("button", { name: "Long reading" }).click();
+    await onTop(page, "reader");
     await shown(h, "Long reading");
     await h.frame().locator("body").evaluate(() => window.scrollTo(0, 500));
     await expect.poll(() => h.frame().locator("body").evaluate(() => window.scrollY)).toBeGreaterThanOrEqual(450);
+    // scrollY 在 iframe 中同步变化。先确认外壳已收到向下滚动，避免两次滚动合并成一次。
+    await expect(page.locator(".ph-reader")).toHaveAttribute("data-chrome", "false");
     // 向上轻滚显示工具栏再打开“更多”，记录底层滚动位置。
     await h.frame().locator("body").evaluate(() => window.scrollTo(0, 440));
     await expect(page.locator(".ph-reader")).toHaveAttribute("data-chrome", "true");

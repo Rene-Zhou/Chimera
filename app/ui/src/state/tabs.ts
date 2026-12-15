@@ -71,10 +71,12 @@ export function isPreviewTab(tab: Pick<Tab, "session" | "previewSession"> | null
 interface TabsState {
   tabs: Tab[];
   activeId: string | null;
+  /** 手机主页或书内搜索临时激活另一标签时，保留之前的阅读选择。 */
+  priorReadingId: string | null;
   add(tab: Tab, opts?: { after?: string | null; activate?: boolean }): void;
   update(id: string, patch: Partial<Tab> | ((tab: Tab) => Partial<Tab>)): void;
   remove(id: string): void;
-  activate(id: string): void;
+  activate(id: string, opts?: { contextOnly: boolean }): void;
 }
 
 let seq = 0;
@@ -110,13 +112,16 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
 export const useTabs = create<TabsState>((set) => ({
   tabs: [],
   activeId: null,
+  priorReadingId: null,
   add(tab, opts = {}) {
     set((st) => {
       const tabs = [...st.tabs];
       const after = opts.after === undefined ? st.activeId : opts.after;
       const i = after ? tabs.findIndex((t) => t.id === after) : -1;
       tabs.splice(i >= 0 ? i + 1 : tabs.length, 0, tab);
-      return { tabs, activeId: opts.activate === false && st.activeId ? st.activeId : tab.id };
+      if (opts.activate === false && st.activeId) return { tabs };
+      // 新预载自身已有 previewSession，快照会按真实激活顺序回落到可恢复的标签。
+      return { tabs, activeId: tab.id, priorReadingId: isPreviewTab(tab) ? st.priorReadingId : null };
     });
   },
   update(id, patch) {
@@ -129,15 +134,25 @@ export const useTabs = create<TabsState>((set) => ({
       const i = st.tabs.findIndex((t) => t.id === id);
       if (i < 0) return st;
       const tabs = st.tabs.filter((t) => t.id !== id);
-      let activeId = st.activeId;
-      if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
-      return { tabs, activeId };
+      const prior = st.priorReadingId === id ? null : st.priorReadingId;
+      if (st.activeId !== id) return { tabs, priorReadingId: prior };
+      const activeId = prior ?? tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
+      return { tabs, activeId, priorReadingId: null };
     });
   },
-  activate(id) {
-    set((st) => (st.tabs.some((t) => t.id === id) ? { activeId: id } : st));
+  activate(id, opts) {
+    set((st) => {
+      if (!st.tabs.some(t => t.id === id)) return st;
+      const prior = opts?.contextOnly ? readingTabId(st) : null;
+      return { activeId: id, priorReadingId: prior === id ? null : prior };
+    });
   },
 }));
+
+/** 快照和最近页面使用的阅读选择，独立于书籍主页操作所用的活动会话。 */
+export function readingTabId(state: TabsState): string | null {
+  return state.priorReadingId ?? state.activeId;
+}
 
 export function activeTab(): Tab | null {
   const { tabs, activeId } = useTabs.getState();

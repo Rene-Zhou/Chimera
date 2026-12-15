@@ -208,14 +208,19 @@ function withStack(stack: StackEntry[]): Partial<PhoneNavState> {
 
 /** 返回到归属某本书的整页（书籍主页、目录、关键词、书签、书内搜索）时，同步激活该书的有效标签。 */
 function syncScreenBook(screen: Screen) {
+  // 回到书库就结束临时操作上下文，随后展开宽屏仍显示刚才阅读的书。
+  const { tabs, activeId, priorReadingId, activate } = useTabs.getState();
+  if (screen.kind === "library" && priorReadingId) {
+    activate(priorReadingId);
+    return;
+  }
   const book = "book" in screen && typeof screen.book === "string" ? screen.book : null;
   if (!book) return;
-  const { tabs, activeId } = useTabs.getState();
   const live = tabs.filter((t) => t.bookId === book && !t.closing);
   if (!live.length || live.some((t) => t.id === activeId)) return;
   const rank = useRecent.getState().activated;
   const best = [...live].sort((a, b) => (rank[b.id] ?? 0) - (rank[a.id] ?? 0))[0];
-  if (best) useTabs.getState().activate(best.id);
+  if (best) activate(best.id, { contextOnly: true });
 }
 
 export function push(screen: Screen) {

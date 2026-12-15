@@ -69,7 +69,7 @@ export function SearchScreen({ entry, book: boundBook }: { entry: StackEntry; bo
     if (!library) {
       if (!validTab) return;
       // 书内搜索明确同步到目标书的有效标签，确保 watchSearchContext 与 search_start 会话一致。
-      if (currentTabs.activeId !== validTab.id) currentTabs.activate(validTab.id);
+      if (currentTabs.activeId !== validTab.id) currentTabs.activate(validTab.id, { contextOnly: true });
     }
     const req = searchInput(state.query, scope, state.exact, { session: library ? null : (validTab?.session ?? null), chapterNode, countOnly: false });
     if (!req) return;

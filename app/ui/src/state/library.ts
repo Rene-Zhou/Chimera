@@ -14,6 +14,8 @@ interface LibraryState {
   status: "idle" | "loading" | "ready" | "error";
   /** 可检索的书或文件改变时更新，最近打开时间不影响结果。 */
   revision: number;
+  /** 由主动登记或移出改变的书。即使登记文件相同，成功后也会产生新对象。 */
+  registration: { book: string; file?: string } | null;
   unavailable: ReadonlySet<string>;
   picking: boolean;
   issue: { book: string | null; text: string } | null;
@@ -117,6 +119,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
   books: [],
   status: "idle",
   revision: 0,
+  registration: null,
   unavailable: new Set(),
   picking: false,
   issue: null,
@@ -143,7 +146,10 @@ export const useLibrary = create<LibraryState>((set, get) => ({
     }
     const changed = added || before?.file !== file || books.length !== prev.books.length - 1;
     const saved = before?.file === file ? { ...before, ...entry } : entry;
-    set({ books: sortLibrary([...books, saved]), unavailable, revision: prev.revision + Number(changed) });
+    set({
+      books: sortLibrary([...books, saved]), unavailable, revision: prev.revision + Number(changed),
+      ...(changed && { registration: { book, file } }),
+    });
   },
   async refresh() {
     const id = ++nextRead;
@@ -225,7 +231,7 @@ export const useLibrary = create<LibraryState>((set, get) => ({
         protect(book);
         const prev = get();
         const books = prev.books.filter(b => b.book !== book);
-        set({ books, revision: prev.revision + 1, issue: null });
+        set({ books, revision: prev.revision + 1, issue: null, registration: { book } });
         get().mark(book, false);
         return current();
       } catch {

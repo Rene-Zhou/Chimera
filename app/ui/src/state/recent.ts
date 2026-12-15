@@ -19,7 +19,7 @@ import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
 import { flushSettings, useSettings, type SavedRecentPage } from "./settings";
 import { currentShell } from "./shell";
-import { isPreviewTab, useTabs, type Tab } from "./tabs";
+import { isPreviewTab, readingTabId, useTabs, type Tab } from "./tabs";
 
 /** 最近页面上限（DESIGN §10 决定 3）。 */
 export const RECENT_MAX = layout.phone.recentPagesMax;
@@ -166,9 +166,9 @@ export function liveTabPages(tabs: readonly Tab[], state: Pick<RecentState, "act
 
 /** 当前的最近页面列表（含仍打开的标签）。 */
 export function recentItems(): RecentItem[] {
-  const { tabs, activeId } = useTabs.getState();
+  const selection = useTabs.getState();
   const state = useRecent.getState();
-  return mergeRecent(state.pages, liveTabPages(tabs, state), activeId);
+  return mergeRecent(state.pages, liveTabPages(selection.tabs, state), readingTabId(selection));
 }
 
 /** 移除一条记录（不关闭标签）。 */
@@ -237,14 +237,15 @@ export function watchRecent(now: () => number = Date.now): () => void {
     const s = useRecent.getState();
     useRecent.setState({ activated: { ...s.activated, [id]: activationSeq }, activatedAt: { ...s.activatedAt, [id]: now() } });
   };
-  activate(useTabs.getState().activeId);
+  activate(readingTabId(useTabs.getState()));
   /**
    * 前台标签的书页真正显示给用户时（阅读容器可见，见 reader/surface.ts）才算看过这一页：移到顶部。
    * 手机书籍主页后面预先加载的书页在进入阅读页之前不记录。停留位置与标题随时更新，不改变顺序。
    */
   const check = () => {
-    const { tabs, activeId } = useTabs.getState();
-    const active = tabs.find((t) => t.id === activeId);
+    const state = useTabs.getState();
+    if (state.priorReadingId) return;
+    const active = state.tabs.find((t) => t.id === state.activeId);
     // 预载会话首次阅读提交成功前排除出最近页面。
     if (!active || isPreviewTab(active)) return;
     const page = pageOfTab(active, now());
@@ -294,8 +295,9 @@ export function watchRecent(now: () => number = Date.now): () => void {
       }
       if (nextUnviewed) useRecent.setState({ unviewed: nextUnviewed });
     }
-    if (s.activeId !== prev.activeId) activate(s.activeId);
-    if (s.tabs !== prev.tabs || s.activeId !== prev.activeId) check();
+    const changed = readingTabId(s) !== readingTabId(prev);
+    if (changed) activate(readingTabId(s));
+    if (s.tabs !== prev.tabs || changed) check();
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {
     if (s.visible && s.tabId) {

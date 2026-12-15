@@ -9,7 +9,7 @@
 import type { ContentShortcut } from "../bridge/keys";
 import { documentQuery } from "../lib/paths";
 import type { JsonObject } from "../ipc/client";
-import { openPage, sendToTab, sessionOf } from "../state/actions";
+import { openPage, sendToTab, sessionOf, watchPreviewRegistrations } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
 import { libraryFile, useLibrary } from "../state/library";
 import { useRecent } from "../state/recent";
@@ -180,6 +180,7 @@ export function installReader(): () => void {
   });
   const offTheme = watchTheme();
   const offToc = watchTocSync();
+  const offPreviews = watchPreviewRegistrations();
   const offRestore = watchTabsForRestore();
   const offSearch = watchSearchContext();
   const offFind = watchFindSource();
@@ -198,6 +199,8 @@ export function installReader(): () => void {
     if (s.visible && s.tabId && (s.visible !== prev.visible || s.tabId !== prev.tabId)) {
       const active = tabById(s.tabId);
       if (active && useTabs.getState().activeId === active.id) {
+        // 正文真正显示（含展开到宽屏）才把临时上下文变为阅读选择。
+        if (useTabs.getState().priorReadingId) useTabs.getState().activate(active.id);
         if (isPreviewTab(active)) {
           // 首次真正进入阅读容器（含预览后切宽屏）：由 positions.ts 按书串行提交首次阅读，
           // 成功前保持预载标记、排除出快照/最近页/普通写；短页未上报位置时主动采集。
@@ -220,6 +223,7 @@ export function installReader(): () => void {
     offHooks();
     offTheme();
     offToc();
+    offPreviews();
     offRestore();
     offFind();
     offSearch();

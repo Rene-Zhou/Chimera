@@ -6,7 +6,7 @@ import { Icon } from "../components/Icon";
 import { useBooks } from "../state/books";
 import { useLibrary } from "../state/library";
 import { liveTabPages, mergeRecent, useRecent, type RecentItem } from "../state/recent";
-import { useTabs } from "../state/tabs";
+import { readingTabId, useTabs } from "../state/tabs";
 import { navUp, usePhoneNav, type Screen, type StackEntry } from "./nav";
 
 /** 最近页面（记录与仍打开的标签合并，当前页在最前）。 */
@@ -16,7 +16,7 @@ export function useRecentItems(): RecentItem[] {
   const activatedAt = useRecent((s) => s.activatedAt);
   const unviewed = useRecent((s) => s.unviewed);
   const tabs = useTabs((s) => s.tabs);
-  const activeId = useTabs((s) => s.activeId);
+  const activeId = useTabs(readingTabId);
   const data = useBooks((s) => s.data);
   return useMemo(() => {
     void data;
