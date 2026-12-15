@@ -5,6 +5,8 @@ use tauri::http::{Response, StatusCode};
 
 #[cfg(target_os = "ios")]
 pub(crate) mod ios;
+#[cfg(any(chimera_reading_flow, test))]
+mod preflight;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -75,6 +77,8 @@ pub(crate) struct Native<P> {
     port: P,
     resources: Weak<Resources>,
     sent: u32,
+    #[cfg(any(chimera_reading_flow, test))]
+    preflight: Option<preflight::Check>,
 }
 
 impl<P> Native<P> {
@@ -84,6 +88,8 @@ impl<P> Native<P> {
             port,
             resources: Weak::new(),
             sent: 0,
+            #[cfg(any(chimera_reading_flow, test))]
+            preflight: None,
         }
     }
 }
@@ -261,4 +267,4 @@ impl Drop for Stream {
 }
 
 #[cfg(target_os = "android")]
-mod android;
+pub(crate) mod android;

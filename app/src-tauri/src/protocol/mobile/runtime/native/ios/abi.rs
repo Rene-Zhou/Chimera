@@ -65,11 +65,29 @@ fn event(key: Key, op: u32, bytes: &mut [u8], len: usize) -> Option<i32> {
     match op {
         1 => return ios_boot(std::str::from_utf8(&bytes[..len]).ok()?).then_some(0),
         12 => return join().ok().map(|_| 0),
+        #[cfg(chimera_reading_flow)]
+        14 => return flow::install(key.generation).ok().map(|_| 0),
+        #[cfg(chimera_reading_flow)]
+        15 => return flow::retire(key.generation).ok().map(|_| 0),
         20..=25 => return resources::call(key, op, bytes, len),
         _ => {}
     }
     let text = std::str::from_utf8(&bytes[..len]).ok()?;
     with_host(|host| {
+        #[cfg(chimera_reading_flow)]
+        if b.instance == 0 && b.document == 1 && b.load == 1 {
+            match op {
+                2 => host.checked(b, Some(text))?,
+                6 => host.checked(b, None)?,
+                7 => {
+                    host.native_port().retire(b);
+                    // Swift 已完成移除。即使预检不通过也要让它释放原 key。
+                    let _ = host.checked_removal(b);
+                }
+                _ => return Err(UNAVAILABLE),
+            }
+            return Ok(0);
+        }
         match op {
             2 => host.receive(b, text),
             3 => host.native_port().observed(b, text)?,

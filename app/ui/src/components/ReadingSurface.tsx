@@ -7,7 +7,7 @@
  */
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { nativeReader, useCanCover, publishSurface, rectOf, setOccluder, setOverlay, type Occluder } from "../reader/surface";
+import { nativeReader, readerUnavailable, registerPopup, useCanCover, publishSurface, rectOf, setOccluder, setOverlay, type Occluder } from "../reader/surface";
 import { usePageVars } from "../reader/theme";
 import { useBooks } from "../state/books";
 import { useTabs } from "../state/tabs";
@@ -62,7 +62,7 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
           </button>
         </div>
       )}
-      {!nativeReader && tabs
+      {!nativeReader && !readerUnavailable && tabs
         .filter((x) => x.kind === "page")
         .map((x) => (
           <ContentFrame key={`${x.id}:${x.session}`} tab={x} active={x.id === activeId} lang={langForLcid(sessions[x.session]?.info.lcid)} />
@@ -87,14 +87,7 @@ export function useReaderPopup(key: string) {
   useOccluder(key, requested ? "popover" : null);
   useLayoutEffect(() => {
     if (!nativeReader || !requested) return;
-    const dismiss = (event: Event) => {
-      if (event.defaultPrevented) return;
-      event.preventDefault();
-      event.stopImmediatePropagation();
-      setRequested(false);
-    };
-    window.addEventListener("chimera-back", dismiss, true);
-    return () => window.removeEventListener("chimera-back", dismiss, true);
+    return registerPopup(() => setRequested(false));
   }, [requested]);
   return [requested && canCover, setRequested] as const;
 }

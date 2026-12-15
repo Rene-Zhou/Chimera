@@ -5,6 +5,7 @@
  * 先关闭对话框、命令面板与页内查找；手机外壳再按导航栈规则处理；宽屏外壳（平板）关闭浮层面板、退出专注，
  * 最后后退阅读历史。都不适用时返回 false，交给系统。
  */
+import { dismissPopup } from "../reader/surface";
 import { goHistory } from "../reader";
 import { closeFind, useFind } from "../reader/find";
 import { closeV1Import, useV1Import } from "../reader/v1Import";
@@ -37,6 +38,7 @@ export function systemBack(): boolean {
     return true;
   }
   if (currentShell() === "phone") return phoneBack();
+  if (dismissPopup()) return true;
   const layout = useLayout.getState();
   if (layout.overlay) {
     closeOverlayPanel();

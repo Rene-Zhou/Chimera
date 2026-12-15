@@ -1,5 +1,7 @@
 # 公开合成书的移动阅读测试宿主
 
+要通过实际应用的书库和系统选择器阅读，请使用[独立移动调试包](READING_FLOW.md)。下文的测试库与该包分开构建。
+
 `chimera_app_lib::mobile_reader_test_host` 仅在显式启用 `mobile-reader-test-host` 时导出，供后续独立原生测试工程的 Rust 适配层链接。移动端 Tauri 主窗口继续禁用内容协议、导航和会话打开。测试库没有 C ABI、JNI、IPC、原生视图或产品入口。平台接入仍须分别评审和实测，参见[隔离方案](../../app/src-tauri/SECURITY.md)与[固定父页协议](../../app/mobile-reader/README.md)。
 
 ## 构建与样本

@@ -169,6 +169,11 @@ impl Window {
         }
     }
 
+    #[cfg(all(chimera_reading_flow, target_os = "android"))]
+    pub(super) fn listening(&self) -> bool {
+        self.listening
+    }
+
     pub(super) fn full(&self) -> bool {
         self.closed.len() >= MAX_QUEUE
     }
