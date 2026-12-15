@@ -251,3 +251,92 @@ fn relocation_and_removal_wait_for_reader_and_search_snapshot() {
     assert_eq!(provider.0.lock().unwrap().forgotten, [A, B]);
     assert!(sample("basic-utf8.chm").is_file());
 }
+
+#[test]
+fn lost_picker_reply_expires_and_forged_references_never_reach_the_provider() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, _, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let path = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+    host.call(|worker| {
+        worker.expire(Instant::now() + PICK_TTL);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(host.open(&path), Err(ApiError::NotFound)));
+    assert!(matches!(
+        host.open(&Handle::new(B).unwrap().path()),
+        Err(ApiError::NotFound)
+    ));
+    assert_eq!(provider.0.lock().unwrap().discarded, [A]);
+}
+
+#[test]
+fn crash_recovery_preserves_incomplete_snapshots_and_forgets_only_the_orphan() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("db");
+    let path = {
+        let (host, library, _) = setup(&provider, &db, temp.path());
+        let path = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+        drop(add(&host, &library, &path, None).unwrap());
+        flush(&host);
+        path
+    };
+    {
+        let mut files = provider.0.lock().unwrap();
+        // 上个进程在原生 commit 后、写入书库之前退出。
+        files.kept.insert(B.into());
+        files.broken_snapshot = true;
+    }
+    let (host, _, _) = setup(&provider, &db, temp.path());
+    flush(&host);
+    assert!(provider.0.lock().unwrap().forgotten.is_empty());
+    provider.0.lock().unwrap().broken_snapshot = false;
+    host.collect();
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [B]);
+    assert!(host.open(&path).is_ok());
+}
+
+#[test]
+fn recheck_during_commit_then_rejected_registration_preserves_the_active_reader() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let first = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+    let id = add(&host, &library, &first, None).unwrap().id;
+    let second = host.stage((B, sample("basic-utf8.chm"))).unwrap();
+    let request = library.begin(Intent::Add(Some(id.clone()))).unwrap();
+    let reader = host.open(&second).unwrap();
+    let prepared = library
+        .prepare(request, reader.saved(false).unwrap())
+        .unwrap();
+    library.remove(&id).unwrap();
+    // 书库版本已过期，原生 commit 仍可能成功。读取者存活时任何对账都不能抢先释放。
+    assert!(matches!(library.commit(prepared), Err(ApiError::NotFound)));
+    host.collect();
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A]);
+    assert!(reader.source_unchanged());
+    drop(reader);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A, B]);
+}
+
+#[test]
+fn readding_while_old_snapshot_is_alive_keeps_the_new_selection() {
+    let provider = Provider::default();
+    let temp = tempfile::tempdir().unwrap();
+    let (host, library, _) = setup(&provider, &temp.path().join("db"), temp.path());
+    let first = host.stage((A, sample("basic-utf8.chm"))).unwrap();
+    let id = add(&host, &library, &first, None).unwrap().id;
+    let (_, snapshot) = library.snapshot().unwrap();
+    library.remove(&id).unwrap();
+    let second = host.stage((B, sample("basic-utf8.chm"))).unwrap();
+    drop(add(&host, &library, &second, Some(id.clone())).unwrap());
+    drop(snapshot);
+    flush(&host);
+    assert_eq!(provider.0.lock().unwrap().forgotten, [A]);
+    assert_eq!(host.open(&second).unwrap().id, id);
+}
