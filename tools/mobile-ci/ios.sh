@@ -24,6 +24,8 @@ tools/mobile-ios/prepare.sh
   # 两个目标共用静态库路径和归档名，每次归档后立即移出。
   for target in aarch64-sim aarch64; do
     pnpm dlx @tauri-apps/cli@2.13.0 ios build --ci --debug --no-sign --archive-only --target "$target"
+    test -s ../ui/dist/index.html
+    test -s ../bridge/dist/_chimera/bridge.js
     archive="$out/$target.xcarchive"
     mv gen/apple/build/chimera-app_iOS.xcarchive "$archive"
     xcrun lipo "$archive/Products/Applications/Chimera.app/Chimera" -verify_arch arm64

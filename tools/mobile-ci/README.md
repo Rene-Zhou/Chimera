@@ -22,6 +22,6 @@
 
 ## 前端与工具测试
 
-前端任务复用原有 Chromium、WebKit 和 `pnpm test` 生成的 bridge，按[移动阅读器说明](../../app/mobile-reader/README.md)独立运行 lint、类型检查和无服务端口的 Playwright 测试。[报告检查](check-tests.py)按浏览器项目分别要求至少一项通过，JVM 同样排除跳过项。前端任务还执行[移动性能工具](../mobile-perf/README.md)的 Python 单测并核对非零计数。测试使用合成输入，不采集设备性能。
+前端任务复用原有 Chromium、WebKit 和 `pnpm test` 生成的 bridge，按[移动阅读器说明](../../app/mobile-reader/README.md)独立运行 lint、类型检查和无服务端口的 Playwright 测试。[报告检查](check-tests.py)要求两个浏览器都通过真实 bridge 正向导航用例，JVM 的文件服务、宿主和阅读布局三个测试类都要有通过记录。跳过项不计入。前端任务还执行[移动性能工具](../mobile-perf/README.md)的 Python 单测并核对非零计数。测试使用合成输入，不采集设备性能。
 
 首次阶段推送或 PR 时，核对两个移动任务的工具版本、APK 检查、JVM 通过数和两份未签名归档的检查结果，并在前端日志核对两种浏览器和 Python 的执行计数。
