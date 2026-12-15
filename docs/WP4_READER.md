@@ -1,0 +1,113 @@
+# WP4.1p 移动阅读视图接入契约
+
+**状态为待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 模块仅随测试编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
+
+## 工作包边界
+
+| 后续工作 | 接入点和交付条件 |
+| --- | --- |
+| 主窗口 | 以 `c42e0d8` 的 `ReadingSurface.tsx`、`reader/surface.ts` 为放置入口。手机与宽屏共用一个适配器。接入 `native` 时不再创建 `ContentFrame`，保留桌面的 `web` 路径。主窗口持有标签、历史、命令判定和持久化。 |
+| Rust 宿主 | 沿用 [会话与窗口授权](../app/src-tauri/SECURITY.md)。持有唯一活动视图、原生实例、授权代次和有界队列。将已解析目标转成内部页面地址，复核交付与撤销。系统事件归主窗口。 |
+| iOS / Android | 分别参照 `153002a` 的 `ReaderAdapter / ReaderWire / RustBook` 和 `de73ea7` 的 `ReaderChannel / ReaderProbe / ChmResources`。实现同级原生视图、布局与输入、固定父页收发、系统事件和独立资源适配。验收包的固定书目和调试按钮不进入产品。 |
+
+## 主窗口调用
+
+每次只传 `{ request: … }`。表内列出 request 的内容。成功值直接返回，失败沿用 [CommandError](../app/ipc/commands.ts)。只有已授权的本地 `main` 可以调用。调用入口从当前窗口取得加载代次，异步完成时再次复核，调用者不能选择窗口、原生实例或代次。
+
+| 命令 | request | 成功值 |
+| --- | --- | --- |
+| `reader_mount` | `{ session, page }` | 新建隐藏视图，核对 attached 并预留首个文档后返回 `{ bind, doc: 1, load: 1 }`。占用中返回 `busy`。 |
+| `reader_update` | `{ current, seq, change }` | 返回接受该请求时的 ReaderId。仅换页推进 doc。返回不代表布局完成或页面已可读。 |
+| `reader_poll` | `{ reply: null \| WindowReply }` | 先结算系统回执，再取一批 ReaderEvent，无事件返回 `[]`。不接受会话、绑定或调用者指定的批量。 |
+| `reader_unmount` | `{ current, capture }` | 销毁后返回 `{ position: "captured", locator: PageLocator }` 或仅含 `position` 的 `none / timeout / aborted`。不关闭逻辑会话。 |
+
+### 目标与身份
+
+1. 沿用 `open_book`、`fork_session`、`resolve_open_book`。目录、书签、历史和已授权的链接先由既有路径解析逻辑取得实际页面。只用存在的页面构造 `page = { locator, query, theme, background, reveal }`。定位用完整 Locator，含会话 BookId、实际大小写的规范路径及可选锚点或语义位置。`reveal` 为 `null` 或 `{ requestId, highlight }`。有初始锚点、恢复位置或搜索命中时传后者。主题来自现有 UI 主题生成器，沿用 v1 CSS、remap 和必填 requestId，background 为纸色 `#rrggbb`。
+2. `query` 必填。无问号传 `null`，末尾问号传 `""`，其余传不带分隔问号和片段的原始串，如 `a=+%2B&b=%2523`。禁止解码后重编、重排或合并。路径沿用 Locator 的 `%23 / %2523 / %2525` 约定。锚点已解码，交给 reveal。Rust 用当前会话复核 BookId、条目、页面类型、保留目录及重建后的路径、原始查询和地址。控制命令不收内容 URL、前缀、文件路径、脚本、资源、请求头或资源句柄。
+3. Rust 将独立随机 `bind` 关联到窗口代次、原生实例、唯一 `Arc<Session>` 和 BookId。session 沿用已有凭证。bind 与系统事件 id 各自用宿主随机标识（43 位 URL 安全字符），不作授权。后台标签仅保留逻辑会话和阅读状态。同书的另一标签也要取位、卸载并以新 bind 挂载。
+4. `current = { bind, doc, load }` 是期望身份，须全部匹配。主窗口将更新串行提交，seq 在整个 bind 内严格递增，布局复用该 seq 作版本。过期、重复、倒序或失效请求不产生副作用。无效参数返回 `invalid_input`，旧身份返回 `session_closed`。已接收的较新身份不能被迟到的命令结果回退。线格式计数器取双方共同支持的正 Int32，耗尽前换绑，禁止回绕。
+
+### Rust 与原生的映射
+
+原生在视图线程按实例串行处理创建、放置、发送和销毁。Rust 交付当前身份、私有资源绑定、由会话生成的 prefix 或页面 URL，以及下面列出的字段。只在原生侧组装[固定父页](../app/mobile-reader/README.md)已有的 JSON 文本信封 `{r:1,bind,seq,kind,…}`。父页上下行分别从 1 递增并逐条核对，与主窗口更新序号独立。原生只把核对后的结果送回 Rust。资源句柄、窗口授权值和 session 字段永不进父页信封。
+
+| 触发 | 原生动作 / 父页 kind |
+| --- | --- |
+| mount | 隐藏创建独立系统 WebView。iOS 核对独立 world 主帧 boot，Android 向精确父页 origin 一次性交付原生端口。只发一次 `init{prefix}`，收到 `attached{bridge:1}` 才允许继续。握手超过 10 秒即释放并返回 `content_unavailable`。 |
+| 首页或 `change.kind=load` | 先隐藏并撤销旧任务，换页成功时 doc 加一、load 置 1。Rust 先返回预留身份，主窗口立即发该身份的隐藏布局。原生在布局生效后才发 `load{doc,url,theme,background,reveal?}`，保证初次定位使用实际宽度。等待期间仅接受布局或注销。url 由 Rust 生成且不含片段。初始 reveal 从 page.locator 去掉 book，合入 requestId 与 highlight。无定位时省略 reveal。 |
+| `layout` | 原生处理，不送父页。完成后回 `{kind:"layout",current,seq,visible}`。 |
+| `theme` | 发 `theme{doc,theme,background}`。绑定内按递增 requestId 跟踪最新主题。 |
+| `confirm` | 仅同一目标自行重载并重新核对后，发 `confirm{doc,load}`。 |
+| `content` | 仅已 ready 的当前端口可收 `content{doc,load,message}`。message 限 [bridge v1](../app/bridge/protocol.ts) 的 reveal、find 和 requestPosition。reveal 只定位当前页，PageLocator 禁止 book。 |
+| unmount | 立即停用。仅已向父页发出 load 的文档才发 `unload{doc,capture}`。预留期间直接销毁。 |
+
+### 文档预留、交付和失败
+
+原生在同一视图线程上串行处理布局回调、下发 load 和注销。主窗口收到的 doc 表示宿主已预留身份。父页只知道实际下发过的 doc。按以下顺序决定是否可以发送。
+
+| 状态 | 可执行动作与收尾 |
+| --- | --- |
+| 已预留 | 首次挂载或换页预留后，旧页立即失效。仅当前身份最新的非空隐藏布局实际生效，才能交付一次 load。仅排入队列、收到 `layout:null` 或返回更新结果都不能交付。此时收到 unmount，立即撤销预留、取消布局任务和待发消息，直接销毁视图，销毁后返回 `{position:"none"}`，即使请求了 capture 也不发 unload。不向父页补发旧 doc 的命令。 |
+| 已下发 | 在核对身份和布局版本后，将 load 交给原生发送通道。该通道接受发送时即进入此态，无需等到 loading 或 ready。先下发、后注销时按下文发送一次 unload 并限时收尾。重复布局确认不能再次发 load。 |
+| 失败或已撤销 | 下发失败、交付归属不明、布局超时或收到父页 failed，均隐藏并注销，销毁视图。已返回身份的失败经 closed 通知主窗口，尚未返回身份则拒绝该请求。不得猜测父页的 doc 来取位。所有迟到布局、发送回调和正文消息均失效，重试须用新 bind。 |
+
+**资源通路独立。** Swift / Kotlin 仅在本实例内经私有 C / JNI 适配器使用[资源宿主](../tools/mobile-reader-host/README.md)的 submit、wait、claim_head、read_chunk、cancel、release 语义。按身份和任务编号核对每次领取与实际交付。停止先移除任务再取消，流关闭幂等释放，已发头的流失效即中断。不得经 IPC、事件队列、JSON 或 Base64 交付书页字节。移动主窗口的协议、导航及工作队列保持关闭。
+
+## 显示与导航顺序
+
+- 父页 `state / content` 上行投影为 `{kind,current,seq,state或message}`，保留父页上行 seq，并按原顺序处理。首次 `loading` 不含 load，指向已预留的 1。首次 iframe 加载不再推进。同一 doc 只接受 `loading.load === 旧 load + 1`。导航开始先隐藏，撤销旧端口、在途任务及请求编号，重载时先换资源绑定，再发新身份的事件。不确定归属时关闭重建。旧回调不能套用新身份。
+- 先收 `content.ready`，再收 `state.ready`。原生和 Rust 核对已授权的实际主文档和预期目标，主窗口再核对 ready 的 path 与 query。缺失 query、路径或查询不符均关闭。首载须 `match:true`，自行重载须 `match:false` 并显式 confirm。需要换目标的导航回到主窗口重新解析。书页上报的地址不授予权限。
+- 每次加载重建 UI 的 FrameBinding，清除旧选区、位置和滚动状态。所有正文消息仍走 `parseContentMessage`、`bindingCurrent` 和 `contentHost` 授权。沿用跨书、KLink、保留目录、同书、外链确认、拒绝的判定顺序。异步结果失效时释放新建的孤立会话。初始主题和定位由父页编排，适配器须消费原有 pendingReveal，避免 ready 钩子重复发送。重载只重发最新主题，不重放旧定位和查找。
+- 核对当前 requestId 的 themeApplied 和定位结果。父页 `shown` 仅对应 none / found，`degraded` 仅对应 not-found / timeout，后者可提示后显示，不算定位成功。父页默认期限为 ready 15 秒、主题 5 秒、定位 3 秒、confirm 10 秒。迟到回执失效。握手、主题或确认超时，以及原生失效、控制事件丢失都先隐藏并撤销，统一发 `closed`。失败不退回主窗口 iframe。
+- 订阅 `ReadingSurface` 的活动标签、visible、rect、occluders、overlays，并补充 visualViewport、键盘、滚动和安全区变化。每帧至多提交一次常规布局。viewport 的 x/y 是可见视口相对布局视口的偏移，其余矩形与 getBoundingClientRect 同坐标系。原生先扣偏移，再按主视图可用宽高分别换算，安全区只计一次。矩形必须有限、尺寸为正，裁剪至可见范围。至多 16 个覆盖矩形。让出覆盖区的绘制和触摸，保持内部滚动尺寸。
+- 先用 `visible:false` 在隐藏状态预排版。当前页面已核对、父页已揭页且主窗口允许交互后，再提交 `visible:true`。遮挡、失焦、转场、无有效矩形或无法裁剪时发 `layout:null`。原生按最新版本同时切换显示、触摸和读屏树，实际生效后才确认。旧版本不能重新显示。模态层先等本次隐藏确认再呈现，不能只依赖现有渲染后的遮挡登记。确认超过 1 秒则强制隐藏、注销，确认移除后才能继续。恢复时重测。
+
+## 窗口轮询、系统返回和保存
+
+1. **窗口拥有轮询。** 主窗口加载后启动一个非阻塞取批循环，完成一次再发下一次。前台有事件时立即续取，空批退避至 50 ms。无阅读视图、处于书库或搜索页、切书、正在卸载时都继续。不得等待系统操作完成才取下一批。收到 save 后可能还需轮询 position。主窗口进入后台前尽快排空，恢复先继续轮询。只在窗口重载或销毁时停止调度、撤销该代未结请求并清空该代队列。旧 Promise 即使返回也不再派发，旧取消不能影响新窗口。
+2. **独立队列。** 单批至多 32 条、序列化后至多 256 KiB UTF-8。窗口控制优先，阅读队列保留父页先后次序，最多 128 条且合计 1 MiB。仅合并同身份连续的 position、scroll、selection，不越过确认或终态。当前身份在入队和取出时各核对一次。撤销时丢弃旧阅读事件，仅允许发该绑定的关闭通知，绝不清掉窗口事件。控制消息无法入队、单条过大或丢失影响顺序的批次时关闭对应视图，保留系统队列。父页本身的限流、原生解析前的长度限制和 UI 的限流继续生效。不使用 Channel、事件广播或正文可见的分派器。
+3. **系统事件独立应答。** 原生将已提交的返回、生命周期保存登记在当前主窗口代次，分别带一次性随机 id。每类至多一个待答，保存合并到最新快照，返回处理中不重复提交同一手势。轮询持续返回未结事件，主窗口按 id 只处理一次，缓存处理结果，在下一次 poll 的 reply 交回同类别及 id。两类同时就绪时先回返回，再回保存。Rust 只消费匹配的首份回执，重复、过期或跨代回执无副作用。视图销毁不注销系统事件。原生必须允许无视图的窗口接收系统操作。
+4. **返回。** 禁止阅读 WebView 的原生历史手势。宿主独占系统边缘手势，取消对应 swipe，预测性返回仅提交时发一次 back。主窗口走已有可取消 `chimera-back` / `systemBack()` **一次**，按对话框、浮层、手机路由或宽屏历史规则处理。回 `handled:true` 即结束，明确 `false` 才由原生执行一次平台默认行为。未建立窗口监听前由平台直接处理。已投递却无回执时不得再弹一次历史。超时解除等待并上报窗口失联，后续返回由系统接管至窗口恢复。阅读视图不能拦截、确认或吞掉系统返回。
+5. **保存。** 原生失焦立即隐藏并禁止触摸。按下节排除预载会话后，主窗口保存标签、历史和已核对的位置，原始查询串跟随标签快照。有活动页且时间允许时用 requestPosition 限时取位，失败保留最近有效位置。无活动页也保存壳层状态。只有持久化成功才回 `saved:true`。系统可能直接挂起进程，继续沿用日常位置保存。系统回执等待上限为 1 秒或平台给出的更短时限，不阻塞 UI 线程。超时不宣称已保存，也不取消已提交的首次阅读写入。窗口重载使旧回执失效。
+
+### 书籍主页预载与首次阅读
+
+沿用 [cd48e17 的打开与位置命令](../app/ipc/commands.ts)，无需给四个候选命令添加保存参数。
+
+1. 只有书籍主页预载传 `open_book({ path, expectedBook, recordOpen:false, locator? })`，书须仍在库且路径匹配。位置失效时只去掉 locator，保留 `expectedBook` 和 `recordOpen:false`，不更新原时间和位置。迟到且不再需要的结果关闭会话。
+2. 加入标签前按 **session** 标记预载。同一 BookId 的正常阅读会话不受影响。首次写入成功前，预载会话不进入普通位置写入、最近页面或 `session.tabs` 快照。切换外壳、卸载取位、失焦、系统保存和退出均执行相同过滤。隐藏预排版、ready、父页 shown 和后台收到 position 都不能单独触发首次阅读。
+3. 当前阅读容器已收到有效的可见布局确认，且已取得对应标签、会话、doc、load、路径和原始查询的同页位置时，立即按 BookId 与普通写入共用串行队列提交 `position_set({ locator, firstReadSession: session })`。由主窗口补 book。短页主动请求位置，不等待滚动、节流或 pagehide。每会话首次提交至多一个在途，时间与位置一起写入。主动关闭会话前等待该写入结束，再调用 `close_session`。
+4. 成功后只解除该 session 的预载标记，刷新书库和标签快照。后续位置仅传 locator。保留排队期间更新的位置，不能让迟到回执清除其他会话的标记或覆盖新位置。失败时严禁删掉 firstReadSession 降级重发。`storage` 回滚后可用同一有效会话和最新位置重试。`session_closed` 终止旧会话，`not_found` 重新核对书库归属，`invalid_input` 复核位置、书籍及首次提交状态。
+
+## 注销和恢复
+
+- 切页前按需取位。换书、换标签、移除视图时先停止旧视图的更新与输入，令旧显示确认失效。Rust 串行核对 unmount 的 current，暂停新资源并取消在途任务。预留期间按上表直接销毁。已下发 load 时进入卸载态，只保留父页收尾信道。取位上限沿用父页 200 ms，外层卸载上限 1 秒。主窗口不要先停止轮询或先关闭会话。
+- **卸载与重载竞态。** 对齐 Android `de73ea7`。发 unload 时另存待收尾的 unloadLoad，活动 load 保持不变。若父页已收到 unload，之后 iframe load 可直接产生 unloaded。若已收到首次 loading，随后在卸载中收到同 bind、同 doc 且 load 紧邻 unloadLoad 的 loading，仅推进 unloadLoad 和已接收序号。忽略跳号和旧回执。此后旧、新 load 的 position 和显示通知均弃用，只接受匹配最新 unloadLoad 的一次 unloaded 或 failed。绝不换绑资源、确认新文档、恢复交互或重新显示。仅首载且首次 iframe load 前的 failed / unloaded 允许省略 load。超时强制销毁。未发起卸载就已换代时，旧请求不得撤销新视图，主窗口以当前身份收尾。
+- 仅原加载当前端口的合法 position 且收齐对应 `unloaded(captured)` 才随结果返回 PageLocator。v1 没有位置请求编号，captured 仅说明限时内收到了位置。主窗口按发起时的标签、会话、页和查询复核后补 book。无请求或无可取位置为 none，超时为 timeout，撤销或被重载打断为 aborted。其余结果都保留旧快照。
+- 正常结束或超时均先在注册表注销、取消票据、禁止领取，再移除监听与端口、销毁原生视图，最后才完成 unmount。释放和取消幂等。销毁未确认时禁止挂载下一份。窗口重载、close_session、进程退出或失去后端时强制撤销优先，不等待取位。注销后的回调不能再交付。窗口重载还清空会话并推进窗口代次。
+- 恢复先核对书籍身份，按需用 `open_book(expectedBook, locator)` 重新开书，位置失败仍保留 expectedBook，再解析原始查询并用新绑定定位。禁止恢复原生 WebView 历史。地址、凭证、端口、句柄和握手信息不进入快照或日志。
+
+## 验收与启用缺口
+
+下列命令只验证契约和现有回归。TS 验证正反类型，Node 将同一批向量交给主窗口现有的 `parsePageLocator` 和 `parseContentMessage`，Rust 在取位、定位、选区、位置和标题中复用校验。两侧直接测试 JSON 不能表示的非有限进度。Rust 另用 A 层合成书校验双端目标，断言预留期间注销、发送失败和已发送但未 ready 时的收尾动作。测试没有驱动原生生命周期、队列或 UI。
+
+```sh
+export CHIMERA_CORPUS_C=/Users/rene/Dev/Chimera/fixtures/corpus-c
+pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts ../ipc/mobile-reader.test.ts
+node --test app/ipc/commands.test.mjs app/ipc/mobile-reader.test.mjs
+cargo test -j 2 -p chimera-app --lib protocol::mobile::contract::
+cargo fmt --check
+cargo clippy --workspace -j 2 -- -D warnings
+cargo test --workspace -j 2
+```
+
+本包合入 `cd48e17` 后通过严格类型检查、格式检查和 Clippy。新增回归在修复前分别复现负进度、零级标题和 `wheel:false` 被接受的问题。修复后 Node 契约测试 7 项通过（其中移动阅读 3 项），Rust 定向测试 13 项通过。工作区含定向测试共 464 项通过、0 项失败、5 项忽略。调试构建使用既有 UI 占位页。
+
+正式启用前需逐端独立安全评审和最低版本、当前版本实测。不得翻转移动主窗口的 `CONTENT_ENABLED`。后续分别接入已就绪的阅读后端、主窗口授权、原生打包和生命周期，任一缺失均保持关闭。
+
+| 验收项 | 后续须提供的证据 |
+| --- | --- |
+| 信道与资源 | 主窗口仍拒绝内容，固定父页与书页均无 IPC，独立离线规则生效。核对实际 C / JNI 任务的撤销、分段、Range、流中断、重建及内存预算。两端原型的收包上限不同，Android 为 65,536 个 UTF-16 单元，iOS 最多 4 Mi。须验证长标题列表、整批预算与超限关闭。 |
+| 状态与并发 | 同书双开、跨书、旧回执、同 doc 重载、卸载遇重载、渲染进程退出、窗口重载、失联和轮询取消。含缺失 / null / 空 / 转义查询、定位降级和恢复。 |
+| 界面与设备 | 书库和搜索页无视图时的返回和保存，切书中提交返回，预测手势取消，遮挡无穿透，读屏与键盘，旋转、分屏、折叠和后台恢复。按 PRD §8 实测冷启动、常驻和连续切书峰值。 |

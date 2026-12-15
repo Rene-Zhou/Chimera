@@ -15,6 +15,8 @@ use std::thread::JoinHandle;
 
 #[cfg(all(target_os = "android", feature = "mobile-reader-test-host"))]
 mod android;
+#[cfg(test)]
+mod contract;
 #[cfg(all(test, feature = "mobile-reader-test-host"))]
 mod host_tests;
 #[cfg(feature = "mobile-reader-test-host")]
