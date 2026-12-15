@@ -19,7 +19,7 @@ use crate::book::{
 };
 use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
-use crate::protocol::{Session, Sessions, random_token, valid_token};
+use crate::protocol::{OpenPermit, Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
@@ -148,19 +148,27 @@ pub(crate) async fn open_book(
     record_open: Option<bool>,
 ) -> ApiResult<OpenedBook> {
     let state = state.inner().clone();
-    let generation = state.sessions.generation()?;
-    if !crate::CONTENT_ENABLED {
+    let (permit, request) = begin_open(&state, &path, expected_book, record_open)?;
+    blocking(move || open_requested_file(&state, &path, request, locator, permit)).await
+}
+
+// 先核对阅读后端，再读书库版本。两者均在排入阻塞线程池前捕获。
+fn begin_open(
+    state: &AppState,
+    _path: &Path,
+    expected_book: Option<BookId>,
+    record_open: Option<bool>,
+) -> ApiResult<(OpenPermit, Registration)> {
+    let permit = state.sessions.open_permit().inspect_err(|_| {
         #[cfg(target_os = "android")]
         if let Ok(files) = crate::android_files::host() {
-            files.abandon(&path);
+            files.abandon(_path);
         }
-        return Err(ApiError::ContentUnavailable);
-    }
-    // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
+    })?;
     let request = state
         .library
         .begin(open_intent(expected_book, record_open)?)?;
-    blocking(move || open_requested_file(&state, &path, request, locator, generation)).await
+    Ok((permit, request))
 }
 
 fn open_intent(expected: Option<BookId>, record_open: Option<bool>) -> ApiResult<Intent> {
@@ -185,7 +193,7 @@ fn open_requested_file(
     path: &Path,
     request: Registration,
     locator: Option<Locator>,
-    generation: u64,
+    permit: impl Into<OpenPermit>,
 ) -> ApiResult<OpenedBook> {
     let expected_book = request.expected();
     if let Some(locator) = &locator {
@@ -199,7 +207,7 @@ fn open_requested_file(
         Some(locator) => book.locator_page(locator)?,
         None => book.default_page()?,
     };
-    activate(state, book, page, locator, generation, None, request)
+    activate(state, book, page, locator, permit, None, request)
 }
 
 fn activate(
@@ -207,7 +215,7 @@ fn activate(
     book: Book,
     page: Page,
     locator: Option<Locator>,
-    generation: u64,
+    permit: impl Into<OpenPermit>,
     source: Option<&Session>,
     request: Registration,
 ) -> ApiResult<OpenedBook> {
@@ -215,7 +223,7 @@ fn activate(
     // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
     let saved = book.saved(!request.is_preview())?;
     let prepared = state.library.prepare(request, saved)?;
-    let session = state.sessions.open(Arc::new(book), generation, source)?;
+    let session = state.sessions.open(Arc::new(book), permit, source)?;
     finish_open(state, &session, info, page, locator, prepared)
 }
 
@@ -238,9 +246,11 @@ fn finish_open(
                 paths,
             ))
         })?;
-        state
-            .library
-            .commit_with_toc(prepared, expanded.as_deref(), Some(session))?;
+        state.sessions.commit_open(session, || {
+            state
+                .library
+                .commit_with_toc(prepared, expanded.as_deref(), Some(session))
+        })?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -293,18 +303,23 @@ pub(crate) async fn fork_session(
     request: tauri::ipc::Request<'_>,
 ) -> ApiResult<OpenedBook> {
     let input = fork_input(request.body())?;
-    let generation = state.sessions.generation()?;
+    let permit = state.sessions.open_permit()?;
     let source = state.sessions.get(&input.session)?;
     let sessions = state.sessions.clone();
-    blocking(move || fork_book(&sessions, &source, generation)).await
+    blocking(move || fork_book(&sessions, &source, permit)).await
 }
 
-fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResult<OpenedBook> {
-    sessions.while_current(generation, Some(source), || Ok(()))?;
+fn fork_book(
+    sessions: &Sessions,
+    source: &Session,
+    permit: impl Into<OpenPermit>,
+) -> ApiResult<OpenedBook> {
+    let permit = permit.into();
+    sessions.while_current(permit.generation, Some(source), || Ok(()))?;
     let book = &source.book;
     let info = book.info()?;
     let page = book.default_page()?;
-    let session = sessions.open(book.clone(), generation, Some(source))?;
+    let session = sessions.open(book.clone(), permit, Some(source))?;
     let url = page.url(&session.base).inspect_err(|_| {
         let _ = sessions.close(&session.token);
     })?;
@@ -1012,15 +1027,15 @@ pub(crate) async fn resolve_open_book(
     session: String,
     href: String,
 ) -> ApiResult<OpenedBook> {
+    let permit = state.sessions.open_permit()?;
     let request = state.library.begin(Intent::CrossBook)?;
-    let generation = state.sessions.generation()?;
     let source = state.sessions.get(&session)?;
     let state = state.inner().clone();
     blocking(move || {
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;
-        activate(&state, book, page, None, generation, Some(&source), request)
+        activate(&state, book, page, None, permit, Some(&source), request)
     })
     .await
 }
@@ -1184,6 +1199,8 @@ mod smoke_commands {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "mobile-reader-runtime")]
+    mod mobile_sessions;
     mod preview;
     mod registration;
 

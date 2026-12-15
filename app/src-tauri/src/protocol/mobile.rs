@@ -21,6 +21,8 @@ pub(crate) mod contract;
 mod host_tests;
 #[cfg(feature = "mobile-reader-runtime")]
 pub(crate) mod runtime;
+#[cfg(feature = "mobile-reader-runtime")]
+pub(super) mod sessions;
 #[cfg(feature = "mobile-reader-test-host")]
 pub mod test_host;
 #[cfg(test)]
@@ -80,6 +82,8 @@ pub struct Pending {
 }
 
 struct Reader {
+    #[cfg(feature = "mobile-reader-runtime")]
+    connection: sessions::Connection,
     platform: Platform,
     resources: Arc<Resources>,
     worker: JoinHandle<()>,
@@ -210,9 +214,15 @@ impl Reader {
             }
             owner.reader = weak.clone();
         }
+        #[cfg(feature = "mobile-reader-runtime")]
+        let connection = sessions::Connection::new(&resources);
+        #[cfg(feature = "mobile-reader-runtime")]
+        let worker_connection = connection.clone();
         let worker = std::thread::Builder::new()
             .name("chimera-reader".into())
             .spawn(move || {
+                #[cfg(feature = "mobile-reader-runtime")]
+                let _connection = worker_connection;
                 while receiver.recv().is_ok() {
                     while let Some(job) = weak.upgrade().and_then(|port| Job::take(&port.host)) {
                         let ticket = job.ticket;
@@ -224,6 +234,8 @@ impl Reader {
                 }
             })?;
         Ok(Self {
+            #[cfg(feature = "mobile-reader-runtime")]
+            connection,
             platform,
             resources,
             worker,
@@ -233,6 +245,9 @@ impl Reader {
     // 断开唤醒通道并释放注册表。已开始的 I/O 可自行结束，线程只持弱引用，
     // 返回的句柄交给后台宿主 join，不能在 UI 线程等待或提前重建。
     fn shutdown(self) -> JoinHandle<()> {
+        // 即使平台回调暂持 Resources，也要先停止签发并拒绝旧票据。
+        #[cfg(feature = "mobile-reader-runtime")]
+        drop(self.connection);
         drop(self.resources);
         self.worker
     }

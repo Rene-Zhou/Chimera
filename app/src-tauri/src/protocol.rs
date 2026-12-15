@@ -200,6 +200,25 @@ impl Session {
 struct Registry {
     generation: u64,
     records: HashMap<String, Arc<Session>>,
+    #[cfg(feature = "mobile-reader-runtime")]
+    backend: Option<mobile::sessions::Backend>,
+}
+
+/// 排入文件工作线程前捕获。只有桌面可以单凭窗口代次打开。
+pub(crate) struct OpenPermit {
+    pub generation: u64,
+    #[cfg(feature = "mobile-reader-runtime")]
+    native: Option<Arc<mobile::sessions::Grant>>,
+}
+
+impl From<u64> for OpenPermit {
+    fn from(generation: u64) -> Self {
+        Self {
+            generation,
+            #[cfg(feature = "mobile-reader-runtime")]
+            native: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -223,8 +242,13 @@ struct Host {
 }
 
 pub(crate) struct Sessions {
-    // 后台事务与 close / clear 互斥。二者都先取此锁再短暂访问注册表。
-    // 视图线程和资源线程只取注册表锁，避免被 SQLite 或等待撤销的写者阻塞。
+    #[cfg(feature = "mobile-reader-runtime")]
+    platform: Option<mobile::Platform>,
+    // 登记要先等书库活动锁，而首次写入持活动锁再取 operations。
+    // 登记不能跨书库事务持 operations，以免与排队的撤销写者形成环。
+    #[cfg(feature = "mobile-reader-runtime")]
+    registrations: RwLock<()>,
+    // 后台撤销依次等登记、首次写入，再短暂访问注册表。视图和资源线程只取注册表锁。
     #[cfg(feature = "mobile-reader-runtime")]
     operations: RwLock<()>,
     registry: Arc<RwLock<Host>>,
@@ -252,6 +276,14 @@ impl Sessions {
         };
         Self {
             #[cfg(feature = "mobile-reader-runtime")]
+            platform: match os {
+                "ios" => Some(mobile::Platform::Ios),
+                "android" => Some(mobile::Platform::Android),
+                _ => None,
+            },
+            #[cfg(feature = "mobile-reader-runtime")]
+            registrations: RwLock::new(()),
+            #[cfg(feature = "mobile-reader-runtime")]
             operations: RwLock::new(()),
             registry: Arc::default(),
             content,
@@ -275,12 +307,33 @@ impl Sessions {
             .generation)
     }
 
+    /// 在解析文件和读取书库之前，原子获取窗口与后端身份。
+    pub fn open_permit(&self) -> ApiResult<OpenPermit> {
+        let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+        let generation = host.sessions.generation;
+        match self.content {
+            TauriContent::Desktop { .. } => Ok(generation.into()),
+            #[cfg(feature = "mobile-reader-runtime")]
+            TauriContent::Disabled => Ok(OpenPermit {
+                generation,
+                native: Some(host.sessions.native_grant()?.clone()),
+            }),
+            #[cfg(not(feature = "mobile-reader-runtime"))]
+            TauriContent::Disabled => Err(ApiError::ContentUnavailable),
+        }
+    }
+
     pub fn open(
         &self,
         book: Arc<Book>,
-        generation: u64,
+        permit: impl Into<OpenPermit>,
         source: Option<&Session>,
     ) -> ApiResult<Arc<Session>> {
+        let permit = permit.into();
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(grant) = permit.native {
+            return self.open_native(book, permit.generation, source, &grant);
+        }
         let TauriContent::Desktop { mapped } = self.content else {
             return Err(ApiError::ContentUnavailable);
         };
@@ -291,8 +344,34 @@ impl Sessions {
             .write()
             .map_err(|_| ApiError::Internal)?
             .sessions
-            .register(generation, source, &session)?;
+            .register(permit.generation, source, &session)?;
         Ok(session)
+    }
+
+    /// 只在后台调用。移动端登记前后复核临时会话，事务不占用注册表锁。
+    pub fn commit_open<T>(
+        &self,
+        session: &Session,
+        work: impl FnOnce() -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if matches!(self.content, TauriContent::Disabled) {
+            let _commit = self.registrations.read().map_err(|_| ApiError::Internal)?;
+            let check = || {
+                let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+                host.sessions.native_grant()?;
+                if !host.sessions.contains(session) {
+                    return Err(ApiError::SessionClosed);
+                }
+                Ok(())
+            };
+            check()?;
+            let result = work()?;
+            check()?;
+            return Ok(result);
+        }
+        let _ = session;
+        work()
     }
 
     pub fn while_current<T>(
@@ -325,12 +404,11 @@ impl Sessions {
     }
 
     pub fn get(&self, token: &str) -> ApiResult<Arc<Session>> {
-        self.registry
-            .read()
-            .map_err(|_| ApiError::Internal)?
-            .sessions
+        let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+        host.sessions
             .records
             .get(token)
+            .filter(|_| host.sessions.accessible())
             .cloned()
             .ok_or(ApiError::SessionClosed)
     }
@@ -348,6 +426,9 @@ impl Sessions {
 
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
+        if !registry.sessions.accessible() {
+            return Ok(None);
+        }
         Ok(registry
             .sessions
             .records
@@ -356,9 +437,21 @@ impl Sessions {
             .map(|session| session.book.clone()))
     }
 
+    #[cfg(feature = "mobile-reader-runtime")]
+    fn revocation(
+        &self,
+    ) -> ApiResult<(
+        std::sync::RwLockWriteGuard<'_, ()>,
+        std::sync::RwLockWriteGuard<'_, ()>,
+    )> {
+        let registrations = self.registrations.write().map_err(|_| ApiError::Internal)?;
+        let operations = self.operations.write().map_err(|_| ApiError::Internal)?;
+        Ok((registrations, operations))
+    }
+
     pub fn close(&self, token: &str) -> ApiResult<()> {
         #[cfg(feature = "mobile-reader-runtime")]
-        let _revoke = self.operations.write().map_err(|_| ApiError::Internal)?;
+        let _revoke = self.revocation()?;
         let mut host = self.registry.write().map_err(|_| ApiError::Internal)?;
         #[cfg(any(
             test,
@@ -366,13 +459,15 @@ impl Sessions {
             feature = "mobile-reader-runtime"
         ))]
         host.revoke(token);
-        host.sessions.records.remove(token);
+        let removed = host.sessions.records.remove(token);
+        drop(host);
+        drop(removed);
         Ok(())
     }
 
     pub fn clear(&self) -> Option<u64> {
         #[cfg(feature = "mobile-reader-runtime")]
-        let _revoke = self.operations.write().ok()?;
+        let _revoke = self.revocation().ok()?;
         let mut host = self.registry.write().ok()?;
         let previous = host.sessions.generation;
         #[cfg(any(
@@ -383,8 +478,14 @@ impl Sessions {
         {
             host.view = None;
         }
-        host.sessions.records.clear();
+        #[cfg(feature = "mobile-reader-runtime")]
+        let backend = host.sessions.backend.take();
+        let records = std::mem::take(&mut host.sessions.records);
         host.sessions.generation = previous.checked_add(1)?;
+        drop(host);
+        drop(records);
+        #[cfg(feature = "mobile-reader-runtime")]
+        drop(backend);
         Some(previous)
     }
 
@@ -484,6 +585,15 @@ impl Sessions {
 }
 
 impl Registry {
+    // 失去适配器后，后台仍可能在等已提交的首次写入，旧记录不得再授权。
+    fn accessible(&self) -> bool {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(backend) = &self.backend {
+            return backend.active();
+        }
+        true
+    }
+
     fn register(
         &mut self,
         generation: u64,
@@ -502,9 +612,11 @@ impl Registry {
     }
 
     fn contains(&self, session: &Session) -> bool {
-        self.records
-            .get(&session.token)
-            .is_some_and(|current| std::ptr::eq(current.as_ref(), session))
+        self.accessible()
+            && self
+                .records
+                .get(&session.token)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), session))
     }
 
     fn check(&self, generation: u64, source: Option<&Session>) -> ApiResult<()> {
