@@ -81,6 +81,13 @@ jobs:
           cache: pnpm
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
+      - name: 校验桌面与移动阅读器 IPC 契约
+        run: |
+          pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler \
+            ../ipc/contract.test.ts ../ipc/mobile-reader.test.ts
+          node --test app/ipc/commands.test.mjs app/ipc/mobile-reader.test.mjs
+      - name: Android CI 离线回归
+        run: bash tools/mobile-ci/test-android.sh
       - name: 安装 Playwright 浏览器
         run: pnpm --filter @chimera/bridge exec playwright install --with-deps chromium webkit
       - name: Lint
@@ -142,6 +149,18 @@ jobs:
         run: |
           rustup toolchain install --no-self-update
           pnpm install --frozen-lockfile
+      - name: 缓存 Android 公共 Gradle 依赖
+        if: matrix.platform == 'Android'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: >-
+            android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}-${{
+            hashFiles('app/src-tauri/gen/android/**/*.gradle', 'app/src-tauri/gen/android/**/*.gradle.kts', 'app/src-tauri/gen/android/gradle.properties', 'Cargo.lock') }}
+          restore-keys: |
+            android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}-
       - name: Android ARM64 普通调试 APK 与 JVM 单元测试
         if: matrix.platform == 'Android'
         run: bash tools/mobile-ci/android.sh
@@ -180,11 +199,9 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @chimera/bridge build
-      - name: 校验 IPC 契约
+      - name: 测试冒烟外壳
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts
-          node --test app/ipc/commands.test.mjs app/src-tauri/tests/placeholder-shell.test.mjs
+        run: node --test app/src-tauri/tests/placeholder-shell.test.mjs
       - name: 构建冒烟程序
         run: cargo build -p chimera-app --features smoke
       - name: macOS 和 Linux WebView 冒烟
