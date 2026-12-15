@@ -20,6 +20,8 @@ mod tests;
 pub(crate) struct Library {
     shared: Arc<Shared>,
     wake: Option<mpsc::SyncSender<()>>,
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    files: Option<crate::android_files::Host>,
 }
 
 struct Shared {
@@ -77,6 +79,18 @@ pub(crate) struct Prepared {
 pub(crate) struct IndexUse {
     library: Library,
     books: Vec<BookId>,
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    sources: Option<crate::android_files::Lease>,
+}
+
+impl IndexUse {
+    pub(crate) fn open(&self, saved: &Book) -> ApiResult<crate::book::Book> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(sources) = &self.sources {
+            return sources.open(saved);
+        }
+        crate::book::Book::open(&saved.path)
+    }
 }
 
 impl Drop for IndexUse {
@@ -106,7 +120,15 @@ impl Library {
                 finished: Condvar::new(),
             }),
             wake: None,
+            #[cfg(any(target_os = "android", all(test, unix)))]
+            files: None,
         }
+    }
+
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    pub(crate) fn with_android_files(mut self, files: crate::android_files::Host) -> Self {
+        self.files = Some(files);
+        self
     }
 
     pub fn start(store: Arc<Store>, sessions: Arc<Sessions>, root: PathBuf) -> io::Result<Self> {
@@ -214,11 +236,19 @@ impl Library {
                 RegistrationKind::Follow(verified_path.as_deref())
             }
         };
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(files) = &self.files {
+            files.commit(&book.path)?;
+        }
         let registration = self
             .shared
             .store
             .register_book_since(request.revision, &book, kind, expanded)?
             .ok_or(ApiError::NotFound)?;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(files) = &self.files {
+            files.collect();
+        }
         if !registration.replaced.is_empty() {
             self.retry();
         }
@@ -228,6 +258,10 @@ impl Library {
     pub fn remove(&self, book: &BookId) -> ApiResult<()> {
         let _activity = self.shared.lock()?;
         self.shared.store.remove_from_library(book)?;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(files) = &self.files {
+            files.collect();
+        }
         self.retry();
         Ok(())
     }
@@ -254,13 +288,27 @@ impl Library {
         IndexUse {
             library: self.clone(),
             books,
+            #[cfg(any(target_os = "android", all(test, unix)))]
+            sources: None,
         }
     }
 
     pub fn snapshot(&self) -> ApiResult<(Vec<Book>, IndexUse)> {
         let mut activity = self.shared.lock()?;
         let books = self.shared.store.books()?;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        let sources = self
+            .files
+            .as_ref()
+            .map(|files| files.snapshot(&books))
+            .transpose()?;
         let usage = self.reserve(&mut activity, books.iter().map(|b| b.id.clone()).collect());
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        let usage = {
+            let mut usage = usage;
+            usage.sources = sources;
+            usage
+        };
         Ok((books, usage))
     }
 

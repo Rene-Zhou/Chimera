@@ -114,6 +114,9 @@ async fn blocking<T: Send + 'static>(
 
 #[tauri::command]
 pub(crate) async fn pick_book(app: AppHandle) -> ApiResult<Option<PathBuf>> {
+    #[cfg(target_os = "android")]
+    return blocking(move || crate::android_files::pick(app)).await;
+    #[cfg(not(target_os = "android"))]
     blocking(move || {
         let picker = app.dialog().file();
         // 调试版不注册 CHM 类型，部分文件提供者无法按动态 UTI 过滤。导入时校验扩展名和内容。
@@ -146,6 +149,10 @@ pub(crate) async fn open_book(
     let state = state.inner().clone();
     let generation = state.sessions.generation()?;
     if !crate::CONTENT_ENABLED {
+        #[cfg(target_os = "android")]
+        if let Ok(files) = crate::android_files::host() {
+            files.abandon(&path);
+        }
         return Err(ApiError::ContentUnavailable);
     }
     // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
@@ -320,7 +327,14 @@ pub(crate) async fn library_add(
     expected_book: Option<BookId>,
 ) -> ApiResult<LibraryBook> {
     let state = state.inner().clone();
-    let request = state.library.begin(Intent::Add(expected_book))?;
+    let request = state.library.begin(Intent::Add(expected_book));
+    #[cfg(target_os = "android")]
+    if request.is_err()
+        && let Ok(files) = crate::android_files::host()
+    {
+        files.abandon(&path);
+    }
+    let request = request?;
     blocking(move || add_requested_file(&state, &path, request)).await
 }
 

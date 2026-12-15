@@ -40,7 +40,7 @@ pub(crate) struct Book {
     pub path_encoding: &'static Encoding,
     pub title: String,
     metadata: Metadata,
-    source: Arc<FileSource>,
+    source: Arc<dyn RandomAccess>,
     paths: PathIndex,
     toc: OnceLock<Toc>,
 }
@@ -125,10 +125,24 @@ struct PageSections {
 }
 
 impl Book {
+    #[cfg(target_os = "android")]
+    pub fn open(file: &Path) -> ApiResult<Self> {
+        crate::android_files::host()?.open(file)
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn open(file: &Path) -> ApiResult<Self> {
         let file = local_file(file)?;
         let metadata = file.metadata()?;
         let source = Arc::new(FileSource::open(&file)?);
+        Self::from_source(file, metadata, source)
+    }
+
+    pub(crate) fn from_source(
+        file: PathBuf,
+        metadata: Metadata,
+        source: Arc<dyn RandomAccess>,
+    ) -> ApiResult<Self> {
         let chm = Chm::open(source.clone())?;
         let id = hash_source(source.as_ref())?;
         let title = chm

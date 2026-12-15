@@ -1,5 +1,7 @@
 //! Chimera 的 Tauri 宿主。
 
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_files;
 mod book;
 mod commands;
 #[cfg(target_os = "macos")]
@@ -151,6 +153,8 @@ impl AppState {
         } else {
             library::Library::start(store.clone(), sessions.clone(), index_root)?
         };
+        #[cfg(target_os = "android")]
+        let library = library.with_android_files(android_files::bind(store.clone())?);
         Ok(Self {
             store,
             session_writes: Default::default(),
