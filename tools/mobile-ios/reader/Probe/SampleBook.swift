@@ -1,6 +1,6 @@
 import Foundation
 
-/// 包内 A 层 anchors 样本。仅用精确的测试地址表模拟服务，不解释任意路径。
+/// 固定父页及验收用主题。仅原合成目标额外包含按精确地址匹配的 anchors 响应。
 struct SampleBook: Sendable {
     // 最后一条只对照包内的同一张图片，不用外网探测规则。
     static let rules = #"""
@@ -29,9 +29,15 @@ struct SampleBook: Sendable {
             }
             return try Data(contentsOf: url)
         }
-        let prefix = scope.prefix
         let top = "default-src 'none'; script-src 'none'; style-src 'self'; frame-src chm://localhost; "
             + "worker-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors 'none'"
+        script = String(decoding: try bytes("reader.js"), as: UTF8.self)
+        let shell = [
+            ReaderScope.top: OfflineResponse(type: "text/html; charset=utf-8", policy: top, data: try bytes("index.ios.html")),
+            ReaderScope.style: OfflineResponse(type: "text/css; charset=utf-8", policy: top, data: try bytes("reader.css"))
+        ]
+        #if !CHM_PROBE
+        let prefix = scope.prefix
         let book = "default-src \(prefix) data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; "
             + "object-src 'none'; form-action 'none'; base-uri 'none'; "
             + "frame-ancestors chimera-reader://localhost chm://localhost; "
@@ -71,12 +77,9 @@ struct SampleBook: Sendable {
                     """)
             return OfflineResponse(type: "text/html; charset=utf-8", policy: book, data: Data(html.utf8))
         }
-        script = String(decoding: try bytes("reader.js"), as: UTF8.self)
         let index = try page("index.htm")
         let image = OfflineResponse(type: "image/png", policy: book, data: try bytes("tall.png"))
-        resources = [
-            ReaderScope.top: OfflineResponse(type: "text/html; charset=utf-8", policy: top, data: try bytes("index.ios.html")),
-            ReaderScope.style: OfflineResponse(type: "text/css; charset=utf-8", policy: top, data: try bytes("reader.css")),
+        resources = shell.merging([
             prefix + "_chimera/bridge.js": OfflineResponse(type: "text/javascript; charset=utf-8", policy: book,
                                                           data: try bytes("bridge.js")),
             prefix + "tall.png": image,
@@ -86,12 +89,14 @@ struct SampleBook: Sendable {
             prefix + Self.empty.suffix: index,
             prefix + Self.chapter.suffix: try page("chapter.htm"),
             prefix + Self.slow.suffix: index
-        ]
+        ]) { first, _ in first }
+        #else
+        resources = shell
+        #endif
     }
 
-    /// 模拟在途读取时 iframe 被撤销。慢请求本来可以返回有效的 HTML。
+    /// CHMProbe 只从这里读取父页和父页样式。
     func read(_ address: String) async throws -> OfflineResponse? {
-        if address.hasSuffix("/slow.htm") { try await Task.sleep(for: .seconds(12)) }
         try Task.checkCancellation()
         return resources[address]
     }

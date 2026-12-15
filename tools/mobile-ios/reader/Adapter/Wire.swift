@@ -5,9 +5,15 @@ struct ReaderScope: Sendable {
     static let top = "chimera-reader://localhost/index.html"
     static let style = "chimera-reader://localhost/reader.css"
     let prefix: String
-    let bind = UUID().uuidString
+    let bind: String
+
+    init(prefix: String, bind: String) {
+        self.prefix = prefix
+        self.bind = bind
+    }
 
     init(book: String) {
+        bind = UUID().uuidString
         precondition(book.utf8.count == 64 && book.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) })
         let bytes = Data((0..<32).map { _ in UInt8.random(in: 0...255) })
         let token = bytes.base64EncodedString().replacingOccurrences(of: "/", with: "_")
@@ -101,6 +107,11 @@ struct ReaderWire {
         awaitingReload = true
     }
 
+    /// 原生下行的异步完成也可能在重载或换页后才到达。
+    func current(doc: Int, load: Int) -> Bool {
+        !awaitingReload && self.doc == doc && self.load == load
+    }
+
     mutating func command(_ kind: String, _ fields: [String: Any]) -> String? {
         guard booted, outgoing < maxID else { return nil }
         var object = fields
@@ -157,7 +168,7 @@ struct ReaderWire {
                 case "failed", "unloaded":
                     guard e.load == nil || e.load == load else { return nil }
                 case "ready", "shown", "degraded":
-                    guard e.load == load else { return nil }
+                    guard !awaitingReload, e.load == load else { return nil }
                 default: return nil
                 }
             default: return nil

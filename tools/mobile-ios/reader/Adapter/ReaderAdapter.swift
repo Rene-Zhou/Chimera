@@ -99,9 +99,10 @@ final class ReaderAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, WKScrip
     func send(_ kind: String, _ fields: [String: Any]) {
         guard loader.active, let web = loader.view, web.url?.absoluteString == ReaderScope.top,
               let text = wire.command(kind, fields) else { onFailure?("下行信封错误"); return }
+        let doc = wire.doc, load = wire.load
         web.callAsyncJavaScript("return globalThis.chimeraReaderReceive(text)",
                                 arguments: ["text": text], in: nil, in: world) { [weak self] result in
-            guard let self, loader.active else { return }
+            guard let self, loader.active, wire.current(doc: doc, load: load) else { return }
             guard case let .success(accepted) = result, accepted as? Bool == true else {
                 onFailure?("下行未确认 · " + kind)
                 return

@@ -2,8 +2,8 @@ name: ReaderProbe
 options:
   deploymentTarget:
     iOS: '17.0'
-targets:
-  ReaderProbe:
+targetTemplates:
+  Reader:
     type: application
     platform: iOS
     sources:
@@ -17,6 +17,25 @@ targets:
         buildPhase: resources
       - path: ../../../app/mobile-reader/www/reader.js
         buildPhase: resources
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: '1,2'
+        SUPPORTED_PLATFORMS: iphonesimulator
+        SWIFT_VERSION: '6.0'
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 离线阅读验证
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+
+targets:
+  ReaderProbe:
+    templates: [Reader]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.readerprobe
+    sources:
       - path: ../../../app/bridge/dist/_chimera/bridge.js
         buildPhase: resources
       - path: ../../../fixtures/chm-src/anchors/index.htm
@@ -29,15 +48,29 @@ targets:
         inputFiles: ['$(ANCHOR_IMAGE)']
         outputFiles: ['$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/tall.png']
         script: cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+
+  CHMProbe:
+    templates: [Reader]
+    sources:
+      - CHM
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.readerprobe
-        TARGETED_DEVICE_FAMILY: '1,2'
-        SUPPORTED_PLATFORMS: iphonesimulator
-        SWIFT_VERSION: '6.0'
-        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-        GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: 离线阅读验证
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.chmprobe
+        INFOPLIST_KEY_CFBundleDisplayName: CHM 阅读验证
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) CHM_PROBE
+        SWIFT_OBJC_BRIDGING_HEADER: $(PROBE_DIR)/CHM/Probe.h
+        ARCHS: arm64
+        OTHER_LDFLAGS: ['$(inherited)', '$(PROBE_LIB)', '-lc++', '-lz', '-framework', Security, '-framework', SystemConfiguration]
+    postBuildScripts:
+      - name: 复制固定的 A 层 CHM
+        inputFiles:
+          - $(PROBE_DIR)/../../mobile-reader-host/fixtures/reader-css/reader-css.chm
+          - $(PROBE_DIR)/../../../fixtures/chm-built/chmcmd/anchors.chm
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ReaderFixtures/reader-css.chm
+          - $(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/ReaderFixtures/anchors.chm
+        script: |
+          set -eu
+          mkdir -p "$(dirname "$SCRIPT_OUTPUT_FILE_0")"
+          cp "$SCRIPT_INPUT_FILE_0" "$SCRIPT_OUTPUT_FILE_0"
+          cp "$SCRIPT_INPUT_FILE_1" "$SCRIPT_OUTPUT_FILE_1"
