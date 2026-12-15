@@ -93,6 +93,7 @@ android {
         buildTypes.getByName("debug").applicationIdSuffix = ".composition"
     }
     if (safSmoke) {
+        sourceSets["testDebug"].java.srcDir("../../../../../tools/mobile-android/smoke/test")
         val fixture = tasks.register<Sync>("copySmokeFixture") {
             from("../../../../../fixtures/chm-built/chmcmd/basic-utf8.chm")
             into(layout.buildDirectory.dir("smokeAssets"))
