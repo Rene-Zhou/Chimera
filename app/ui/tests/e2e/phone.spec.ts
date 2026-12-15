@@ -761,6 +761,99 @@ test.describe("手机竖屏", () => {
     await onTop(page, "library");
     await expect(page.getByTestId("phone-resume")).toContainText("Anchors");
   });
+
+  for (const hasInitial of [false, true]) {
+    test(`三轮回归 1（initial=${hasInitial}）：仅预览书籍主页不写入 session.tabs，重启后不打开预览书，真正阅读就绪后立即落盘`, async ({ page }) => {
+      const anchors = BOOKS[1]!;
+      const h = await setup(page, { shell: "phone", open: hasInitial });
+      if (hasInitial) {
+        await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
+        await onTop(page, "book");
+        await page.getByRole("button", { name: "返回书库", exact: true }).click();
+      }
+      await onTop(page, "library");
+      await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+      await onTop(page, "book");
+      await expect(screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ })).toBeEnabled();
+      await page.getByRole("button", { name: "返回书库", exact: true }).click();
+      await onTop(page, "library");
+      // 仅预览不写 position_set，session.tabs 不得包含 Anchors。
+      const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]);
+      if (hasInitial) {
+        expect(saved?.tabs?.map((t: { book: string }) => t.book)).toEqual([signal.id]);
+        expect(saved?.active).toBe(0);
+      } else {
+        expect(saved?.tabs ?? []).toEqual([]);
+      }
+      // 重载后不重新打开 Anchors；展开宽屏只保留真实阅读的标签。
+      await page.reload();
+      await onTop(page, "library");
+      if (hasInitial) {
+        await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "open_book").map((c) => (c.args as { path: string }).path)).toEqual([signal.file]);
+      } else {
+        expect((await h.ipc()).filter((c) => c.command === "open_book")).toEqual([]);
+      }
+      await page.setViewportSize({ width: 1100, height: 800 });
+      await expect(page.getByTestId("app")).toBeVisible();
+      if (hasInitial) {
+        await expect(page.getByRole("tab")).toHaveCount(1);
+        await expect(page.getByRole("tab", { selected: true })).toContainText("Signal Station");
+      } else {
+        await expect(page.getByRole("tab")).toHaveCount(0);
+      }
+      // 回到手机（宽屏未导航，保留原书库栈顶），再真正点击“开始阅读”进入 Anchors：立即写入 session.tabs 且重启可恢复。
+      await page.setViewportSize(PHONE);
+      await expect(page.getByTestId("phone-shell")).toBeVisible();
+      await onTop(page, "library");
+      await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+      await onTop(page, "book");
+      await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+      await onTop(page, "reader");
+      await shown(h, "Anchors");
+      await expect.poll(() =>
+        page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book)),
+      ).toContain(anchors.id);
+    });
+  }
+
+  test("三轮回归 2：跨书连续系统返回裁掉 trail 后退出再重进，切回 Signal Station 前进不得回旧 Beacon", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    await screen(page, "library").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    // 最近页面回 Signal Station → 点 Beacon → 系统返回两次（Beacon→Signal Station→Anchors）。
+    await page.getByRole("button", { name: /最近页面/ }).click();
+    await onTop(page, "recent");
+    await screen(page, "recent").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Signal Station");
+    await h.frame().getByRole("link", { name: "Beacon" }).click();
+    await shown(h, "Beacon");
+    expect(await systemBack(page)).toBe(false);
+    await shown(h, "Signal Station");
+    expect(await systemBack(page)).toBe(false);
+    await shown(h, "Anchors");
+    // 退出阅读至 Anchors 主页并重新继续阅读，再从最近页面切回 Signal Station：旧 Beacon 前进分支已清除。
+    await page.getByRole("button", { name: "返回Anchors", exact: true }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    await page.getByRole("button", { name: /最近页面/ }).click();
+    await onTop(page, "recent");
+    await screen(page, "recent").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Signal Station");
+    await toolbar(page).getByRole("button", { name: "更多" }).click();
+    const sheet = page.getByTestId("phone-sheet");
+    await expect(sheet).toBeVisible();
+    await expect(sheet.getByRole("button", { name: "前进", exact: true })).toBeDisabled();
+  });
 });
 
 test.describe("手机横屏（宽 ≥ 600、高 < 480）", () => {
@@ -775,6 +868,60 @@ test.describe("手机横屏（宽 ≥ 600、高 < 480）", () => {
     await shown(h, "Beacon");
     const box = await toolbar(page).boundingBox();
     expect(box && box.y + box.height).toBeLessThanOrEqual(390);
+  });
+
+  test("三轮回归 3：844×390 横屏“更多”内 Tab/Shift+Tab 每个焦点均在可视视口内，且不扰动底层书页滚动", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station", exact: true }).click();
+    await screen(page, "book").getByRole("button", { name: /^Tests/ }).click();
+    await screen(page, "toc").getByRole("button", { name: "Long reading" }).click();
+    await shown(h, "Long reading");
+    await h.frame().locator("body").evaluate(() => window.scrollTo(0, 500));
+    await expect.poll(() => h.frame().locator("body").evaluate(() => window.scrollY)).toBeGreaterThanOrEqual(450);
+    // 向上轻滚显示工具栏再打开“更多”，记录底层滚动位置。
+    await h.frame().locator("body").evaluate(() => window.scrollTo(0, 440));
+    await expect(page.locator(".ph-reader")).toHaveAttribute("data-chrome", "true");
+    const scrollBefore = await h.frame().locator("body").evaluate(() => window.scrollY);
+    await toolbar(page).getByRole("button", { name: "更多" }).click();
+    const sheet = page.getByTestId("phone-sheet");
+    await expect(sheet).toBeVisible();
+    await expect.poll(() => page.evaluate(() => Boolean(document.activeElement?.closest(".ph-sheet")))).toBe(true);
+    await expect.poll(() => sheet.evaluate((el) => el.getBoundingClientRect().bottom <= window.innerHeight + 1)).toBe(true);
+    const checkVisible = () =>
+      page.evaluate(() => {
+        const el = document.activeElement;
+        const box = el?.closest(".ph-sheet")?.getBoundingClientRect();
+        if (!el || !box) return { inSheet: false, visible: false, label: "" };
+        const rect = el.getBoundingClientRect();
+        return {
+          inSheet: true,
+          visible: rect.top >= Math.max(0, box.top - 1) && rect.bottom <= Math.min(window.innerHeight, box.bottom + 1) && rect.height > 0,
+          label: el.getAttribute("aria-label") || el.textContent?.trim() || "",
+        };
+      });
+    // 正向 Tab 循环 24 步覆盖全部控件并回绕，每一步都留在弹层内且完全可见。
+    for (let i = 0; i < 24; i += 1) {
+      const cur = await checkVisible();
+      expect(cur.inSheet, `Tab #${i} (${cur.label})`).toBe(true);
+      expect(cur.visible, `Tab #${i} (${cur.label})`).toBe(true);
+      await page.keyboard.press("Tab");
+    }
+    // 反向 Shift+Tab 循环 18 步同样留在弹层内且完全可见。
+    for (let i = 0; i < 18; i += 1) {
+      await page.keyboard.press("Shift+Tab");
+      const cur = await checkVisible();
+      expect(cur.inSheet, `Shift+Tab #${i} (${cur.label})`).toBe(true);
+      expect(cur.visible, `Shift+Tab #${i} (${cur.label})`).toBe(true);
+    }
+    // 底层书页滚动位置未受影响。
+    expect(await h.frame().locator("body").evaluate(() => window.scrollY)).toBe(scrollBefore);
+    // 切至查找仍保持焦点交接。
+    await sheet.getByRole("button", { name: "查找", exact: true }).click();
+    await expect(sheet).toHaveCount(0);
+    const findInput = page.locator(".findbar input");
+    await expect(findInput).toBeFocused();
+    await page.keyboard.type("watchkeeper");
+    await expect(findInput).toHaveValue("watchkeeper");
   });
 });
 

@@ -153,6 +153,11 @@ interface BookTarget {
   locator?: Locator;
   query?: string | null;
   valid?: () => boolean;
+  /**
+   * 仅预览书籍主页的后台预加载：按实际打开的 session 绑定 `previewSession`，
+   * 在标签加入/激活前即排除重启快照。下游接入宿主 `open_book(..., { recordOpen: false })` 时由此透传。
+   */
+  preview?: boolean;
 }
 
 /** 用户主动选文件：先绑定实际文件，再在同一会话内解析该书的位置。失效位置保留默认页。 */
@@ -168,8 +173,15 @@ async function resumeFile(opened: OpenedBook, valid: () => boolean): Promise<Ope
   return validOpened(resumed, opened.info.book, false) ? resumed : opened;
 }
 
-/** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。 */
-async function openById(path: string, expectedBook: string, locator: Locator | null, exact: boolean, valid: () => boolean) {
+/** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。下游接入宿主 `recordOpen: false` 时在此统一附加。 */
+async function openById(
+  path: string,
+  expectedBook: string,
+  locator: Locator | null,
+  exact: boolean,
+  valid: () => boolean,
+  _preview = false,
+) {
   const args = { path, expectedBook };
   const request = async (target?: Locator) => {
     try {
@@ -214,7 +226,7 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       if (expectedBook) {
         const locator = target.locator ?? (restore ? restore.locator : await hooksOpenLocator(expectedBook));
         if (!valid()) return null;
-        const result = await openById(path, expectedBook, locator, exact, valid);
+        const result = await openById(path, expectedBook, locator, exact, valid, Boolean(target.preview));
         if (!result) return null;
         opened = result;
       } else {
@@ -262,7 +274,7 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       }
       const tab = adoptOpened(opened, restore
         ? { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: restore.kind === "home" }
-        : { newTab: true, highlight: exact });
+        : { newTab: true, highlight: exact, ...(target.preview && { preview: true }) });
       if (!restore) void useLibrary.getState().refresh();
       return tab;
     } catch (e) {
@@ -302,13 +314,17 @@ export async function restoreBookTab(entry: SavedTab): Promise<Tab | null> {
 /** 登记新会话并在新标签中显示，或替换指定标签（换书：旧会话随即关闭）。 */
 export function adoptOpened(
   opened: OpenedBook,
-  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean },
+  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean; preview?: boolean },
 ): Tab {
   const s = useBooks.getState().addSession(opened);
   const locator = opened.locator;
+  const previewSession = opts.preview ? s.session : null;
   const tab = opts.home
-    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title })
-    : pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
+    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title, previewSession })
+    : {
+        ...pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {}),
+        previewSession,
+      };
   const tabs = useTabs.getState();
   if (!opts.newTab && opts.replace) {
     // 同一标签换书：新会话 → ContentFrame 以新的 key 换一个 iframe 元素（不同书不共享浏览上下文）。
@@ -343,8 +359,12 @@ export async function pickAndOpen(): Promise<boolean> {
 }
 
 /** 从书库、最近阅读和书切换器按身份打开。 */
-export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">, opts: { valid?: () => boolean } = {}) {
-  return openBookFile(book.file, { expectedBook: book.book, ...(opts.valid && { valid: opts.valid }) });
+export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">, opts: { valid?: () => boolean; preview?: boolean } = {}) {
+  return openBookFile(book.file, {
+    expectedBook: book.book,
+    ...(opts.valid && { valid: opts.valid }),
+    ...(opts.preview && { preview: true }),
+  });
 }
 
 /**

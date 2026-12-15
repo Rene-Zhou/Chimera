@@ -12,8 +12,9 @@ import i18n from "../i18n";
 import { documentQuery, queryContainsSession } from "../lib/paths";
 import { restoreBookTab } from "../state/actions";
 import { libraryFile, useLibrary } from "../state/library";
+import { useRecent } from "../state/recent";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
-import { useTabs } from "../state/tabs";
+import { isPreviewTab, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
 
 const SAVE_DEBOUNCE_MS = 800;
@@ -22,7 +23,7 @@ let waitingForLibrary = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSaved = "";
 
-/** 当前标签的快照。 */
+/** 当前标签的快照。排除关闭中、仅预览书籍主页与已移出书库的标签（保留恢复中的合法后台标签）。 */
 export function snapshotTabs(): SavedTabs {
   const { tabs, activeId } = useTabs.getState();
   // 关闭时还要向书页采集位置。按 remove 的规则预选右邻或最后一页，
@@ -31,13 +32,36 @@ export function snapshotTabs(): SavedTabs {
   const selected = tabs[current]?.closing
     ? (tabs.slice(current + 1).find(t => !t.closing) ?? tabs.slice(0, current).reverse().find(t => !t.closing))?.id
     : activeId;
-  const out: SavedTab[] = [];
-  let active = 0;
+  const eligible: { tab: Tab; file: string }[] = [];
   for (const tab of tabs) {
-    if (tab.closing || (out.length >= MAX_SAVED_TABS && tab.id !== selected)) continue;
+    if (tab.closing || isPreviewTab(tab)) continue;
     const file = libraryFile(tab.bookId);
     if (!file) continue;
-    if (tab.id === selected) {
+    eligible.push({ tab, file });
+  }
+  if (eligible.length === 0) return { tabs: [], active: 0 };
+  // 活动项优先选当前选中的可恢复标签；若当前选中的是仅预览或不可恢复标签，
+  // 回落到最近真实阅读（activated 序号最大）的可恢复标签。
+  let chosenId: string | null = eligible.some(e => e.tab.id === selected) ? (selected ?? null) : null;
+  if (!chosenId) {
+    const activated = useRecent.getState().activated;
+    let best = eligible[0]!.tab;
+    let bestRank = activated[best.id] ?? -1;
+    for (let i = 1; i < eligible.length; i += 1) {
+      const candidate = eligible[i]!.tab;
+      const rank = activated[candidate.id] ?? -1;
+      if (rank > bestRank) {
+        best = candidate;
+        bestRank = rank;
+      }
+    }
+    chosenId = best.id;
+  }
+  const out: SavedTab[] = [];
+  let active = 0;
+  for (const { tab, file } of eligible) {
+    if (out.length >= MAX_SAVED_TABS && tab.id !== chosenId) continue;
+    if (tab.id === chosenId) {
       if (out.length === MAX_SAVED_TABS) out.pop();
       active = out.length;
     }
@@ -75,15 +99,30 @@ export function saveTabsNow() {
 
 /** 移出或重新定位不会关闭现有标签，也需要更新重启快照。 */
 export function watchTabsForRestore(): () => void {
+  const pendingFirstSave = new Set<string>();
   const schedule = () => {
     if (timer) clearTimeout(timer);
     timer = setTimeout(saveTabsNow, SAVE_DEBOUNCE_MS);
   };
   const offTabs = useTabs.subscribe((s, prev) => {
     if (s.tabs.length) waitingForLibrary = false;
-    // 系统正常退出可能没有 pagehide。标签选择和增删在本次操作内提交，
+    const prevById = new Map(prev.tabs.map(t => [t.id, t]));
+    const liveIds = new Set(s.tabs.map(t => t.id));
+    for (const id of pendingFirstSave) if (!liveIds.has(id)) pendingFirstSave.delete(id);
+    let promotedNow = false;
+    for (const t of s.tabs) {
+      const before = prevById.get(t.id);
+      if (before && isPreviewTab(before) && !isPreviewTab(t)) {
+        if (t.ready) promotedNow = true;
+        else pendingFirstSave.add(t.id);
+      } else if (t.ready && !before?.ready && pendingFirstSave.has(t.id)) {
+        pendingFirstSave.delete(t.id);
+        promotedNow = true;
+      }
+    }
+    // 系统正常退出可能没有 pagehide。标签选择、增删及预览转真实阅读就绪时立即提交，
     // 位置等高频变化才防抖，到期时重新读取当前状态。
-    if (s.activeId !== prev.activeId || s.tabs.length !== prev.tabs.length ||
+    if (promotedNow || s.activeId !== prev.activeId || s.tabs.length !== prev.tabs.length ||
         s.tabs.some((t, i) => t.closing !== prev.tabs[i]?.closing)) saveTabsNow();
     else if (s.tabs !== prev.tabs) schedule();
   });

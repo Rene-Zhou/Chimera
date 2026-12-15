@@ -55,6 +55,17 @@ export interface Tab {
   error: TabError | null;
   /** 正在关闭（等待位置采集）：不再接受导航、新标签与跨书结果。 */
   closing: boolean;
+  /**
+   * 仅因手机书籍主页预加载创建的会话：绑定到实际 `session`（与当前 `session` 一致时生效），
+   * 在标签加入/激活前即标记，用于排除重启快照 `session.tabs`、最近页面和 `position_set`。
+   * 首次在阅读容器真正可见时清除。
+   */
+  previewSession: SessionId | null;
+}
+
+/** 该标签当前会话是否仍处于“仅预览书籍主页”状态（未真正进入阅读）。 */
+export function isPreviewTab(tab: Pick<Tab, "session" | "previewSession"> | null | undefined): boolean {
+  return Boolean(tab && tab.previewSession !== null && tab.previewSession === tab.session);
 }
 
 interface TabsState {
@@ -91,6 +102,7 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
     revealSettledAt: 0,
     error: null,
     closing: false,
+    previewSession: null,
     ...p,
   };
 }

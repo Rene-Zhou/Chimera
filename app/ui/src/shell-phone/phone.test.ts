@@ -617,4 +617,42 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
     clearBookPreloaded(BOOK_B);
     expect(useRecent.getState().preloadedOpenedAt.has(BOOK_B)).toBe(false);
   });
+
+  it("三轮 2：跨书连续系统返回裁掉 trail 后退出阅读，仍清空全程参与过标签的旧前进，不误清未参与标签", () => {
+    const BOOK_C = "c".repeat(64);
+    const tabA = makeTab({ kind: "page", session: "SA", bookId: BOOK_A, title: "A", path: "/index.htm", ready: true, nav: 1 });
+    const tabB = makeTab({ kind: "page", session: "SB", bookId: BOOK_B, title: "B", path: "/index.htm", ready: true, nav: 1 });
+    const tabC = makeTab({ kind: "page", session: "SC", bookId: BOOK_C, title: "C", path: "/index.htm", ready: true, nav: 1 });
+    useTabs.getState().add(tabA);
+    useTabs.getState().add(tabB);
+    useTabs.getState().add(tabC, { activate: false });
+    // 未参与本次阅读的 tabC 保留自己的前进历史。
+    const hC = historyFor(tabC.id, "SC");
+    hC.ready("/index.htm", null);
+    hC.push("/c2.htm", null);
+    hC.go(-1);
+    const hB = historyFor(tabB.id, "SB");
+    hB.ready("/index.htm", null);
+    const hA = historyFor(tabA.id, "SA");
+    hA.ready("/index.htm", null);
+    // 从 B 进入阅读，再切到 A 导航 Beacon 后退回 A 首页，再系统返回裁掉 trail 回到 B。
+    resetStack([{ kind: "library" }, { kind: "book", book: BOOK_B }, { kind: "reader" }]);
+    beginReading();
+    useTabs.getState().activate(tabA.id);
+    usePhoneNav.setState((s) => ({
+      trail: [...s.trail, { tabId: tabA.id, session: "SA", base: 0 }],
+      visited: [...s.visited, { tabId: tabA.id, session: "SA" }],
+    }));
+    hA.push("/beacon.htm", null);
+    hA.go(-1);
+    expect(hA.canGo(1)).toBe(true);
+    // 系统返回把 A 从 trail 弹出回到 B（A 留在 visited 中）。
+    expect(phoneBack()).toBe(true);
+    expect(useTabs.getState().activeId).toBe(tabB.id);
+    expect(usePhoneNav.getState().trail.map((x) => x.tabId)).toEqual([tabB.id]);
+    // 退出阅读页：A 的旧前进被清空，未参与的 C 保持原样。
+    navUp();
+    expect(hA.canGo(1)).toBe(false);
+    expect(hC.canGo(1)).toBe(true);
+  });
 });

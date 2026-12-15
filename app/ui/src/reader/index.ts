@@ -12,10 +12,10 @@ import type { JsonObject } from "../ipc/client";
 import { openPage, sendToTab } from "../state/actions";
 import { notifyReaderChanged, registerReaderHooks } from "../state/readerHooks";
 import { useLibrary } from "../state/library";
-import { useRecent } from "../state/recent";
+import { clearBookPreloaded, useRecent } from "../state/recent";
 import { watchSearchContext } from "../state/search";
 import { useSettings } from "../state/settings";
-import { tabById, useTabs, type Tab } from "../state/tabs";
+import { isPreviewTab, tabById, useTabs, type Tab } from "../state/tabs";
 import { useReadingSurface } from "./surface";
 import { findStep, onFindPageReady, onFindResult, openFind, pauseFind, watchFindSource } from "./find";
 import { historyFor, peekHistory, pruneHistories } from "./history";
@@ -96,7 +96,9 @@ export function installReader(): () => void {
       const { book: _book, ...page } = pos;
       peekHistory(tab.id)?.recordPosition(page);
       // 后台标签与手机书籍主页预加载（尚未在阅读容器可见）只更新历史，不覆盖书库的“继续阅读”。
-      if (useTabs.getState().activeId === tab.id && !useRecent.getState().unviewed.has(tab.id)) rememberPosition(pos);
+      if (useTabs.getState().activeId === tab.id && !isPreviewTab(tab) && !useRecent.getState().unviewed.has(tab.id)) {
+        rememberPosition(pos);
+      }
     },
     beforeNavigate(tab, target) {
       // 同文档跳转不触发 ready，也要取消尚未发送的查找，避免覆盖定位。
@@ -132,6 +134,7 @@ export function installReader(): () => void {
         active?.ready &&
         active.position?.book === active.bookId &&
         active.position.path === active.path &&
+        !isPreviewTab(active) &&
         !useRecent.getState().unviewed.has(active.id)
       ) {
         rememberPosition(active.position);
@@ -150,8 +153,17 @@ export function installReader(): () => void {
   const offSurface = useReadingSurface.subscribe((s, prev) => {
     if (s.visible && s.tabId && (s.visible !== prev.visible || s.tabId !== prev.tabId)) {
       const active = tabById(s.tabId);
-      if (active?.ready && active.position?.book === active.bookId && active.position.path === active.path) {
-        rememberPosition(active.position);
+      if (active) {
+        // 首次真正进入阅读容器（含切壳展开至宽屏）：将仅预览会话提升为真实阅读会话；
+        // 下游接入宿主 `position_set(..., { firstReadSession })` 时可在此把原 `active.previewSession` 透传给首次位置上报。
+        if (isPreviewTab(active)) {
+          useTabs.getState().update(active.id, { previewSession: null });
+          clearBookPreloaded(active.bookId);
+        }
+        const current = tabById(active.id);
+        if (current?.ready && current.position?.book === current.bookId && current.position.path === current.path) {
+          rememberPosition(current.position);
+        }
       }
     }
   });

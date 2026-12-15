@@ -81,7 +81,7 @@ export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Pr
   }
   const prevOpenedAt = useLibrary.getState().books.find((b) => b.book === book.book)?.last_opened_at ?? null;
   markBookPreloaded(book.book, prevOpenedAt);
-  await openLibraryBook(book, { valid: origin.valid });
+  await openLibraryBook(book, { valid: origin.valid, preview: true });
 }
 
 /**
@@ -95,7 +95,7 @@ export async function relocateBook(book: string, entryId?: number): Promise<void
   const entry = useLibrary.getState().books.find((b) => b.book === book);
   if (!entry) return;
   markBookPreloaded(book, entry.last_opened_at ?? null);
-  await openLibraryBook(entry, { valid: origin.valid });
+  await openLibraryBook(entry, { valid: origin.valid, preview: true });
 }
 
 /** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
@@ -131,7 +131,7 @@ export async function resumeFromLibrary(book: Pick<LibraryBook, "book" | "file">
   push({ kind: "book", book: book.book });
   const origin = captureOrigin();
   if (!tabForBook(book.book)) {
-    const ok = await openLibraryBook(book, { valid: origin.valid });
+    const ok = await openLibraryBook(book, { valid: origin.valid, preview: true });
     if (!ok || !origin.valid()) return;
   }
   if (!tabForBook(book.book) || !origin.valid()) return;

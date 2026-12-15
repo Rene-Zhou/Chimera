@@ -19,7 +19,7 @@ import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
 import { useSettings, type SavedRecentPage } from "./settings";
 import { currentShell } from "./shell";
-import { useTabs, type Tab } from "./tabs";
+import { isPreviewTab, useTabs, type Tab } from "./tabs";
 
 /** 最近页面上限（DESIGN §10 决定 3）。 */
 export const RECENT_MAX = layout.phone.recentPagesMax;
@@ -178,7 +178,7 @@ export function pageOfTab(tab: Tab, at: number): RecentPage | null {
 export function liveTabPages(tabs: readonly Tab[], state: Pick<RecentState, "activated" | "activatedAt"> & { unviewed?: ReadonlySet<string> }): LiveTabPage[] {
   const out: LiveTabPage[] = [];
   for (const tab of tabs) {
-    if (state.unviewed?.has(tab.id)) continue;
+    if (isPreviewTab(tab) || state.unviewed?.has(tab.id)) continue;
     const page = pageOfTab(tab, state.activatedAt[tab.id] ?? 0);
     if (page) out.push({ tabId: tab.id, page, activated: state.activated[tab.id] ?? 0 });
   }

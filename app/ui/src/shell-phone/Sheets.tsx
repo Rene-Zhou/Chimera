@@ -36,6 +36,20 @@ function tabbableIn(root: HTMLElement): HTMLElement[] {
   });
 }
 
+/** 仅滚动弹出层自身容器，把焦点目标带入可视区域，避免 preventScroll 导致越界且不扰动底层页面滚动。 */
+function revealInSheet(container: HTMLElement, target: HTMLElement) {
+  const pad = 12;
+  const c = container.getBoundingClientRect();
+  const r = target.getBoundingClientRect();
+  const topLimit = c.top + pad;
+  const bottomLimit = c.bottom - pad;
+  if (r.top < topLimit) {
+    container.scrollTop = Math.max(0, container.scrollTop - (topLimit - r.top));
+  } else if (r.bottom > bottomLimit) {
+    container.scrollTop += r.bottom - bottomLimit;
+  }
+}
+
 export function SheetLayer() {
   const sheet = usePhoneNav((s) => s.sheet);
   const [shown, setShown] = useState<Sheet | null>(sheet);
@@ -75,7 +89,11 @@ export function SheetLayer() {
   useEffect(() => {
     const el = panel.current;
     if (open && el && !el.contains(document.activeElement)) {
-      el.querySelector<HTMLElement>('[aria-pressed="true"], input, button')?.focus({ preventScroll: true });
+      const target = el.querySelector<HTMLElement>('[aria-pressed="true"], input, button');
+      if (target) {
+        target.focus({ preventScroll: true });
+        revealInSheet(el, target);
+      }
     }
   }, [open]);
 
@@ -138,6 +156,7 @@ export function SheetLayer() {
               ? (e.shiftKey ? list[list.length - 1]! : list[0]!)
               : list[(idx + (e.shiftKey ? -1 : 1) + list.length) % list.length]!;
             next.focus({ preventScroll: true });
+            revealInSheet(panel.current, next);
           }
         }}
       >

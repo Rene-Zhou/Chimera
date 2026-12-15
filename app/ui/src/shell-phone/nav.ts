@@ -51,6 +51,12 @@ export interface ReaderContext {
   base: number;
 }
 
+/** 本次阅读页参与过的标签与会话标识，用于离开阅读页时统一清理前进分支（含系统返回已从 trail 弹出的上下文）。 */
+export interface VisitedContext {
+  tabId: string;
+  session: string;
+}
+
 export interface PhoneNavState {
   stack: StackEntry[];
   /** 导航栈代次：每次推栈、弹栈、替换或重置都递增，用于校验在途异步打开是否过期。 */
@@ -58,6 +64,8 @@ export interface PhoneNavState {
   sheet: Sheet | null;
   /** 本次阅读页的上下文轨迹，最后一项是当前上下文。离开阅读页时清空。 */
   trail: ReaderContext[];
+  /** 本次阅读页全程涉及过的全部（标签、会话）集合。仅在离开阅读页时清空，不随系统返回裁剪。 */
+  visited: VisitedContext[];
   /** 阅读页界面（顶栏、底部工具栏）显示中；false 为沉浸模式。 */
   chrome: boolean;
 }
@@ -77,8 +85,14 @@ export const usePhoneNav = create<PhoneNavState>(() => ({
   epoch: 0,
   sheet: null,
   trail: [],
+  visited: [],
   chrome: true,
 }));
+
+function addVisited(list: readonly VisitedContext[], item: VisitedContext): VisitedContext[] {
+  if (list.some((x) => x.tabId === item.tabId && x.session === item.session)) return list as VisitedContext[];
+  return [...list, item];
+}
 
 /** 异步打开操作的来源快照：绑定来源栈项、导航栈代次与打开序号。 */
 export interface NavOrigin {
@@ -171,24 +185,24 @@ function withStack(stack: StackEntry[]): Partial<PhoneNavState> {
   if (hadReader && !hasReader) {
     let truncated = false;
     const seen = new Set<string>();
-    for (const ctx of s.trail) {
-      if (seen.has(ctx.tabId)) continue;
-      seen.add(ctx.tabId);
-      const h = peekHistory(ctx.tabId);
-      if (h && h.session === ctx.session && h.truncateForward()) truncated = true;
-    }
+    const clearOne = (tabId: string, session: string) => {
+      const key = `${tabId}:${session}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      const h = peekHistory(tabId);
+      if (h && h.session === session && h.truncateForward()) truncated = true;
+    };
+    for (const ctx of s.visited) clearOne(ctx.tabId, ctx.session);
+    for (const ctx of s.trail) clearOne(ctx.tabId, ctx.session);
     const active = activeTab();
-    if (active && !seen.has(active.id)) {
-      const h = peekHistory(active.id);
-      if (h && h.session === active.session && h.truncateForward()) truncated = true;
-    }
+    if (active) clearOne(active.id, active.session);
     if (truncated) notifyReaderChanged();
   }
   return {
     stack,
     epoch: s.epoch + 1,
     sheet: null,
-    ...(hasReader ? {} : { trail: [] }),
+    ...(hasReader ? {} : { trail: [], visited: [] }),
   };
 }
 
@@ -245,7 +259,8 @@ export function navUp(): boolean {
 export function resetStack(screens: Screen[], trail: ReaderContext[] = []) {
   const s = usePhoneNav.getState();
   openSeq += 1;
-  set({ stack: screens.map(entry), epoch: s.epoch + 1, sheet: null, trail, chrome: true });
+  const visited = trail.map(({ tabId, session }) => ({ tabId, session }));
+  set({ stack: screens.map(entry), epoch: s.epoch + 1, sheet: null, trail, visited, chrome: true });
 }
 
 export function openSheet(sheet: Sheet | null) {
@@ -352,17 +367,23 @@ export function beginReading(all = false) {
     const h = peekHistory(tab.id);
     if (h && h.session === tab.session && h.truncateForward()) notifyReaderChanged();
   }
-  set({ trail: [{ tabId: tab.id, session: tab.session, base: all ? 0 : historyIndexOf(tab.id, tab.session) }] });
+  set({
+    trail: [{ tabId: tab.id, session: tab.session, base: all ? 0 : historyIndexOf(tab.id, tab.session) }],
+    visited: [{ tabId: tab.id, session: tab.session }],
+  });
 }
 
 /** 前台标签换了：以它此刻的历史位置开始一个新的阅读上下文。 */
 function contextAfterSwitch() {
   const tab = activeTab();
   if (!tab) return;
-  const { trail } = usePhoneNav.getState();
+  const { trail, visited } = usePhoneNav.getState();
   const top = trail.at(-1);
   if (top?.tabId === tab.id && top.session === tab.session) return;
-  set({ trail: [...trail, { tabId: tab.id, session: tab.session, base: historyIndexOf(tab.id, tab.session) }] });
+  set({
+    trail: [...trail, { tabId: tab.id, session: tab.session, base: historyIndexOf(tab.id, tab.session) }],
+    visited: addVisited(visited, { tabId: tab.id, session: tab.session }),
+  });
 }
 
 /**
@@ -377,6 +398,7 @@ export async function enterReader(
   if (!origin.valid()) return false;
   const riBefore = readerIndex(usePhoneNav.getState().stack);
   const trailBefore = usePhoneNav.getState().trail;
+  const visitedBefore = usePhoneNav.getState().visited;
   const ok = await navigate(origin.valid);
   if (!ok || !origin.valid()) return false;
   const tab = activeTab();
@@ -387,7 +409,11 @@ export async function enterReader(
   if (riBefore >= 0 && ri >= 0 && top) {
     popTo(ri);
     const same = top.tabId === tab.id && top.session === tab.session;
-    set({ trail: same ? trailBefore : [...trailBefore, { tabId: tab.id, session: tab.session, base: historyIndexOf(tab.id, tab.session) }], chrome: true });
+    set({
+      trail: same ? trailBefore : [...trailBefore, { tabId: tab.id, session: tab.session, base: historyIndexOf(tab.id, tab.session) }],
+      visited: addVisited(visitedBefore, { tabId: tab.id, session: tab.session }),
+      chrome: true,
+    });
     return true;
   }
   push({ kind: "reader" });
@@ -416,5 +442,5 @@ export function resetPhoneNav() {
   ids = 0;
   openSeq = 0;
   restoringContext = false;
-  usePhoneNav.setState({ stack: [entry({ kind: "library" })], epoch: 0, sheet: null, trail: [], chrome: true });
+  usePhoneNav.setState({ stack: [entry({ kind: "library" })], epoch: 0, sheet: null, trail: [], visited: [], chrome: true });
 }
