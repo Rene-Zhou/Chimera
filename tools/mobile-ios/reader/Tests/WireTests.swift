@@ -59,14 +59,19 @@ struct WireTests {
         let theme = #""message":{"type":"themeApplied","payload":{"requestId":4}}"#
         let reveal = #""message":{"type":"revealResult","payload":{"requestId":5,"found":true,"resolvedBy":"fragment"}}"#
         let old = #""kind":"content","doc":2,"load":1,"#
+        check(wire.current(doc: 2, load: 1))
         wire.beginReload()
+        check(!wire.current(doc: 2, load: 1))
+        check(receive(7, #""kind":"state","doc":2,"phase":"shown","load":1"#) == nil)
         check(receive(7, old + theme) == nil)
         check(receive(8, old + reveal) == nil)
         check(receive(9, #""kind":"state","doc":2,"phase":"loading","load":2"#) != nil)
+        check(wire.current(doc: 2, load: 2) && !wire.current(doc: 2, load: 1))
         check(receive(10, old + reveal) == nil)
         check(receive(11, #""kind":"content","doc":2,"load":2,"# + theme) != nil)
         wire.beginReload()
         check(wire.command("load", [:]) != nil)
+        check(!wire.current(doc: 2, load: 2) && wire.current(doc: 3, load: 1))
         check(receive(12, #""kind":"content","doc":3,"load":1,"# + reveal) != nil)
         print("WireTests: \(count) passed")
     }
