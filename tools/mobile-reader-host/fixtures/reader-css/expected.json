@@ -1,0 +1,25 @@
+{
+  "entries_min": 4,
+  "system": {
+    "title": "Reader stylesheet",
+    "default_topic": "/index.htm",
+    "lcid": 1033
+  },
+  "toc": [
+    {
+      "title": "Paint sample",
+      "local": "/index.htm?color=%23blue#sample",
+      "children": []
+    }
+  ],
+  "resolve": {},
+  "links": [],
+  "anchors": [{ "path": "/index.htm", "fragment": "sample", "exists": true }],
+  "search": [],
+  "files": {
+    "/index.htm": "index.htm",
+    "/reader.css": "reader.css",
+    "/tall.png": "tall.png",
+    "/contents.hhc": "contents.hhc"
+  }
+}

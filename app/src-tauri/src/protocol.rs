@@ -98,6 +98,33 @@ pub(crate) struct PageTarget {
 }
 
 impl Session {
+    fn new(
+        book: Arc<Book>,
+        mapped: bool,
+        ancestors: impl FnOnce(&str) -> Vec<String>,
+    ) -> ApiResult<Arc<Self>> {
+        let token = random_token()?;
+        let base = base_url(&book.id, &token, mapped);
+        let service = ContentService::new(
+            book.chm.container().clone(),
+            ServeOptions {
+                book: book.id.clone(),
+                book_encoding: book.document_encoding,
+                path_encoding: book.path_encoding,
+                origin_base: base.clone(),
+                inject_theme: false,
+                frame_ancestors: ancestors(&base),
+            },
+        );
+        Ok(Arc::new(Self {
+            token,
+            base,
+            book,
+            service,
+            pages: Mutex::default(),
+        }))
+    }
+
     fn content(
         &self,
         path: &str,
@@ -236,36 +263,13 @@ impl Sessions {
         let TauriContent::Desktop { mapped } = self.content else {
             return Err(ApiError::ContentUnavailable);
         };
-        let token = random_token()?;
-        let base = base_url(&book.id, &token, mapped);
-        let service = ContentService::new(
-            book.chm.container().clone(),
-            ServeOptions {
-                book: book.id.clone(),
-                book_encoding: book.document_encoding,
-                path_encoding: book.path_encoding,
-                origin_base: base.clone(),
-                inject_theme: false,
-                frame_ancestors: frame_ancestors(&base, self.dev_origin.as_deref()),
-            },
-        );
-        let session = Arc::new(Session {
-            token: token.clone(),
-            base,
-            book,
-            service,
-            pages: Mutex::default(),
-        });
-        let mut registry = self.registry.write().map_err(|_| ApiError::Internal)?;
-        registry.check(generation, source)?;
-        let records = &mut registry.records;
-        if records.len() >= MAX_SESSIONS {
-            return Err(ApiError::Busy);
-        }
-        if records.contains_key(&token) {
-            return Err(ApiError::Internal);
-        }
-        records.insert(token, session.clone());
+        let session = Session::new(book, mapped, |base| {
+            frame_ancestors(base, self.dev_origin.as_deref())
+        })?;
+        self.registry
+            .write()
+            .map_err(|_| ApiError::Internal)?
+            .register(generation, source, &session)?;
         Ok(session)
     }
 
@@ -422,6 +426,23 @@ impl Sessions {
 }
 
 impl Registry {
+    fn register(
+        &mut self,
+        generation: u64,
+        source: Option<&Session>,
+        session: &Arc<Session>,
+    ) -> ApiResult<()> {
+        self.check(generation, source)?;
+        if self.records.len() >= MAX_SESSIONS {
+            return Err(ApiError::Busy);
+        }
+        if self.records.contains_key(&session.token) {
+            return Err(ApiError::Internal);
+        }
+        self.records.insert(session.token.clone(), session.clone());
+        Ok(())
+    }
+
     fn contains(&self, session: &Session) -> bool {
         self.records
             .get(&session.token)
@@ -694,8 +715,8 @@ impl WorkerQueue {
     }
 }
 
-#[cfg(test)]
-mod mobile;
+#[cfg(any(test, feature = "mobile-reader-test-host"))]
+pub(crate) mod mobile;
 
 #[cfg(test)]
 mod tests {
