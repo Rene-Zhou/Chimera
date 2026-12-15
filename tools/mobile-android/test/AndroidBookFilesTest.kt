@@ -167,4 +167,43 @@ class AndroidBookFilesTest {
             assertFalse(granted())
         }
     }
+
+    @Test fun interruptedDirectPickReleasesOnlyItsOwnGrantOnRestart() {
+        files().use { it.stage(picked) }
+        assertTrue(granted())
+        files().use { assertFalse(granted()) }
+        assertTrue(provider.book.isFile)
+    }
+
+    @Test fun providerSwitchToStreamingDoesNotRevokeOtherReferences() {
+        val ids = files().use { books ->
+            List(2) { books.stage(picked).also(books::commit) }
+        }
+        files(seek = false).use { books ->
+            books.open(ids.first()).close()
+            assertArrayEquals(provider.book.readBytes(), copies().single().readBytes())
+            assertTrue(granted())
+            books.forget(ids.last())
+            assertFalse(granted())
+        }
+        provider.available = false
+        files().use { books ->
+            books.open(ids.first()).close()
+            books.forget(ids.first())
+            assertTrue(copies().isEmpty())
+        }
+    }
+
+    @Test fun grantReacquiredAfterExpirySurvivesRemovalOfNewReference() {
+        resolver.takePersistableUriPermission(uri, grant)
+        files().use { books ->
+            val old = books.stage(picked).also(books::commit)
+            resolver.releasePersistableUriPermission(uri, grant)
+            val fresh = books.stage(picked)
+            books.discard(fresh)
+            assertTrue(granted())
+            books.forget(old)
+            assertFalse(granted())
+        }
+    }
 }

@@ -38,7 +38,8 @@ android {
         sourceSets["debug"].apply {
             java.srcDir("../../../../../tools/mobile-android/smoke/java")
             manifest.srcFile("../../../../../tools/mobile-android/smoke/AndroidManifest.xml")
-            assets.srcDir(fixture)
+            assets.srcDir(layout.buildDirectory.dir("smokeAssets").get().asFile)
+            tasks.matching { it.name == "preDebugBuild" || it.name == "preBuild" }.configureEach { dependsOn(fixture) }
         }
     }
     sourceSets["test"].apply {
