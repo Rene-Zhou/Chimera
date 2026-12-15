@@ -1,0 +1,20 @@
+name: CompositionProbe
+options:
+  deploymentTarget:
+    iOS: '17.0'
+targets:
+  CompositionProbe:
+    type: application
+    platform: iOS
+    sources: [Layout, Probe]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug.composition
+        TARGETED_DEVICE_FAMILY: '1,2'
+        SWIFT_VERSION: '6.0'
+        SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: 合成验证
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight
