@@ -64,6 +64,12 @@ impl ContainerRead for Book {
         if entry.path == "/broken.htm" {
             return Err(ChmError::NotChm);
         }
+        if entry.path == "/broken.png" {
+            return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+        }
+        if matches!(entry.path.as_str(), "/short.png" | "/short") {
+            return Ok(Vec::new());
+        }
         Ok(self.bytes[range.start as usize..range.end as usize].to_vec())
     }
 }
@@ -126,6 +132,89 @@ fn bounded_reads_and_empty_range() {
             .status,
         416
     );
+}
+
+#[test]
+fn prepared_binary_owns_its_entry_and_stays_inside_the_selected_range() {
+    let service = Book::new(&["/broken.png", "/file%23.png"], "0123456789").service();
+    let (head, body) = service.prepare("FILE%2523.PNG", Some(""), Some(ByteRange::Closed(2, 7)));
+    drop(service);
+    assert_eq!(head.status, 206);
+    assert_eq!(head.mime, "image/png");
+    assert!(head.body.is_empty());
+    assert!(
+        head.headers
+            .contains(&("Content-Length".into(), "6".into()))
+    );
+    let mut body = body.unwrap();
+    for max in [0, 65537, usize::MAX] {
+        assert!(body.read_chunk(max).is_err());
+        assert_eq!(body.remaining(), 6);
+    }
+    assert_eq!(body.read_chunk(2).unwrap(), b"23");
+    assert_eq!(body.remaining(), 4);
+    assert_eq!(body.read_chunk(65536).unwrap(), b"4567");
+    assert_eq!(body.remaining(), 0);
+    assert!(body.read_chunk(1).unwrap().is_empty());
+
+    let empty = Book::new(&["/empty.png"], "").service();
+    let (head, body) = empty.prepare("empty.png", None, None);
+    assert_eq!(head.status, 200);
+    assert!(body.unwrap().read_chunk(1).unwrap().is_empty());
+}
+
+#[test]
+fn short_read_and_io_failure_are_not_eof_and_neither_advances() {
+    let service = Book::new(&["/broken.png", "/short.png"], "0123456789").service();
+    for path in ["short.png", "broken.png"] {
+        let (head, body) = service.prepare(path, None, Some(ByteRange::Suffix(4)));
+        assert_eq!(head.status, 206);
+        let mut body = body.unwrap();
+        for _ in 0..2 {
+            let error = body.read_chunk(2).unwrap_err();
+            if path == "broken.png" {
+                assert!(matches!(error, ChmError::Io(_)));
+            }
+            assert_eq!(body.remaining(), 4);
+        }
+        assert_eq!(service.serve(path, None, None).status, 500);
+    }
+}
+
+#[test]
+fn incomplete_sniff_does_not_turn_a_document_into_a_binary_stream() {
+    let service = Book::new(&["/short"], "<html>text").service();
+    let (response, body) = service.prepare("short", None, Some(ByteRange::From(2)));
+    assert_eq!(response.status, 500);
+    assert!(body.is_none());
+}
+
+#[test]
+fn prepared_documents_and_errors_use_the_complete_pipeline() {
+    let service = Book::new(
+        &["/_chimera/bridge.js", "/broken.htm", "/page", "/style.css"],
+        "<html><head></head><body>text",
+    )
+    .service();
+    for path in [
+        "page",
+        "style.css",
+        "missing",
+        "broken.htm",
+        "%5Fchimera/bridge.js",
+    ] {
+        let range = Some(ByteRange::Suffix(0));
+        let (response, stream) = service.prepare(path, None, range);
+        assert!(stream.is_none());
+        assert_eq!(response, service.serve(path, None, range));
+        if path == "page" || path == "style.css" {
+            assert_eq!(response.status, 200);
+        }
+    }
+    let service = Book::new(&["/asset"], "GIF89a...").service();
+    let (head, body) = service.prepare("asset", None, Some(ByteRange::Suffix(2)));
+    assert_eq!(head.mime, "image/gif");
+    assert_eq!(body.unwrap().read_chunk(3).unwrap(), b"..");
 }
 
 #[test]
