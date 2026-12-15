@@ -149,12 +149,21 @@ impl<P: Port> Runtime<Native<P>> {
     pub(crate) fn receive(&mut self, binding: Binding, text: &str) {
         let Some(v) = self
             .active
-            .as_ref()
+            .as_mut()
             .filter(|v| v.binding.instance == binding.instance)
         else {
             return;
         };
         let Some((bind, seq, event)) = wire::decode(self.reader.platform, text) else {
+            if binding != v.binding
+                && binding.generation == v.binding.generation
+                && (binding.document, binding.load) < (v.binding.document, v.binding.load)
+                && let Some(seq) =
+                    wire::oversized_stale_seq(self.reader.platform, text, binding, &v.id.bind)
+            {
+                v.consume_stale_seq(seq);
+                return;
+            }
             self.lost(binding);
             return;
         };

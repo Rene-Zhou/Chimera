@@ -129,10 +129,64 @@ struct PayloadShape {
     _resolved_by: Option<String>,
 }
 
+const MAX_WIRE_BYTES: usize = 256 << 10;
+
+// iOS 父页的长消息可能已占用同一实例的上行序号。只读取旧信封，
+// 不分配标题列表或构造可交付的 Parent。Android 端口上限低于此字节门槛。
+pub(super) fn oversized_stale_seq(
+    platform: Platform,
+    text: &str,
+    binding: Binding,
+    bind: &Token,
+) -> Option<u32> {
+    const MAX_IOS_UNITS: usize = 4 << 20;
+    if platform != Platform::Ios || text.len() <= MAX_WIRE_BYTES || text.len() > 3 * MAX_IOS_UNITS {
+        return None;
+    }
+    let units = text.encode_utf16().count();
+    if units > MAX_IOS_UNITS {
+        return None;
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Stale<'a> {
+        r: u8,
+        bind: &'a str,
+        seq: Serial,
+        kind: &'a str,
+        doc: Serial,
+        load: Serial,
+        #[serde(borrow)]
+        message: MapOnly<Discarded<'a>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Discarded<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(rename = "payload")]
+        _payload: MapOnly<serde::de::IgnoredAny>,
+    }
+    let MapOnly(old) = serde_json::from_str::<MapOnly<Stale>>(text).ok()?;
+    let limit = match old.message.0.kind {
+        "ready" => MAX_IOS_UNITS,
+        "themeApplied" | "navigate" | "position" | "selection" | "revealResult" | "findResult"
+        | "key" | "swipe" | "scroll" => 256 << 10,
+        _ => return None,
+    };
+    (old.r == 1
+        && old.bind == bind.0
+        && old.kind == "content"
+        && u64::from(old.doc.0) == binding.document
+        && u64::from(old.load.0) == binding.load
+        && units <= limit)
+        .then_some(old.seq.0)
+}
+
 pub(super) fn decode(platform: Platform, text: &str) -> Option<(Token, u32, Up)> {
     // Android 先沿用原生端口上限。两端进入 Rust 后再按单批 UTF-8 预算限长，
     // 不为无法交付的长标题列表分配 serde 的内部缓冲。
-    if text.len() > 256 << 10
+    if text.len() > MAX_WIRE_BYTES
         || (platform == Platform::Android && text.encode_utf16().count() > 65536)
     {
         return None;

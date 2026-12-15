@@ -487,6 +487,76 @@ fn long_ready(bind: &Token, bytes: usize) -> String {
 }
 
 #[test]
+fn oversized_old_content_consumes_only_its_own_sequence() {
+    for reload in [false, true] {
+        let (mut h, s) = fixture(Platform::Ios);
+        let id = h.load(&s);
+        let old = h.binding();
+        let next = if reload {
+            h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
+            json!({"kind":"state","doc":1,"load":2,"phase":"loading"})
+        } else {
+            let mut page = json!(mount(&s).page);
+            page["theme"]["requestId"] = json!(3);
+            let next = h
+                .change(&id, 2, json!({"kind":"load","page":page}))
+                .unwrap();
+            h.layout(&next, 3, false);
+            h.layout_ready(h.binding(), 3);
+            json!({"kind":"state","doc":2,"phase":"loading"})
+        };
+        let current = h.binding();
+        assert!(current != old);
+        h.batch(Value::Null);
+        let large = long_ready(&id.bind, 320_000);
+        h.receive(old, &large);
+        h.receive(old, &large);
+        h.send(
+            old,
+            4,
+            json!({"kind":"state","doc":1,"load":1,"phase":"ready","match":true}),
+        );
+        assert_eq!(h.batch(Value::Null), json!([]));
+        h.send(current, 5, next);
+        let batch = h.batch(Value::Null);
+        assert_eq!(batch[0]["seq"], 5);
+        assert_eq!(batch[0]["state"]["phase"], "loading");
+        assert_eq!(batch.as_array().unwrap().len(), 1);
+        h.finish();
+    }
+}
+
+#[test]
+fn oversized_old_content_cannot_fill_a_real_gap() {
+    let (mut h, s) = fixture(Platform::Ios);
+    let id = h.load(&s);
+    let old = h.binding();
+    h.navigating(old, &format!("{}index.htm?a=+%2B&b=%2523", s.base));
+    let large = long_ready(&id.bind, 320_000);
+    assert!(wire::oversized_stale_seq(Platform::Android, &large, old, &id.bind).is_none());
+    for invalid in [
+        large.replace("\"ready\"", "\"unknown\""),
+        large.replace("\"content\"", "\"state\""),
+        large.replace("\"r\":1", "\"r\":2"),
+        large.replace(&id.bind.0, &"x".repeat(43)),
+        large.replace("\"doc\":1", "\"doc\":2"),
+        large.replace("\"load\":1", "\"load\":2"),
+        large.replace("\"seq\":3", "\"seq\":4"),
+        large.replace("\"seq\":3", "\"seq\":3,\"seq\":3"),
+    ] {
+        h.receive(old, &invalid);
+        assert_eq!(h.active.as_ref().unwrap().parent_seq, 2);
+    }
+    h.send(
+        h.binding(),
+        4,
+        json!({"kind":"state","doc":1,"load":2,"phase":"loading"}),
+    );
+    assert_eq!(h.last()["kind"], "destroy");
+    h.finish();
+}
+
+#[test]
 fn multibyte_envelope_and_poll_have_separate_limits_and_preserve_window_events() {
     const MAX: usize = 256 << 10;
     let (mut h, s) = fixture(Platform::Ios);
