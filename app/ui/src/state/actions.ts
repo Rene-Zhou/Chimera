@@ -16,6 +16,7 @@ import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
 import { peekHistory } from "../reader/history";
+import { forgetPositionSession, waitForSessionPosition } from "../reader/positions";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
@@ -86,6 +87,7 @@ export function isActiveTab(tabId: string): boolean {
  * 过期的 fork、跨书结果（从未交给任何标签的会话）也经这里释放，失败时同样提示。
  */
 export async function closeSession(session: string): Promise<void> {
+  forgetPositionSession(session);
   useBooks.getState().removeSession(session);
   try {
     await invokeCommand("close_session", { session });
@@ -155,7 +157,7 @@ interface BookTarget {
   valid?: () => boolean;
   /**
    * 仅预览书籍主页的后台预加载：按实际打开的 session 绑定 `previewSession`，
-   * 在标签加入/激活前即排除重启快照。下游接入宿主 `open_book(..., { recordOpen: false })` 时由此透传。
+   * 用 `recordOpen: false` 打开，首次提交成功前排除重启快照。
    */
   preview?: boolean;
 }
@@ -173,16 +175,19 @@ async function resumeFile(opened: OpenedBook, valid: () => boolean): Promise<Ope
   return validOpened(resumed, opened.info.book, false) ? resumed : opened;
 }
 
-/** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。下游接入宿主 `recordOpen: false` 时在此统一附加。 */
+/**
+ * 按 ID 打开时，连默认页重试也必须由宿主校验同一身份；书籍主页预载传 `recordOpen: false`
+ * 且在默认页重试时一并保留，避免污染书库的最近打开时间与位置。
+ */
 async function openById(
   path: string,
   expectedBook: string,
   locator: Locator | null,
   exact: boolean,
   valid: () => boolean,
-  _preview = false,
+  preview = false,
 ) {
-  const args = { path, expectedBook };
+  const args = preview ? { path, expectedBook, recordOpen: false } : { path, expectedBook };
   const request = async (target?: Locator) => {
     try {
       return await invokeCommand("open_book", target ? { ...args, locator: target } : args);
@@ -338,7 +343,9 @@ export function adoptOpened(
     lastRecorded.delete(current.id);
     connections.get(current.id)?.invalidate();
     tabs.update(current.id, replaced);
-    if (current.session !== s.session) void closeSession(current.session);
+    if (current.session !== s.session) {
+      void waitForSessionPosition(current.bookId, current.session).then(() => closeSession(current.session));
+    }
     void loadToc(replaced);
     return replaced;
   }
@@ -596,12 +603,15 @@ export async function closeTab(id: string): Promise<void> {
   await capturePosition(tab);
   const final = tabById(id);
   if (!final) return;
+  await waitForSessionPosition(final.bookId, final.session);
+  const latest = tabById(id);
+  if (!latest) return;
   useTabs.getState().remove(id);
   const conn = connections.get(id);
   if (conn) unregisterConnection(id, conn);
   lastRecorded.delete(id);
   forgetTab(id);
-  void closeSession(final.session);
+  void closeSession(latest.session);
 }
 
 export function switchToIndex(i: number) {
@@ -682,6 +692,7 @@ export function prepareFramesForRemount() {
       url: nextUrl,
       docUrl: nextDocUrl,
       ready: false,
+      position: null,
       scroll: null,
       selection: null,
       revealing: false,

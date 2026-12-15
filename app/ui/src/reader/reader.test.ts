@@ -12,7 +12,9 @@ import { makeTab, tabById, useTabs } from "../state/tabs";
 import { closeFind, findStep, onFindPageReady, onFindResult, openFind, pauseFind, setFindQuery, useFind, watchFindSource } from "./find";
 import { HISTORY_LIMIT, TabHistory } from "./history";
 import { migrateLegacySettings } from "./migrate";
-import { flushPositions, rememberPosition, resetPositions, savedPosition } from "./positions";
+import { flushPositions, FIRST_READ_RETRY_MS, POSITION_CLOSE_TIMEOUT_MS, rememberPosition, resetPositions, savedPosition } from "./positions";
+import { publishSurface } from "./surface";
+import { recentItems, resetRecent, watchRecent } from "../state/recent";
 import { restoreTabs, snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
@@ -370,6 +372,7 @@ describe("阅读位置（F11）", () => {
     } as unknown as FrameConnection);
     const off = installReader();
     try {
+      publishSurface({ shell: "wide", visible: true, tabId: front.id, rect: null });
       recordPosition(front.id, { path: "/a.htm", progress: 0.4 });
       recordPosition(back.id, { path: "/b.htm", progress: 0.8 });
       expect(useTabs.getState().tabs[1]?.position?.progress).toBe(0.8);
@@ -378,6 +381,7 @@ describe("阅读位置（F11）", () => {
         .toEqual([{ locator: { book: BOOK, path: "/a.htm", progress: 0.4 } }]);
     } finally {
       off();
+      publishSurface({ shell: null, visible: false, tabId: null, rect: null });
       vi.unstubAllGlobals();
       vi.useRealTimers();
     }
@@ -532,5 +536,436 @@ describe("v1 导入引导", () => {
     await runV1Import();
     expect(useV1Import.getState().phase).toBe("missing");
     await flush();
+  });
+});
+
+describe("预载会话首次阅读提交（WP4.2c）", () => {
+  let off: () => void;
+  let sent: HostToContent[];
+
+  function gate() {
+    let release!: () => void;
+    const wait = new Promise<void>((r) => {
+      release = r;
+    });
+    return { wait, release };
+  }
+
+  beforeEach(() => {
+    installIpc({});
+    vi.stubGlobal("addEventListener", vi.fn());
+    vi.stubGlobal("removeEventListener", vi.fn());
+    resetPositions();
+    resetRecent();
+    sent = [];
+    useTabs.setState({ tabs: [], activeId: null });
+    useBooks.setState({ sessions: {}, data: {} });
+    useSettings.setState({ loaded: true, sessionTabs: { tabs: [], active: 0 }, recentPages: [] });
+    useLibrary.setState({
+      books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: null }],
+      status: "ready",
+    });
+    publishSurface({ shell: null, visible: false, tabId: null, rect: null });
+    const offReader = installReader();
+    const offRecent = watchRecent();
+    off = () => {
+      offReader();
+      offRecent();
+    };
+  });
+
+  afterEach(() => {
+    off();
+    vi.unstubAllGlobals();
+    resetPositions();
+    resetRecent();
+    publishSurface({ shell: null, visible: false, tabId: null, rect: null });
+    vi.useRealTimers();
+  });
+
+  function setupPreviewTab(session = "SP1", pos: { path: string; progress: number } | null = { path: "/p.htm", progress: 0 }) {
+    const base = `chm://localhost/${BOOK}/${session}/`;
+    useBooks.getState().addSession({
+      info: { schema_version: 1, book: BOOK, file: "/b/a.chm", title: "A", default_topic: "/p.htm", lcid: 1033, encoding: "utf-8", entry_count: 1, keyword_count: 0 },
+      session,
+      content_base: base,
+      url: `${base}p.htm`,
+      locator: null,
+    });
+    const tab = makeTab({
+      kind: "page",
+      session,
+      previewSession: session,
+      bookId: BOOK,
+      title: "Page",
+      path: "/p.htm",
+      url: `${base}p.htm`,
+      docUrl: `${base}p.htm`,
+      ready: true,
+      position: pos ? { book: BOOK, ...pos } : null,
+    });
+    useTabs.getState().add(tab);
+    const conn = {
+      isReady: true,
+      isClosed: false,
+      currentGeneration: 1,
+      send: (m: HostToContent) => (sent.push(m), true),
+      requestPosition: () => Promise.resolve(null),
+      close() {},
+      invalidate() {},
+    } as unknown as FrameConnection;
+    registerConnection(tab.id, conn);
+    return tab;
+  }
+
+  function show(tab: { id: string }) {
+    useTabs.getState().activate(tab.id);
+    publishSurface({ shell: "wide", visible: true, tabId: tab.id, rect: null });
+  }
+
+  function writes(handler: (attempt: number) => Promise<void> | void) {
+    const calls: { firstReadSession?: string; locator: { progress: number } }[] = [];
+    const ipc = installIpc({
+      position_set: (args) => {
+        calls.push(args as (typeof calls)[number]);
+        return handler(calls.length);
+      },
+      library_list: () => ({ schema_version: 1, books: useLibrary.getState().books }),
+      settings_merge: () => null,
+      close_session: () => null,
+    });
+    return {
+      calls,
+      positions: () => calls.map(c => [c.firstReadSession ?? "plain", c.locator.progress]),
+      commands: () => ipc.calls.map(c => c.command).filter(c => c === "position_set" || c === "close_session"),
+    };
+  }
+
+  it("同书首次写在途时，已排队的普通位置让位于切回首读标签后的最新位置", async () => {
+    const held = gate();
+    const log = writes(n => n === 1 ? held.wait : undefined);
+    const a = setupPreviewTab("A", { path: "/p.htm", progress: 0.1 });
+    show(a);
+    const b = makeTab({ kind: "page", title: "B", session: "B", bookId: BOOK, path: "/p.htm", ready: true });
+    useTabs.getState().add(b);
+    show(b);
+    recordPosition(b.id, { path: "/p.htm", progress: 0.4 });
+    const flushing = flushPositions();
+    show(a);
+    recordPosition(a.id, { path: "/p.htm", progress: 0.9 });
+    expect(log.positions()).toEqual([["A", 0.1]]);
+    held.release();
+    await flushing;
+    expect(log.positions()).toEqual([["A", 0.1], ["plain", 0.9]]);
+  });
+
+  it("两个同书预载各提交一次，旧标签的补写和后台采集不覆盖新标签", async () => {
+    const held = gate();
+    const log = writes(n => n === 1 ? held.wait : undefined);
+    const a = setupPreviewTab("A", { path: "/p.htm", progress: 0.1 });
+    show(a);
+    recordPosition(a.id, { path: "/p.htm", progress: 0.4 });
+    const b = setupPreviewTab("B", { path: "/p.htm", progress: 0.9 });
+    show(b);
+    recordPosition(a.id, { path: "/p.htm", progress: 0.5 });
+    expect(log.calls).toHaveLength(1);
+    expect(snapshotTabs().tabs).toEqual([]);
+    expect(recentItems()).toEqual([]);
+    held.release();
+    await flushPositions();
+    expect(log.positions()).toEqual([["A", 0.1], ["B", 0.9]]);
+    expect(snapshotTabs().tabs.map(t => t.locator?.progress)).toEqual([0.5, 0.9]);
+    expect(recentItems()[0]?.locator?.progress).toBe(0.9);
+  });
+
+  it("回滚等待期读同书其他标签，旧重试作废，重新阅读原标签仍需首次资格", async () => {
+    vi.useFakeTimers();
+    const log = writes(n => { if (n === 1) throw { code: "storage" }; });
+    const a = setupPreviewTab("A", { path: "/p.htm", progress: 0.1 });
+    show(a);
+    await vi.advanceTimersByTimeAsync(0);
+    show(setupPreviewTab("B", { path: "/p.htm", progress: 0.9 }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(log.positions()).toEqual([["A", 0.1], ["B", 0.9]]);
+    expect(tabById(a.id)?.previewSession).toBe("A");
+    show(a);
+    await flushPositions();
+    expect(log.positions().at(-1)).toEqual(["A", 0.1]);
+  });
+
+  it.each(["session_closed", "invalid_input", "not_found", "forbidden"])(
+    "%s 之后即使本地登记未变，滚动、重新显示和退出也不重发或降级",
+    async code => {
+      const log = writes(() => { throw { code }; });
+      const a = setupPreviewTab();
+      show(a);
+      await flushPositions();
+      recordPosition(a.id, { path: "/p.htm", progress: 0.7 });
+      publishSurface({ visible: false, tabId: null });
+      show(a);
+      await flushPositions(true);
+      expect(snapshotTabs().tabs).toEqual([]);
+      expect(recentItems()).toEqual([]);
+      await closeTab(a.id);
+      expect(log.commands()).toEqual(["position_set", "close_session"]);
+    },
+  );
+
+  it.each(["移出书库", "会话撤销"])("storage 回滚后%s，退出时也不能再试", async reason => {
+    const log = writes(() => { throw { code: "storage" }; });
+    const a = setupPreviewTab();
+    show(a);
+    await flushPositions();
+    if (reason === "移出书库") useLibrary.setState({ books: [] });
+    else useBooks.getState().removeSession(a.session);
+    await flushPositions(true);
+    await closeTab(a.id);
+    expect(log.commands()).toEqual(["position_set", "close_session"]);
+  });
+
+  it("持续 storage 回滚最多尝试五次，后续滚动与退出仍排除快照、普通写和最近页面", async () => {
+    vi.useFakeTimers();
+    const log = writes(() => { throw { code: "storage" }; });
+    const a = setupPreviewTab();
+    show(a);
+    await vi.advanceTimersByTimeAsync(5000);
+    recordPosition(a.id, { path: "/p.htm", progress: 0.7 });
+    await flushPositions(true);
+    expect(log.calls.map(c => c.firstReadSession)).toEqual(Array(5).fill(a.session));
+    expect(snapshotTabs().tabs).toEqual([]);
+    expect(recentItems()).toEqual([]);
+  });
+
+  it("退出提前唤醒回滚重试，未获成功回执前不能发布最新位置或最近页面", async () => {
+    const held = gate();
+    const log = writes(n => {
+      if (n === 1) throw { code: "storage" };
+      return held.wait;
+    });
+    const a = setupPreviewTab();
+    show(a);
+    await flushPositions();
+    recordPosition(a.id, { path: "/p.htm", progress: 0.3 });
+    const exiting = flushPositions(true);
+    expect(log.positions()).toEqual([["SP1", 0], ["SP1", 0.3]]);
+    expect(snapshotTabs().tabs).toEqual([]);
+    expect(recentItems()).toEqual([]);
+    held.release();
+    await exiting;
+    expect(snapshotTabs().tabs[0]?.locator?.progress).toBe(0.3);
+    expect(recentItems()[0]?.locator?.progress).toBe(0.3);
+  });
+
+  it("关闭时首次写回滚，立即用同一会话和更新位置再试一次，连续失败也能关闭", async () => {
+    const held = gate();
+    const log = writes(async n => {
+      if (n === 1) await held.wait;
+      throw { code: "storage" };
+    });
+    const a = setupPreviewTab();
+    show(a);
+    recordPosition(a.id, { path: "/p.htm", progress: 0.7 });
+    const closing = closeTab(a.id);
+    await flush();
+    held.release();
+    await closing;
+    expect(log.positions()).toEqual([["SP1", 0], ["SP1", 0.7]]);
+    expect(log.commands()).toEqual(["position_set", "position_set", "close_session"]);
+    expect(recentItems()).toEqual([]);
+  });
+
+  it("关闭等待有上限，迟到的 storage 回执不能再对已关闭会话发起重试", async () => {
+    vi.useFakeTimers();
+    const held = gate();
+    const log = writes(async () => {
+      await held.wait;
+      throw { code: "storage" };
+    });
+    const a = setupPreviewTab();
+    show(a);
+    const closing = closeTab(a.id);
+    await vi.advanceTimersByTimeAsync(POSITION_CLOSE_TIMEOUT_MS - 1);
+    expect(log.commands()).toEqual(["position_set"]);
+    await vi.advanceTimersByTimeAsync(1);
+    await closing;
+    held.release();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(log.commands()).toEqual(["position_set", "close_session"]);
+  });
+
+  it("普通写在途时关掉排在后面的首次会话，必须等首次成功及最新补写完成", async () => {
+    const ordinary = gate();
+    const first = gate();
+    const followUp = gate();
+    const log = writes(n => [ordinary, first, followUp][n - 1]?.wait);
+    rememberPosition({ book: BOOK, path: "/p.htm", progress: 0.1 });
+    const flushing = flushPositions();
+    const a = setupPreviewTab();
+    show(a);
+    expect(log.positions()).toEqual([["plain", 0.1]]);
+    ordinary.release();
+    await flush();
+    recordPosition(a.id, { path: "/p.htm", progress: 0.7 });
+    const closing = closeTab(a.id);
+    first.release();
+    await flush();
+    expect(log.positions()).toEqual([["plain", 0.1], ["SP1", 0], ["plain", 0.7]]);
+    expect(log.commands()).not.toContain("close_session");
+    followUp.release();
+    await Promise.all([flushing, closing]);
+    expect(log.commands().at(-1)).toBe("close_session");
+  });
+
+  it("在途期间保留最新位置并禁止同书普通写抢跑；首次成功后刷新书库与快照，随后省略 firstReadSession 补齐最新位置", async () => {
+    const hold = gate();
+    const posCalls: unknown[] = [];
+    const ipc = installIpc({
+      position_set: async (args) => {
+        posCalls.push(args);
+        if ((args as { firstReadSession?: string }).firstReadSession) await hold.wait;
+        return null;
+      },
+      library_list: () => ({
+        schema_version: 1,
+        books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: 1800000010 }],
+      }),
+      settings_merge: () => null,
+    });
+    const tab = setupPreviewTab("SP1", { path: "/p.htm", progress: 0 });
+    // 预览未可见：无任何写入
+    expect(posCalls).toHaveLength(0);
+    // 首次正文可见：立即发送带 firstReadSession 的 position_set
+    publishSurface({ shell: "phone", visible: true, tabId: tab.id, rect: null });
+    expect(posCalls).toEqual([{ locator: { book: BOOK, path: "/p.htm", progress: 0 }, firstReadSession: "SP1" }]);
+    // 在途期间：仍是预载态，滚动更新最新位置不重复发 firstReadSession，外部普通 flushPositions 也不得抢跑
+    expect(tabById(tab.id)?.previewSession).toBe("SP1");
+    recordPosition(tab.id, { path: "/p.htm", progress: 0.4 });
+    rememberPosition({ book: BOOK, path: "/p.htm", progress: 0.9 });
+    const flushing = flushPositions();
+    expect(posCalls).toHaveLength(1);
+    // 释放首次提交：先完成首次写，清除预载标记、刷新书库、写快照，再按顺序写普通位置（不含 firstReadSession）
+    hold.release();
+    await flushing;
+    await flush();
+    expect(tabById(tab.id)?.previewSession).toBeNull();
+    expect(posCalls[0]).toEqual({ locator: { book: BOOK, path: "/p.htm", progress: 0 }, firstReadSession: "SP1" });
+    expect(posCalls.slice(1).every((c) => !("firstReadSession" in (c as object)))).toBe(true);
+    expect(posCalls.at(-1)).toEqual({ locator: { book: BOOK, path: "/p.htm", progress: 0.9 } });
+    expect(ipc.calls.some((c) => c.command === "library_list")).toBe(true);
+    expect(ipc.calls.some((c) => c.command === "settings_merge")).toBe(true);
+  });
+
+  it("storage 失败保持原 firstReadSession 与最新位置重试，绝不静默降级；成功后仅消费一次", async () => {
+    vi.useFakeTimers();
+    const posCalls: unknown[] = [];
+    let failOnce = true;
+    installIpc({
+      position_set: (args) => {
+        posCalls.push(args);
+        if (failOnce) {
+          failOnce = false;
+          throw { code: "storage" };
+        }
+        return null;
+      },
+      library_list: () => ({
+        schema_version: 1,
+        books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: 1800000020 }],
+      }),
+      settings_merge: () => null,
+    });
+    const tab = setupPreviewTab("SP2", { path: "/p.htm", progress: 0.1 });
+    publishSurface({ shell: "phone", visible: true, tabId: tab.id, rect: null });
+    await vi.advanceTimersByTimeAsync(0);
+    // 首次因 storage 失败：仍保持预载态，不发普通写降级
+    expect(posCalls).toEqual([{ locator: { book: BOOK, path: "/p.htm", progress: 0.1 }, firstReadSession: "SP2" }]);
+    expect(tabById(tab.id)?.previewSession).toBe("SP2");
+    // 重试前滚动到更新的位置
+    recordPosition(tab.id, { path: "/p.htm", progress: 0.55 });
+    await vi.advanceTimersByTimeAsync(FIRST_READ_RETRY_MS + 10);
+    expect(posCalls).toEqual([
+      { locator: { book: BOOK, path: "/p.htm", progress: 0.1 }, firstReadSession: "SP2" },
+      { locator: { book: BOOK, path: "/p.htm", progress: 0.55 }, firstReadSession: "SP2" },
+    ]);
+    expect(tabById(tab.id)?.previewSession).toBeNull();
+    // 后续滚动走普通写（无 firstReadSession）
+    recordPosition(tab.id, { path: "/p.htm", progress: 0.8 });
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(posCalls.at(-1)).toEqual({ locator: { book: BOOK, path: "/p.htm", progress: 0.8 } });
+  });
+
+  it("归属变化（not_found）停止重试、不降级，也不清除其他会话的预载标记", async () => {
+    vi.useFakeTimers();
+    const posCalls: unknown[] = [];
+    const ipc = installIpc({
+      position_set: (args) => {
+        posCalls.push(args);
+        throw { code: "not_found" };
+      },
+      library_list: () => ({ schema_version: 1, books: [] }),
+      settings_merge: () => null,
+    });
+    const tab1 = setupPreviewTab("SP3", { path: "/p.htm", progress: 0.1 });
+    const tab2 = setupPreviewTab("SP4", { path: "/p.htm", progress: 0.2 });
+    useTabs.getState().activate(tab1.id);
+    publishSurface({ shell: "phone", visible: true, tabId: tab1.id, rect: null });
+    await vi.advanceTimersByTimeAsync(2000);
+    // 只发了一次，不重试也不降级为普通 position_set
+    expect(posCalls).toEqual([{ locator: { book: BOOK, path: "/p.htm", progress: 0.1 }, firstReadSession: "SP3" }]);
+    expect(tabById(tab1.id)?.previewSession).toBe("SP3");
+    expect(tabById(tab2.id)?.previewSession).toBe("SP4");
+    expect(ipc.calls.some((c) => c.command === "library_list")).toBe(true);
+  });
+
+  it("主动 closeTab 必须等待在途首次提交完成后再调用 close_session", async () => {
+    const hold = gate();
+    const order: string[] = [];
+    installIpc({
+      position_set: async (args) => {
+        order.push(`pos:${(args as { firstReadSession?: string }).firstReadSession ?? "plain"}`);
+        if ((args as { firstReadSession?: string }).firstReadSession) await hold.wait;
+        return null;
+      },
+      close_session: (args) => {
+        order.push(`close:${(args as { session: string }).session}`);
+        return null;
+      },
+      library_list: () => ({
+        schema_version: 1,
+        books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: 1800000030 }],
+      }),
+      settings_merge: () => null,
+    });
+    const tab = setupPreviewTab("SP5", { path: "/p.htm", progress: 0.2 });
+    publishSurface({ shell: "wide", visible: true, tabId: tab.id, rect: null });
+    const closing = closeTab(tab.id);
+    await flush();
+    expect(order).toEqual(["pos:SP5"]);
+    hold.release();
+    await closing;
+    expect(order).toEqual(["pos:SP5", "close:SP5"]);
+  });
+
+  it("短页尚未上报位置时可见即主动 requestPosition，收到位置后不经节流立即提交首次阅读", async () => {
+    const posCalls: unknown[] = [];
+    installIpc({
+      position_set: (args) => {
+        posCalls.push(args);
+        return null;
+      },
+      library_list: () => ({
+        schema_version: 1,
+        books: [{ book: BOOK, file: "/b/a.chm", title: "A", size: 1, mtime: 1, added_at: 1, last_opened_at: 1800000040 }],
+      }),
+      settings_merge: () => null,
+    });
+    const tab = setupPreviewTab("SP6", null);
+    publishSurface({ shell: "phone", visible: true, tabId: tab.id, rect: null });
+    expect(sent.some((m) => m.type === "requestPosition")).toBe(true);
+    expect(posCalls).toHaveLength(0);
+    recordPosition(tab.id, { path: "/p.htm", progress: 0 });
+    await flush();
+    expect(posCalls).toEqual([{ locator: { book: BOOK, path: "/p.htm", progress: 0 }, firstReadSession: "SP6" }]);
+    expect(tabById(tab.id)?.previewSession).toBeNull();
   });
 });

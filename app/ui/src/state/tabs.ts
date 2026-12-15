@@ -57,13 +57,13 @@ export interface Tab {
   closing: boolean;
   /**
    * 仅因手机书籍主页预加载创建的会话：绑定到实际 `session`（与当前 `session` 一致时生效），
-   * 在标签加入/激活前即标记，用于排除重启快照 `session.tabs`、最近页面和 `position_set`。
-   * 首次在阅读容器真正可见时清除。
+   * 在标签加入/激活前即标记，用于排除重启快照 `session.tabs`、最近页面和普通位置写入。
+   * 正文可见并带 firstReadSession 提交位置成功后清除。
    */
   previewSession: SessionId | null;
 }
 
-/** 该标签当前会话是否仍处于“仅预览书籍主页”状态（未真正进入阅读）。 */
+/** 该标签的预载会话是否尚未成功提交首次阅读。 */
 export function isPreviewTab(tab: Pick<Tab, "session" | "previewSession"> | null | undefined): boolean {
   return Boolean(tab && tab.previewSession !== null && tab.previewSession === tab.session);
 }

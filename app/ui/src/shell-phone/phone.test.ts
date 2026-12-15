@@ -3,6 +3,8 @@ import { systemBack } from "../app/back";
 import { isDesktopMac, isMobilePlatform, runtimePlatform } from "../lib/platform";
 import { buildTree } from "../lib/sitemap";
 import { historyFor, resetHistories } from "../reader/history";
+import { savedPosition } from "../reader/positions";
+import { registerReaderHooks } from "../state/readerHooks";
 import { closeFind, openFind, useFind } from "../reader/find";
 import { neighbors, readingOrder } from "../reader/sequence";
 import { publishSurface } from "../reader/surface";
@@ -11,7 +13,7 @@ import { prepareFramesForRemount } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { clearBookPreloaded, liveTabPages, markBookPreloaded, mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, useRecent, watchRecent, type RecentPage } from "../state/recent";
+import { liveTabPages, mergeRecent, placeRecent, RECENT_MAX, resetRecent, touchRecent, useRecent, watchRecent, type RecentPage } from "../state/recent";
 import { clearResults, runSearch, useSearch, watchSearchContext } from "../state/search";
 import { parseRecentPages } from "../state/settings";
 import { nextShell, useShell } from "../state/shell";
@@ -491,7 +493,9 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
     });
     resetStack([{ kind: "library" }, { kind: "book", book: BOOK_A }]);
     await relocateBook(BOOK_A);
-    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([{ path: "/moved/a.chm", expectedBook: BOOK_A }]);
+    expect(ipc.calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
+      { path: "/moved/a.chm", expectedBook: BOOK_A, recordOpen: false },
+    ]);
     expect(useTabs.getState().tabs.map((t) => t.bookId)).toEqual([BOOK_A]);
   });
 
@@ -608,14 +612,50 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
     expect(canReaderForward()).toBe(false);
   });
 
-  it("二轮 6：主页预加载登记旧 last_opened_at，真正阅读后解除标记", () => {
-    markBookPreloaded(BOOK_B, null);
-    expect(useRecent.getState().preloadedOpenedAt.get(BOOK_B)).toBeNull();
-    // 再次进入预加载保留最初的 null，不被宿主写入的新时间覆盖。
-    markBookPreloaded(BOOK_B, 1700000999);
-    expect(useRecent.getState().preloadedOpenedAt.get(BOOK_B)).toBeNull();
-    clearBookPreloaded(BOOK_B);
-    expect(useRecent.getState().preloadedOpenedAt.has(BOOK_B)).toBe(false);
+  it("WP4.2c：主页预载与默认页重试均保留 expectedBook 与 recordOpen:false，并按实际会话标记预载", async () => {
+    const base = `https://chm.test/${BOOK_B}/SP1/`;
+    const openCalls: unknown[] = [];
+    installIpc({
+      position_get: () => ({ book: BOOK_B, path: "/stale.htm", progress: 0.5 }),
+      open_book: (args) => {
+        openCalls.push(args);
+        const a = args as { locator?: { path: string } };
+        if (a.locator?.path === "/stale.htm") throw { code: "not_found" };
+        return {
+          info: { schema_version: 1, book: BOOK_B, file: "/b.chm", title: "Book B", default_topic: "/index.htm", lcid: 1033, encoding: "utf-8", entry_count: 1, keyword_count: 0 },
+          session: "SP1",
+          content_base: base,
+          url: `${base}index.htm`,
+          locator: null,
+        };
+      },
+      book_toc: () => ({ schema_version: 1, book: BOOK_B, nodes: [] }),
+      library_list: () => ({ schema_version: 1, books: [{ book: BOOK_B, file: "/b.chm", title: "Book B", size: 1, mtime: 1, added_at: 1, last_opened_at: null }] }),
+    });
+    useLibrary.setState({
+      books: [{ book: BOOK_B, file: "/b.chm", title: "Book B", size: 1, mtime: 1, added_at: 1, last_opened_at: null }],
+      status: "ready",
+    });
+    const seenPreviewOnAdd: Array<string | null> = [];
+    const offHooks = registerReaderHooks({ resolveOpenLocator: savedPosition });
+    const off = useTabs.subscribe((s, prev) => {
+      if (s.tabs.length > prev.tabs.length) {
+        const added = s.tabs[s.tabs.length - 1]!;
+        seenPreviewOnAdd.push(added.previewSession);
+      }
+    });
+    try {
+      await openBookHome({ book: BOOK_B, file: "/b.chm" });
+    } finally {
+      off();
+      offHooks();
+    }
+    expect(openCalls).toEqual([
+      { path: "/b.chm", expectedBook: BOOK_B, recordOpen: false, locator: { book: BOOK_B, path: "/stale.htm", progress: 0.5 } },
+      { path: "/b.chm", expectedBook: BOOK_B, recordOpen: false },
+    ]);
+    expect(seenPreviewOnAdd).toEqual(["SP1"]);
+    expect(useTabs.getState().tabs[0]?.previewSession).toBe("SP1");
   });
 
   it("三轮 2：跨书连续系统返回裁掉 trail 后退出阅读，仍清空全程参与过标签的旧前进，不误清未参与标签", () => {

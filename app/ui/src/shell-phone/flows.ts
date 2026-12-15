@@ -18,7 +18,7 @@ import { adoptOpened, closeSession, isActiveTab, openBookFile, openDefaultPage, 
 import { tocModel } from "../state/books";
 import { leftVisible, showLeft, useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { markBookPreloaded, useRecent, type RecentItem } from "../state/recent";
+import { useRecent, type RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
 import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
@@ -79,8 +79,6 @@ export async function openBookHome(book: Pick<LibraryBook, "book" | "file">): Pr
     activate(tab);
     return;
   }
-  const prevOpenedAt = useLibrary.getState().books.find((b) => b.book === book.book)?.last_opened_at ?? null;
-  markBookPreloaded(book.book, prevOpenedAt);
   await openLibraryBook(book, { valid: origin.valid, preview: true });
 }
 
@@ -94,7 +92,6 @@ export async function relocateBook(book: string, entryId?: number): Promise<void
   if (!ok || !origin.valid() || tabForBook(book)) return;
   const entry = useLibrary.getState().books.find((b) => b.book === book);
   if (!entry) return;
-  markBookPreloaded(book, entry.last_opened_at ?? null);
   await openLibraryBook(entry, { valid: origin.valid, preview: true });
 }
 

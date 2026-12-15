@@ -6,7 +6,7 @@ import { Cover } from "../components/Cover";
 import { Icon } from "../components/Icon";
 import { relativeTime } from "../lib/time";
 import { useLibrary } from "../state/library";
-import { useRecent, type RecentItem } from "../state/recent";
+import type { RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
 import { openSheet, push, type StackEntry } from "./nav";
 import { openBookHome, resumeFromLibrary } from "./flows";
@@ -21,18 +21,16 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
   const { t, i18n } = useTranslation();
   const { books, status, picking, unavailable, issue } = useLibrary();
   const recent = useRecentItems();
-  const preloadedOpenedAt = useRecent((s) => s.preloadedOpenedAt);
   useEffect(() => {
     void useLibrary.getState().refresh();
   }, []);
   const inLibrary = (book: string) => books.find((b) => b.book === book);
-  const openedAt = (b: (typeof books)[number]) => (preloadedOpenedAt.has(b.book) ? (preloadedOpenedAt.get(b.book) ?? null) : b.last_opened_at);
   const last = recent.find((r) => inLibrary(r.book));
   const fallbackBook = [...books]
-    .filter((b) => openedAt(b) !== null)
-    .sort((a, b) => (openedAt(b) ?? 0) - (openedAt(a) ?? 0))[0];
+    .filter((b) => b.last_opened_at !== null && b.last_opened_at !== undefined)
+    .sort((a, b) => (b.last_opened_at ?? 0) - (a.last_opened_at ?? 0))[0];
   const lastBook = last ? inLibrary(last.book) : fallbackBook;
-  const lastBookOpened = lastBook ? openedAt(lastBook) : null;
+  const lastBookOpened = lastBook?.last_opened_at ?? null;
   const when = (ms: number) => relativeTime(Math.floor(ms / 1000), i18n.language);
 
   return (
@@ -108,7 +106,7 @@ export function LibraryScreen({ entry }: { entry: StackEntry }) {
               {books.map((b) => {
                 const missing = unavailable.has(b.book);
                 const read = recent.find((r) => r.book === b.book);
-                const bookOpened = openedAt(b);
+                const bookOpened = b.last_opened_at ?? null;
                 const sub = missing
                   ? t("phone.library.unavailable")
                   : read

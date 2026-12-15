@@ -25,6 +25,32 @@ async function shown(h: Harness, title: string) {
   await expect(h.page.locator('iframe[data-testid="content-frame"]:not([hidden])')).not.toHaveAttribute("data-staged", /.*/);
 }
 
+type PositionCall = { locator: { book: string; path: string }; firstReadSession?: string };
+async function positionCalls(h: Harness) {
+  return (await h.ipc()).filter(c => c.command === "position_set").map(c => c.args as PositionCall);
+}
+
+async function previewHome(page: Page, title = "Anchors") {
+  await onTop(page, "library");
+  await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: new RegExp("^" + title) }).click();
+  await onTop(page, "book");
+  const resume = screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ });
+  await expect(resume).toBeEnabled();
+  return resume;
+}
+
+async function holdPositions(page: Page) {
+  await page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__holdPosition = new Promise<void>(resolve => { w.__releasePosition = resolve; });
+  });
+  return () => page.evaluate(() => {
+    const w = window as unknown as Record<string, unknown>;
+    w.__holdPosition = null;
+    (w.__releasePosition as () => void)();
+  });
+}
+
 /** iPadOS WebView 报告桌面版 MacIntel，以多点触控区分。 */
 async function pretendIpad(page: Page) {
   await page.addInitScript(() => {
@@ -599,7 +625,11 @@ test.describe("手机竖屏", () => {
     await expect(book.getByRole("button", { name: /Chapter 0/ })).toBeVisible();
     const calls = await h.ipc();
     expect(calls.filter((c) => c.command === "library_add").map((c) => c.args)).toEqual([{ path: big.file, expectedBook: big.id }]);
-    expect(calls.filter((c) => c.command === "open_book").pop()?.args).toEqual({ path: big.file, expectedBook: big.id });
+    expect(calls.filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
+      { path: brokenPath, expectedBook: big.id, recordOpen: false },
+      { path: big.file, expectedBook: big.id, recordOpen: false },
+    ]);
+    expect(calls.filter((c) => c.command === "position_set")).toHaveLength(0);
   });
 
   test("书库首页：继续阅读进入“书库 › 书籍主页 › 阅读页”；手机平台不出现 v1 导入", async ({ page }) => {
@@ -775,9 +805,17 @@ test.describe("手机竖屏", () => {
       await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
       await onTop(page, "book");
       await expect(screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ })).toBeEnabled();
+      // 预览打开必须带 expectedBook 与 recordOpen:false。
+      const previewOpen = (await h.ipc()).find((c) => c.command === "open_book" && (c.args as { expectedBook?: string }).expectedBook === anchors.id);
+      expect(previewOpen?.args).toMatchObject({ path: anchors.file, expectedBook: anchors.id, recordOpen: false });
       await page.getByRole("button", { name: "返回书库", exact: true }).click();
       await onTop(page, "library");
-      // 仅预览不写 position_set，session.tabs 不得包含 Anchors。
+      // 仅预览不写 position_set，last_opened_at 保持 null，session.tabs 不得包含 Anchors。
+      const anchorsOpenedBefore = await page.evaluate(
+        (id) => (JSON.parse(sessionStorage.getItem("mock-library") ?? "[]") as { book: string; last_opened_at: number | null }[]).find((b) => b.book === id)?.last_opened_at ?? null,
+        anchors.id,
+      );
+      expect(anchorsOpenedBefore).toBeNull();
       const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]);
       if (hasInitial) {
         expect(saved?.tabs?.map((t: { book: string }) => t.book)).toEqual([signal.id]);
@@ -785,12 +823,13 @@ test.describe("手机竖屏", () => {
       } else {
         expect(saved?.tabs ?? []).toEqual([]);
       }
-      // 重载后不重新打开 Anchors；展开宽屏只保留真实阅读的标签。
+      // 重载后不重新打开 Anchors；无历史时不出现继续阅读卡；展开宽屏只保留真实阅读的标签。
       await page.reload();
       await onTop(page, "library");
       if (hasInitial) {
         await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "open_book").map((c) => (c.args as { path: string }).path)).toEqual([signal.file]);
       } else {
+        await expect(page.getByTestId("phone-resume")).toHaveCount(0);
         expect((await h.ipc()).filter((c) => c.command === "open_book")).toEqual([]);
       }
       await page.setViewportSize({ width: 1100, height: 800 });
@@ -801,7 +840,8 @@ test.describe("手机竖屏", () => {
       } else {
         await expect(page.getByRole("tab")).toHaveCount(0);
       }
-      // 回到手机（宽屏未导航，保留原书库栈顶），再真正点击“开始阅读”进入 Anchors：立即写入 session.tabs 且重启可恢复。
+      // 回到手机（宽屏未导航，保留原书库栈顶），再真正点击“开始阅读”进入无滚动短页 Anchors：
+      // 立即提交带 firstReadSession 的 position_set，更新 last_opened_at 与 session.tabs。
       await page.setViewportSize(PHONE);
       await expect(page.getByTestId("phone-shell")).toBeVisible();
       await onTop(page, "library");
@@ -810,11 +850,324 @@ test.describe("手机竖屏", () => {
       await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
       await onTop(page, "reader");
       await shown(h, "Anchors");
+      await expect.poll(async () =>
+        (await h.ipc()).some(
+          (c) =>
+            c.command === "position_set" &&
+            (c.args as { locator?: { book?: string }; firstReadSession?: string }).locator?.book === anchors.id &&
+            Boolean((c.args as { firstReadSession?: string }).firstReadSession),
+        ),
+      ).toBe(true);
       await expect.poll(() =>
         page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book)),
       ).toContain(anchors.id);
+      const anchorsOpenedAfter = await page.evaluate(
+        (id) => (JSON.parse(sessionStorage.getItem("mock-library") ?? "[]") as { book: string; last_opened_at: number | null }[]).find((b) => b.book === id)?.last_opened_at ?? null,
+        anchors.id,
+      );
+      expect(anchorsOpenedAfter).not.toBeNull();
     });
   }
+
+  test("WP4.2c 1：已有历史书籍仅预览主页不改 last_opened_at 与旧位置、重启保留原书；真正阅读短页立即提交首次阅读并可重启恢复", async ({ page }) => {
+    const anchors = BOOKS[1]!;
+    const h = await setup(page, { shell: "phone", open: false });
+    await onTop(page, "library");
+    // 先真正阅读 Anchors 至 Photo notes（/chapter.htm），建立旧历史。
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: "Photo notes" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Chapter");
+    await expect.poll(() =>
+      page.evaluate((id) => (JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id] as { path?: string } | undefined)?.path ?? null, anchors.id),
+    ).toBe("/chapter.htm");
+    const anchorsOldTime = await page.evaluate(
+      (id) => (JSON.parse(sessionStorage.getItem("mock-library") ?? "[]") as { book: string; last_opened_at: number | null }[]).find((b) => b.book === id)?.last_opened_at ?? null,
+      anchors.id,
+    );
+    expect(anchorsOldTime).not.toBeNull();
+    // 回到书库，再真正阅读 Signal Station 至 Beacon，使其成为更新的最近阅读。
+    await page.getByRole("button", { name: "返回Anchors", exact: true }).click();
+    await onTop(page, "book");
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "toc");
+    await screen(page, "toc").getByRole("button", { name: "Beacon" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Beacon");
+    await expect.poll(() =>
+      page.evaluate((id) => (JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id] as { path?: string } | undefined)?.path ?? null, signal.id),
+    ).toBe("/beacon.htm");
+    // 真正关闭后台 Chapter 标签，保留它的阅读记录和前台 Beacon。由应用自己写快照，
+    // 避免先恢复两本书更新旧时间，或篡改 sessionStorage 后又被退出快照覆盖。
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await shown(h, "Beacon");
+    await page.getByRole("tab", { name: /Chapter/ }).getByRole("button", { name: /关闭标签/ }).click({ force: true });
+    await expect(page.getByRole("tab")).toHaveCount(1);
+    await expect(page.getByRole("tab", { selected: true })).toContainText("Beacon");
+    await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]))
+      .toMatchObject({ active: 0, tabs: [{ book: signal.id, locator: { path: "/beacon.htm" } }] });
+    await page.setViewportSize(PHONE);
+    await page.reload();
+    await onTop(page, "library");
+    expect(await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["phone.recentPages"]?.[0]))
+      .toMatchObject({ book: signal.id, path: "/beacon.htm" });
+    await expect(page.getByTestId("phone-resume")).toContainText("Signal Station");
+    await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "open_book").map((c) => (c.args as { path: string }).path)).toEqual([signal.file]);
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await expect(screen(page, "book").getByRole("button", { name: /继续阅读/ })).toBeEnabled();
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    const afterPreviewTime = await page.evaluate(
+      (id) => (JSON.parse(sessionStorage.getItem("mock-library") ?? "[]") as { book: string; last_opened_at: number | null }[]).find((b) => b.book === id)?.last_opened_at ?? null,
+      anchors.id,
+    );
+    expect(afterPreviewTime).toBe(anchorsOldTime);
+    expect(await page.evaluate((id) => JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id]?.path, anchors.id)).toBe("/chapter.htm");
+    expect((await h.ipc()).filter((c) => c.command === "open_book").at(-1)?.args).toMatchObject({
+      expectedBook: anchors.id, recordOpen: false, path: anchors.file, locator: { book: anchors.id, path: "/chapter.htm" },
+    });
+    expect((await h.ipc()).filter((c) => c.command === "position_set")).toHaveLength(0);
+    const savedBeforeEnter = await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]);
+    expect(savedBeforeEnter?.tabs?.map((t: { book: string }) => t.book)).toEqual([signal.id]);
+    await expect(page.getByTestId("phone-resume")).toContainText("Signal Station");
+    // 再真正进入 Anchors（无滚动短页 Introduction）：立即以 firstReadSession 提交并刷新时间与快照，重启恢复。
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: "Introduction" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    await expect.poll(() =>
+      page.evaluate((id) => (JSON.parse(sessionStorage.getItem("mock-library") ?? "[]") as { book: string; last_opened_at: number | null }[]).find((b) => b.book === id)?.last_opened_at ?? 0, anchors.id),
+    ).toBeGreaterThan(anchorsOldTime!);
+    expect((await h.ipc()).find((c) => c.command === "position_set")?.args).toMatchObject({
+      firstReadSession: expect.any(String), locator: { book: anchors.id, path: "/index.htm" },
+    });
+    await expect.poll(() =>
+      page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book)),
+    ).toContain(anchors.id);
+    await page.reload();
+    await onTop(page, "library");
+    await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "open_book").map((c) => (c.args as { path: string }).path)).toContain(anchors.file);
+  });
+
+  test("WP4.2c 2：首次阅读 storage 失败重试、在途延迟切书不覆盖他书，且后续普通写省略 firstReadSession", async ({ page }) => {
+    const anchors = BOOKS[1]!;
+    const big = BOOKS[2]!;
+    const h = await setup(page, { shell: "phone", open: false });
+    await onTop(page, "library");
+    // 1) 注入一次 storage 失败：首次阅读不得降级为普通写入，必须用原 firstReadSession 重试并成功。
+    await page.evaluate(() => {
+      (window as unknown as Record<string, unknown>).__failPositionQueue = ["storage"];
+    });
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Anchors");
+    await expect.poll(async () =>
+      (await h.ipc()).filter((c) => c.command === "position_set" && (c.args as { locator?: { book?: string } }).locator?.book === anchors.id).length,
+    ).toBeGreaterThanOrEqual(2);
+    const anchorPosCalls = (await h.ipc())
+      .filter((c) => c.command === "position_set" && (c.args as { locator?: { book?: string } }).locator?.book === anchors.id)
+      .map((c) => c.args as { firstReadSession?: string });
+    expect(anchorPosCalls[0]?.firstReadSession).toBeTruthy();
+    expect(anchorPosCalls[1]?.firstReadSession).toBe(anchorPosCalls[0]?.firstReadSession);
+    // 成功后导航到下一页：后续普通写入必须省略 firstReadSession。
+    await page.getByTestId("phone-endnav").getByRole("button", { name: /Photo notes/ }).click();
+    await shown(h, "Chapter");
+    await expect.poll(async () => {
+      const writes = await page.evaluate(() => (window as unknown as { __positionWrites: { locator: { book: string; path: string }; firstReadSession: string | null }[] }).__positionWrites);
+      return writes.find((w) => w.locator.book === anchors.id && w.locator.path === "/chapter.htm") ?? null;
+    }).toMatchObject({ firstReadSession: null });
+    // 2) 挂起第三本书 Big Contents 的首次提交，在途期间仍排除出 session.tabs，释放后提交且不影响 Anchors。
+    await page.getByRole("button", { name: "返回Anchors", exact: true }).click();
+    await onTop(page, "book");
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await onTop(page, "library");
+    const release = await holdPositions(page);
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Big Contents/ }).click();
+    await onTop(page, "book");
+    await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+    await onTop(page, "reader");
+    await shown(h, "Signal Station");
+    await expect.poll(async () =>
+      (await h.ipc()).some((c) => c.command === "position_set" && (c.args as { locator?: { book?: string }; firstReadSession?: string }).locator?.book === big.id && Boolean((c.args as { firstReadSession?: string }).firstReadSession)),
+    ).toBe(true);
+    // 在途尚未成功：Big Contents 不得进入 session.tabs，也不得覆盖 Anchors 的已存位置。
+    const snapInFlight = await page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book));
+    expect(snapInFlight).toEqual([anchors.id]);
+    await release();
+    await expect.poll(() =>
+      page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book)),
+    ).toEqual([anchors.id, big.id]);
+    const anchorPosAfter = await page.evaluate((id) => (JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id] as { path?: string } | undefined)?.path ?? null, anchors.id);
+    expect(anchorPosAfter).toBe("/chapter.htm");
+  });
+
+  test("WP4.2c 3：预览书籍主页后展开至宽屏，无滚动短页立即提交首次阅读，后续导航省略 firstReadSession 并支持重启恢复", async ({ page }) => {
+    const anchors = BOOKS[1]!;
+    const h = await setup(page, { shell: "phone", open: false });
+    await onTop(page, "library");
+    await screen(page, "library").getByLabel("全部书籍").getByRole("button", { name: /^Anchors/ }).click();
+    await onTop(page, "book");
+    await expect(screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ })).toBeEnabled();
+    expect((await h.ipc()).filter((c) => c.command === "position_set")).toHaveLength(0);
+    // 直接展开至宽屏（未点“开始阅读”）：宽屏正文可见并就绪后立即无滚动提交首次阅读。
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await expect(page.getByTestId("app")).toBeVisible();
+    await shown(h, "Anchors");
+    await expect.poll(async () => {
+      const writes = await page.evaluate(() => (window as unknown as { __positionWrites: { locator: { book: string; path: string }; firstReadSession: string | null }[] }).__positionWrites);
+      return writes.find((w) => w.locator.book === anchors.id && w.firstReadSession !== null) ?? null;
+    }).not.toBeNull();
+    await expect.poll(() =>
+      page.evaluate(() => (JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs ?? []).map((t: { book: string }) => t.book)),
+    ).toEqual([anchors.id]);
+    // 宽屏内继续导航：后续写入省略 firstReadSession，重启后恢复到新页面。
+    await openToc(page, null, "Photo notes");
+    await shown(h, "Chapter");
+    await expect.poll(async () => {
+      const writes = await page.evaluate(() => (window as unknown as { __positionWrites: { locator: { book: string; path: string }; firstReadSession: string | null }[] }).__positionWrites);
+      return writes.find((w) => w.locator.book === anchors.id && w.locator.path === "/chapter.htm") ?? null;
+    }).toMatchObject({ firstReadSession: null });
+    await page.reload();
+    await shown(h, "Chapter");
+    await expect(page.getByRole("tab", { selected: true })).toHaveText("Chapter");
+    await expect(page.getByRole("button", { name: "切换书" })).toContainText("Anchors");
+    expect((await h.ipc()).filter((c) => c.command === "open_book").map((c) => c.args)).toEqual([
+      { path: anchors.file, expectedBook: anchors.id, locator: expect.objectContaining({ book: anchors.id, path: "/chapter.htm" }) },
+    ]);
+  });
+
+  test("WP4.2c 4：同书首次写挂起，另开 Beacon 再回原标签读 Logbook，旧位置不能抢回", async ({ page }) => {
+    const h = await setup(page, { shell: "phone", open: false });
+    await previewHome(page, "Signal Station");
+    const release = await holdPositions(page);
+    await page.setViewportSize({ width: 1100, height: 800 });
+    await shown(h, "Signal Station");
+    await expect.poll(() => positionCalls(h)).toMatchObject([
+      { firstReadSession: expect.any(String), locator: { book: signal.id, path: "/index.htm" } },
+    ]);
+    await openToc(page, "Signal Station", "Beacon", [MOD]);
+    await shown(h, "Beacon");
+    // 等实际采集到 Beacon 的位置。此时快照只能包含普通标签，切换会触发该书立即写入。
+    await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]))
+      .toMatchObject({ tabs: [{ book: signal.id, locator: { path: "/beacon.htm", progress: expect.any(Number) } }] });
+    await page.getByRole("tab", { name: /Signal Station/ }).click();
+    await shown(h, "Signal Station");
+    await openToc(page, "Signal Station", "Logbook");
+    await shown(h, "Logbook");
+    await expect(page.getByRole("tab", { selected: true })).toHaveText("Logbook");
+    expect(await positionCalls(h)).toHaveLength(1);
+    await release();
+    await expect.poll(() => page.evaluate(id => JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id]?.path, signal.id))
+      .toBe("/log.htm");
+    const calls = await positionCalls(h);
+    expect(calls.slice(1).every(c => !("firstReadSession" in c) && c.locator.path === "/log.htm")).toBe(true);
+    await page.reload();
+    await shown(h, "Logbook");
+    await expect(page.getByRole("tab", { selected: true })).toHaveText("Logbook");
+    await expect(page.getByRole("tab", { name: /Beacon/ })).toHaveCount(1);
+  });
+
+  for (const code of ["session_closed", "invalid_input", "not_found"]) {
+    test(`WP4.2c 5：首次提交收到 ${code} 后，翻页、退出和重启都不重发或转为普通写`, async ({ page }) => {
+      const h = await setup(page, { shell: "phone", open: false });
+      const resume = await previewHome(page);
+      await page.evaluate(error => { (window as unknown as Record<string, unknown>).__failPositionQueue = [error]; }, code);
+      await resume.click();
+      await shown(h, "Anchors");
+      await expect.poll(() => positionCalls(h)).toHaveLength(1);
+      await page.getByTestId("phone-endnav").getByRole("button", { name: /Photo notes/ }).click();
+      await shown(h, "Chapter");
+      await page.getByRole("button", { name: "返回Anchors", exact: true }).click();
+      await page.getByRole("button", { name: "返回书库", exact: true }).click();
+      await onTop(page, "library");
+      await expect(page.getByTestId("phone-resume")).toHaveCount(0);
+      await page.evaluate(() => window.dispatchEvent(new Event("pagehide")));
+      expect(await positionCalls(h)).toMatchObject([{ firstReadSession: expect.any(String), locator: { path: "/index.htm" } }]);
+      await page.reload();
+      await onTop(page, "library");
+      await expect(screen(page, "library").getByRole("button", { name: /^Anchors/ })).toContainText("还没有读过");
+      expect((await h.ipc()).filter(c => c.command === "open_book")).toEqual([]);
+      const settings = await page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}"));
+      expect(settings["session.tabs"]?.tabs ?? []).toEqual([]);
+      expect(settings["phone.recentPages"] ?? []).toEqual([]);
+    });
+  }
+
+  for (const action of ["pagehide", "reload"]) {
+    test(`WP4.2c 6：storage 回滚等待期触发 ${action}，同会话立即提交短页并恢复`, async ({ page }) => {
+      const anchors = BOOKS[1]!;
+      const h = await setup(page, { shell: "phone", open: false });
+      const resume = await previewHome(page);
+      await page.evaluate(event => {
+        const w = window as unknown as {
+          __failPositionQueue: string[];
+          __ipcLog: { command: string; args: PositionCall }[];
+          chimeraInvoke: (command: string, args: unknown) => Promise<unknown>;
+        };
+        w.__failPositionQueue = ["storage"];
+        const invoke = w.chimeraInvoke;
+        w.chimeraInvoke = async (command, args) => {
+          try {
+            return await invoke(command, args);
+          } catch (error) {
+            if (command === "position_set") {
+              // 在回滚回执的下一轮事件中退出，早于首次重试定时器。
+              setTimeout(() => {
+                sessionStorage.setItem("rollback", event);
+                if (event === "reload") location.reload();
+                else {
+                  window.dispatchEvent(new Event("pagehide"));
+                  const calls = w.__ipcLog.filter(c => c.command === "position_set");
+                  sessionStorage.setItem("same-session", String(calls.length === 2 &&
+                    !!calls[0]?.args.firstReadSession && calls[0].args.firstReadSession === calls[1]?.args.firstReadSession));
+                }
+              }, 0);
+            }
+            throw error;
+          }
+        };
+      }, action);
+      if (action === "reload") {
+        await Promise.all([page.waitForEvent("load"), resume.click()]);
+      } else {
+        await resume.click();
+        await shown(h, "Anchors");
+        await expect.poll(() => page.evaluate(() => sessionStorage.getItem("same-session"))).toBe("true");
+        await page.reload();
+      }
+      await onTop(page, "library");
+      expect(await page.evaluate(() => sessionStorage.getItem("rollback"))).toBe(action);
+      await expect.poll(async () => (await h.ipc()).filter(c => c.command === "open_book").map(c => c.args)).toMatchObject([
+        { path: anchors.file, expectedBook: anchors.id, locator: { book: anchors.id, path: "/index.htm" } },
+      ]);
+      expect(await page.evaluate(id => JSON.parse(sessionStorage.getItem("mock-positions") ?? "{}")[id]?.path, anchors.id))
+        .toBe("/index.htm");
+    });
+  }
+
+  test("WP4.2c 7：预载后登记另一本书不撤销原资格，直接选非默认页立即提交", async ({ page }) => {
+    const h = await setup(page, { shell: "phone", open: false });
+    await previewHome(page);
+    await page.getByRole("button", { name: "返回书库", exact: true }).click();
+    await screen(page, "library").getByRole("button", { name: "添加书籍", exact: true }).click();
+    await expect.poll(async () => (await h.ipc()).find(c => c.command === "library_add")?.args).toEqual({ path: signal.file });
+    await previewHome(page);
+    await screen(page, "book").getByRole("button", { name: "Photo notes" }).click();
+    await shown(h, "Chapter");
+    await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings") ?? "{}")["session.tabs"]?.tabs), { timeout: 950 })
+      .toMatchObject([{ book: BOOKS[1]!.id, locator: { path: "/chapter.htm" } }]);
+    expect((await positionCalls(h))[0]).toMatchObject({ firstReadSession: expect.any(String), locator: { path: "/chapter.htm" } });
+    expect((await h.ipc()).filter(c => c.command === "open_book")).toHaveLength(1);
+  });
 
   test("三轮回归 2：跨书连续系统返回裁掉 trail 后退出再重进，切回 Signal Station 前进不得回旧 Beacon", async ({ page }) => {
     const h = await setup(page, { shell: "phone" });

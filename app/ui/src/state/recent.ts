@@ -17,7 +17,7 @@ import { sectionPath } from "../lib/sitemap";
 import { useReadingSurface } from "../reader/surface";
 import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
-import { useSettings, type SavedRecentPage } from "./settings";
+import { flushSettings, useSettings, type SavedRecentPage } from "./settings";
 import { currentShell } from "./shell";
 import { isPreviewTab, useTabs, type Tab } from "./tabs";
 
@@ -122,10 +122,8 @@ interface RecentState {
   activated: Readonly<Record<string, number>>;
   /** 标签最近一次激活的时间（毫秒），用于和记录一起排序。 */
   activatedAt: Readonly<Record<string, number>>;
-  /** 仅在手机书籍主页后台预加载、尚未在阅读容器可见过的标签：不进入最近页面，也不取代“继续阅读”。 */
+  /** 仅在手机后台加载、尚未在阅读容器可见过的标签：不进入最近页面，也不取代“继续阅读”。 */
   unviewed: ReadonlySet<string>;
-  /** 仅因书籍主页预加载而触发 open_book 的书 -> 预加载前的真实 last_opened_at（从未读过为 null）。真正进入阅读后清除。 */
-  preloadedOpenedAt: ReadonlyMap<string, number | null>;
 }
 
 export const useRecent = create<RecentState>(() => ({
@@ -133,26 +131,7 @@ export const useRecent = create<RecentState>(() => ({
   activated: {},
   activatedAt: {},
   unviewed: new Set(),
-  preloadedOpenedAt: new Map(),
 }));
-
-/** 登记一本书仅为查看书籍主页而预加载（记下预加载前真实的 last_opened_at，未曾读过为 null）。 */
-export function markBookPreloaded(book: string, prevOpenedAt: number | null) {
-  const cur = useRecent.getState();
-  if (cur.preloadedOpenedAt.has(book) || cur.pages.some((p) => p.book === book)) return;
-  const next = new Map(cur.preloadedOpenedAt);
-  next.set(book, prevOpenedAt);
-  useRecent.setState({ preloadedOpenedAt: next });
-}
-
-/** 书在阅读容器真正可见后解除预加载标记。 */
-export function clearBookPreloaded(book: string) {
-  const cur = useRecent.getState().preloadedOpenedAt;
-  if (!cur.has(book)) return;
-  const next = new Map(cur);
-  next.delete(book);
-  useRecent.setState({ preloadedOpenedAt: next });
-}
 
 /** 标签当前页的查询串（含会话凭证的查询不记录）。 */
 function tabQuery(tab: Tab): string | null | undefined {
@@ -266,7 +245,8 @@ export function watchRecent(now: () => number = Date.now): () => void {
   const check = () => {
     const { tabs, activeId } = useTabs.getState();
     const active = tabs.find((t) => t.id === activeId);
-    if (!active) return;
+    // 预载会话首次阅读提交成功前排除出最近页面。
+    if (!active || isPreviewTab(active)) return;
     const page = pageOfTab(active, now());
     if (!page) return;
     const key = keyOf(page);
@@ -291,7 +271,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
   };
   const offTabs = useTabs.subscribe((s, prev) => {
     if (s.tabs !== prev.tabs) {
-      const prevIds = new Set(prev.tabs.map((t) => t.id));
+      const prevById = new Map(prev.tabs.map((t) => [t.id, t]));
       const liveIds = new Set(s.tabs.map((t) => t.id));
       const surface = useReadingSurface.getState();
       const curUnviewed = useRecent.getState().unviewed;
@@ -302,12 +282,14 @@ export function watchRecent(now: () => number = Date.now): () => void {
           nextUnviewed.delete(id);
         }
       }
-      if (currentShell() === "phone") {
-        for (const t of s.tabs) {
-          if (!prevIds.has(t.id) && !(surface.visible && surface.tabId === t.id)) {
-            nextUnviewed ??= new Set(curUnviewed);
-            nextUnviewed.add(t.id);
-          }
+      for (const t of s.tabs) {
+        const before = prevById.get(t.id);
+        if (before && isPreviewTab(before) && !isPreviewTab(t) && (nextUnviewed ?? curUnviewed).has(t.id)) {
+          nextUnviewed ??= new Set(curUnviewed);
+          nextUnviewed.delete(t.id);
+        } else if (!before && currentShell() === "phone" && !(surface.visible && surface.tabId === t.id && !isPreviewTab(t))) {
+          nextUnviewed ??= new Set(curUnviewed);
+          nextUnviewed.add(t.id);
         }
       }
       if (nextUnviewed) useRecent.setState({ unviewed: nextUnviewed });
@@ -318,8 +300,7 @@ export function watchRecent(now: () => number = Date.now): () => void {
   const offSurface = useReadingSurface.subscribe((s, prev) => {
     if (s.visible && s.tabId) {
       const tab = useTabs.getState().tabs.find((t) => t.id === s.tabId);
-      if (tab) clearBookPreloaded(tab.bookId);
-      if (useRecent.getState().unviewed.has(s.tabId)) {
+      if (tab && !isPreviewTab(tab) && useRecent.getState().unviewed.has(s.tabId)) {
         const next = new Set(useRecent.getState().unviewed);
         next.delete(s.tabId);
         useRecent.setState({ unviewed: next });
@@ -327,7 +308,11 @@ export function watchRecent(now: () => number = Date.now): () => void {
     }
     if (s.visible !== prev.visible || s.tabId !== prev.tabId) check();
   });
-  const offHide = () => flushRecent();
+  const offHide = () => {
+    // 最近页先写入设置队列再提交。App 的 pagehide 监听可能已先行清空上一批设置。
+    flushRecent();
+    void flushSettings();
+  };
   window.addEventListener("pagehide", offHide);
   return () => {
     offSettings();
@@ -345,5 +330,5 @@ export function resetRecent() {
   persistTimer = null;
   lastPersisted = "";
   activationSeq = 0;
-  useRecent.setState({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set(), preloadedOpenedAt: new Map() });
+  useRecent.setState({ pages: [], activated: {}, activatedAt: {}, unviewed: new Set() });
 }

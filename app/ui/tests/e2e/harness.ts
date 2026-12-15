@@ -181,8 +181,17 @@ function mockIpc(data: {
   type Book = (typeof data.books)[number];
   const w = window as unknown as Record<string, unknown>;
   const log: { command: string; args: unknown }[] = [];
+  const positionWrites: { locator: unknown; firstReadSession: string | null }[] = [];
   w.__ipcLog = log;
+  w.__positionWrites = positionWrites;
   const sessions = new Map<string, { book: Book; base: string }>();
+  const previewSessions = new Map<string, { book: string; file: string; stale: boolean }>();
+  // 仅同书或同路径的登记变化会撤销预载资格。移出后再登记到原址也不能复活旧会话。
+  function invalidatePreviews(book: string, file: string) {
+    for (const preview of previewSessions.values()) {
+      if (preview.book === book || preview.file === file) preview.stale = true;
+    }
+  }
   // 设置、书签、位置、目录展开存在 sessionStorage 中：同一测试内重新加载页面（模拟重启应用）后仍在。
   const store = <T,>(key: string, fallback: T): T => JSON.parse(sessionStorage.getItem(key) ?? "null") ?? fallback;
   const save = (key: string, value: unknown) => sessionStorage.setItem(key, JSON.stringify(value));
@@ -215,13 +224,14 @@ function mockIpc(data: {
     book.pages.find(p => p === path) ?? book.pages.find(p => p.toLowerCase() === path.toLowerCase());
   function register(book: Book, reading: boolean) {
     const old = library.find(b => b.book === book.id) ?? allBooks.find(b => b.book === book.id)!;
+    if (!reading || old.file !== book.file) invalidatePreviews(book.id, book.file);
     const updated = { ...old, file: book.file, last_opened_at: reading ? 1_800_000_000 + seq : old.last_opened_at };
     const keep = library.filter(b => b.book !== book.id && b.file !== book.file);
     library.splice(0, library.length, ...keep, updated);
     save("mock-library", library);
     return updated;
   }
-  const open = (book: Book, locator: Mark["locator"] | null = null, fork = false) => {
+  const open = (book: Book, locator: Mark["locator"] | null = null, fork = false, preview = false) => {
     seq += 1;
     sessionStorage.setItem("mock-seq", String(seq));
     const token = `TOKEN${seq}`.padEnd(43, "x");
@@ -230,8 +240,9 @@ function mockIpc(data: {
     sessions.set(session, { book, base });
     tokens.set(session, token);
     pending.push(registry("open", token, book.id));
-    // open_book 在返回前提交路径和阅读时间。fork 和关闭只操作会话，不会重新登记或撤销登记。
-    if (!fork) register(book, true);
+    // open_book 在返回前提交路径和阅读时间；recordOpen:false 仅预载，保留原时间与位置。fork 和关闭只操作会话。
+    if (!fork && !preview) register(book, true);
+    if (preview) previewSessions.set(session, { book: book.id, file: book.file, stale: false });
     return {
       info: { schema_version: 1, book: book.id, file: book.file, title: book.title, default_topic: book.defaultPage, lcid: 1033, encoding: "utf-8", entry_count: 10, keyword_count: book.index.length },
       session,
@@ -291,7 +302,10 @@ function mockIpc(data: {
     library_list: () => ({ schema_version: 1, books: structuredClone(library) }),
     library_remove: (a) => {
       const i = library.findIndex((l) => l.book === a.book);
-      if (i >= 0) library.splice(i, 1);
+      if (i >= 0) {
+        invalidatePreviews(library[i]!.book, library[i]!.file);
+        library.splice(i, 1);
+      }
       save("mock-library", library);
       return null;
     },
@@ -303,15 +317,22 @@ function mockIpc(data: {
     },
     open_book: (a) => {
       const locator = a.locator as Mark["locator"] | undefined;
+      const recordOpen = a.recordOpen !== false;
+      if (!recordOpen && !a.expectedBook) return fail("invalid_input");
       if (a.expectedBook && locator && locator.book !== a.expectedBook) return fail("invalid_input");
       const book = byFile(a.path);
       if (a.expectedBook && a.expectedBook !== book.id) return fail("invalid_input");
-      if (!locator) return open(book);
+      if (!recordOpen) {
+        const registered = library.find((l) => l.book === book.id);
+        if (!registered || registered.file !== book.file) return fail("not_found");
+      }
+      if (!locator) return open(book, null, false, !recordOpen);
       const path = canonicalPath(book, locator.path);
       if (!path || locator.book !== book.id) return fail("not_found");
-      return open(book, { ...locator, path });
+      return open(book, { ...locator, path }, false, !recordOpen);
     },
     close_session: (a) => {
+      previewSessions.delete(a.session as string);
       if (!sessions.delete(a.session as string)) fail("session_closed");
       pending.push(registry("close", tokens.get(a.session as string) ?? ""));
       return null;
@@ -390,9 +411,24 @@ function mockIpc(data: {
     },
     position_get: (a) => positions[a.book as string] ?? null,
     position_set: (a) => {
-      const locator = a.locator as { book: string };
+      const locator = a.locator as { book: string; path?: string };
+      const firstReadSession = a.firstReadSession as string | undefined;
+      if (!locator || typeof locator.book !== "string" || typeof locator.path !== "string") return fail("invalid_input");
+      if (firstReadSession !== undefined) {
+        if (!sessions.has(firstReadSession)) return fail("session_closed");
+        const preview = previewSessions.get(firstReadSession);
+        if (!preview || preview.book !== locator.book) return fail("invalid_input");
+        const registered = library.find((l) => l.book === preview.book);
+        if (!registered || registered.file !== preview.file || preview.stale) return fail("not_found");
+        previewSessions.delete(firstReadSession);
+        seq += 1;
+        sessionStorage.setItem("mock-seq", String(seq));
+        const target = data.books.find((b) => b.id === preview.book)!;
+        register({ ...target, file: registered.file }, true);
+      }
       positions[locator.book] = locator;
       save("mock-positions", positions);
+      positionWrites.push({ locator: structuredClone(locator), firstReadSession: firstReadSession ?? null });
       return null;
     },
     toc_expansion_get: (a) => expansion[a.book as string] ?? [],
@@ -440,8 +476,13 @@ function mockIpc(data: {
     const h = handlers[command];
     if (!h) throw { code: "internal" };
     if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
+    if (command === "position_set" && w.__holdPosition) await w.__holdPosition;
     const delay = delays()[command];
     if (delay) await new Promise((r) => setTimeout(r, delay));
+    if (command === "position_set" && Array.isArray(w.__failPositionQueue) && w.__failPositionQueue.length > 0) {
+      const queued = (w.__failPositionQueue as string[]).shift();
+      if (queued) throw { code: queued };
+    }
     const failure = failures()[command];
     if (failure) throw { code: failure };
     const result = structuredClone(await h(args));
