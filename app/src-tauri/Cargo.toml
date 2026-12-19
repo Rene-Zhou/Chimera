@@ -10,7 +10,7 @@ name = "chimera_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["custom-protocol"]
+default = ["custom-protocol", "mobile-reader-runtime"]
 custom-protocol = ["tauri/custom-protocol"]
 smoke = ["dep:webkit2gtk"]
 mobile-reader-test-host = []

@@ -6,9 +6,9 @@ use std::sync::Mutex;
 use std::thread::JoinHandle;
 
 mod abi;
-#[cfg(chimera_reading_flow)]
+#[cfg(chimera_mobile_reader)]
 mod flow;
-#[cfg(chimera_reading_flow)]
+#[cfg(chimera_mobile_reader)]
 pub(crate) use flow::connect;
 #[cfg(all(
     target_abi = "sim",

@@ -229,6 +229,48 @@ impl Host {
 }
 
 #[test]
+fn memory_pressure_preserves_active_work_and_pending_window_events() {
+    for platform in [Platform::Ios, Platform::Android] {
+        let (mut h, s) = fixture(platform);
+        h.trim_memory(0).unwrap();
+        let id = h.attach(mount(&s));
+        h.trim_memory(0).unwrap();
+        h.load(1);
+        let b = h.binding();
+        let p = h.reader.submit(b, 1, "GET", &h.adapter.url, None).unwrap();
+        p.wait_ready(5 * SECOND).unwrap();
+        h.save(0, SECOND).unwrap();
+        assert_eq!(h.trim_memory(1), Err(ApiError::SessionClosed));
+        h.trim_memory(0).unwrap();
+        assert_eq!(
+            h.reader.claim_head(p.ticket).unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(matches!(
+            h.reader.read_chunk(p.ticket, &mut [0; 16]),
+            Some(Read::Ready(16))
+        ));
+        h.reader.release(p.ticket);
+        let batch = h.drain();
+        assert_eq!(batch[0]["kind"], "save");
+        assert_eq!(
+            batch[1],
+            json!({"kind":"layout","current":id,"seq":1,"visible":false})
+        );
+        h.batch(0, json!({"kind":"save","id":batch[0]["id"],"saved":true}));
+        h.lost(b);
+        h.trim_memory(0).unwrap();
+        assert!(matches!(h.mount(0, mount(&s)), Err(ApiError::Busy)));
+        h.destroyed(b);
+        h.trim_memory(0).unwrap();
+        assert_eq!(h.drain(), json!([{"kind":"closed","current":id}]));
+        h.sessions.clear();
+        assert_eq!(h.trim_memory(0), Err(ApiError::SessionClosed));
+        h.stop();
+    }
+}
+
+#[test]
 fn both_platforms_share_session_and_worker_without_opening_main() {
     for platform in [Platform::Ios, Platform::Android] {
         let (mut h, s) = fixture(platform);

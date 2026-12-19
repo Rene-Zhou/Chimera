@@ -99,6 +99,51 @@ fn only_a_matching_live_reader_can_confirm_readiness() {
 }
 
 #[test]
+fn benchmark_default_page_is_readable_only_through_the_native_binding() {
+    use std::path::{Path, PathBuf};
+
+    let path = std::env::var_os("CHIMERA_BENCHMARK_CHM")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("CHIMERA_CORPUS_C")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/corpus-c")
+                })
+                .join("DND.26.09.13.chm")
+        });
+    if !path.is_file() {
+        return;
+    }
+    let book = Arc::new(Book::open(&path).unwrap());
+    let mut page = book.default_page().unwrap();
+    page.fragment = None;
+    let resource = page.url("").unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let sessions = window(platform);
+        let backend = reader(&sessions, platform);
+        let _lease = backend.adapter_ready(&sessions, 0).unwrap();
+        let session = sessions
+            .open(book.clone(), sessions.open_permit().unwrap(), None)
+            .unwrap();
+        let url = page.url(&session.base).unwrap();
+        assert!(!sessions.allows_navigation(&url));
+        let req = Request::builder().uri(url).body(Vec::new()).unwrap();
+        assert_eq!(sessions.serve(MAIN, &req, false).status(), 501);
+        let binding = backend.bind(0, &session).unwrap();
+        let ticket = request(&backend, binding, &session, 1, &resource);
+        assert_eq!(backend.claim_head(ticket).unwrap().status(), 200);
+        assert!(matches!(
+            backend.read_chunk(ticket, &mut [0; 16]),
+            Some(Poll::Ready(16))
+        ));
+        backend.release(ticket);
+        sessions.close(&session.token).unwrap();
+        backend.shutdown().join().unwrap();
+    }
+}
+
+#[test]
 fn native_pages_use_only_reader_origins_and_no_desktop_cache() {
     for platform in [Platform::Ios, Platform::Android] {
         let sessions = window(platform);

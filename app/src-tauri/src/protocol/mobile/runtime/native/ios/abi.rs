@@ -65,16 +65,16 @@ fn event(key: Key, op: u32, bytes: &mut [u8], len: usize) -> Option<i32> {
     match op {
         1 => return ios_boot(std::str::from_utf8(&bytes[..len]).ok()?).then_some(0),
         12 => return join().ok().map(|_| 0),
-        #[cfg(chimera_reading_flow)]
+        #[cfg(chimera_mobile_reader)]
         14 => return flow::install(key.generation).ok().map(|_| 0),
-        #[cfg(chimera_reading_flow)]
+        #[cfg(chimera_mobile_reader)]
         15 => return flow::retire(key.generation).ok().map(|_| 0),
         20..=25 => return resources::call(key, op, bytes, len),
         _ => {}
     }
     let text = std::str::from_utf8(&bytes[..len]).ok()?;
     with_host(|host| {
-        #[cfg(chimera_reading_flow)]
+        #[cfg(chimera_mobile_reader)]
         if b.instance == 0 && b.document == 1 && b.load == 1 {
             match op {
                 2 => host.checked(b, Some(text))?,
@@ -105,6 +105,9 @@ fn event(key: Key, op: u32, bytes: &mut [u8], len: usize) -> Option<i32> {
             10 => host.focus(key.generation, key.number != 0)?,
             11 => host.save(key.generation, Duration::from_millis(key.number.min(1000)))?,
             13 => host.back(key.generation, Duration::from_millis(key.number.min(1000)))?,
+            16 if len == 0 && key.instance == 0 && key.document == 0 && key.load == 0 => {
+                host.trim_memory(key.generation)?;
+            }
             _ => return Err(UNAVAILABLE),
         }
         Ok(0)

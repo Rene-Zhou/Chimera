@@ -190,7 +190,7 @@ impl Dispatch {
     }
 
     /// 在上次主窗口的后台清空结束后才能固定下一次预检的代次。
-    #[cfg(any(chimera_reading_flow, test))]
+    #[cfg(any(chimera_mobile_reader, test))]
     pub(crate) fn preflight_generation(&self) -> ApiResult<u64> {
         let slot = self.0.installed.try_lock().map_err(|_| ApiError::Busy)?;
         if slot.clearing || slot.active.is_some() {

@@ -1,4 +1,4 @@
-//! 独立联调包。Swift 只借用本地 main 的 WKWebView，预检回调不接受 WebView 指针。
+//! Swift 只借用本地 main 的 WKWebView，预检回调不接受 WebView 指针。
 use super::*;
 use crate::reader_commands::Dispatch;
 use std::ffi::c_void;
@@ -57,13 +57,6 @@ pub(super) fn install(generation: u64) -> ApiResult<()> {
     if startup.dispatch.preflight_generation()? != generation {
         return Err(UNAVAILABLE);
     }
-    // UIKit 已核对专用 bundle。只在本应用 Documents 新建公开样本，不登记书库或预选文件。
-    let home = startup.app.path().home_dir().map_err(|_| ApiError::Io)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        if publish_sample(&home).is_err() {
-            eprintln!("Chimera reading flow: sample unavailable");
-        }
-    });
     start(startup.sessions)?;
     OWNER.with(|slot| slot.replace(Some(generation)));
     with_host(|host| {
@@ -83,27 +76,6 @@ pub(super) fn install(generation: u64) -> ApiResult<()> {
             Ok(())
         })
     })
-}
-
-fn publish_sample(home: &std::path::Path) -> std::io::Result<()> {
-    use crate::book::SAMPLE;
-    use std::io::Write;
-    let dir = home.join("Documents");
-    if !dir.symlink_metadata()?.is_dir() {
-        return Err(std::io::ErrorKind::PermissionDenied.into());
-    }
-    let path = dir.join("basic-utf8.chm");
-    let mut file = match std::fs::File::create_new(&path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    file.write_all(SAMPLE)?;
-    file.sync_all()?;
-    if std::fs::read(&path)? != SAMPLE {
-        return Err(std::io::ErrorKind::InvalidData.into());
-    }
-    Ok(())
 }
 
 pub(super) fn retire(generation: u64) -> ApiResult<()> {
