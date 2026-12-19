@@ -84,6 +84,28 @@ class Aggregation(unittest.TestCase):
         self.assertEqual((item["n"], item["failed"], item["status"]), (20, 1, "unmeasured"))
         self.assertIsNone(item["value"])
 
+    def test_host_samples_and_partial_failures(self):
+        data = timing("first_index", 1) + timing("indexed_search", 1234) * 20
+        metrics = perf.timings(data.replace("\n", "\r\n"))
+        self.assertEqual(metrics["cold_readable"]["status"], "unmeasured")
+        self.assertEqual(metrics["first_index"]["value"], 0.001)
+        self.assertEqual(metrics["indexed_search"]["value"], 1.234)
+        failed = perf.timings(data + timing("first_index", "failed"))
+        self.assertEqual(failed["first_index"]["failed"], 1)
+        self.assertIsNone(failed["first_index"]["value"])
+        self.assertEqual(failed["indexed_search"]["status"], "pass")
+
+    def test_strict_timing_lines(self):
+        maximum = "9" * 15
+        valid = timing("first_index", maximum).rstrip("\n")
+        self.assertEqual(perf.timings(valid)["first_index"]["n"], 1)
+        for token in ("01", "+1", "１", maximum + "0", "failed ", "1\t"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                perf.timings(timing("first_index", token))
+        for separator in ("\n\n", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            with self.subTest(separator=separator), self.assertRaises(ValueError):
+                perf.timings(valid + separator + valid)
+
     def test_invalid_input_never_echoes_or_passes(self):
         for token in ("0", "-1", "1.2", "NaN", "1e7", "7 private", "9" * 100):
             with self.subTest(token=token), redirect_stderr(io.StringIO()) as err:

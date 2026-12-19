@@ -1,5 +1,5 @@
 //! 在 A 层样本头部上构建多 reset 的已知字节流，不依赖本地私有书。
-use chimera_chm::{BytesSource, ChmError, Container, ContainerRead, Limits, RandomAccess};
+use chimera_chm::{BytesSource, Chm, ChmError, Container, ContainerRead, Limits, RandomAccess};
 use chimera_testkit::fixtures_dir;
 use std::fs;
 use std::sync::{Arc, Mutex};
@@ -154,6 +154,32 @@ fn observe(sample: Sample, limits: Limits) -> (Container, Arc<Observed>) {
     let reader = Container::open(src.clone(), limits).unwrap();
     assert!(src.calls.lock().unwrap().is_empty());
     (reader, src)
+}
+
+#[test]
+fn clear_cache_releases_frames_and_decoder_without_invalidating_entries() {
+    let (reader, src) = observed(32);
+    let reader = Arc::new(reader);
+    let book = Chm::from_container(reader.clone());
+    let entry = reader.entry("/all").unwrap();
+    let read = |range| reader.read_range(entry, range).unwrap();
+    let first = read(0..10);
+    assert_eq!(read(0..10), first);
+    assert_eq!(src.calls.lock().unwrap().len(), 1);
+
+    // 清理后第二帧不能续用第一帧留下的解码器，必须从 reset 处重新读取两帧。
+    book.clear_cache();
+    let boundary = FRAME as u64;
+    assert_eq!(read(boundary..boundary + 2), [1, 1]);
+    assert_eq!(src.calls.lock().unwrap().len(), 3);
+    assert_eq!(read(0..10), first);
+    assert_eq!(src.calls.lock().unwrap().len(), 3);
+
+    reader.clear_cache();
+    reader.clear_cache();
+    assert_eq!(read(0..10), first);
+    assert_eq!(read(0..10), first);
+    assert_eq!(src.calls.lock().unwrap().len(), 4);
 }
 
 #[test]

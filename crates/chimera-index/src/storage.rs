@@ -615,7 +615,8 @@ impl CacheMiss {
         total: usize,
         progress: Progress<'_>,
     ) -> Result<BookIndex, IndexError> {
-        create_with_cleanup(&self, pages, total, progress, |path| {
+        let budget = writer_budget(total, cfg!(any(target_os = "android", target_os = "ios")));
+        create_with_cleanup(&self, pages, total, progress, budget, |path| {
             if let Some(files) = GenerationFiles::inspect(&self.dir, path, &self.book, None)
                 .map_err(std::io::Error::other)?
             {
@@ -652,11 +653,21 @@ pub(super) fn create(
     state.create(pages, total, progress)
 }
 
+// Tantivy 的堆预算由写线程共享。桌面至少每线程两页才并行，避免小书多写一套分段文件。
+fn writer_budget(total: usize, mobile: bool) -> (usize, usize) {
+    if mobile {
+        (1, 24_000_000)
+    } else {
+        ((total / 2).clamp(1, 2), 64_000_000)
+    }
+}
+
 fn create_with_cleanup(
     state: &CacheMiss,
     pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
     total: usize,
     progress: Progress<'_>,
+    (workers, heap_bytes): (usize, usize),
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<BookIndex, IndexError> {
     let dir = state.dir.path.as_path();
@@ -692,11 +703,8 @@ fn create_with_cleanup(
         index.tokenizers().register("words", Analyzer::Words);
         index.tokenizers().register("singles", Analyzer::Singles);
         index.tokenizers().register("both", Analyzer::Both);
-        // 每个写线程都会生成独立分段，发布时需要逐文件同步。
-        // 至少能为每个线程分配两页时才并行，避免小书为单页多写一套分段文件。
-        let workers = (total / 2).clamp(1, 2);
         let mut writer = index
-            .writer_with_num_threads(workers, 64_000_000)
+            .writer_with_num_threads(workers, heap_bytes)
             .map_err(corrupt)?;
         for (i, page) in pages.into_iter().enumerate() {
             let page = page?;
@@ -792,6 +800,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn writer_budgets_bound_threads_and_heap() {
+        for (total, workers) in [(0, 1), (1, 1), (3, 1), (4, 2), (7028, 2), (usize::MAX, 2)] {
+            assert_eq!(writer_budget(total, false), (workers, 64_000_000));
+            assert_eq!(writer_budget(total, true), (1, 24_000_000));
+        }
+    }
+
+    #[test]
+    fn writer_budgets_publish_searchable_pages() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chm-src/basic-utf8");
+        let expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.join("expected.json")).unwrap()).unwrap();
+        let case = &expected["search"][0];
+        let query = crate::SearchQuery {
+            text: case["q"].as_str().unwrap().into(),
+            mode: crate::MatchMode::ExactPhrase,
+            scope: crate::Scope::Book,
+            limit: 10,
+        };
+        for budget in [(1, 24_000_000), (1, 32_000_000), (2, 64_000_000)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("index");
+            let state = CacheMiss::begin(&dir, BookId::from_content(b"basic-utf8")).unwrap();
+            state.lock.unlock().unwrap();
+            let pages = ["index.htm", "beacon.htm", "log.htm"].map(|file| {
+                Ok(PageInput {
+                    path: format!("/{file}"),
+                    text: fs::read_to_string(fixture.join(file)).unwrap(),
+                    ..Default::default()
+                })
+            });
+            create_with_cleanup(&state, pages, 3, &|_, _| {}, budget, |_| Ok(())).unwrap();
+            drop(state);
+            let index = BookIndex::open(&dir).unwrap().unwrap();
+            assert_eq!(index.searcher.num_docs(), 3);
+            let result = index.search(&query).unwrap();
+            assert_eq!(result.total_pages, 1);
+            assert_eq!(result.hits[0].path, case["expect_paths"][0]);
+        }
+    }
+
+    #[test]
     fn tiny_book_publishes_one_segment_for_both_pages() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("index");
@@ -835,6 +886,7 @@ mod tests {
                 })],
                 1,
                 &|_, _| {},
+                writer_budget(1, false),
                 |path| {
                     if fail_cleanup {
                         Err(ErrorKind::PermissionDenied.into())

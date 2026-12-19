@@ -108,6 +108,20 @@ impl Compressed {
         self.cache.lock().map_err(|_| corrupt("LZX cache", 0))
     }
 
+    pub(super) fn clear_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let capacity = cache.capacity;
+        let old = std::mem::replace(
+            &mut *cache,
+            Cache {
+                capacity,
+                ..Cache::default()
+            },
+        );
+        drop(cache);
+        drop(old);
+    }
+
     pub fn read_into(
         &self,
         src: &dyn RandomAccess,

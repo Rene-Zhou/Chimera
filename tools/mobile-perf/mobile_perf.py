@@ -17,6 +17,7 @@ TARGETS = {
     "indexed_search": (20, 300),
     "main_rss": (5, 300),
 }
+TIMING_LINE = re.compile(r"CHIMERA_PERF ([a-z_]+) (failed|[1-9][0-9]{0,14})(?:\r?\n|\Z)")
 
 
 def summarize(key, samples, failed):
@@ -44,10 +45,13 @@ def timings(data):
     """只接收固定标签。任何格式错误都使这批计时无效。"""
     values = {key: [] for key in TARGETS if key != "main_rss"}
     failures = dict.fromkeys(values, 0)
-    for line in data.splitlines():
-        match = re.fullmatch(r"CHIMERA_PERF ([a-z_]+) (failed|[1-9][0-9]{0,14})", line)
+    # 原地逐行匹配，避免 splitlines 复制所有行或将垂直制表符等误当成换行。
+    offset = 0
+    while offset < len(data):
+        match = TIMING_LINE.match(data, offset)
         if not match or match[1] not in values:
             raise ValueError
+        offset = match.end()
         if match[2] == "failed":
             failures[match[1]] += 1
         else:
