@@ -24,8 +24,11 @@ const REMOVAL_LIMIT = 1200;
 /** `bounded` 期满时的拒绝值。宿主自身返回的错误不会是同一对象。 */
 const EXPIRED: { readonly code: "content_unavailable" } = Object.freeze({ code: "content_unavailable" });
 
-/** 宿主也有独立期限。IPC 本身没有结算时，不能把串行队列一直挂起。 */
-function bounded<T>(task: Promise<T>, ms: number, late?: (result: T) => void): Promise<T> {
+/**
+ * 宿主也有独立期限。IPC 本身没有结算时，不能把串行队列一直挂起。
+ * 期满后宿主仍可能结算：迟到的结果交给 `late`，迟到的拒绝交给 `refused`，二者都不再影响返回值。
+ */
+function bounded<T>(task: Promise<T>, ms: number, late?: (result: T) => void, refused?: (error: unknown) => void): Promise<T> {
   return new Promise((resolve, reject) => {
     let expired = false;
     const timer = setTimeout(() => {
@@ -36,9 +39,10 @@ function bounded<T>(task: Promise<T>, ms: number, late?: (result: T) => void): P
       clearTimeout(timer);
       if (expired) late?.(value);
       else resolve(value);
-    }, error => {
+    }, (error: unknown) => {
       clearTimeout(timer);
-      reject(error);
+      if (expired) refused?.(error);
+      else reject(error);
     });
   });
 }
@@ -89,7 +93,10 @@ interface Removal {
   tab: Tab;
   /** 绑定交给宿主时的挂载代次，用于隔离旧轮询的失联。 */
   epoch: number;
-  /** 已派发的注销被同文档重载抢先。等紧邻的 loading 后以新身份重试，期间有期限。 */
+  /**
+   * 已派发的注销被同绑定的新加载（同文档重载，或超时后仍生效的换页）抢先。
+   * 等紧邻的 loading 或迟到的换页回执后以新身份重试，期间有期限。
+   */
   stale: boolean;
   timer?: ReturnType<typeof setTimeout> | undefined;
   /** 未能确认移除（对应阅读容器的 stalled）。值表示错误是否由此标记，确认后应撤销。 */
@@ -230,7 +237,14 @@ class ReaderWindow {
     const update = invokeCommand("reader_update", { request: { current: v.id, seq: ++v.seq, change } });
     return bounded(update, COMMAND_LIMIT, id => {
       // 仅换页会推进 doc。已超时的预留若迟到，只能以新身份清理。
-      if (this.stopped || this.view !== v || change.kind !== "load" || id.bind !== v.id.bind || id.doc !== v.id.doc + 1) return;
+      if (this.stopped || change.kind !== "load") return;
+      // 换页超时后视图已转入注销：旧身份会被宿主拒绝，以迟到的新 doc 收尾。
+      const r = this.removal, old = r?.id;
+      if (r && old && id.bind === old.bind) {
+        if (id.doc > old.doc || (id.doc === old.doc && id.load > old.load)) this.advance(r, id);
+        return;
+      }
+      if (this.view !== v || id.bind !== v.id.bind || id.doc !== v.id.doc + 1) return;
       v.id = id;
       v.dispose = true;
       this.request();
@@ -348,22 +362,39 @@ class ReaderWindow {
     if (!current) return null;
     try {
       const unloading = invokeCommand("reader_unmount", { request: { current, capture } });
-      const result = await bounded(unloading, REMOVAL_LIMIT, () => this.settle(r));
+      // 期满后已进入 stalled。迟到的 session_closed 同样要处理，否则占用无从解除。
+      const result = await bounded(unloading, REMOVAL_LIMIT, () => this.settle(r), e => void this.refused(r, current, e));
       if (this.stopped || this.removal !== r) return null;
       this.settle(r);
       return capture && r.id === current ? result : null;
     } catch (e) {
-      if (this.stopped || this.removal !== r) return null;
-      if (errorCode(e) !== "session_closed") this.stall(r);
-      // 同目标重载先行，旧身份不能撤销新加载。用紧邻 loading 的新身份收尾。
-      else if (r.id !== current) return this.sweep(r);
-      else {
-        r.stale = true;
-        clearTimeout(r.timer);
-        r.timer = setTimeout(() => this.stall(r), COMMAND_LIMIT);
-      }
-      return null;
+      return this.refused(r, current, e);
     }
+  }
+
+  /** 以 `current` 派发的注销被拒或期满。 */
+  private async refused(r: Removal, current: ReaderId, e: unknown): Promise<null> {
+    if (this.stopped || this.removal !== r) return null;
+    if (errorCode(e) !== "session_closed") this.stall(r);
+    // 同绑定的新加载（重载或换页）先行，旧身份不能撤销它。已得知新身份则立即重试，
+    // 否则等紧邻的 loading 或迟到的换页回执。
+    else if (r.id !== current) await this.sweep(r);
+    else {
+      r.stale = true;
+      clearTimeout(r.timer);
+      // 已处于 stalled 时保持，新身份到达后仍自动重试。
+      if (!r.stalled) r.timer = setTimeout(() => this.stall(r), COMMAND_LIMIT);
+    }
+    return null;
+  }
+
+  /** 待移除绑定得知更新的身份。已派发的注销因旧身份被拒时，立即以新身份重试。 */
+  private advance(r: Removal, id: ReaderId) {
+    r.id = id;
+    if (!r.stale) return;
+    r.stale = false;
+    clearTimeout(r.timer);
+    void this.sweep(r);
   }
 
   /** 未能确认移除。保持占用，展示重新加载入口。 */
@@ -385,16 +416,12 @@ class ReaderWindow {
     this.request();
   }
 
-  /** 待移除绑定只关心 closed 与注销后紧邻的同文档重载。 */
+  /** 待移除绑定只关心 closed，以及紧邻的同文档重载或换页超时后新 doc 的 loading。 */
   private removalEvent(r: Removal, id: ReaderId, event: ViewEvent) {
     if (event.kind === "closed") return this.settle(r);
-    if (event.kind !== "state" || event.state.phase !== "loading" || event.current.doc !== id.doc ||
-        event.current.load !== id.load + 1) return;
-    r.id = event.current;
-    if (!r.stale) return;
-    r.stale = false;
-    clearTimeout(r.timer);
-    void this.sweep(r);
+    if (event.kind !== "state" || event.state.phase !== "loading") return;
+    const next = event.current;
+    if (next.doc > id.doc || (next.doc === id.doc && next.load === id.load + 1)) this.advance(r, next);
   }
 
   private captured(tab: Tab, result: ReaderUnload) {
