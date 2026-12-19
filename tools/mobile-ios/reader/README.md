@@ -1,6 +1,6 @@
 # iPad 离线阅读验证
 
-独立模拟器工程有三个 Debug 目标。默认 `ReaderProbe` 保留 WP4.1j 合成响应，显式 `--chm` 构建 WP4.1n 的 `CHMProbe`，从包内两个公开 A 层 CHM 实际读取资源。显式 `--port` 构建 WP4.1x 的 `PortProbe`，让 Rust Runtime 驱动 WKWebView。三个目标共用固定父页和隔离的 WKWebView，均无文档或网址关联。产品移动端正文保持关闭。
+独立模拟器工程有三个 Debug 目标。默认 `ReaderProbe` 保留 WP4.1j 合成响应，显式 `--chm` 构建 WP4.1n 的 `CHMProbe`，从包内两个公开 A 层 CHM 实际读取资源。显式 `--port` 构建 WP4.1x 的 `PortProbe`，让 Rust Runtime 驱动 WKWebView。三个目标共用固定父页和隔离的 WKWebView，均无文档或网址关联。[产品工程](../README.md)不打包调试入口或样本。
 
 ## 合成响应基线（WP4.1j）
 
@@ -105,7 +105,7 @@ bundle=io.github.rene.chimera.debug.chmprobe
 
 ## iOS 原生端口（WP4.1x）
 
-`PortProbe` 以 Swift 模拟主窗口，实际运行 [Runtime 和原生端口](../../../app/src-tauri/src/protocol/mobile/runtime/native/ios.rs)。入口只在 iOS 模拟器、Debug、`mobile-reader-runtime`、`mobile-reader-test-host` 和 `chimera_ios_port_probe` 同时成立时编译。`build.rs` 只向 rustc 声明该 cfg 名称。仅下面的 `--port` 命令将它传给最终静态库。常规双 feature 构建仍能独立链接动态库。产品 Apple 工程没有引入这些 Swift 源文件。
+`PortProbe` 以 Swift 模拟主窗口，实际运行 [Runtime 和原生端口](../../../app/src-tauri/src/protocol/mobile/runtime/native/ios.rs)。入口只在 iOS 模拟器、Debug、`mobile-reader-runtime`、`mobile-reader-test-host` 和 `chimera_ios_port_probe` 同时成立时编译。`build.rs` 只向 rustc 声明该 cfg 名称。仅下面的 `--port` 命令将它传给最终静态库。常规双 feature 构建仍能独立链接动态库。产品工程复用 Swift 端口和适配器，由 ReadingFlow 接入真实主窗口。
 
 从仓库根目录执行。隔离工作树已复制同版 `app/bridge/dist/_chimera/bridge.js` 时可设置 `CHIMERA_REUSE_BRIDGE=1`，否则脚本照常构建本树 bridge。
 

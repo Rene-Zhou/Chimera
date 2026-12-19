@@ -11,6 +11,16 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: ../../ios/ReaderPort
+      - path: ../../ios/ReadingFlow
+      - path: ../../../../tools/mobile-ios/reader/Adapter
+      - path: ../../../../tools/mobile-ios/composition/Layout/ReaderLayout.swift
+      - path: ../../../mobile-reader/www/index.ios.html
+        buildPhase: resources
+      - path: ../../../mobile-reader/www/reader.js
+        buildPhase: resources
+      - path: ../../../mobile-reader/www/reader.css
+        buildPhase: resources
       - path: Assets.xcassets
       - path: LaunchScreen.storyboard
       - path: assets
@@ -43,6 +53,9 @@ targets:
         PRODUCT_NAME: Chimera
         PRODUCT_BUNDLE_IDENTIFIER: io.github.rene.chimera.debug
         TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SWIFT_VERSION: '6.0'
+        SWIFT_OBJC_BRIDGING_HEADER: $(PROJECT_DIR)/../../ios/ReaderPort/ReaderPort.h
         ARCHS: arm64
         SUPPORTS_MACCATALYST: false
         LIBRARY_SEARCH_PATHS:
@@ -67,10 +80,6 @@ targets:
         script: |
           set -eu
           sh ./check-bundle.sh
-          unset TAURI_CHIMERA_READING_FLOW_ID
-          if [ "$PRODUCT_BUNDLE_IDENTIFIER" = io.github.rene.chimera.debug.readingflow ]; then
-            export TAURI_CHIMERA_READING_FLOW_ID="$PRODUCT_BUNDLE_IDENTIFIER"
-          fi
           pnpm dlx @tauri-apps/cli@2.13.0 ios xcode-script \
             --platform "${PLATFORM_DISPLAY_NAME:?}" --sdk-root "${SDKROOT:?}" \
             --framework-search-paths "${FRAMEWORK_SEARCH_PATHS:-}" \
