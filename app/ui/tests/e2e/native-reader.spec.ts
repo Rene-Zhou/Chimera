@@ -338,7 +338,8 @@ test("折叠展开后重载确认、查找、书签和系统保存失败回执",
     const r = window.reader;
     const old = r.current!;
     r.reload();
-    r.events.push({ kind: "closed", current: old });
+    // 其他绑定（已移除的旧实例）迟到的 closed 不影响当前视图。
+    r.events.push({ kind: "closed", current: { ...old, bind: "z".repeat(43) } });
   });
   await visible(page);
   expect(await page.evaluate(() => window.reader.updates.filter(u => u.change.kind === "confirm"))).toHaveLength(1);
@@ -558,4 +559,154 @@ test("宽窄来回切壳只重测布局：不重挂、不重载，矩形与遮�
     doc: window.reader.current?.doc,
   }))).toEqual({ mounts: 1, unmounts: 0, loads: 0, doc: 1 });
   await expect(page.getByTestId("native-error")).toHaveCount(0);
+});
+
+test("预检失败期间不恢复也不覆写标签快照，重新加载且预检成功后还原原标签", async ({ page }) => {
+  let starts = 0;
+  await page.exposeFunction("__preflight", () => ++starts >= 2);
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    const boot = Number(sessionStorage.getItem("test-boot") ?? 0) + 1;
+    sessionStorage.setItem("test-boot", String(boot));
+    // 预检失败的一代主窗口：宿主以 content_unavailable 拒绝全部打开请求。
+    if (boot === 1) Object.assign(window, { __failures: { open_book: "content_unavailable" } });
+  });
+  await page.addInitScript(nativeHost, true);
+  const book = BOOKS[0]!.id;
+  const saved = { tabs: [{ file: BOOKS[0]!.file, book, kind: "page", locator: { book, path: "/beacon.htm", progress: 0.37 } }], active: 0 };
+  const h = await setup(page, { open: false, settings: { "session.tabs": saved } });
+  const stored = () => page.evaluate(() => JSON.parse(sessionStorage.getItem("mock-settings")!)["session.tabs"]);
+  const tabWrites = async () => (await h.ipc()).filter(c => c.command === "settings_merge" &&
+    "session.tabs" in ((c.args as { patch: object }).patch));
+  const notice = page.locator(".native-retry");
+  await expect(notice).toBeVisible();
+  // 启动流程结束（恢复跳过后再刷新一次书库）前后都不能尝试恢复。
+  await expect.poll(async () => (await h.ipc()).filter(c => c.command === "library_list").length).toBeGreaterThanOrEqual(2);
+  expect((await h.ipc()).filter(c => c.command === "open_book")).toEqual([]);
+  // 用户尝试打开书也被宿主拒绝，不能借机覆写快照。
+  await page.getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+  await expect.poll(async () => (await h.ipc()).some(c => c.command === "open_book")).toBe(true);
+  expect(await tabWrites()).toEqual([]);
+  expect(await stored()).toEqual(saved);
+  await notice.getByRole("button", { name: "重新加载" }).click();
+  await expect.poll(() => page.evaluate(() => sessionStorage.getItem("test-boot"))).toBe("2");
+  await expect(notice).toHaveCount(0);
+  // beforeunload / pagehide 不能把原快照写成空列表。
+  expect(await stored()).toMatchObject({ tabs: [{ book, locator: { path: "/beacon.htm", progress: 0.37 } }], active: 0 });
+  await page.getByTestId("phone-resume").click();
+  await visible(page, "/beacon.htm");
+  expect(await page.evaluate(() => window.reader.mounts[0]?.page.locator)).toMatchObject({ path: "/beacon.htm", progress: 0.37 });
+  expect((await tabWrites()).some(c => !(c.args as { patch: { "session.tabs": { tabs: unknown[] } } }).patch["session.tabs"].tabs.length)).toBe(false);
+  expect(starts).toBe(2);
+});
+
+test("注销回执失联：确认移除前不重挂，只提供重新加载入口，重新加载后恢复阅读", async ({ page }) => {
+  const { resume } = await launch(page);
+  await page.evaluate(() => { window.reader.failReady = true; window.reader.holdRemoval = true; });
+  await resume.click();
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  const inline = page.locator('[data-surface="phone"]').getByTestId("native-stalled");
+  await expect(inline).toBeVisible();
+  await expect(inline).toContainText("阅读器未能关闭上一页");
+  // 普通重试无法解除占用，不再提供。
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "重试" })).toHaveCount(0);
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => ({ mounts: window.reader.mounts.length, errors: window.reader.errors }))).toEqual({ mounts: 1, errors: [] });
+  // 离开阅读页后任何书页都不能挂载，由全局入口重新加载。
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  const floating = page.locator(".native-retry");
+  await expect(floating).toBeVisible();
+  await expect(floating).toHaveAttribute("data-testid", "native-stalled");
+  await page.getByTestId("phone-book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+  await expect(inline).toBeVisible();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(1);
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await floating.getByRole("button", { name: "重新加载" }).click();
+  await expect(page.getByTestId("native-stalled")).toHaveCount(0);
+  await page.getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+  await page.getByTestId("phone-book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+  await visible(page);
+  await expect(page.getByTestId("native-stalled")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(1);
+});
+
+test("注销回执迟到：解除占用后恢复界面，由超时标记的错误随之撤销并正常挂载", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => { window.reader.holdRemoval = true; });
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  const floating = page.getByTestId("native-stalled");
+  await expect(floating).toBeVisible();
+  await expect(page.getByTestId("phone-book")).toHaveAttribute("inert", "");
+  await page.evaluate(() => { window.reader.holdRemoval = false; });
+  await expect(floating).toHaveCount(0);
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  await resume.click();
+  await visible(page);
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("同页失败后注销回执迟到：解除占用后恢复普通重试", async ({ page }) => {
+  const { resume } = await launch(page);
+  await page.evaluate(() => { window.reader.failReady = true; window.reader.holdRemoval = true; });
+  await resume.click();
+  const inline = page.locator('[data-surface="phone"]').getByTestId("native-stalled");
+  await expect(inline).toBeVisible();
+  await page.evaluate(() => { window.reader.failReady = false; window.reader.holdRemoval = false; });
+  await expect(inline).toHaveCount(0);
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await error.getByRole("button", { name: "重试" }).click();
+  await visible(page);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("宿主清空队列后以同绑定的新加载直接发送 closed：按终态清理并可重试恢复", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => {
+    const r = window.reader;
+    const next = { ...r.current!, load: r.current!.load + 1 };
+    r.current = null;
+    r.visible = null;
+    r.events.push({ kind: "closed", current: next });
+  });
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await expect(error).toBeVisible();
+  await error.getByRole("button", { name: "重试" }).click();
+  await visible(page);
+  await expect(error).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("页末卡片的键盘焦点显隐与原生遮挡登记同源", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  const end = page.getByTestId("phone-endnav");
+  await page.evaluate(() => window.reader.content({ type: "scroll", payload: { atTop: false, atEnd: false, direction: null } }));
+  await expect(end).toHaveAttribute("data-show", "false");
+  await expect.poll(() => end.evaluate(el => getComputedStyle(el).opacity)).toBe("0");
+  const covered = () => page.evaluate(() => {
+    const box = document.querySelector('[data-testid="phone-endnav"]')!.getBoundingClientRect();
+    const last = window.reader.updates.filter(u => u.change.kind === "layout").at(-1);
+    const layout = last?.change.kind === "layout" ? last.change.layout : null;
+    return !!layout?.visible && layout.overlays.some(o => Math.abs(o.y - box.y) <= 1 && Math.abs(o.height - box.height) <= 1);
+  });
+  await expect.poll(covered).toBe(false);
+  await end.getByRole("button", { name: "目录" }).focus();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Tab");
+  await expect(end).toHaveAttribute("data-focus-visible", "true");
+  await expect.poll(() => end.evaluate(el => getComputedStyle(el).opacity)).toBe("1");
+  await expect.poll(covered).toBe(true);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await expect(end).toHaveAttribute("data-focus-visible", "false");
+  await expect.poll(() => end.evaluate(el => getComputedStyle(el).opacity)).toBe("0");
+  await expect.poll(covered).toBe(false);
+  await visible(page);
 });

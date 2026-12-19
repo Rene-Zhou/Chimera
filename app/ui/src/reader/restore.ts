@@ -6,6 +6,8 @@
  * - 只恢复当前书库中可见的书，以最新路径按 BookId 校验并为每个标签取得独立会话。
  *   已移出书库的标签静默跳过，文件不可用或校验失败时在结束后提示一次；
  * - 恢复期间不写回部分结果，手动切换只改原快照的活动下标；关闭全部标签后保存空列表。
+ * - 移动原生阅读器预检失败（{@link readerUnavailable}）的这一代主窗口不能打开任何书页，
+ *   既不恢复也不保存快照，原快照留给下一代预检成功的主窗口。
  */
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
@@ -16,12 +18,20 @@ import { useRecent } from "../state/recent";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
 import { isPreviewTab, readingTabId, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
+import { readerUnavailable } from "./surface";
 
 const SAVE_DEBOUNCE_MS = 800;
 let restoring = false;
 let waitingForLibrary = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
 let lastSaved = "";
+/** 本代主窗口暂停标签快照的恢复与持久化（测试可覆盖）。 */
+let suspended = readerUnavailable;
+
+/** 仅供测试：模拟预检失败的主窗口。 */
+export function suspendTabRestoreForTest(value: boolean) {
+  suspended = value;
+}
 
 /** 当前标签的快照。排除关闭中、仅预览书籍主页与已移出书库的标签（保留恢复中的合法后台标签）。 */
 export function snapshotTabs(): SavedTabs {
@@ -84,6 +94,7 @@ export function snapshotTabs(): SavedTabs {
 }
 
 function commitTabs(snap: SavedTabs) {
+  if (suspended) return;
   const key = JSON.stringify(snap);
   if (key === lastSaved) return;
   lastSaved = key;
@@ -93,7 +104,7 @@ function commitTabs(snap: SavedTabs) {
 export function saveTabsNow() {
   if (timer) clearTimeout(timer);
   timer = null;
-  if (restoring || !useSettings.getState().loaded) return;
+  if (suspended || restoring || !useSettings.getState().loaded) return;
   // 启动时无法判定可见性，不能把尚未恢复的快照覆盖成空列表。
   if ((!lastSaved || waitingForLibrary) && !useTabs.getState().tabs.length) return;
   commitTabs(snapshotTabs());
@@ -101,7 +112,7 @@ export function saveTabsNow() {
 
 /** 正在恢复或书库未就绪时不能确认系统保存成功。 */
 export function canSaveTabs(): boolean {
-  return useSettings.getState().loaded && !restoring && !waitingForLibrary;
+  return !suspended && useSettings.getState().loaded && !restoring && !waitingForLibrary;
 }
 
 /** 移出或重新定位不会关闭现有标签，也需要更新重启快照。 */
@@ -149,7 +160,8 @@ export function watchTabsForRestore(): () => void {
  * 重新打开上次的标签。已经有标签（例如系统打开请求先到）时什么也不做。返回恢复的标签数。
  */
 export async function restoreTabs(): Promise<number> {
-  if (restoring) return 0;
+  // 预检失败时宿主拒绝全部打开请求。逐个失败后快照会被当作已恢复，退出时再写成空列表。
+  if (restoring || suspended) return 0;
   waitingForLibrary = false;
   const saved = useSettings.getState().sessionTabs;
   lastSaved = JSON.stringify(saved);

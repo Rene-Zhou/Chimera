@@ -56,6 +56,10 @@ export function takeStartupEvents() {
 export interface ReadingSurfaceState {
   /** 原生视图的实际呈现状态。pending 期间既不能提交阅读也不能展示遮罩。 */
   presentation: "hidden" | "pending" | "shown";
+  /**
+   * 注销超时后仍未确认移除。确认前不能重新挂载，普通重试无效，只能等迟到确认或重新加载主界面。
+   */
+  stalled: boolean;
   /** 书页区域在外壳中处于显示状态（被整页列表覆盖时为 false）。 */
   visible: boolean;
   /** 正在显示的标签（书页标签）。 */
@@ -79,6 +83,7 @@ export const useReadingSurface = create<ReadingSurfaceState>(() => ({
   shell: null,
   renderer: nativeReader ? "native" : "web",
   presentation: "hidden",
+  stalled: false,
   occluders: {},
   overlays: {},
 }));

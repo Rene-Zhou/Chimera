@@ -7,7 +7,7 @@
  */
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
-import { nativeReader, readerUnavailable, registerPopup, useCanCover, publishSurface, rectOf, setOccluder, setOverlay, type Occluder } from "../reader/surface";
+import { nativeReader, readerUnavailable, registerPopup, useCanCover, publishSurface, rectOf, setOccluder, setOverlay, useReadingSurface, type Occluder } from "../reader/surface";
 import { usePageVars } from "../reader/theme";
 import { useBooks } from "../state/books";
 import { useTabs } from "../state/tabs";
@@ -26,6 +26,7 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
   const activeId = useTabs((s) => s.activeId);
   const sessions = useBooks((s) => s.sessions);
   const pageVars = usePageVars();
+  const stalled = useReadingSurface((s) => s.stalled);
   const ref = useRef<HTMLDivElement>(null);
   const active = tabs.find((x) => x.id === activeId) ?? null;
   const showing = visible && active?.kind === "page" ? active.id : null;
@@ -54,8 +55,17 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
 
   return (
     <div ref={ref} className={className} style={{ ...pageVars, ...style }} data-surface={shell}>
+      {/* 注销失联：确认移除前不能重新挂载任何书页，普通重试无效。迟到确认到达后自动恢复。 */}
+      {nativeReader && showing && stalled && (
+        <div className="native-error" role="alert" data-testid="native-stalled">
+          <span>{t("nativeReader.stalled")}</span>
+          <button className="btn" onClick={() => location.reload()}>
+            {t("nativeReader.reload")}
+          </button>
+        </div>
+      )}
       {/* 原生视图失败、意外关闭或布局确认超时：清除错误即由适配器重新挂载并回到最后记录的位置。 */}
-      {nativeReader && showing && active?.error?.code === "native" && (
+      {nativeReader && showing && !stalled && active?.error?.code === "native" && (
         <div className="native-error" role="alert" data-testid="native-error">
           <span>{t("nativeReader.failed")}</span>
           <button className="btn" onClick={() => useTabs.getState().update(active.id, { error: null })}>

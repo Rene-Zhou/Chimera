@@ -6,7 +6,7 @@ import { flushSettings, MAX_SAVED_TABS, useSettings, type SavedTabs } from "../s
 import { makeTab, useTabs } from "../state/tabs";
 import { installIpc, type IpcMock } from "../test/ipc";
 import { flushPositions, rememberPosition, savedPosition } from "./positions";
-import { restoreTabs, saveTabsNow, snapshotTabs, watchTabsForRestore } from "./restore";
+import { canSaveTabs, restoreTabs, saveTabsNow, snapshotTabs, suspendTabRestoreForTest, watchTabsForRestore } from "./restore";
 
 const books = ["a", "b", "c"].map(name => ({ title: name, book: name.repeat(64), file: "/" + name + ".chm" }));
 function page({ book, title }: typeof books[number]) {
@@ -255,4 +255,21 @@ it("无真实历史时仅预览标签的快照为空", () => {
   });
   useTabs.setState({ tabs: [c], activeId: c.id });
   expect(snapshotTabs()).toEqual({ tabs: [], active: 0 });
+});
+
+it("预检失败的主窗口既不恢复也不保存快照，关闭全部标签和退出都保留原快照", async () => {
+  suspendTabRestoreForTest(true);
+  try {
+    useTabs.setState({ tabs: [], activeId: null });
+    expect(await restoreTabs()).toBe(0);
+    expect(useTabs.getState().tabs).toEqual([]);
+    expect(canSaveTabs()).toBe(false);
+    saveTabsNow();
+    await vi.runAllTimersAsync();
+    expect(writes()).toEqual([]);
+    expect(ipc.calls.some(c => c.command === "open_book")).toBe(false);
+    expect(useSettings.getState().sessionTabs).toEqual(initial);
+  } finally {
+    suspendTabRestoreForTest(false);
+  }
 });

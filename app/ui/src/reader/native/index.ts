@@ -69,6 +69,8 @@ interface View {
   /** 已派发的注销被同文档重载抢先。等 loading 后以新身份重试。 */
   staleRemoval?: boolean;
   dispose?: boolean;
+  /** 注销超时仍未确认移除（对应阅读容器的 stalled）。值表示错误是否由此标记，确认后应撤销。 */
+  stalled?: { marked: boolean };
 }
 
 /** 一个 main 只有一个视图。操作串行，事件可在命令返回之前到达。 */
@@ -250,7 +252,10 @@ class ReaderWindow {
     clearTimeout(v.deadline);
     v.doc.detach();
     this.view = null;
-    useReadingSurface.setState({ presentation: "hidden" });
+    useReadingSurface.setState({ presentation: "hidden", stalled: false });
+    // 迟到的移除确认解除占用。仅由注销超时标记的错误随之撤销，原页面自动重新挂载。
+    const tab = v.stalled?.marked ? tabById(v.doc.tab.id) : null;
+    if (tab && samePage(v.doc.tab, tab) && tab.error?.code === "native") useTabs.getState().update(tab.id, { error: null });
     this.request();
   }
 
@@ -278,8 +283,11 @@ class ReaderWindow {
           this.request();
         }
       } else {
-        // 宿主超时并不表示真正移除。只能等 closed 解除占用。
+        // 宿主超时并不表示真正移除。确认前仍禁止重新挂载，只能等迟到回执或 closed 解除占用，
+        // 期间由阅读容器提供重新加载主界面的入口。
+        v.stalled = { marked: !tabById(tab.id)?.error };
         markFailed(tab);
+        useReadingSurface.setState({ stalled: true });
       }
     }
   }
@@ -298,13 +306,14 @@ class ReaderWindow {
 
   readonly event = (event: ViewEvent) => {
     let v = this.view;
-    if (!v || event.current.bind !== v.id.bind || event.current.doc !== v.id.doc) return;
+    if (!v || event.current.bind !== v.id.bind) return;
     if (event.kind === "closed") {
-      if (!sameId(v.id, event.current)) return;
+      // 绑定终止即整个原生视图已销毁。宿主可能清空队列后直接以更新的 doc 或 load 发送 closed。
       if (!v.removing) markFailed(v.doc.tab);
       this.removed(v);
       return;
     }
+    if (event.current.doc !== v.id.doc) return;
     if (!Number.isInteger(event.seq) || event.seq <= 0 || event.seq > 0x7fff_ffff) return;
     if (event.kind === "layout") {
       const layout = v.layout;
