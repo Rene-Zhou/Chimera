@@ -11,9 +11,12 @@ import { canSaveTabs, saveTabsNow } from "../restore";
 import { hostLifecycle, nativeReader, surfaceShowing, useReadingSurface } from "../surface";
 import { NativeDocument, resolvePage } from "./document";
 import { measure, viewport } from "./layout";
-import { startPolling, type ViewEvent } from "./poll";
+import { COMMAND_LIMIT, startPolling, type ViewEvent } from "./poll";
 
 const surface = useReadingSurface.getState;
+
+/** 布局应答期限，与单条宿主命令的等待期限一致。见 `COMMAND_LIMIT`。 */
+const LAYOUT_LIMIT = COMMAND_LIMIT;
 
 /** 宿主也有独立期限。IPC 本身没有结算时，不能把串行队列一直挂起。 */
 function bounded<T>(task: Promise<T>, ms: number, late?: (result: T) => void): Promise<T> {
@@ -59,6 +62,8 @@ function markFailed(tab: Tab) {
 
 interface View {
   id: ReaderId;
+  /** 绑定交给宿主时的挂载代次。同一绑定的换页、重载沿用。 */
+  epoch: number;
   seq: number;
   received: number;
   doc: NativeDocument;
@@ -82,6 +87,10 @@ class ReaderWindow {
   private focused = true;
   private frame = 0;
   private mounting: Tab | null = null;
+  /** 最近一次提交给宿主的挂载代次。轮询发起时读取，用于隔离旧轮询的失联。 */
+  private epoch = 0;
+  /** 在途挂载的代次。尚未提交 reader_mount 时为 Infinity：此前发起的轮询无从牵连它。 */
+  private mountEpoch = Infinity;
 
   private layout(view: View): ReaderLayout | null {
     if (!this.focused || document.hidden || !samePage(view.doc.tab, desired())) return null;
@@ -131,7 +140,7 @@ class ReaderWindow {
     await this.running;
   };
 
-  private attach(id: ReaderId, tab: Tab, page: ReaderPage, previous: View | null, reload = false) {
+  private attach(id: ReaderId, tab: Tab, page: ReaderPage, previous: View | null, reload = false, epoch = previous?.epoch ?? this.epoch) {
     clearTimeout(previous?.deadline);
     const doc = new NativeDocument(tab, page, reload, change => {
       if (this.view !== v || v.doc !== doc || v.removing) return;
@@ -140,7 +149,7 @@ class ReaderWindow {
       this.request();
     }, this.measure, () => this.fail(v));
     const v: View = {
-      id, doc, seq: previous?.seq ?? 0, received: previous?.received ?? 0,
+      id, epoch, doc, seq: previous?.seq ?? 0, received: previous?.received ?? 0,
       layout: null, changes: [], removing: false,
     };
     this.view = v;
@@ -150,6 +159,8 @@ class ReaderWindow {
 
   private async open(tab: Tab, v: View | null) {
     this.mounting = tab;
+    // 换页沿用已有绑定，原轮询的失联同样波及它。新挂载在提交前不受任何轮询牵连。
+    this.mountEpoch = v ? v.epoch : Infinity;
     try {
       const page = await bounded(resolvePage(tab), 10_000);
       if (this.stopped || !samePage(tab, desired()) || this.view !== v) return;
@@ -162,6 +173,7 @@ class ReaderWindow {
         v.id = id;
         v.doc.detach();
       } else {
+        this.mountEpoch = ++this.epoch;
         const mount = invokeCommand("reader_mount", { request: { session: tab.session, page } });
         id = await bounded(mount, 10_500, current => {
           if (!this.stopped) void invokeCommand("reader_unmount", { request: { current, capture: false } }).catch(() => {});
@@ -176,7 +188,7 @@ class ReaderWindow {
         return;
       }
       useReadingSurface.setState({ presentation: "hidden" });
-      this.attach(id, tab, page, v);
+      this.attach(id, tab, page, v, false, this.mountEpoch);
     } catch {
       if (!this.stopped) {
         markFailed(tab);
@@ -184,12 +196,13 @@ class ReaderWindow {
       }
     } finally {
       this.mounting = null;
+      this.mountEpoch = Infinity;
     }
   }
 
   private update(v: View, change: ReaderChange) {
     const update = invokeCommand("reader_update", { request: { current: v.id, seq: ++v.seq, change } });
-    return bounded(update, 1000, id => {
+    return bounded(update, COMMAND_LIMIT, id => {
       // 仅换页会推进 doc。已超时的预留若迟到，只能以新身份清理。
       if (this.stopped || this.view !== v || change.kind !== "load" || id.bind !== v.id.bind || id.doc !== v.id.doc + 1) return;
       v.id = id;
@@ -220,7 +233,7 @@ class ReaderWindow {
       const visible = layout?.visible ?? false;
       v.layout = { seq: v.seq + 1, key, visible };
       if (visible || surface().presentation !== "hidden") useReadingSurface.setState({ presentation: "pending" });
-      v.deadline ??= setTimeout(() => this.fail(v), 1000);
+      v.deadline ??= setTimeout(() => this.fail(v), LAYOUT_LIMIT);
       change = { kind: "layout", layout };
     } else change = v.changes.shift();
     if (!change) return;
@@ -242,9 +255,17 @@ class ReaderWindow {
     this.request();
   }
 
-  readonly lost = () => {
-    if (this.view) this.fail(this.view);
-    if (this.mounting) markFailed(this.mounting);
+  /** 轮询发起时的代次。 */
+  readonly current = () => this.epoch;
+
+  /**
+   * 轮询失联只作用于发起时已交给宿主的视图和挂载。用户重试或切页后才提交的挂载，
+   * 不能因旧轮询的超时或迟到失败被标记为失败。
+   */
+  readonly lost = (epoch: number) => {
+    const v = this.view;
+    if (v && v.epoch <= epoch) this.fail(v);
+    if (this.mounting && this.mountEpoch <= epoch) markFailed(this.mounting);
   };
 
   private removed(v: View) {
@@ -393,7 +414,7 @@ export function installNativeReader() {
   const reader = new ReaderWindow();
   setReaderRelease(reader.release);
   const offPoll = startPolling({
-    event: reader.event, lost: reader.lost, save: reader.save,
+    event: reader.event, epoch: reader.current, lost: reader.lost, save: reader.save,
     back: () => !window.dispatchEvent(new Event("chimera-back", { cancelable: true })),
   });
   const offSurface = useReadingSurface.subscribe((s, prev) => {

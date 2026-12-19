@@ -20,6 +20,14 @@ interface Controls {
   holdRemoval: boolean;
   raceRemoval: boolean;
   failReady: boolean;
+  /** 每次轮询额外的回执延迟（毫秒），模拟大书解码目录、首次渲染时主线程拖慢的回执。 */
+  pollDelay: number;
+  /** 扣住轮询不结算，模拟回执失联。parked 为被扣轮询的发起时刻（performance.now）。 */
+  holdPoll: boolean;
+  parked: number | null;
+  polls: number;
+  /** 扣住 reader_mount 回执。 */
+  holdMount: boolean;
   progress: number;
   errors: string[];
   content(message: Content): void;
@@ -50,7 +58,8 @@ function nativeHost(preflight = false) {
   let page: ReaderPage;
   const r: Controls = window.reader = {
     events: [], held: [], mounts: [], updates: [], unmounts: [], replies: [], visible: null,
-    current: null, hold: null, holdRemoval: false, raceRemoval: false, failReady: false, progress: 0.24, errors: [],
+    current: null, hold: null, holdRemoval: false, raceRemoval: false, failReady: false,
+    pollDelay: 0, holdPoll: false, parked: null, polls: 0, holdMount: false, progress: 0.24, errors: [],
     content(message) {
       const event: ReaderEvent = { kind: "content", current: r.current!, seq: ++received, message };
       if (r.hold === "position" && message.type === "position") r.held.push(event);
@@ -105,7 +114,14 @@ function nativeHost(preflight = false) {
         check(!polling, "poll");
         polling = true;
         if (request.reply) r.replies.push(request.reply);
-        await new Promise(resolve => setTimeout(resolve, 3));
+        r.polls++;
+        const started = performance.now();
+        await new Promise(resolve => setTimeout(resolve, 3 + r.pollDelay));
+        if (r.holdPoll) {
+          r.parked = started;
+          while (r.holdPoll) await new Promise(resolve => setTimeout(resolve, 5));
+          r.parked = null;
+        }
         polling = false;
         const batch = r.events.splice(0, 32);
         for (const e of batch) if (e.kind === "layout" && e.current === r.current) r.visible = e.visible ? page.locator.path : null;
@@ -114,6 +130,7 @@ function nativeHost(preflight = false) {
       if (command === "reader_mount") {
         check(!r.current, "busy");
         r.mounts.push(request);
+        while (r.holdMount) await new Promise(resolve => setTimeout(resolve, 5));
         page = request.page;
         seq = received = 0;
         loaded = false;
@@ -175,8 +192,8 @@ async function launch(page: Page) {
   return { h, resume };
 }
 
-async function visible(page: Page, path = "/index.htm") {
-  await expect.poll(() => page.evaluate(() => window.reader.visible)).toBe(path);
+async function visible(page: Page, path = "/index.htm", timeout?: number) {
+  await expect.poll(() => page.evaluate(() => window.reader.visible), { timeout }).toBe(path);
   await expect(page.locator("iframe")).toHaveCount(0);
   expect(await page.evaluate(() => window.reader.errors)).toEqual([]);
 }
@@ -709,4 +726,96 @@ test("页末卡片的键盘焦点显隐与原生遮挡登记同源", async ({ pa
   await expect.poll(() => end.evaluate(el => getComputedStyle(el).opacity)).toBe("0");
   await expect.poll(covered).toBe(false);
   await visible(page);
+});
+
+// 宿主命令交接期限为 2 秒。前端轮询、布局期限须覆盖它，旧轮询的失联不能牵连之后才提交的挂载。
+const sinceParked = (page: Page, ms: number) => page.waitForFunction(ms => {
+  const { parked } = window.reader;
+  return parked !== null && performance.now() - parked > ms;
+}, ms);
+
+async function closeNative(page: Page) {
+  await page.evaluate(() => {
+    const r = window.reader;
+    const old = r.current!;
+    r.current = null;
+    r.visible = null;
+    r.events.push({ kind: "closed", current: old });
+  });
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await expect(error).toBeVisible();
+  return error;
+}
+
+test("轮询回执慢于 1 秒（大书解码目录）仍正常显示，不误报无法显示书页", async ({ page }) => {
+  const { resume } = await launch(page);
+  await page.evaluate(() => { window.reader.pollDelay = 1150; });
+  await resume.click();
+  await visible(page, "/index.htm", 10_000);
+  // 继续经历数轮慢回执。
+  const polls = await page.evaluate(() => window.reader.polls);
+  await expect.poll(() => page.evaluate(() => window.reader.polls), { timeout: 10_000 }).toBeGreaterThan(polls + 2);
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  await page.evaluate(() => { window.reader.pollDelay = 0; });
+  await visible(page);
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  expect(await page.evaluate(() => [window.reader.mounts.length, window.reader.unmounts.length])).toEqual([1, 0]);
+});
+
+test("旧轮询在重试挂载在途时超时，不误伤新挂载，新页面正常显示", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  const error = await closeNative(page);
+  await page.evaluate(() => { window.reader.holdPoll = true; });
+  await sinceParked(page, 0);
+  await page.evaluate(() => { window.reader.holdMount = true; });
+  await error.getByRole("button", { name: "重试" }).click();
+  await expect.poll(() => page.evaluate(() => window.reader.mounts.length)).toBe(2);
+  // 越过旧轮询的期限，新挂载仍在途。
+  await sinceParked(page, 2800);
+  await expect(error).toHaveCount(0);
+  await page.evaluate(() => { window.reader.holdMount = false; window.reader.holdPoll = false; });
+  await visible(page);
+  await expect(error).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("旧轮询在重试的新视图等待布局确认时超时，不误伤新视图", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  const error = await closeNative(page);
+  await page.evaluate(() => { window.reader.holdPoll = true; });
+  // 新视图在旧轮询发起之后挂上；在新视图自身的布局期限之前放行旧轮询。
+  await sinceParked(page, 1200);
+  await error.getByRole("button", { name: "重试" }).click();
+  await expect.poll(() => page.evaluate(() => {
+    const { current, updates } = window.reader;
+    return !!current && updates.some(u => u.current.bind === current.bind && u.change.kind === "layout");
+  })).toBe(true);
+  await sinceParked(page, 2800);
+  await expect(error).toHaveCount(0);
+  await page.evaluate(() => { window.reader.holdPoll = false; });
+  await visible(page);
+  await expect(error).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("轮询真正失联超过期限：当前视图报错，恢复后可重试重新挂载", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => { window.reader.holdPoll = true; });
+  await sinceParked(page, 1500);
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await expect(error).toHaveCount(0);
+  await expect(error).toBeVisible();
+  await expect(error).toContainText("无法显示书页。");
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  await page.evaluate(() => { window.reader.holdPoll = false; });
+  await error.getByRole("button", { name: "重试" }).click();
+  await visible(page);
+  await expect(error).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
 });

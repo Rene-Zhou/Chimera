@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { installIpc } from "../../test/ipc";
 import { nativeMarker, useReadingSurface } from "../surface";
 import { measure } from "./layout";
-import { startPolling } from "./poll";
+import { COMMAND_LIMIT, startPolling } from "./poll";
 
 it("启动标记只接受顶层自有、不可重定义的只读数字，拒绝访问器且不求值", () => {
   function host(marker: PropertyDescriptor, parent?: Window) {
@@ -57,7 +57,7 @@ it("系统保存不阻塞下一批，重复返回只执行一次，超时回失�
     return [];
   } });
   Object.assign(window, { chimeraInvoke: Reflect.get(globalThis, "chimeraInvoke") });
-  const handlers = { back: vi.fn(() => true), save: vi.fn(() => new Promise<boolean>(() => {})), event: vi.fn(), lost: vi.fn() };
+  const handlers = { back: vi.fn(() => true), save: vi.fn(() => new Promise<boolean>(() => {})), event: vi.fn(), epoch: () => 0, lost: vi.fn() };
   const stop = startPolling(handlers);
   await vi.advanceTimersByTimeAsync(1300);
   expect(handlers.back).toHaveBeenCalledTimes(1);
@@ -70,4 +70,43 @@ it("系统保存不阻塞下一批，重复返回只执行一次，超时回失�
   await vi.advanceTimersByTimeAsync(2000);
   expect(handlers.back).toHaveBeenCalledTimes(1);
   expect(polls).toBe(22);
+});
+
+it("轮询期限覆盖宿主 2 秒交接：慢回执不算失联，超时与迟到失败只带发起时的代次", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("window", new EventTarget());
+  vi.stubGlobal("document", new EventTarget());
+  expect(COMMAND_LIMIT).toBeGreaterThan(2000);
+  let fail!: (error: unknown) => void;
+  let polls = 0;
+  installIpc({ reader_poll: () => {
+    polls++;
+    // 第一轮模拟大书解码目录时主线程拖慢的回执，第二轮永不结算。
+    if (polls === 1) return new Promise(resolve => setTimeout(() => resolve([]), 1150));
+    if (polls === 2) return new Promise((_, reject) => { fail = reject; });
+    return [];
+  } });
+  Object.assign(window, { chimeraInvoke: Reflect.get(globalThis, "chimeraInvoke") });
+  let epoch = 1;
+  const handlers = { back: vi.fn(() => true), save: vi.fn(async () => true), event: vi.fn(), epoch: () => epoch, lost: vi.fn() };
+  const stop = startPolling(handlers);
+  await vi.advanceTimersByTimeAsync(1200);
+  expect(polls).toBe(2);
+  expect(handlers.lost).not.toHaveBeenCalled();
+  // 第二轮发起后用户重试，新挂载取得新代次。
+  epoch = 2;
+  await vi.advanceTimersByTimeAsync(COMMAND_LIMIT - 10);
+  expect(handlers.lost).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(20);
+  expect(handlers.lost).toHaveBeenCalledTimes(1);
+  expect(handlers.lost).toHaveBeenLastCalledWith(1);
+  // 单飞：失联期间不并发重发。迟到失败仍只归于发起时的代次。
+  expect(polls).toBe(2);
+  fail({ code: "content_unavailable" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(handlers.lost).toHaveBeenCalledTimes(2);
+  expect(handlers.lost).toHaveBeenLastCalledWith(1);
+  await vi.advanceTimersByTimeAsync(100);
+  expect(polls).toBeGreaterThan(2);
+  stop();
 });
