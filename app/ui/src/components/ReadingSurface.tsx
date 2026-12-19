@@ -54,11 +54,21 @@ export function ReadingSurface({ shell, visible, className = "doc", style, child
 
   return (
     <div ref={ref} className={className} style={{ ...pageVars, ...style }} data-surface={shell}>
+      {/* 原生视图失败、意外关闭或布局确认超时：清除错误即由适配器重新挂载并回到最后记录的位置。 */}
       {nativeReader && showing && active?.error?.code === "native" && (
-        <div className="native-error" role="alert">
-          {t("nativeReader.failed")}
+        <div className="native-error" role="alert" data-testid="native-error">
+          <span>{t("nativeReader.failed")}</span>
           <button className="btn" onClick={() => useTabs.getState().update(active.id, { error: null })}>
             {t("nativeReader.retry")}
+          </button>
+        </div>
+      )}
+      {/* 宿主预检未通过：本代主窗口不能再启用原生视图，只能重新加载主界面再做一次预检。 */}
+      {readerUnavailable && showing && (
+        <div className="native-error" role="alert" data-testid="native-unavailable">
+          <span>{t("nativeReader.unavailable")}</span>
+          <button className="btn" onClick={() => location.reload()}>
+            {t("nativeReader.reload")}
           </button>
         </div>
       )}
