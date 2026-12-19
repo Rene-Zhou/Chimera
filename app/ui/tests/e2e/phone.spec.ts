@@ -181,6 +181,31 @@ test.describe("手机竖屏", () => {
     expect(await h.frame().locator("html").evaluate((el) => getComputedStyle(el).paddingBottom)).toBe("202px");
   });
 
+  test("页末卡片“目录”选另一篇后返回阅读页：恢复的点按焦点不能让卡片留在未到页末的新页面上", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station" }).click();
+    await screen(page, "book").getByRole("button", { name: /^Tests/ }).click();
+    await screen(page, "toc").getByRole("button", { name: "Links" }).click();
+    await shown(h, "Links");
+    await h.frame().locator("body").evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+    const end = page.getByTestId("phone-endnav");
+    await expect(end).toHaveAttribute("data-show", "true");
+    await end.getByRole("button", { name: "目录" }).click();
+    await onTop(page, "toc");
+    await page.locator('[data-testid="phone-toc"][data-pos="top"]').getByRole("button", { name: "Long reading" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Long reading");
+    await expect(end).toHaveAttribute("data-show", "false");
+    await expect.poll(() => end.evaluate((el) => getComputedStyle(el).opacity)).toBe("0");
+    await expect.poll(() => end.evaluate((el) => getComputedStyle(el).pointerEvents)).toBe("none");
+    // 硬件键盘 Tab 进入卡片时仍然显示。
+    await end.getByRole("button", { name: "目录" }).focus();
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await expect.poll(() => end.evaluate((el) => el.matches(":has(:focus-visible)"))).toBe(true);
+    await expect.poll(() => end.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
+  });
+
   test("沉浸模式：连续长页首个向下滚动立即隐藏界面，向上滚动显示；隐藏时底部标题行与百分比可恢复界面", async ({ page }) => {
     const h = await setup(page, { shell: "phone" });
     await page.getByRole("button", { name: "返回Signal Station" }).click();

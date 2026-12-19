@@ -57,7 +57,8 @@
   .ph-surface[data-pos="under"] { transform: translateX(-26%); visibility: hidden; transition: transform var(--ch-dur-slow) var(--ch-ease-standard), visibility 0s var(--ch-dur-slow); }
   .ph-surface[data-pos="under-modal"] { visibility: hidden; transition: visibility 0s var(--ch-dur-slow); }
   .ph-surface > .doc {
-    position: absolute; left: 0; right: 0; top: var(--ph-safe-top); bottom: 0;
+    /* 横屏刘海或灵动岛一侧留出安全区，空白处显示容器的书页纸色。 */
+    position: absolute; left: var(--ph-safe-left); right: var(--ph-safe-right); top: var(--ph-safe-top); bottom: 0;
     transform: translateY(var(--ph-shift, var(--ph-rtop-h)));
     transition: transform var(--ch-dur-base) var(--ch-ease-standard);
   }
@@ -251,7 +252,7 @@
   .ph-reader[data-chrome="false"] .ph-rbar { transform: translateY(calc(100% + 2px)); }
   .ph-rfoot {
     position: absolute; z-index: 5; left: 0; right: 0; bottom: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px;
-    height: calc(var(--ph-safe-bottom) + 32px); padding: 0 22px var(--ph-safe-bottom); width: 100%;
+    height: calc(var(--ph-safe-bottom) + 32px); padding: 0 calc(22px + var(--ph-safe-right)) var(--ph-safe-bottom) calc(22px + var(--ph-safe-left)); width: 100%;
     background: linear-gradient(to top, var(--ch-page-paper) 55%, transparent); font-size: 11px; color: var(--ch-page-ink-muted);
     font-variant-numeric: tabular-nums;
     opacity: 0; pointer-events: none; transition: opacity var(--ch-dur-base);
@@ -276,7 +277,8 @@
     opacity: 0; transform: translateY(10px); pointer-events: none;
     transition: opacity var(--ch-dur-fast), transform var(--ch-dur-fast) var(--ch-ease-standard), bottom var(--ch-dur-base) var(--ch-ease-standard);
   }
-  .ph-endnav[data-show="true"], .ph-endnav:focus-within { opacity: 1; transform: none; pointer-events: auto; }
+  /* 只有键盘焦点才提前显示。触摸点按后的焦点（Android、返回时恢复焦点）不能让卡片留在新页面上。 */
+  .ph-endnav[data-show="true"], .ph-endnav:has(:focus-visible) { opacity: 1; transform: none; pointer-events: auto; }
   .ph-reader[data-chrome="false"] .ph-endnav { bottom: var(--ph-safe-bottom); }
   .ph-endnav button { display: grid; align-content: center; gap: 2px; min-height: 56px; padding: 6px 8px; text-align: left; min-width: 0; border-radius: 12px; }
   .ph-endnav button:active { background: color-mix(in srgb, var(--ch-page-ink) 7%, transparent); }

@@ -12,7 +12,7 @@ import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
 import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client";
 import { installNativeReader } from "../reader/native";
-import { nativeReader, readerUnavailable, useCanCover } from "../reader/surface";
+import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from "../reader/surface";
 import { installReader, startReader } from "../reader";
 import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
@@ -165,11 +165,16 @@ function ReaderApp() {
   const shell = useShellSelection();
   useEffect(installNativeReader, []);
   const canCover = useCanCover();
+  // 阅读区域可见时由阅读容器在正文位置提示，这里只在书库、主页等界面保留入口。
+  const surfaceVisible = useReadingSurface((s) => s.visible);
   return (
     <>
-      {readerUnavailable && <button className="btn native-retry" onClick={() => location.reload()}>
-        {t("nativeReader.failed")} {t("nativeReader.retry")}
-      </button>}
+      {readerUnavailable && !surfaceVisible && (
+        <div className="native-retry" role="alert" data-testid="native-unavailable">
+          <span>{t("nativeReader.unavailable")}</span>
+          <button className="btn" onClick={() => location.reload()}>{t("nativeReader.reload")}</button>
+        </div>
+      )}
       {shell === "phone" ? <PhoneShell /> : <WideShell />}
       {canCover && <>
         <CommandPalette />

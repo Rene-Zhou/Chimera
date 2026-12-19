@@ -6,7 +6,7 @@
  * 沉浸模式：书页向下滚动隐藏界面、向上滚动或回到页首显示；隐藏时底部留一行页面标题，点按恢复界面。
  * 导航后的程序滚动（定位、恢复位置）不触发隐藏。
  */
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ALargeSmall, Bookmark, ChevronLeft, ChevronRight, ListTree, Search } from "lucide-react";
 import { Icon } from "../components/Icon";
@@ -243,7 +243,9 @@ function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
   const near = useMemo(() => (model && tab.path ? neighbors(model, tab.path, query) : null), [model, tab.path, query]);
   // 目录可能在首个 atEnd 之后才返回。由实际挂载导航卡的组件登记矩形。
   const innerRef = useRef<HTMLElement>(null);
-  useOverlayRect(innerRef, "phone.reader.endnav", top && show && !!model && !!tab.path);
+  // 硬件键盘 Tab 进入卡片时也显示它（CSS :has(:focus-visible)），原生视图须同样让位。
+  const [keyboard, setKeyboard] = useState(false);
+  useOverlayRect(innerRef, "phone.reader.endnav", top && (show || keyboard) && !!model && !!tab.path);
   if (!model || !tab.path) return null;
   const outside = near?.index === null;
   const go = (node: number | null) => {
@@ -274,7 +276,17 @@ function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
     );
   };
   return (
-    <nav className="ph-endnav" data-show={show} aria-label={t("phone.reader.endnav")} ref={innerRef} data-testid="phone-endnav">
+    <nav
+      className="ph-endnav"
+      data-show={show}
+      aria-label={t("phone.reader.endnav")}
+      ref={innerRef}
+      data-testid="phone-endnav"
+      onFocus={(e) => setKeyboard(e.target.matches(":focus-visible"))}
+      onBlur={(e) => {
+        if (!(e.relatedTarget instanceof Node && e.currentTarget.contains(e.relatedTarget))) setKeyboard(false);
+      }}
+    >
       {item(near?.prev ?? null, "pv")}
       <button className="mid" onClick={() => push(tocScreenForReading(tab))}>
         <Icon icon={ListTree} />

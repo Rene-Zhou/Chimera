@@ -211,7 +211,9 @@ test("预检失败保留书库且不挂正文，重试只接收一次预检首�
   await page.exposeFunction("__preflight", () => ++starts === 2);
   await page.addInitScript(nativeHost, true);
   const h = await setup(page, { open: false });
-  const retry = page.getByRole("button", { name: /无法显示书页。 重试/ });
+  const notice = page.getByTestId("native-unavailable");
+  await expect(notice).toHaveText(/阅读器未能启动。/);
+  const retry = notice.getByRole("button", { name: "重新加载" });
   await expect(retry).toBeVisible();
   await expect(page.getByTestId("phone-library")).toBeVisible();
   await expect(page.locator("iframe")).toHaveCount(0);
@@ -462,4 +464,98 @@ test("目录晚到仍让出页末导航，首读写入未结束时退出保留�
     { firstReadSession: "S1", locator: { book: BOOKS[0]!.id, path: "/index.htm", progress: 0.24 } },
     { locator: { book: BOOKS[0]!.id, path: "/index.htm", progress: 0.79 } },
   ]);
+});
+
+test("预检失败后进入阅读页：正文位置给出提示与重新加载入口，悬浮入口让位且不遮挡安全区", async ({ page }) => {
+  await page.exposeFunction("__preflight", () => false);
+  await page.addInitScript(nativeHost, true);
+  await setup(page, { open: false });
+  const floating = page.locator(".native-retry");
+  await expect(floating).toBeVisible();
+  // 宿主未把 WebView 约束在安全区内时，悬浮入口须避开 Home 指示条。
+  await page.evaluate(() => document.documentElement.style.setProperty("--ch-safe-bottom", "34px"));
+  const box = await floating.boundingBox();
+  expect(box!.y + box!.height).toBeLessThanOrEqual(844 - 34 - 16 + 0.5);
+  await page.getByLabel("全部书籍").getByRole("button", { name: /^Signal Station/ }).click();
+  await page.getByTestId("phone-book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
+  const inline = page.locator('[data-surface="phone"]').getByTestId("native-unavailable");
+  await expect(inline).toBeVisible();
+  await expect(inline).toContainText("阅读器未能启动。");
+  await expect(inline.getByRole("button", { name: "重新加载" })).toBeVisible();
+  await expect(page.getByTestId("native-unavailable")).toHaveCount(1);
+  await expect(page.locator("iframe")).toHaveCount(0);
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  await expect(floating).toBeVisible();
+  expect(await page.evaluate(() => window.reader.mounts)).toEqual([]);
+});
+
+test("原生视图意外关闭（渲染进程退出或系统回收）：沉浸模式恢复工具栏，提示可重试并回到最后位置", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  const reader = page.locator(".ph-reader");
+  // 用户继续下滑进入沉浸模式（恢复位置后的定位回报不算）。
+  await expect.poll(async () => {
+    await page.evaluate(() => {
+      const r = window.reader;
+      r.progress = Math.min(0.61, r.progress + 0.05);
+      r.content({ type: "scroll", payload: { atTop: false, atEnd: false, direction: "down" } });
+      r.content({ type: "position", payload: { locator: { path: "/index.htm", progress: r.progress } } });
+    });
+    return reader.getAttribute("data-chrome");
+  }, { intervals: [150] }).toBe("false");
+  await expect.poll(async () => {
+    await page.evaluate(() => window.reader.content({ type: "position", payload: { locator: { path: "/index.htm", progress: 0.61 } } }));
+    return page.locator(".ph-rfoot .p").textContent();
+  }, { intervals: [150] }).toBe("61%");
+  await page.evaluate(() => {
+    const r = window.reader;
+    const old = r.current!;
+    r.current = null;
+    r.visible = null;
+    r.events.push({ kind: "closed", current: old });
+  });
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await expect(error).toBeVisible();
+  await expect(error).toContainText("无法显示书页。");
+  await expect(reader).toHaveAttribute("data-chrome", "true");
+  await expect(toolbar(page).getByRole("button", { name: "目录" })).toBeVisible();
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(1);
+  await error.getByRole("button", { name: "重试" }).click();
+  await visible(page);
+  await expect(error).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+  expect(await page.evaluate(() => window.reader.mounts[1]?.page.locator)).toMatchObject({ path: "/index.htm", progress: 0.61 });
+});
+
+test("宽窄来回切壳只重测布局：不重挂、不重载，矩形与遮挡区随外壳更新", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.setViewportSize({ width: 1120, height: 820 });
+  await wideReady(page);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("phone-shell")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => {
+    const { updates } = window.reader;
+    const last = updates.filter(u => u.change.kind === "layout").at(-1);
+    const surface = document.querySelector('[data-surface="phone"]')?.getBoundingClientRect();
+    const bar = document.querySelector(".ph-rbar")?.getBoundingClientRect();
+    const top = document.querySelector(".ph-rtop")?.getBoundingClientRect();
+    if (!last || last.change.kind !== "layout" || !last.change.layout || !surface || !bar || !top) return false;
+    const { rect, overlays, visible } = last.change.layout;
+    const near = (a: number, b: number) => Math.abs(a - b) <= 1;
+    return visible && near(rect.x, surface.x) && near(rect.y, surface.y) && near(rect.width, surface.width) &&
+      near(rect.height, surface.height) && overlays.some(o => near(o.y, bar.y) && near(o.height, bar.height)) &&
+      overlays.some(o => near(o.y, top.y) && near(o.height, top.height)) && !overlays.some(o => o.width > 600);
+  })).toBe(true);
+  await visible(page);
+  expect(await page.evaluate(() => ({
+    mounts: window.reader.mounts.length,
+    unmounts: window.reader.unmounts.length,
+    loads: window.reader.updates.filter(u => u.change.kind === "load").length,
+    doc: window.reader.current?.doc,
+  }))).toEqual({ mounts: 1, unmounts: 0, loads: 0, doc: 1 });
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
 });
