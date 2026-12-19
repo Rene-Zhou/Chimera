@@ -28,6 +28,8 @@ interface Controls {
   polls: number;
   /** 扣住 reader_mount 回执。 */
   holdMount: boolean;
+  /** 换页已生效但扣住 reader_update(load) 回执。 */
+  holdLoad: boolean;
   progress: number;
   errors: string[];
   content(message: Content): void;
@@ -59,7 +61,7 @@ function nativeHost(preflight = false) {
   const r: Controls = window.reader = {
     events: [], held: [], mounts: [], updates: [], unmounts: [], replies: [], visible: null,
     current: null, hold: null, holdRemoval: false, raceRemoval: false, failReady: false,
-    pollDelay: 0, holdPoll: false, parked: null, polls: 0, holdMount: false, progress: 0.24, errors: [],
+    pollDelay: 0, holdPoll: false, parked: null, polls: 0, holdMount: false, holdLoad: false, progress: 0.24, errors: [],
     content(message) {
       const event: ReaderEvent = { kind: "content", current: r.current!, seq: ++received, message };
       if (r.hold === "position" && message.type === "position") r.held.push(event);
@@ -137,15 +139,22 @@ function nativeHost(preflight = false) {
         r.current = { bind: String(r.mounts.length).padStart(43, "a"), doc: 1, load: 1 };
         return structuredClone(r.current);
       }
+      const cur = request.current, now = r.current;
+      if (command === "reader_unmount" && now && cur.bind === now.bind &&
+          (cur.doc < now.doc || (cur.doc === now.doc && cur.load < now.load))) {
+        // 同绑定已被更新的加载取代：宿主拒绝旧身份。
+        r.unmounts.push(request);
+        throw { code: "session_closed" };
+      }
       check(JSON.stringify(request.current) === JSON.stringify(r.current), "identity");
       if (command === "reader_unmount") {
         r.unmounts.push(request);
+        while (r.holdRemoval) await new Promise(resolve => setTimeout(resolve, 5));
         if (r.raceRemoval) {
           r.raceRemoval = false;
           r.reload();
           throw { code: "session_closed" };
         }
-        while (r.holdRemoval) await new Promise(resolve => setTimeout(resolve, 5));
         r.current = null;
         r.visible = null;
         return request.capture ? { position: "captured", locator: { path: page.locator.path, progress: r.progress } } : { position: "none" };
@@ -160,6 +169,11 @@ function nativeHost(preflight = false) {
         page = c.page;
         r.current = { ...r.current!, doc: r.current!.doc + 1, load: 1 };
         r.visible = null;
+        if (r.holdLoad) {
+          const id = structuredClone(r.current);
+          while (r.holdLoad) await new Promise(resolve => setTimeout(resolve, 5));
+          return id;
+        }
       } else if (c.kind === "layout") {
         const visible = !!c.layout?.visible;
         check(!visible || loaded, "hidden first");
@@ -879,4 +893,78 @@ test("注销遭同页重载抢先且轮询失联：限期进入 stalled 不重�
   await visible(page);
   await expect(page.getByTestId("native-error")).toHaveCount(0);
   expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("注销超过 1.2 秒后才被同页重载拒绝：stalled 期间收到新 loading，以新身份重试注销并恢复挂载", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => { window.reader.holdRemoval = true; window.reader.raceRemoval = true; });
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  const floating = page.getByTestId("native-stalled");
+  await expect(floating).toBeVisible();
+  // 期满之后宿主才以 session_closed 拒绝旧身份；新加载的 loading 暂不送达。
+  await page.evaluate(() => { window.reader.holdPoll = true; });
+  await sinceParked(page, 0);
+  await page.evaluate(() => { window.reader.holdRemoval = false; });
+  await expect.poll(() => page.evaluate(() => window.reader.current?.load)).toBe(2);
+  await page.waitForTimeout(200);
+  await expect(floating).toBeVisible();
+  expect(await page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  // loading 送达：以新身份完成注销，解除 stalled。
+  await page.evaluate(() => { window.reader.holdPoll = false; });
+  await expect(floating).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.unmounts.map(u => [u.current.load, u.capture]))).toEqual([[1, true], [2, false]]);
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  await resume.click();
+  await visible(page);
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+/** 换页回执超时：视图转入注销，旧身份被宿主以 session_closed 拒绝。 */
+async function loadExpired(page: Page) {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => { window.reader.holdLoad = true; });
+  await page.getByTestId("phone-endnav").getByRole("button", { name: /下一篇.*Beacon/ }).click();
+  await expect.poll(() => page.evaluate(() => window.reader.current?.doc)).toBe(2);
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length), { timeout: 5000 }).toBe(1);
+  expect(await page.evaluate(() => window.reader.unmounts[0]?.current)).toMatchObject({ doc: 1, load: 1 });
+  const floating = page.getByTestId("native-stalled");
+  await expect(floating).toBeVisible({ timeout: 5000 });
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => ({ mounts: window.reader.mounts.length, unmounts: window.reader.unmounts.length, errors: window.reader.errors })))
+    .toEqual({ mounts: 1, unmounts: 1, errors: [] });
+  return floating;
+}
+
+async function remountAfterLoad(page: Page, floating: ReturnType<Page["getByTestId"]>) {
+  await expect(floating).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.unmounts.map(u => [u.current.doc, u.current.load]))).toEqual([[1, 1], [2, 1]]);
+  expect(await page.evaluate(() => window.reader.current)).toBeNull();
+  const error = page.locator('[data-surface="phone"]').getByTestId("native-error");
+  await error.getByRole("button", { name: "重试" }).click();
+  await visible(page, "/beacon.htm");
+  await expect(page.getByTestId("native-stalled")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+}
+
+test("换页回执超时转入注销被拒：迟到的新 doc 回执以新身份完成注销并恢复挂载", async ({ page }) => {
+  const floating = await loadExpired(page);
+  await page.evaluate(() => { window.reader.holdLoad = false; });
+  await remountAfterLoad(page, floating);
+});
+
+test("换页回执超时转入注销被拒：同绑定新 doc 的 loading 以新身份完成注销并恢复挂载", async ({ page }) => {
+  const floating = await loadExpired(page);
+  await page.evaluate(() => {
+    const r = window.reader;
+    r.events.push({ kind: "state", current: r.current!, seq: 1, state: { phase: "loading" } });
+  });
+  await remountAfterLoad(page, floating);
+  await page.evaluate(() => { window.reader.holdLoad = false; });
+  await visible(page, "/beacon.htm");
 });
