@@ -20,9 +20,10 @@
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm --filter @chimera/bridge build   # 新 worktree 跑 Rust 测试前须先生成 bridge.js
 pnpm --filter @chimera/bridge exec playwright install chromium webkit
 cargo fmt --check
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # 基准书测试按文件存在门控
 pnpm lint
 pnpm typecheck

@@ -145,24 +145,29 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 
 ### 第 4 阶段：移动端（iPad、Android 平板与折叠屏、手机）
 
-**分支 `phase-4` 当前进展（2026-12-19）**：
+**2026-12-19 · `phase-4` 本地开发、安全复审（PASS）与双端模拟器实测全部完成，G4 待首要用户验收确认。**
 
-- ✅ **已完成基础与核心实现**：
-  - **WP4.0 移动宿主基线**：共享 `chimera_app_lib`、iOS/iPadOS 17+ XcodeGen 工程与 Copy 导入、Android API 29+ Gradle/Kotlin 工程与 SAF `RandomAccess`（含流式管道超时、API 29 NDK `fcntl`、外部 VIEW 确认与回收）、移动 CI（Android ARM64 APK + JVM 单测、iOS 模拟器/真机未签名归档、`app/mobile-reader` Playwright、`tools/mobile-perf` 单测）。
-  - **WP4.1 隔离架构与原生端口**：主窗口永久保持 `CONTENT_ENABLED = false`（`chm://` 返回 501）；独立同级原生 WebView 方案、Rust 移动运行时（`Runtime<Native<P>>`、`dispatch`、`reader_commands`、`preflight`）、iOS `ReaderPort`、Android `AndroidPort` 均已实现并在 `readingflow` 调试包验证通过。
-  - **WP4.2 手机外壳与原生阅读接入**：`shell-phone`（书库首页、书籍主页预载与首次阅读提交、沉浸式阅读页、页末上一篇/目录/下一篇、最近页面栈、手势与返回规则）与宽/中/窄屏切壳均已接入原生阅读视图，已修复 iPad 书库首触问题和小书索引分段同步。
-- 🚧 **收尾工作包（并行推进以完成 Phase 4）**：
-  - 当前原生阅读器仍被门控在 `chimera_reading_flow` 专用调试包中（且 `book.rs` 硬编码仅放行 `basic-utf8.chm` 样本），常规移动调试包与分发包尚无法阅读真实 CHM；WP4.3 移动端内存/索引优化与性能计时尚未落地。
+- ✅ **WP4.0 移动宿主基线**：共享 `chimera_app_lib`、iOS/iPadOS 17+ XcodeGen 工程与 Copy 导入、Android API 29+ Gradle/Kotlin 工程与 SAF `RandomAccess`（含管道超时、API 29 NDK `fcntl`、外部 VIEW 确认与回收）、移动 CI（`.github/workflows/ci-v2.yml`）。
+- ✅ **WP4.1 & WP4.4a/b/c 移动端隔离与原生阅读器正式转正**：
+  - 移动主窗口永久保持 `CONTENT_ENABLED = false`（`chm://` 返回 501，省略闲置桌面协议工作线程）；独立同级原生 WebView 方案已合入常规 Debug 与分发 Release 构建（`chimera_mobile_reader`），彻底移除 `readingflow` 原型开关与 `basic-utf8.chm` 样本硬校验。
+  - iOS（iPhone + iPad、模拟器 + 真机）与 Android（手机 + 平板 + 折叠屏、Debug + R8 分发 Release）均保持每代实例 0 无资源预检、`didReceiveMemoryWarning` / `onTrimMemory` 后台合并清理缓存、以及调试包零 `.chm` 文档关联卫生。
+- ✅ **WP4.2 & WP4.2b 移动端外壳与 UX 收口**：`shell-phone`（书库首页、书籍主页预载与首次阅读提交、沉浸阅读页、页末导航、最近页面栈、返回规则）与宽/中/窄屏切壳均接入原生阅读视图；修复触控 `:hover` 陷阱、页末卡片焦点与遮挡同步、原生阅读器 2.5 s 超时对齐与代次隔离、预检失败标签快照保护及卸载失联统一恢复。
+- ✅ **WP4.3 移动端性能与内存优化**：
+  - 移动端预算落地：LZX 缓存 128 → 32 块（支持 `clear_cache()`）、每会话 HTML 缓存 1 MiB → 256 KiB、Tantivy 单写线程 24 MB 堆预算、共享 `Arc<PathIndex>` 与 `Arc<[Node]>` 目录节点、后台合并 `Sessions::trim_memory()`。
+  - 7,028 页基准书单线程 24 MB 建索引中位数 **5.401 s**（远低于 30 s 门槛），Top-3 命中率保持 **94.29%**；接入仅调试显式开启（`CHIMERA_PERF_LOG=1`）的 `first_index` / `indexed_search` 计时输出与 iOS `physical_footprint` 诊断采样。
+- ✅ **最终验收与独立安全复审证据（截至 `ebfc6b4`）**：
 
-| WP | 内容 | 独占范围 | 验收 |
-|---|---|---|---|
-| 4.4a | **Rust 宿主正式启用移动端原生阅读**：移除 `chimera_reading_flow` 原型锁与 `basic-utf8.chm` 样本硬编码限制；在移动目标（`android`/`ios`，非 `smoke`/`mobile-reader-test-host`）默认启用 `chimera_mobile_reader`（保持主窗口 `CONTENT_ENABLED = false` 与每代实例 0 预检）；开放 iOS 真机 `-Wl,-U` 链接参数；增加 iOS op 16 / Android `trim_memory(J)V` 内存压力入口 | `app/src-tauri/Cargo.toml`、`app/src-tauri/build.rs`、`app/src-tauri/src/{lib.rs,book.rs,reader_commands.rs,reader_commands/bootstrap.js}`、`app/src-tauri/src/protocol/mobile/**` | 桌面行为与权限零变化；Rust 全量测试通过；iOS 模拟器/真机与 Android `cargo check` 通过 |
-| 4.4b | **iOS 原生工程转正（iPhone + iPad，模拟器 + 真机，Debug + 分发）**：将 `ReaderPort`、`ReadingFlow`、`Adapter`、`ReaderLayout.swift` 和 `app/mobile-reader/www` 移入默认 `project.yml`；放宽 bundle ID 校验至 `io.github.rene.chimera.debug` 与 `io.github.rene.chimera`；接入 `didReceiveMemoryWarningNotification` → op 16；保持调试包零文档关联卫生；更新 `check-bundle.sh`、`check.py`、`tools/mobile-ci/ios.sh` | `app/src-tauri/gen/apple/**`、`app/src-tauri/ios/**`、`tools/mobile-ios/**`、`tools/mobile-ci/ios.sh` | 模拟器与真机未签名归档均含阅读资源且通过 `check.py`；分发配置仅在 release 声明 `.chm` |
-| 4.4c | **Android 原生工程转正（手机 + 平板 + 折叠屏，Debug + 分发）**：将 `mobile-reader-android`、`reading-flow-android`、`ReaderLayer`（迁出 `src/test/`）与 `app/mobile-reader/www` 移入 `main` sourceSet；移除 `readingFlow` 包名与 `FLAG_DEBUGGABLE` 硬限制；补充 ProGuard/R8 JNI keep 规则；接入 `onTrimMemory` → `trimMemory()`；更新 `check-apk.sh` 与 `tools/mobile-ci/android.sh` | `app/src-tauri/gen/android/**`、`app/src-tauri/mobile-reader-android/**`、`app/src-tauri/reading-flow-android/**`、`tools/mobile-android/**`、`tools/mobile-ci/{android.sh,test-android.sh}` | ARM64 Debug APK 通过更新后的 `check-apk.sh`；JVM 单测与 `test-android.sh` 全绿；分发 release manifest/ProGuard 校验通过 |
-| 4.3 | **移动端性能、内存预算与计时接入**：调优移动端 Tantivy 建索引写线程与堆预算（防峰值超 300 MB 并满足基准书 ≤ 30s）；为 `chimera-chm` 容器增加 LZX 缓存清理与移动端缓存上限；在 `protocol.rs` 实现 `Sessions::trim_memory()` 与更紧的移动端页面缓存上限；在 `search.rs` 增加仅调试显式开启（`CHIMERA_PERF_LOG=1`）的 `CHIMERA_PERF` 计时输出（`first_index`、`indexed_search`），对齐 `tools/mobile-perf/mobile_perf.py` | `crates/chimera-chm/**`、`crates/chimera-index/**`、`app/src-tauri/src/{protocol.rs,search.rs}`、`tools/mobile-perf/**` | Rust 单测与基准书索引/检索基准通过；`tools/mobile-perf` 单测全绿 |
-| 4.2b | **移动端 UX 终审与原生阅读健壮性收口**：排查全部触控视图中的 `:hover` 陷阱（类 `b2cf027`）；优化原生阅读器预检超时/异常关闭后的恢复与重试交互；检查冷启动等待路径；复核沉浸显隐、页末导航、中屏浮层、折叠切壳并补齐回归测试 | `app/ui/**`、`app/mobile-reader/**` | `pnpm lint`、`pnpm typecheck`、`pnpm test` 及 `app/mobile-reader` 双浏览器 Playwright 全绿 |
+| 验收项 | 实际结果 |
+|---|---|
+| 独立安全与架构复审（B1–B5、N2/N3、Wave 3a/3b 全闭环） | **PASS（可放行 G4）** |
+| Rust 全量检查（`fmt`、`clippy --all-targets -D warnings`、`test --workspace`） | **576 通过，0 失败，5 忽略**；桌面正式配置 **230 通过**；`mobile-reader-test-host` **106 通过** |
+| 前端与契约检查（IPC、`lint`、`typecheck`、`pnpm test`、`mobile-reader`） | IPC **7/7**；Vitest **383/383**；UI Playwright **322 通过**（6 截图按设计跳过，含 `native-reader` **54/54**）；`mobile-reader` 双浏览器 **34/34** |
+| iOS 双目标未签名归档（`aarch64-sim` + `aarch64`）与 `check.py` | 双归档链接通过，`check.py` **4/4 通过** |
+| Android ARM64 Debug APK、`check-apk.sh ordinary`、JVM 单测、离线 CI 单测 | APK 与 R8 保留验证通过；JVM **79/79**；`test-android.sh` **40/40**；`mobile-perf` **20/20** |
+| iPadOS 27.3 模拟器实测（iPad Pro 13-inch，常规调试包） | 公开样本全流程 + **36.7 MB 基准书默认页/目录第 2 项/重启恢复**全部通过；物理内存 **55.26 MB**（峰值 **55.99 MB**，宿主 `ps` RSS 411.29 MB 含 325+ MiB 模拟器系统共享只读映射） |
+| Android 17 (API 37) 模拟器实测（常规 ARM64 Debug APK） | SAF 选书、双样本打开、手机分屏与宽屏外壳、正文链接、系统返回、多命中搜索高亮与重启恢复全通（Debug APK `ps` RSS 319.8–323.2 MB） |
 
-**阶段收尾集成（Wave 2）**：合入上述 5 个工作包 → 接线 `trim_memory()` 到 `Sessions::trim_memory()` → 全量 Rust/前端/iOS 归档/Android APK 检查 → 在本机 iOS 模拟器（iPad + iPhone）与 Android AVD 上实测真实书（含基准书）打开、阅读、搜索、重启恢复及 `mobile_perf.py` 指标 → 提交 G4 验收报告。
+👤 **G4 待首要用户确认**：在真机（iPad / iPhone / Android 手机或平板）体验核心阅读与搜索流程、核对 Release 真机冷启动与内存占用、决定是否申请 Apple 开发者账号 / 发布渠道，确认后发起 `phase-4 → v2` PR。
 
 ### 第 5 阶段：AI（v2.x）
 

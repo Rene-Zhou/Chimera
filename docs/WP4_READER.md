@@ -1,14 +1,14 @@
 # WP4.1p 移动阅读视图接入契约
 
-> **状态更新（2026-12-19）**：Rust 宿主运行时、共用原生适配层、iOS `ReaderPort`、Android `AndroidPort` 以及前端 `ReadingSurface` 原生适配均已实现，并在独立调试包验证通过。当前正在执行 Phase 4 转正（WP4.4a/b/c + WP4.3 + WP4.2b），将移动原生阅读器正式启用到常规 iOS/Android 调试包与分发包。
+> **状态更新（2026-12-19）**：Phase 4 转正（WP4.4a/b/c + WP4.3 + WP4.2b）与独立安全复审（**PASS**）均已完成并合入 `phase-4`。移动原生阅读器已在常规 iOS/Android 调试包与分发包正式启用，前端轮询/更新/布局超时期限已统一对齐 Rust 2 秒交接期限（`COMMAND_LIMIT = 2500 ms`）并按挂载代次隔离，所有异常卸载路径由统一的 `removal` 占用与 `stalled` 恢复兜底。
 >
-> **转正契约（各工作包共享，不可擅自变更）**：
-> 1. **主窗口隔离不变**：移动端 `CONTENT_ENABLED = false` 永久保持，主窗口 `chm://` 永远返回 501；四项 `reader_*` 权限仅由 `build.rs` 追加到移动构建的本地 `main` capability（不给桌面、`preferences` 或书页）。
-> 2. **编译门控**：`build.rs` 在 `CARGO_CFG_TARGET_OS` 为 `android` 或 `ios` 且未启用 `smoke` / `mobile-reader-test-host` 时设置 `cfg(chimera_mobile_reader)`（替代原 `chimera_reading_flow`）；移出 `book.rs` 对 `basic-utf8.chm` 样本的字节硬校验，允许打开任意合法 CHM 文件。仍要求每代主窗口先完成实例 0 无资源预检再暴露 `window.chimeraNativeReader = 1`。
+> **现行跨端契约**：
+> 1. **主窗口隔离不变**：移动端 `CONTENT_ENABLED = false` 永久保持，主窗口 `chm://` 永远返回 501 且不启动闲置桌面工作线程；四项 `reader_*` 权限仅由 `build.rs` 追加到移动构建的本地 `main` capability（不给桌面、`preferences` 或书页）。
+> 2. **编译门控**：`build.rs` 在 `CARGO_CFG_TARGET_OS` 为 `android` 或 `ios` 且启用 `mobile-reader-runtime` + `custom-protocol`、未启用 `smoke` / `mobile-reader-test-host` 时设置 `cfg(chimera_mobile_reader)`；已移除 `book.rs` 样本硬校验，允许打开任意合法 CHM 文件。仍要求每代主窗口先完成实例 0 无资源预检再暴露 `window.chimeraNativeReader = 1`。
 > 3. **内存压力跨端约定**：
->    - iOS C ABI（`ReaderPort.h` / `ios/abi.rs` / `ReaderStream.swift`）：新增 `ReaderOp.trimMemory = 16`（主线程同步调用，无载荷，返回 0）。iOS 在 `UIApplication.didReceiveMemoryWarningNotification` 时触发。
->    - Android JNI（`android.rs` / `AndroidPort.kt` / `ReadingFlow.kt`）：`AndroidPort` 新增本地方法 `trim_memory(owner: Long)`（签名 `(J)V`），由 `ComponentCallbacks2.onTrimMemory` 在内存吃紧时调用。
->    - Rust 侧先在运行时清理非活动缓冲，集成阶段对接 `Sessions::trim_memory()` 释放非活动页面 HTML 缓存与 LZX 块缓存。
+>    - iOS C ABI（`ReaderPort.h` / `ios/abi.rs` / `ReaderStream.swift`）：`ReaderOp.trimMemory = 16`（主线程同步调用，无载荷，返回 0），由 `UIApplication.didReceiveMemoryWarningNotification` 触发。
+>    - Android JNI（`android.rs` / `AndroidPort.kt` / `ReadingFlow.kt`）：`AndroidPort` 暴露 `trim_memory(owner: Long)`（`(J)V`）与 `activity_destroyed(owner: Long)`（`(J)V`），由 `ComponentCallbacks2.onTrimMemory` 与 Activity `onDestroy` 幂等触发。
+>    - Rust `Runtime::trim_memory` 在视图线程仅做代次核对与轻量本地收缩，并通过后台原子合并任务异步调用 `Sessions::trim_memory()` 释放 HTML 页面缓存与 CHM LZX 块缓存，不阻塞视图线程。
 
 [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个命令，[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。
 

@@ -41,9 +41,9 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 应用禁止使用 `tauri::ipc::Channel` 和 `tauri::ipc::JavaScriptChannelId`。检索用轮询。若将来引入 Channel，必须先确保 frame 级隔离，再做安全评审。
 
-## WP4.1a 移动端书页隔离（待独立评审，未启用）
+## WP4.1a 移动端书页隔离（已实现并通过独立安全复审）
 
-**当前行为**　iOS 和 Android 的 `CONTENT_ENABLED` 仍为假。`open_book` 在登记书库操作前返回 `content_unavailable`。Tauri 主窗口的 `chm` 回调直接返回空的 501（`text/plain`），不进入工作队列。[协议层](src/protocol.rs)另行拒绝移动端创建会话、内容导航和资源请求，地址映射、开发 origin 均不能授权。移动目标编译时断言主窗口开关保持关闭。以下为后续实现提案，本包没有原生视图、跨语言调用或新命令。
+**当前行为（2026-12-19 更新）**　iOS 和 Android 主窗口的 `CONTENT_ENABLED` 永久保持为假，Tauri 主窗口的 `chm` 回调直接返回空的 501（`text/plain`）且不启动桌面工作队列，移动目标编译时断言主窗口开关保持关闭。独立同级原生阅读视图（`chimera_mobile_reader`）已按本节方案与 [WP4_READER.md](../../docs/WP4_READER.md) 在 iOS/iPadOS 与 Android 常规构建中正式启用：四项 `reader_*` 命令仅授予移动端本地 `main`，且每代主窗口必须先完成实例 0 无资源预检后才开放阅读会话与 `window.chimeraNativeReader = 1`；预检失败或未就绪时仍返回 `content_unavailable`。以下为隔离架构设计详情。
 
 ### 建议采用一个独立的系统 WebView
 
