@@ -7,6 +7,10 @@ use std::task::Poll as Read;
 use tauri::http::{Request, StatusCode};
 
 mod lifecycle;
+// 在桌面测试中复用 iOS 实际的安装提交和回滚逻辑，不链接 UIKit。
+#[cfg(not(target_os = "ios"))]
+#[path = "native/ios/flow.rs"]
+mod ios_flow;
 
 struct Native {
     accepted: Option<Binding>,
@@ -71,12 +75,8 @@ type Host = Runtime<Native>;
 fn wire<T: DeserializeOwned>(v: Value) -> T {
     serde_json::from_value(v).unwrap()
 }
-fn fixture(platform: Platform) -> (Host, Arc<Session>) {
-    let sessions = Arc::new(match platform {
-        Platform::Ios => Sessions::for_platform("ios", false),
-        Platform::Android => Sessions::for_platform("android", true),
-    });
-    let native = Native {
+fn test_adapter() -> Native {
+    Native {
         accepted: None,
         destroy_attempts: 0,
         now: Instant::now(),
@@ -85,8 +85,14 @@ fn fixture(platform: Platform) -> (Host, Arc<Session>) {
         resources: Weak::new(),
         system: vec![],
         reject: None,
-    };
-    let host = Host::start(sessions, platform, native).unwrap();
+    }
+}
+fn fixture(platform: Platform) -> (Host, Arc<Session>) {
+    let sessions = Arc::new(match platform {
+        Platform::Ios => Sessions::for_platform("ios", false),
+        Platform::Android => Sessions::for_platform("android", true),
+    });
+    let host = Host::start(sessions, platform, test_adapter()).unwrap();
     let session = register(&host, "basic-utf8.chm");
     (host, session)
 }
@@ -233,6 +239,108 @@ impl Host {
     }
 }
 
+fn wait_for_trim(condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + 5 * SECOND;
+    while !condition() {
+        assert!(Instant::now() < deadline, "等待后台缓存清理超时");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn android_activity_shutdown_releases_active_reader_before_window_reset() {
+    let (mut old, session) = fixture(Platform::Android);
+    old.visible(&session);
+    let pending = old
+        .reader
+        .submit(old.binding(), 1, "GET", &old.adapter.url, None)
+        .unwrap();
+    pending.wait_ready(5 * SECOND).unwrap();
+    let resources = old.adapter.resources.clone();
+    let sessions = old.sessions.clone();
+    // Activity 已移除视图，不能再依赖下一帧 clock 或 destroyed 回执。
+    old.shutdown().join().unwrap();
+    assert!(resources.upgrade().is_none());
+    assert_eq!(sessions.generation(), Ok(0));
+    let mut next = Host::start(sessions, Platform::Android, test_adapter()).unwrap();
+    next.visible(&session);
+    assert_eq!(
+        next.reader.claim_head(pending.ticket).unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        next.reader
+            .read_chunk(pending.ticket, &mut [0; 16])
+            .is_none()
+    );
+    let fresh = next
+        .reader
+        .submit(next.binding(), 1, "GET", &next.adapter.url, None)
+        .unwrap();
+    fresh.wait_ready(5 * SECOND).unwrap();
+    assert_eq!(next.reader.claim_head(fresh.ticket).unwrap().status(), 200);
+    next.reader.release(fresh.ticket);
+    next.stop();
+}
+
+#[test]
+fn memory_pressure_does_not_wait_for_busy_cache_and_coalesces_follow_up() {
+    for platform in [Platform::Ios, Platform::Android] {
+        let (mut h, s) = fixture(platform);
+        let id = h.attach(mount(&s));
+        h.load(1);
+        h.save(0, SECOND).unwrap();
+        let body = s.content("/index.htm", None, None).body;
+        let late = std::thread::scope(|scope| {
+            let (locked, ready) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let session = &s;
+            let reader = scope.spawn(move || {
+                let pages = session.pages.lock().unwrap();
+                assert_eq!(pages.len(), 1);
+                locked.send(()).unwrap();
+                // 退化成同步清理时也能释放锁，让用例失败而非挂起。
+                resume.recv_timeout(5 * SECOND)
+            });
+            ready.recv_timeout(SECOND).unwrap();
+            let before = Arc::strong_count(&s);
+            let start = Instant::now();
+            h.trim_memory(0).unwrap();
+            assert!(start.elapsed() < SECOND, "视图线程等待了缓存锁");
+            // 第一轮已克隆注册表快照，但仍在等这本书的缓存锁。
+            wait_for_trim(|| Arc::strong_count(&s) == before + 1);
+            let late = register(&h, "anchors.chm");
+            assert_eq!(late.content("/index.htm", None, None).status, 200);
+            for _ in 0..64 {
+                h.trim_memory(0).unwrap();
+            }
+            assert_eq!(Arc::strong_count(&s), before + 1);
+            let events = h.drain();
+            assert_eq!(events[0]["kind"], "save");
+            assert_eq!(
+                events[1],
+                json!({"kind":"layout","current":id,"seq":1,"visible":false})
+            );
+            assert!(
+                h.batch(0, json!({"kind":"save","id":events[0]["id"],"saved":true}))
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(late.pages.lock().unwrap().len(), 1);
+            release.send(()).unwrap();
+            reader.join().unwrap().expect("视图线程等待了缓存锁");
+            late
+        });
+        wait_for_trim(|| !h.window.trimming());
+        assert!(s.pages.lock().unwrap().is_empty());
+        assert!(late.pages.lock().unwrap().is_empty());
+        assert_eq!(s.content("/index.htm", None, None).body, body);
+        assert_eq!(late.content("/index.htm", None, None).status, 200);
+        h.stop();
+    }
+}
+
 #[test]
 fn memory_pressure_evicts_session_pages_and_lzx_blocks() {
     use chimera_chm::{FileSource, RandomAccess, Section};
@@ -284,6 +392,7 @@ fn memory_pressure_evicts_session_pages_and_lzx_blocks() {
         assert_eq!(idle.pages.lock().unwrap().len(), 1);
 
         h.trim_memory(0).unwrap();
+        wait_for_trim(|| !h.window.trimming());
         assert_eq!(container.read(entry).unwrap(), raw);
         assert!(source.reads.load(Ordering::Relaxed) > reads);
         for (session, body) in pages {

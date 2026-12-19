@@ -13,9 +13,12 @@ private final class ReadingHost: UIView {
 private final class ReadingFlow: NSObject {
     static var current: ReadingFlow?
     static var latest: UInt64?
+    static var transition: Task<Void, Never>?
+    enum InstallError: Error { case rejected }
     let window: ReaderKey
     let stage: ReadingHost
     let port: ReaderPort
+    private var ownsHost = false
 
     init(_ main: WKWebView, _ generation: UInt64, _ shell: ReaderShell, _ rules: WKContentRuleList) throws {
         guard let root = main.superview, let scene = main.window?.windowScene else { throw ReaderFailure.refused }
@@ -25,6 +28,15 @@ private final class ReadingFlow: NSObject {
         stage = ReadingHost(frame: main.frame)
         port = try ReaderPort(host: stage, generation: generation, shell: shell, rules: rules)
         super.init()
+        // op 14 可同步创建部分预检视图。成功前不挂载、不注册通知，也不发布 current。
+        guard ReaderOp.install.send(window) else {
+            port.adapter?.close()
+            port.container?.removeFromSuperview()
+            // installed 和计时任务都只弱持有 port。主线程在首次让出前释放它，
+            // 计时任务不会发出第一次 tick，也不会向下一代发送旧回调。
+            throw InstallError.rejected
+        }
+        ownsHost = true
         stage.translatesAutoresizingMaskIntoConstraints = false
         root.insertSubview(stage, aboveSubview: main)
         NSLayoutConstraint.activate([
@@ -56,15 +68,16 @@ private final class ReadingFlow: NSObject {
 
     func retire() async throws {
         NotificationCenter.default.removeObserver(self)
-        for _ in 0..<100 {
+        for _ in 0..<100 where ownsHost {
             if ReaderOp.retire.send(window) {
-                try await port.finish()
-                stage.removeFromSuperview()
-                return
+                ownsHost = false
+                break
             }
             try await Task.sleep(for: .milliseconds(25))
         }
-        throw ReaderFailure.expired
+        guard !ownsHost else { throw ReaderFailure.expired }
+        try await port.finish()
+        stage.removeFromSuperview()
     }
 }
 
@@ -76,7 +89,11 @@ func chimeraFlowAttach(_ raw: UnsafeMutableRawPointer, _ generation: UInt64) {
           Thread.isMainThread, ReadingFlow.latest.map({ generation > $0 }) ?? true else { return }
     let view = Unmanaged<WKWebView>.fromOpaque(raw).takeUnretainedValue()
     ReadingFlow.latest = generation
-    Task { [weak view] in
+    // 串行交接，避免连续重载时重复退役，或在安装回滚的后台 join 结束前重建。
+    let previous = ReadingFlow.transition
+    ReadingFlow.transition = Task { [weak view] in
+        await previous?.value
+        guard ReadingFlow.latest == generation else { return }
         do {
             if let old = ReadingFlow.current {
                 try await old.retire()
@@ -85,9 +102,11 @@ func chimeraFlowAttach(_ raw: UnsafeMutableRawPointer, _ generation: UInt64) {
             let shell = try await readerBackground { try ReaderShell() }
             let rules = try await ReaderShell.rules()
             guard ReadingFlow.latest == generation, let view else { return }
-            let flow = try ReadingFlow(view, generation, shell, rules)
-            ReadingFlow.current = flow
-            guard ReaderOp.install.send(flow.window) else { throw ReaderFailure.refused }
+            ReadingFlow.current = try ReadingFlow(view, generation, shell, rules)
+        } catch ReadingFlow.InstallError.rejected {
+            // start 之前失败时没有待回收的线程，join 会直接返回 false。
+            _ = try? await readerBackground { ReaderOp.join.send(ReaderKey()) }
+            NSLog("Chimera reading flow: iOS install rejected")
         } catch {
             NSLog("Chimera reading flow: iOS preflight unavailable")
         }

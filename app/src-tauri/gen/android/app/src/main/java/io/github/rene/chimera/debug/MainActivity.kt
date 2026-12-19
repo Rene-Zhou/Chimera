@@ -97,22 +97,15 @@ internal class ViewConfirmation(
             !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         ) return
 
-        val chinese = activity.resources.configuration.locales[0].language == "zh"
         fun finish(source: DialogInterface, accept: Boolean) {
             if (dialog !== source || activity.isFinishing || activity.isDestroyed) return
             dialog = null
             if (inbox.consume(selection) && accept) confirmed(selection)
         }
-        val message = if (chinese) {
-            "其他应用请求打开文件。确认后，Chimera 会临时复制并校验文件，不会自动加入书库。当前版本暂不支持阅读正文。"
-        } else {
-            "Another app wants to open a file. Chimera will make a temporary copy and check it. " +
-                "The file won’t be added to your library automatically. Reading is currently unavailable."
-        }
         val alert = AlertDialog.Builder(activity)
-            .setTitle(if (chinese) "校验外部 CHM 文件？" else "Check an external CHM file?")
-            .setMessage(message)
-            .setPositiveButton(if (chinese) "复制并校验" else "Copy and check") { source, _ -> finish(source, true) }
+            .setTitle(R.string.external_book_title)
+            .setMessage(R.string.external_book_message)
+            .setPositiveButton(R.string.external_book_accept) { source, _ -> finish(source, true) }
             .setNegativeButton(android.R.string.cancel) { source, _ -> finish(source, false) }
             .setOnCancelListener { source -> finish(source, false) }
             .create()

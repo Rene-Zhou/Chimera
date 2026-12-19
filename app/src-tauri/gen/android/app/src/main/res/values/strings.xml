@@ -1,3 +1,6 @@
 <resources>
     <string name="app_name" translatable="false">Chimera</string>
+    <string name="external_book_title">Import and open this CHM file?</string>
+    <string name="external_book_message">Another app wants to open a CHM file. Chimera will save a copy in the app, check the file, then add it to your library and open it for reading. If you cancel, Chimera won’t access or import the file.</string>
+    <string name="external_book_accept">Import and open</string>
 </resources>

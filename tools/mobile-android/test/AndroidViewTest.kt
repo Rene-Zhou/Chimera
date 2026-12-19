@@ -3,6 +3,7 @@ package io.github.rene.chimera.debug
 import android.app.AlertDialog
 import android.content.DialogInterface
 import android.content.Intent
+import android.content.res.AssetFileDescriptor
 import android.net.Uri
 import android.os.Looper
 import android.os.ParcelFileDescriptor
@@ -38,6 +39,29 @@ class AndroidViewTest {
         target.getButton(button).performClick()
         shadowOf(Looper.getMainLooper()).idle()
     }
+
+    private fun checkPrompt(title: String, accept: String, vararg disclosures: String) {
+        inbox.receive(incoming, enabled = true, restored = false)
+        bind()
+        controller.start().resume()
+        assertEquals(title, shadowOf(dialog).title.toString())
+        assertEquals(accept, dialog.getButton(DialogInterface.BUTTON_POSITIVE).text.toString())
+        val message = shadowOf(dialog).message.toString()
+        for (text in disclosures) assertTrue(message, message.contains(text))
+        click(dialog, DialogInterface.BUTTON_NEGATIVE)
+        assertTrue(delivered.isEmpty())
+    }
+
+    @Test @Config(qualifiers = "en-rUS")
+    fun englishPromptExplainsImportAndCancellation() = checkPrompt(
+        "Import and open this CHM file?", "Import and open", "save a copy in the app",
+        "add it to your library and open it for reading", "cancel, Chimera won’t access or import the file"
+    )
+
+    @Test @Config(qualifiers = "zh-rCN")
+    fun chinesePromptExplainsImportAndCancellation() = checkPrompt(
+        "导入并打开此 CHM 文件？", "导入并打开", "在应用内保存副本", "加入书库并打开阅读", "取消则不会访问或导入该文件"
+    )
 
     @Test fun onlyExplicitDistributionViewWithTemporaryReadGrantIsEligible() {
         assertFalse(BuildConfig.ACCEPT_VIEW)
@@ -109,6 +133,12 @@ class AndroidViewTest {
         val provider = Robolectric.setupContentProvider(FixtureProvider::class.java, "chimera.fixture")
         val sample = File(checkNotNull(System.getProperty("chimera.fixture"))).readBytes()
         provider.book = temp.newFile("sample.chm").apply { writeBytes(sample) }
+        var accesses = 0
+        provider.asset = {
+            accesses++
+            AssetFileDescriptor(ParcelFileDescriptor.open(provider.book, ParcelFileDescriptor.MODE_READ_ONLY),
+                0, sample.size.toLong())
+        }
         val resolver = activity.contentResolver
         val root = temp.newFolder()
         controller.start().resume()
@@ -118,12 +148,15 @@ class AndroidViewTest {
             inbox.receive(incoming, true, false)
             prompt.showIfReady()
             assertNull(handle)
+            assertEquals(0, accesses)
             click(dialog, DialogInterface.BUTTON_NEGATIVE)
             assertNull(handle)
+            assertEquals(0, accesses)
             inbox.receive(incoming, true, false)
             prompt.showIfReady()
             click(dialog)
             val id = checkNotNull(handle)
+            assertEquals(1, accesses)
             provider.available = false
             ParcelFileDescriptor.AutoCloseInputStream(books.open(id)).use {
                 assertArrayEquals(sample, it.readBytes())
@@ -132,6 +165,35 @@ class AndroidViewTest {
             assertTrue(books.keptHandles().isEmpty())
             books.discard(id)
             assertFalse(root.listFiles()!!.any { it.extension in setOf("chm", "part") })
+        }
+    }
+
+    @Test fun confirmedCopiesSurviveRegistrationAndOnlyFailedRegistrationIsRolledBack() {
+        val provider = Robolectric.setupContentProvider(FixtureProvider::class.java, "chimera.fixture")
+        val sample = File(checkNotNull(System.getProperty("chimera.fixture"))).readBytes()
+        provider.book = temp.newFile("book.chm").apply { writeBytes(sample) }
+        val root = temp.newFolder()
+        controller.start().resume()
+        val handles = mutableListOf<String>()
+        AndroidBookFiles(activity.contentResolver, root).use { books ->
+            val prompt = ViewConfirmation(activity, inbox) { handles.add(books.stage(it)) }
+            repeat(2) {
+                inbox.receive(incoming, true, false)
+                prompt.showIfReady()
+                click(dialog)
+                books.commit(handles.last())
+            }
+            assertEquals(2, books.keptHandles().size)
+            // 模拟 Rust 书库事务拒绝第二次登记时对已提交副本的补偿。
+            books.forget(handles.last())
+            assertFalse(File(root, "${handles.last()}.chm").exists())
+        }
+        provider.available = false
+        AndroidBookFiles(activity.contentResolver, root).use { books ->
+            assertEquals(handles.first(), books.keptHandles().single())
+            ParcelFileDescriptor.AutoCloseInputStream(books.open(handles.first())).use {
+                assertArrayEquals(sample, it.readBytes())
+            }
         }
     }
 
