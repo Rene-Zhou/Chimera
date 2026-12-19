@@ -27,7 +27,7 @@ cd src-tauri/gen/android
 
 宿主绑定且窗口恢复前台后显示系统确认框。确认前不访问提供方。取消、返回或过期窗口的回调不会启动复制。用户确认后，私有 JNI 只投递任务，由文件工作线程使用当次临时读授权调用 `AndroidBookFiles.stage`，即使传入持久授权标志也只复制，不申请持久读权限。正在复制或校验时，另一份确认请求返回 `busy`。
 
-Rust 阻塞线程用 `Book::from_source` 解析副本并计算 BookId，成功才将 `android-saf:<UUID>.chm` 作为既有 File 请求交给 `take_open_requests`。失败只交付 Rejected 错误码。待领取句柄与本次 BookId 绑定，重新读取时核对内容。**当前正文仍禁用**，主界面调用 `open_book` 后宿主撤销待处理句柄并返回 `content_unavailable`，不会自动加入书库或建立阅读会话。
+Rust 阻塞线程用 `Book::from_source` 解析副本并计算 BookId，成功才将 `android-saf:<UUID>.chm` 作为既有 File 请求交给 `take_open_requests`。失败只交付 Rejected 错误码。待领取句柄与本次 BookId 绑定，重新读取时核对内容。主窗口通过 `open_book` 打开会话，书页仅在独立阅读视图中显示。
 
 非配置重建的 Activity 销毁会撤回本轮未消费的 VIEW 并使迟到结果失效。选择器和 VIEW 共用最多 8 个待处理句柄，复制完成起 120 秒到期。打开队列在入队和取出时独立核对原始期限。即使文件线程忙于另一份复制，过期请求也不会交给主窗口。文件线程恢复后清理副本，队列淘汰或取走后丢失回执也按原期限回收。到期和关闭只按精确句柄撤回，不影响其他请求和已登记来源。进程中断由下次文件服务初始化回收未提交副本。
 
@@ -61,11 +61,13 @@ Android 11（API 30）起使用公开的 `Os.fcntlInt`。Android 10（API 29）�
 
 不要将 URI、路径、描述符、平台异常原文或授权交给 WebView。错误由宿主转换为既有错误类别。Rust 已接入 `pick_book` 和随机读取。状态保存与返回分发另行接入。
 
-## 折叠与后续独立阅读视图
+## 折叠与独立阅读视图
 
 当前 Activity 处理窗口尺寸、方向、密度、屏幕布局和键盘变化，支持分屏。配置变化优先保留现有壳，真正重建时沿用 Wry 的 Activity 标识，只从可信状态恢复书籍及语义位置。禁用 WebView 视图快照，不重放旧书页或会话凭证。
 
-后续经评审后可从 `MainActivity.onWebViewCreate` 获取壳视图，等它挂载后在同一原生容器内放置唯一的独立 Android WebView。固定父页只承载 sandbox iframe，不继承 Tauri 初始化脚本、插件或 JS 接口。用实际窗口坐标、系统栏和键盘 inset、显示密度及折痕换算正文可见矩形。配置变化和分屏后重新测量，矩形未确认时隐藏阅读视图。壳上的弹层或抽屉与正文相交时优先隐藏或裁切阅读视图，同步撤销对应触摸和无障碍焦点，避免透明层截获事件。停止时暂停并保存位置，销毁、壳重载或渲染进程退出时撤销会话并移除旧视图。以上为接入建议，当前 APK 没有第二个 WebView。
+常规 Debug 与 Release 共用 [ReadingFlow](../../app/src-tauri/reading-flow-android/ReadingFlow.kt) 和 [AndroidPort](../../app/src-tauri/mobile-reader-android/AndroidPort.kt)。Rust 按固定的 Kotlin 命名空间连接 Wry 主视图，每代先做隐藏预检。独立系统 WebView 加载随包固定父页，正文放在 sandbox iframe 内，主窗口不加载正文。分屏、折叠或窗口大小变化时，[ReaderLayer](../../app/src-tauri/mobile-reader-android/composition/ReaderLayer.kt) 先隐藏失效布局，重新确认后恢复显示和输入。
+
+宿主启动时向 Application 注册内存压力回调，收到 `TRIM_MEMORY_RUNNING_LOW` 及以上级别时通知当前 Rust 宿主，退役时注销。普通调试包用 `bash tools/mobile-android/reader/check-apk.sh ordinary` 核对阅读类、父页三文件与验收资源隔离。
 
 ## 专用模拟器验收
 

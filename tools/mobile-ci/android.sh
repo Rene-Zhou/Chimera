@@ -71,3 +71,9 @@ bash tools/mobile-android/reader/check-apk.sh ordinary
 )
 python3 tools/mobile-ci/check-tests.py jvm \
   app/src-tauri/gen/android/app/build/test-results/testArm64DebugUnitTest/TEST-*.xml
+# 同时检查显式分发配置，保留调试清单并编译 release 原生阅读端口。
+(
+  cd app/src-tauri/gen/android
+  retry_gradle ./gradlew --no-watch-fs -PchimeraDistribution=true \
+    :app:processArm64ReleaseMainManifest :app:processArm64DebugMainManifest :app:compileArm64ReleaseKotlin
+)

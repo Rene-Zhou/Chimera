@@ -49,6 +49,7 @@ internal class AndroidPort(
     private external fun focus(owner: Long, focused: Boolean)
     private external fun back(owner: Long)
     private external fun save(owner: Long)
+    private external fun trim_memory(owner: Long)
     external override fun submit(key: LongArray, number: Long, method: String, url: String, range: String?): Int
     external override fun claim(key: LongArray, number: Long): String?
     external override fun read(key: LongArray, number: Long, length: Int): ByteArray?
@@ -71,6 +72,11 @@ internal class AndroidPort(
     }
     fun systemBack() = back(owner)
     fun saveState() = save(owner)
+    /** 系统内存回调仅交给仍在运行的主线程宿主。 */
+    fun trimMemory() {
+        if (ui.looper.isCurrentThread && running) trim_memory(owner)
+    }
+
     fun loader() = surface?.loader
     fun lost(original: LongArray) = later(original, LOST)
 

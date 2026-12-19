@@ -10,7 +10,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 
 /**
- * 测试用原生兄弟布局。主视图已在 FrameLayout 内，阅读视图由调用方独立创建。
+ * 原生阅读视图与主视图的同级布局。主视图已在 FrameLayout 内，阅读视图由调用方独立创建。
  * 外层负责绘制裁剪和命中边界，内层保持完整阅读尺寸。只在视图线程使用。
  */
 internal class ReaderLayer(
