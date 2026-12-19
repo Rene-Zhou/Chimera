@@ -58,6 +58,11 @@ impl Chm {
         &self.container
     }
 
+    /// 在内存压力下释放底层容器的解压缓存。已加载的元数据和目录仍可用。
+    pub fn clear_cache(&self) {
+        self.container.clear_cache();
+    }
+
     /// `#SYSTEM` 信息（首次调用时解析并缓存）。
     pub fn system(&self) -> Result<&SystemInfo> {
         self.system

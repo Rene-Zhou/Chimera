@@ -76,8 +76,12 @@ fn address(uri: &Uri, mapped: bool) -> Option<Address<'_>> {
     Some(Address { book, token, path })
 }
 
-// 只保留当前会话已经改写的 HTML。会话最多 64 个，合计正文上限 64 MiB。
-const PAGE_CACHE_BYTES: usize = 1024 * 1024;
+// 只保留当前会话已经改写的 HTML。64 个会话合计正文上限移动端 16 MiB、桌面端 64 MiB。
+const PAGE_CACHE_BYTES: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
+    256 * 1024
+} else {
+    1024 * 1024
+};
 type RecentPages = VecDeque<(String, Option<String>, ContentResponse)>;
 
 pub(crate) struct Session {
@@ -298,6 +302,23 @@ impl Sessions {
         Self {
             dev_origin,
             ..Self::default()
+        }
+    }
+
+    /// 内存压力下释放会话的 HTML 和 LZX 缓存。等待缓存锁、释放缓冲区时不持有注册表锁。
+    #[cfg_attr(not(test), allow(dead_code))] // 移动端原生内存通知在集成时接入。
+    pub(crate) fn trim_memory(&self) {
+        let sessions: Vec<_> = {
+            let Ok(host) = self.registry.read() else {
+                return;
+            };
+            host.sessions.records.values().cloned().collect()
+        };
+        for session in sessions {
+            if let Ok(mut pages) = session.pages.lock() {
+                pages.clear();
+            }
+            session.book.chm.clear_cache();
         }
     }
 
@@ -1013,6 +1034,36 @@ mod tests {
             let closed = sessions.serve(MAIN, &page, false);
             assert_eq!(closed.status(), StatusCode::FORBIDDEN);
             assert!(closed.body().is_empty());
+        }
+    }
+
+    #[test]
+    fn trim_memory_clears_all_sessions_and_preserves_content_service() {
+        let sessions = Sessions::new(false);
+        let first = sessions.open(sample("anchors.chm"), 0, None).unwrap();
+        let second = sessions.open(first.book.clone(), 0, Some(&first)).unwrap();
+        let pages = [&first, &second].map(|session| {
+            let page = request(session, "index.htm?variant=1");
+            let response = sessions.serve(MAIN, &page, false);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+            (session, page, response)
+        });
+        sessions.trim_memory();
+        sessions.trim_memory();
+        for (session, page, before) in pages {
+            assert!(session.pages.lock().unwrap().is_empty());
+            let after = sessions.serve(MAIN, &page, false);
+            assert_eq!(after.status(), StatusCode::OK);
+            assert_eq!(after.body(), before.body());
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+            let mut image = request(session, "tall.png");
+            image
+                .headers_mut()
+                .insert(header::RANGE, "bytes=1-2".parse().unwrap());
+            let partial = sessions.serve(MAIN, &image, false);
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(partial.body(), b"PN");
         }
     }
 
