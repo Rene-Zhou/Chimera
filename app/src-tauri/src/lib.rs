@@ -348,7 +348,9 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     );
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
-    let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
+    let workers = CONTENT_ENABLED
+        .then(|| WorkerQueue::start(sessions.clone(), smoke.clone()))
+        .transpose()?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
     #[cfg(chimera_mobile_reader)]
@@ -410,7 +412,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 .build(),
         )
         .register_asynchronous_uri_scheme_protocol("chm", move |context, request, responder| {
-            if !CONTENT_ENABLED {
+            let Some(workers) = &workers else {
                 let mut response = protocol::empty(tauri::http::StatusCode::NOT_IMPLEMENTED);
                 response.headers_mut().insert(
                     tauri::http::header::CONTENT_TYPE,
@@ -418,7 +420,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 );
                 responder.respond(response);
                 return;
-            }
+            };
             workers.submit(context.webview_label(), request, move |response| {
                 responder.respond(response)
             });

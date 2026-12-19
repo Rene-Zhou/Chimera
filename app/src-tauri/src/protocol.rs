@@ -109,8 +109,9 @@ impl Session {
     ) -> ApiResult<Arc<Self>> {
         let token = random_token()?;
         let base = base_url(&book.id, &token, mapped);
-        let service = ContentService::new(
+        let service = ContentService::with_paths(
             book.chm.container().clone(),
+            book.path_index(),
             ServeOptions {
                 book: book.id.clone(),
                 book_encoding: book.document_encoding,
@@ -1035,6 +1036,33 @@ mod tests {
             assert_eq!(closed.status(), StatusCode::FORBIDDEN);
             assert!(closed.body().is_empty());
         }
+    }
+
+    #[test]
+    fn same_book_shares_paths_but_keeps_session_authorization_separate() {
+        let sessions = Sessions::new(false);
+        let book = sample("basic-utf8.chm");
+        let paths = book.path_index();
+        let before = Arc::strong_count(&paths);
+        let first = sessions.open(book.clone(), 0, None).unwrap();
+        let second = sessions.open(book, 0, Some(&first)).unwrap();
+        assert_eq!(Arc::strong_count(&paths), before + 2);
+        assert_ne!(first.token, second.token);
+        assert_ne!(first.base, second.base);
+        let page = request(&first, "index.htm");
+        let other = request(&second, "index.htm");
+        for (req, own, foreign) in [(&page, &first, &second), (&other, &second, &first)] {
+            let response = sessions.serve(MAIN, req, false);
+            let html = std::str::from_utf8(response.body()).unwrap();
+            assert!(html.contains(&own.base));
+            assert!(!html.contains(&foreign.base));
+        }
+        sessions.close(&first.token).unwrap();
+        assert_eq!(
+            sessions.serve(MAIN, &page, false).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(sessions.serve(MAIN, &other, false).status(), StatusCode::OK);
     }
 
     #[test]

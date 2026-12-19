@@ -295,7 +295,8 @@ impl TestHost {
             .and_then(|page| page.url(&session.base))
             .map_err(|_| HostError::InvalidFixture)?;
         let mut toc = Vec::new();
-        for node in &book.toc().map_err(|_| HostError::InvalidFixture)?.nodes {
+        let contents = book.toc().map_err(|_| HostError::InvalidFixture)?;
+        for node in contents.nodes.iter() {
             let url = node
                 .path
                 .as_deref()

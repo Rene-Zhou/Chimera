@@ -44,6 +44,13 @@ python3 -B tools/mobile-perf/mobile_perf.py ios \
 
 使用 `xcrun simctl get_app_container` 取得模拟器中该应用的包目录，再用宿主 `ps` 逐次核对可执行文件目录、取 RSS。若路径不可见或不匹配，返回未测。
 
+五次 RSS 采样全部成功后，脚本额外运行一次 `vmmap -summary <PID>`。模拟器宿主 RSS 包含只读系统框架等共享映射，可结合以下可选诊断值判断进程自身的内存负担。两个值均按二进制单位换算为十进制 MB，例如 `77.9M` 约为 81.68 MB。
+
+- `diagnostics.physical_footprint_mb` 是执行 `vmmap` 时的 Physical footprint。
+- `diagnostics.physical_footprint_peak_mb` 是进程启动以来的峰值，可能出现在阅读采样窗口之前。
+
+脚本仅输出能解析的数值，不保存原始摘要。命令不可用、权限不足、超过 5 秒或两项均无法解析时省略 `diagnostics`。诊断结果不参与 `main_rss` 的 300 MB 判定，也不影响 `input_error` 和退出码。
+
 可选的 `--launch` 输入是驱动在 C 语言环境下用 `/usr/bin/time -p` 包裹一次成功的 `simctl launch` 所得的单次回执，仅含应用标识和 PID 行及 real、user、sys 三行。若同时采内存，PID 必须一致。`simctl_wall` 是宿主命令开始至回执返回的 real 耗时，包含工具开销，无法证明冷启动或首帧。
 
 ### Android AVD
@@ -68,7 +75,7 @@ python3 -B tools/mobile-perf/mobile_perf.py ios --launch - < "${IOS_RECEIPT:?}"
 python3 -B tools/mobile-perf/mobile_perf.py android --launch - < "${ANDROID_RECEIPT:?}"
 ```
 
-系统诊断值只在 `system_launch` 下以 `observed` 呈现。两平台的起止点不同，不能相互换算或替代下表第一项。
+系统启动诊断值只在 `system_launch` 下以 `observed` 呈现。两平台的起止点不同，不能相互换算或替代下表第一项。
 
 ## 宿主调试计时
 

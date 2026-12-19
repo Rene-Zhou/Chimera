@@ -59,7 +59,7 @@ fn book_with_streams(streams: BTreeMap<&str, Vec<u8>>) -> Book {
             .join("../../fixtures/chm-built/chmcmd/basic-utf8.chm"),
     )
     .unwrap();
-    book.paths = PathIndex::build(&container);
+    book.paths = Arc::new(PathIndex::build(&container));
     book.chm = Chm::from_container(Arc::new(container));
     book
 }

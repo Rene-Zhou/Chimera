@@ -41,7 +41,7 @@ pub(crate) struct Book {
     pub title: String,
     metadata: Metadata,
     source: Arc<dyn RandomAccess>,
-    paths: PathIndex,
+    paths: Arc<PathIndex>,
     toc: OnceLock<Toc>,
 }
 
@@ -112,9 +112,8 @@ impl Page {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Toc {
-    pub nodes: Vec<Node>,
+    pub nodes: Arc<[Node]>,
     by_path: HashMap<String, PageSections>,
 }
 
@@ -156,7 +155,7 @@ impl Book {
             .to_owned();
         let document_encoding = chm.default_encoding()?;
         let path_encoding = encoding_for_lcid(chm.container().header_lcid());
-        let paths = PathIndex::build(chm.container().as_ref());
+        let paths = Arc::new(PathIndex::build(chm.container().as_ref()));
         Ok(Self {
             id,
             chm,
@@ -169,6 +168,11 @@ impl Book {
             paths,
             toc: OnceLock::new(),
         })
+    }
+
+    /// 返回与本书容器配套的只读路径索引。
+    pub(crate) fn path_index(&self) -> Arc<PathIndex> {
+        Arc::clone(&self.paths)
     }
 
     // 文件被原地改写时，之前打开的句柄也会读到新内容。原子改名则不影响旧句柄。
@@ -342,23 +346,35 @@ impl Book {
     }
 
     fn sitemap(&self, sitemap: &chimera_chm::sitemap::Sitemap) -> Toc {
-        let mut toc = Toc::default();
+        let mut nodes = Vec::new();
+        let mut by_path = HashMap::new();
         let base = sitemap.source.as_deref().unwrap_or("/");
-        toc.collect(self, base, &sitemap.items, &mut Vec::new());
-        toc
+        Toc::collect(
+            self,
+            base,
+            &sitemap.items,
+            &mut Vec::new(),
+            &mut nodes,
+            &mut by_path,
+        );
+        Toc {
+            nodes: nodes.into(),
+            by_path,
+        }
     }
 }
 
 impl Toc {
     fn collect(
-        &mut self,
         book: &Book,
         base: &str,
         items: &[SitemapItem],
         trail: &mut Vec<TocNodeId>,
+        nodes: &mut Vec<Node>,
+        by_path: &mut HashMap<String, PageSections>,
     ) {
         for item in items {
-            let id = self.nodes.len() as TocNodeId;
+            let id = nodes.len() as TocNodeId;
             let parent_id = trail.last().copied();
             // 目录分组常带空 Local。将它当成相对链接会误打开 .hhc 文件本身。
             let href = item
@@ -371,14 +387,14 @@ impl Toc {
             trail.push(id);
             let (path, query, fragment) = match local {
                 Some(page) => {
-                    let sections = self.by_path.entry(page.path.clone()).or_default();
+                    let sections = by_path.entry(page.path.clone()).or_default();
                     sections.first.get_or_insert(id);
                     sections.ancestors.extend(trail.iter().copied());
                     (Some(page.path), page.query, page.fragment)
                 }
                 None => (None, None, None),
             };
-            self.nodes.push(Node {
+            nodes.push(Node {
                 id,
                 image_number: item.image_number,
                 parent_id,
@@ -388,7 +404,7 @@ impl Toc {
                 fragment,
                 href: href.cloned(),
             });
-            self.collect(book, base, &item.children, trail);
+            Self::collect(book, base, &item.children, trail, nodes, by_path);
             trail.pop();
         }
     }

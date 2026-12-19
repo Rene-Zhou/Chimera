@@ -201,13 +201,56 @@ class Platform(unittest.TestCase):
     def test_ios_rss(self, run, sleep):
         run.return_value.stdout = f"  123456 {BUNDLE}/Chimera\n"
         run.side_effect = [subprocess.CompletedProcess([], 0, BUNDLE + "\n")] + [run.return_value] * 5
-        code, result = report("", "ios", "--device", UDID, "--reading-pid", "73")
+        with patch.object(perf, "read_footprint", return_value={}):
+            code, result = report("", "ios", "--device", UDID, "--reading-pid", "73")
         self.assertEqual(code, 2)
         self.assertEqual(result["metrics"]["main_rss"]["value"], 126.418944)
         self.assertEqual(run.call_args_list[0].args[0],
                          ["xcrun", "simctl", "get_app_container", UDID, APP, "app"])
         self.assertEqual(run.call_args.args[0], ["ps", "-ww", "-p", "73", "-o", "rss=,comm="])
         self.assertEqual(sleep.call_args_list, [call(1)] * 4)
+
+    def test_footprint_units_and_missing_fields(self):
+        for value, mb in (("524288B", 0.524288), ("512 K", 0.524288),
+                          ("77.9M", 81.6840704), ("1.5G", 1610.612736)):
+            with self.subTest(value=value):
+                self.assertEqual(perf.parse_footprint(f"  Physical footprint:  {value}  \n"),
+                                 {"physical_footprint_mb": mb})
+        self.assertEqual(perf.parse_footprint("Physical footprint (peak): 97.1M"),
+                         {"physical_footprint_peak_mb": 101.8167296})
+        for value in ("NaN", "-2M", "3X", "1M private", "12.3.4M", "1\n2M"):
+            self.assertEqual(perf.parse_footprint(f"Physical footprint: {value}"), {})
+
+    @patch("time.sleep")
+    @patch("subprocess.run")
+    def test_ios_footprint_is_diagnostic_only(self, run, sleep):
+        summary = ("Path: private\nPhysical footprint:  77.9M\n"
+                   "Physical footprint (peak): 97.1M\n")
+        run.side_effect = [subprocess.CompletedProcess([], 0, BUNDLE)] + [
+            subprocess.CompletedProcess([], 0, f"400000 {BUNDLE}/Chimera")
+        ] * 5 + [subprocess.CompletedProcess([], 0, summary)]
+        code, result = report(batch(1, 2, 3), "ios", "--device", UDID, "--reading-pid", "73")
+        self.assertEqual(run.call_args.args[0], ["vmmap", "-summary", "73"])
+        self.assertEqual(result["diagnostics"], {"physical_footprint_mb": 81.6840704,
+                                                 "physical_footprint_peak_mb": 101.8167296})
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(result["metrics"]["main_rss"], perf.summarize("main_rss", [400000] * 5, 0))
+        self.assertEqual(code, 1)
+
+    @patch("time.sleep")
+    @patch("subprocess.run")
+    def test_ios_footprint_unavailable_does_not_invalidate_rss(self, run, sleep):
+        for failure in (FileNotFoundError("private"), subprocess.TimeoutExpired("private", 5),
+                        subprocess.CalledProcessError(1, "private"),
+                        subprocess.CompletedProcess([], 0, "private")):
+            run.side_effect = [subprocess.CompletedProcess([], 0, BUNDLE)] + [
+                subprocess.CompletedProcess([], 0, f"1024 {BUNDLE}/Chimera")
+            ] * 5 + [failure]
+            code, result = report(batch(1, 2, 3), "ios", "--device", UDID, "--reading-pid", "73")
+            self.assertEqual(code, 0)
+            self.assertFalse(result["input_error"])
+            self.assertFalse(result.get("diagnostics"))
+            self.assertNotIn("private", json.dumps(result))
 
     @patch("time.sleep")
     @patch("subprocess.run")

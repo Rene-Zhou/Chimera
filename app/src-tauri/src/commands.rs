@@ -67,7 +67,17 @@ pub(crate) struct Library {
 pub(crate) struct Sitemap {
     schema_version: u32,
     book: BookId,
-    nodes: Vec<Node>,
+    nodes: Arc<[Node]>,
+}
+
+impl Sitemap {
+    fn toc(book: &Book) -> ApiResult<Self> {
+        Ok(Self {
+            schema_version: SCHEMA_VERSION,
+            book: book.id.clone(),
+            nodes: Arc::clone(&book.toc()?.nodes),
+        })
+    }
 }
 
 const MAX_BOOKMARK_TITLE: usize = 1024;
@@ -516,14 +526,7 @@ pub(crate) async fn library_remove(state: State<'_, AppState>, book: BookId) -> 
 #[tauri::command]
 pub(crate) async fn book_toc(state: State<'_, AppState>, session: String) -> ApiResult<Sitemap> {
     let session = state.sessions.get(&session)?;
-    blocking(move || {
-        Ok(Sitemap {
-            schema_version: SCHEMA_VERSION,
-            book: session.book.id.clone(),
-            nodes: session.book.toc()?.nodes.clone(),
-        })
-    })
-    .await
+    blocking(move || Sitemap::toc(&session.book)).await
 }
 
 #[tauri::command]
@@ -1336,6 +1339,19 @@ mod tests {
     mod mobile_sessions;
     mod preview;
     mod registration;
+
+    #[test]
+    fn toc_response_shares_nodes_and_serializes_as_an_array() {
+        let book = crate::tests::sample("basic-utf8.chm");
+        let toc = book.toc().unwrap();
+        let response = Sitemap::toc(&book).unwrap();
+        assert!(!response.nodes.is_empty());
+        assert!(Arc::ptr_eq(&response.nodes, &toc.nodes));
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["nodes"],
+            serde_json::to_value(&toc.nodes[..]).unwrap()
+        );
+    }
 
     fn open_file(
         state: &AppState,
