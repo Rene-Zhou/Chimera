@@ -377,7 +377,9 @@ test.describe("手机竖屏", () => {
     await onTop(page, "reader");
     await expect(h.frame().locator("body")).toContainText("Photo notes");
     await page.getByRole("button", { name: "最近页面，共 2 页" }).click();
+    await onTop(page, "recent");
     await screen(page, "recent").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "reader");
     await shown(h, "Signal Station");
     expect(await systemBack(page)).toBe(false);
     await onTop(page, "reader");
@@ -555,10 +557,12 @@ test.describe("手机竖屏", () => {
     await onTop(page, "book");
     await screen(page, "book").getByRole("button", { name: /继续阅读|开始阅读/ }).click();
     await onTop(page, "reader");
-    await expect(h.frame().locator("body")).toContainText("Anchors");
+    await shown(h, "Anchors");
     // 经最近页面切到 Signal Station（A）。
     await page.getByRole("button", { name: /最近页面/ }).click();
+    await onTop(page, "recent");
     await screen(page, "recent").getByRole("button", { name: /^Signal Station/ }).click();
+    await onTop(page, "reader");
     await shown(h, "Signal Station");
     // 左上返回 B（Anchors）书籍主页并点“搜本书”。
     await page.getByRole("button", { name: "返回Anchors" }).click();

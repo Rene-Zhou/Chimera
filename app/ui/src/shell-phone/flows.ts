@@ -215,12 +215,12 @@ export function readLocator(locator: Locator, opts: { highlight: boolean; query?
 export function openRecent(item: RecentItem, entryId?: number): Promise<boolean> {
   return enterReader(async (valid) => {
     if (!valid()) return false;
-    if (item.current) return true;
     const tab = item.tabId ? tabById(item.tabId) : null;
     if (tab && !tab.closing) {
       activate(tab);
       return true;
     }
+    if (item.current) return true;
     const locator = item.locator ?? { book: item.book, path: item.path };
     return openLocatorHere(locator, { highlight: false, query: item.query, valid });
   }, { ...(entryId !== undefined && { entryId }) });

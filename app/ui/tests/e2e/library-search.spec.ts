@@ -88,6 +88,7 @@ for (const source of ["打开", "添加"]) {
 
 test("独立添加、取消、错书与重新定位都不打开标签，打开文件仍可用", async ({ page }) => {
   const h = await setup(page, { open: false, emptyLibrary: true, settings: { "onboarding.v1Import": "dismissed" } });
+  await expect.poll(async () => (await h.ipc()).some(c => c.command === "library_list")).toBe(true);
   await page.keyboard.press(`${MOD}+Shift+L`);
   const add = panel(page).getByRole("button", { name: "添加书籍…" });
   await add.press("Enter");
@@ -120,6 +121,7 @@ test("书库身份打开失败可重新定位，恢复标签跳过已隐藏的�
   const removed = "4".repeat(64);
   const tabs = [{ file: anchors.file, book: removed, kind: "home", locator: null }];
   const h = await setup(page, { open: false, settings: { "session.tabs": { active: 0, tabs } } });
+  await expect.poll(async () => (await h.ipc()).some(c => c.command === "library_list")).toBe(true);
   await page.keyboard.press(`${MOD}+Shift+L`);
   await page.evaluate(() => { Object.assign(window, { __failures: { open_book: "io" } }); });
   await panel(page).locator(".book").filter({ hasText: "Anchors" }).getByRole("button", { name: /^Anchors/ }).click();
@@ -138,6 +140,7 @@ test("仍可见的原书已被替换，恢复和书库回退始终绑定原身�
   }, { stale, locator });
   const saved = { book: stale.book, file: stale.file, locator, kind: "page" };
   const h = await setup(page, { open: false, settings: { "session.tabs": { active: 0, tabs: [saved] } } });
+  await expect.poll(async () => (await h.ipc()).some(c => c.command === "library_list")).toBe(true);
   await page.keyboard.press(`${MOD}+Shift+L`);
   const args = { path: signal.file, expectedBook: anchors.id };
   const opens = async () => (await h.ipc()).filter(c => c.command === "open_book").map(c => c.args);
