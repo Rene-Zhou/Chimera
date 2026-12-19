@@ -1,6 +1,16 @@
 # WP4.1p 移动阅读视图接入契约
 
-**Rust 宿主和共用原生适配层已实现，产品和平台私有胶水待接入。** [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个候选命令。[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。Rust 契约仅随测试或显式的 `mobile-reader-runtime` 编译。现有客户端、命令表、权限和开关不变。移动端 `main` 的内容协议仍回 501，打开书页仍返回 `content_unavailable`。
+> **状态更新（2026-12-19）**：Rust 宿主运行时、共用原生适配层、iOS `ReaderPort`、Android `AndroidPort` 以及前端 `ReadingSurface` 原生适配均已实现，并在独立调试包验证通过。当前正在执行 Phase 4 转正（WP4.4a/b/c + WP4.3 + WP4.2b），将移动原生阅读器正式启用到常规 iOS/Android 调试包与分发包。
+>
+> **转正契约（各工作包共享，不可擅自变更）**：
+> 1. **主窗口隔离不变**：移动端 `CONTENT_ENABLED = false` 永久保持，主窗口 `chm://` 永远返回 501；四项 `reader_*` 权限仅由 `build.rs` 追加到移动构建的本地 `main` capability（不给桌面、`preferences` 或书页）。
+> 2. **编译门控**：`build.rs` 在 `CARGO_CFG_TARGET_OS` 为 `android` 或 `ios` 且未启用 `smoke` / `mobile-reader-test-host` 时设置 `cfg(chimera_mobile_reader)`（替代原 `chimera_reading_flow`）；移出 `book.rs` 对 `basic-utf8.chm` 样本的字节硬校验，允许打开任意合法 CHM 文件。仍要求每代主窗口先完成实例 0 无资源预检再暴露 `window.chimeraNativeReader = 1`。
+> 3. **内存压力跨端约定**：
+>    - iOS C ABI（`ReaderPort.h` / `ios/abi.rs` / `ReaderStream.swift`）：新增 `ReaderOp.trimMemory = 16`（主线程同步调用，无载荷，返回 0）。iOS 在 `UIApplication.didReceiveMemoryWarningNotification` 时触发。
+>    - Android JNI（`android.rs` / `AndroidPort.kt` / `ReadingFlow.kt`）：`AndroidPort` 新增本地方法 `trim_memory(owner: Long)`（签名 `(J)V`），由 `ComponentCallbacks2.onTrimMemory` 在内存吃紧时调用。
+>    - Rust 侧先在运行时清理非活动缓冲，集成阶段对接 `Sessions::trim_memory()` 释放非活动页面 HTML 缓存与 LZX 块缓存。
+
+[独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个命令，[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。
 
 ## 工作包边界
 

@@ -1,6 +1,8 @@
 # WP4.0 移动宿主基线
 
-iOS/iPadOS 17+ 和 Android API 29+ 共用 [Rust 宿主](../app/src-tauri/src/lib.rs)。本轮只接通主界面。移动端仍为 `CONTENT_ENABLED = false`，`open_book` 返回 `content_unavailable`，内容协议返回 501。文件导入成功也不会开启书页。独立原生书页视图是 WP4.1a 待评审方案，沿用[现有安全边界](../app/src-tauri/SECURITY.md)和 [IPC 契约](../app/ipc/commands.ts)，不新增命令、权限或桥接消息。
+> **状态更新（2026-12-19）**：本文件记录 WP4.0 的基础宿主架构。独立原生阅读视图、Android SAF `RandomAccess` 与 iOS/Android 端口均已实现，详见 [WP4_READER.md](WP4_READER.md) 与 [DEV_PLAN.md](DEV_PLAN.md)。移动端主窗口永久保持 `CONTENT_ENABLED = false`（主窗口 `chm://` 返回 501），书页仅通过独立原生阅读视图加载。
+
+iOS/iPadOS 17+ 和 Android API 29+ 共用 [Rust 宿主](../app/src-tauri/src/lib.rs)，沿用[现有安全边界](../app/src-tauri/SECURITY.md)和 [IPC 契约](../app/ipc/commands.ts)。
 
 ## 原生工程接入
 
