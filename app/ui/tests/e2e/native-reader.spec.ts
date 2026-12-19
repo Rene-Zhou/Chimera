@@ -819,3 +819,64 @@ test("轮询真正失联超过期限：当前视图报错，恢复后可重试�
   await expect(error).toHaveCount(0);
   expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
 });
+
+test("挂载在途时切页、清理注销失联：保持占用不重挂，提供重新加载入口，迟到 closed 后恢复挂载", async ({ page }) => {
+  const { resume } = await launch(page);
+  await page.evaluate(() => { window.reader.holdMount = true; });
+  await resume.click();
+  await expect.poll(() => page.evaluate(() => window.reader.mounts.length)).toBe(1);
+  // 首次挂载在途时经搜索跳到另一页。该挂载返回后只用于注销，注销回执失联。
+  await toolbar(page).getByRole("button", { name: "搜索" }).click();
+  const search = page.getByTestId("phone-search");
+  await search.getByRole("searchbox").fill("shutter");
+  await search.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
+  await expect(search).toHaveCount(0);
+  await page.evaluate(() => { window.reader.holdRemoval = true; window.reader.holdMount = false; });
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  expect(await page.evaluate(() => window.reader.unmounts[0])).toMatchObject({ current: { doc: 1, load: 1 }, capture: false });
+  const inline = page.locator('[data-surface="phone"]').getByTestId("native-stalled");
+  await expect(inline).toBeVisible();
+  await expect(inline.getByRole("button", { name: "重新加载" })).toBeVisible();
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  // 目标页仍是当前意图，但确认移除前不能再发起挂载。
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => ({ mounts: window.reader.mounts.length, errors: window.reader.errors }))).toEqual({ mounts: 1, errors: [] });
+  // 宿主迟到发送该绑定的 closed：解除占用，自动挂载目标页。
+  await page.evaluate(() => {
+    const r = window.reader;
+    const old = r.current!;
+    r.current = null;
+    r.visible = null;
+    r.events.push({ kind: "closed", current: old });
+  });
+  await expect(inline).toHaveCount(0);
+  await visible(page, "/many.htm");
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
+
+test("注销遭同页重载抢先且轮询失联：限期进入 stalled 不重挂，迟到 loading 后以新身份完成注销并恢复", async ({ page }) => {
+  const { resume } = await launch(page);
+  await resume.click();
+  await visible(page);
+  await page.evaluate(() => { window.reader.holdPoll = true; });
+  await sinceParked(page, 0);
+  await page.evaluate(() => { window.reader.raceRemoval = true; });
+  await page.getByRole("button", { name: "返回Signal Station" }).click();
+  await expect.poll(() => page.evaluate(() => window.reader.unmounts.length)).toBe(1);
+  const floating = page.getByTestId("native-stalled");
+  await expect(floating).toBeVisible({ timeout: 5000 });
+  await expect(floating.getByRole("button", { name: "重新加载" })).toBeVisible();
+  await page.waitForTimeout(300);
+  expect(await page.evaluate(() => ({ mounts: window.reader.mounts.length, unmounts: window.reader.unmounts.length, errors: window.reader.errors })))
+    .toEqual({ mounts: 1, unmounts: 1, errors: [] });
+  // 轮询恢复，迟到的 loading 送达：以新身份注销并解除占用。
+  await page.evaluate(() => { window.reader.holdPoll = false; });
+  await expect(floating).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.unmounts.map(u => [u.current.load, u.capture]))).toEqual([[1, true], [2, false]]);
+  await expect(page.getByTestId("phone-book")).toBeVisible();
+  await resume.click();
+  await visible(page);
+  await expect(page.getByTestId("native-error")).toHaveCount(0);
+  expect(await page.evaluate(() => window.reader.mounts.length)).toBe(2);
+});
