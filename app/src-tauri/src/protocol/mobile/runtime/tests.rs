@@ -1,4 +1,5 @@
 use super::*;
+use crate::book::Book;
 use crate::tests::sample;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -92,8 +93,12 @@ fn fixture(platform: Platform) -> (Host, Arc<Session>) {
 
 // 只在测试中直接登记 A 层 Session，使用与真实打开和派生相同的注册表。
 fn register(host: &Host, file: &str) -> Arc<Session> {
+    register_book(host, sample(file))
+}
+
+fn register_book(host: &Host, book: Arc<Book>) -> Arc<Session> {
     let platform = host.reader.platform;
-    let session = Session::new(sample(file), platform == Platform::Android, |_| {
+    let session = Session::new(book, platform == Platform::Android, |_| {
         platform.ancestors()
     })
     .unwrap();
@@ -225,6 +230,68 @@ impl Host {
             self.destroyed(b);
         }
         self.shutdown().join().unwrap();
+    }
+}
+
+#[test]
+fn memory_pressure_evicts_session_pages_and_lzx_blocks() {
+    use chimera_chm::{FileSource, RandomAccess, Section};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountedSource {
+        file: FileSource,
+        reads: AtomicUsize,
+    }
+
+    impl RandomAccess for CountedSource {
+        fn len(&self) -> u64 {
+            self.file.len()
+        }
+
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.file.read_at(offset, buf)
+        }
+    }
+
+    for platform in [Platform::Ios, Platform::Android] {
+        let (mut h, active) = fixture(platform);
+        h.attach(mount(&active));
+        let path = &active.book.file;
+        let source = Arc::new(CountedSource {
+            file: FileSource::open(path).unwrap(),
+            reads: AtomicUsize::new(0),
+        });
+        let book =
+            Book::from_source(path.clone(), path.metadata().unwrap(), source.clone()).unwrap();
+        let idle = register_book(&h, Arc::new(book));
+        let pages = [&active, &idle].map(|session| {
+            let page = session.content("/index.htm", None, None);
+            assert_eq!(page.status, 200);
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+            (session, page.body)
+        });
+
+        // 绕过 HTML 缓存，直接观察同一压缩条目在清理前后的底层读取。
+        let container = idle.book.chm.container();
+        let entry = container.entry("/index.htm").unwrap();
+        assert_eq!(entry.section, Section::Compressed);
+        let raw = container.read(entry).unwrap();
+        let reads = source.reads.load(Ordering::Relaxed);
+        assert_eq!(h.trim_memory(1), Err(ApiError::SessionClosed));
+        assert_eq!(container.read(entry).unwrap(), raw);
+        assert_eq!(source.reads.load(Ordering::Relaxed), reads);
+        assert_eq!(idle.pages.lock().unwrap().len(), 1);
+
+        h.trim_memory(0).unwrap();
+        assert_eq!(container.read(entry).unwrap(), raw);
+        assert!(source.reads.load(Ordering::Relaxed) > reads);
+        for (session, body) in pages {
+            assert!(session.pages.lock().unwrap().is_empty());
+            assert_eq!(session.content("/index.htm", None, None).body, body);
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+        }
+        h.stop();
     }
 }
 

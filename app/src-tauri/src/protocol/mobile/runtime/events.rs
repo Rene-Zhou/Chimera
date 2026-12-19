@@ -245,7 +245,7 @@ impl Window {
 }
 
 impl<A: Adapter> Runtime<A> {
-    /// 仅在原窗口的视图线程收缩空闲缓冲。保留在途事件、资源票据和系统回执。
+    /// 在原窗口的视图线程收缩空闲缓冲并清理会话缓存。保留在途事件、资源票据和系统回执。
     pub(crate) fn trim_memory(&mut self, generation: u64) -> ApiResult<()> {
         if generation != self.window.generation || generation != self.sessions.generation()? {
             return Err(ApiError::SessionClosed);
@@ -255,7 +255,7 @@ impl<A: Adapter> Runtime<A> {
             view.queue.events.shrink_to_fit();
             view.document.trim_memory(&view.phase);
         }
-        // WP4.3 合入后在这里接入 Sessions::trim_memory()，回收非活动会话的缓存。
+        self.sessions.trim_memory();
         Ok(())
     }
 
