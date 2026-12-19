@@ -36,6 +36,12 @@ private final class ReadingFlow: NSObject {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(pause), name: UIScene.willDeactivateNotification, object: scene)
         center.addObserver(self, selector: #selector(resume), name: UIScene.didActivateNotification, object: scene)
+        center.addObserver(self, selector: #selector(trimMemory),
+                           name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+    }
+
+    @objc private func trimMemory() {
+        _ = ReaderOp.trimMemory.send(window)
     }
 
     @objc private func pause() {
@@ -62,11 +68,11 @@ private final class ReadingFlow: NSObject {
     }
 }
 
-/// 原主窗口完成加载后由 Rust 调用，只有独立调试包链接此入口。
+/// 主窗口完成加载后由 Rust 调用，按窗口代次安装独立阅读视图。
 @_cdecl("chimera_flow_attach")
 @MainActor
 func chimeraFlowAttach(_ raw: UnsafeMutableRawPointer, _ generation: UInt64) {
-    guard Bundle.main.bundleIdentifier == "io.github.rene.chimera.debug.readingflow",
+    guard ["io.github.rene.chimera.debug", "io.github.rene.chimera"].contains(Bundle.main.bundleIdentifier ?? ""),
           Thread.isMainThread, ReadingFlow.latest.map({ generation > $0 }) ?? true else { return }
     let view = Unmanaged<WKWebView>.fromOpaque(raw).takeUnretainedValue()
     ReadingFlow.latest = generation

@@ -19,9 +19,7 @@ extension ReaderKey {
 enum ReaderOp: UInt32 {
     case boot = 1, receive, document, navigating, layoutReady, lost, destroyed, removalReady
     case tick, focus, save, join, back
-    #if CHIMERA_READING_FLOW
-    case install = 14, retire
-    #endif
+    case install = 14, retire = 15, trimMemory = 16
     case submit = 20, wait, head, read, cancel, release
 
     func call(_ key: ReaderKey, _ input: Data = Data(), capacity: Int = 1) throws -> Data? {

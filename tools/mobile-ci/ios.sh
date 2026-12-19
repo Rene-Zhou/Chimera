@@ -34,4 +34,6 @@ tools/mobile-ios/prepare.sh
 PYTHON_COLORS=0 python3 -B tools/mobile-ios/check.py "$out/aarch64-sim.xcarchive" "$out/aarch64.xcarchive" \
   2>&1 | tee "$out/check.log"
 grep -E '^Ran [1-9][0-9]* tests? ' "$out/check.log"
-grep -E '^test_unsigned_debug_archives .*\.\.\. ok$' "$out/check.log"
+for check in generated_script default_has_no_associations distribution_only unsigned_debug_archives; do
+  grep -E "^test_${check} .*\.\.\. ok$" "$out/check.log"
+done
