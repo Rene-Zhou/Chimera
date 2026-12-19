@@ -18,7 +18,7 @@ import { matchesFindSource, useFind } from "../reader/find";
 import { peekHistory } from "../reader/history";
 import { neighbors } from "../reader/sequence";
 import { usePageVars } from "../reader/theme";
-import { openPage } from "../state/actions";
+import { connectionFor, openPage } from "../state/actions";
 import { toggleBookmark } from "../state/bookmarkActions";
 import { bookmarkForPage, useBookmarks } from "../state/bookmarks";
 import { useBooks } from "../state/books";
@@ -32,6 +32,8 @@ import { BackButton, useBelow, useRecentItems, useScreenLabel } from "./parts";
 
 /** 程序化 reveal 落地后继续向下滚动超过该进度增量时，即使 bridge 边沿方向未变也隐藏工具栏。 */
 const REVEAL_SCROLL_DELTA = 0.02;
+/** 点按恢复界面后等待书页回报即时位置的时限；超时则以下一条到达的位置为基准。 */
+const REBASE_TIMEOUT_MS = 500;
 
 export function ReaderScreen({ entry }: { entry: StackEntry }) {
   const { t } = useTranslation();
@@ -51,12 +53,32 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
   const scroll = page?.scroll ?? null;
   const progress = page?.position?.progress ?? null;
 
+  // 手动恢复界面（点按底部标题行、打开查找或弹层）后，继续下滑按进度增量隐藏。但 bridge 对 position 做 400ms
+  // 尾节流：点按时主界面持有的进度可能还是首个下滑的位置，点按前那段滚动的尾部位置随后才到。若以旧进度为基准，
+  // 迟到的尾部会被当成“继续下滑”立即再次隐藏界面。因此向书页请求即时位置作为基准，到达前的位置只吸收、不比较。
+  // 超时或连接不可用时不退回旧进度，改以下一条到达的位置为基准。
+  const rebase = useRef<{ timedOut: boolean } | null>(null);
+  const rebaseProgress = (tabId: string | undefined) => {
+    const state = { timedOut: false };
+    rebase.current = state;
+    baseProgress.current = null;
+    const conn = tabId ? connectionFor(tabId) : null;
+    void (conn ? conn.requestPosition(REBASE_TIMEOUT_MS) : Promise.resolve(null)).then((locator) => {
+      if (rebase.current !== state) return;
+      if (typeof locator?.progress === "number") {
+        rebase.current = null;
+        baseProgress.current = locator.progress;
+      } else state.timedOut = true;
+    });
+  };
+
   // 新文档或导航：先显示界面，重置本次程序化定位追踪（普通打开不做固定时长屏蔽）。
   // 切换回已加载且已向下滚动的标签时，忽略取消隐藏触发的 resize/scroll 恢复回报，直到用户继续下滑。
   useEffect(() => {
     const pos = typeof page?.position?.progress === "number" && page.position.progress > 0 ? page.position.progress : null;
     const resumedScrolled = Boolean(page?.ready && (pos !== null || (page.scroll && !page.scroll.atTop)));
     hadReveal.current = Boolean(page?.revealing || page?.revealSettledAt || page?.pendingReveal || resumedScrolled);
+    rebase.current = null;
     baseProgress.current = resumedScrolled ? pos : null;
     resumedUntil.current = resumedScrolled ? performance.now() + 500 : 0;
     lastScroll.current = page?.scroll ?? null;
@@ -68,6 +90,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
   useEffect(() => {
     if (page?.revealing) {
       hadReveal.current = true;
+      rebase.current = null;
       baseProgress.current = null;
       lastScroll.current = page?.scroll ?? null;
       setChrome(true);
@@ -93,6 +116,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
       if (scrollChanged) setChrome(true);
       if (scroll.atTop) {
         hadReveal.current = false;
+        rebase.current = null;
         baseProgress.current = null;
       }
       return;
@@ -104,6 +128,12 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
     );
     if (settling) {
       if (progress !== null) baseProgress.current = progress;
+      return;
+    }
+    // 等待即时位置期间没有新的滚动边沿：到达的是点按前滚动的尾部，只作为基准。
+    if (rebase.current && !scrollChanged) {
+      if (progress !== null) baseProgress.current = progress;
+      if (rebase.current.timedOut) rebase.current = null;
       return;
     }
     if (hadReveal.current) {
@@ -128,7 +158,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
   }, [scroll, progress, top, findOpen, page?.revealing, page?.revealSettledAt]);
   useEffect(() => {
     if (findOpen || sheet) {
-      baseProgress.current = progress;
+      rebaseProgress(page?.id);
       lastScroll.current = scroll;
       setChrome(true);
     }
@@ -159,7 +189,7 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
         tabIndex={chrome ? -1 : 0}
         aria-label={t("phone.reader.showChrome")}
         onClick={() => {
-          baseProgress.current = progress;
+          rebaseProgress(page?.id);
           lastScroll.current = scroll;
           setChrome(true);
         }}

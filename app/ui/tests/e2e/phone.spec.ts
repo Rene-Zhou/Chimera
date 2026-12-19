@@ -250,6 +250,70 @@ test.describe("手机竖屏", () => {
     await expect(reader).toHaveAttribute("data-chrome", "true");
   });
 
+  test("沉浸模式：点按底部标题行恢复界面时，点按前滚动的节流尾部位置迟到也不会再次隐藏；继续下滑仍隐藏", async ({ page }) => {
+    // 在 bridge 取得 MessagePort.postMessage 之前包装它：按需扣住书页发出的 position，保持先后顺序后放行。
+    // 这样可确定地复现“下滑隐藏界面后 400ms 节流尾部还没送达，用户已点按恢复界面”的时序。
+    await page.addInitScript(() => {
+      if (!location.pathname.endsWith("/long.htm")) return;
+      const post = MessagePort.prototype.postMessage;
+      const held: [MessagePort, unknown][] = [];
+      const hooks = { hold: false, held: () => held.length, release: () => { for (const [port, m] of held.splice(0)) post.call(port, m); } };
+      Object.assign(window, { __positions: hooks });
+      MessagePort.prototype.postMessage = function (this: MessagePort, message: unknown, ...rest: never[]) {
+        if (hooks.hold && (message as { type?: string } | null)?.type === "position") held.push([this, message]);
+        else post.call(this, message, ...rest);
+      };
+    });
+    type Hooks = { hold: boolean; held(): number; release(): void };
+    /**
+     * 逐帧向下滚到段落 `id` 内 `ratio` 处，返回底部标题行应显示的百分比（位置进度是视口顶端所在段落内的比例）。
+     * `hold` 为 true 时扣住 position，并一帧滚到位：bridge 最多积压一条节流尾部。
+     */
+    const scrollInto = (id: string, ratio: number, hold = false) => body.evaluate(async (_, [id, ratio, hold]) => {
+      (window as unknown as { __positions: Hooks }).__positions.hold = hold;
+      const p = document.getElementById(id)!;
+      const target = Math.round(p.getBoundingClientRect().top + scrollY + p.offsetHeight * ratio);
+      for (let y = hold ? target : scrollY + 100; ; y += 100) {
+        window.scrollTo(0, Math.min(y, target));
+        await new Promise((r) => requestAnimationFrame(r));
+        if (y >= target) break;
+      }
+      const { top, height } = p.getBoundingClientRect();
+      return `${Math.round(Math.max(0, Math.min(1, -top / height)) * 100)}%`;
+    }, [id, ratio, hold] as const);
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station" }).click();
+    await screen(page, "book").getByRole("button", { name: /^Tests/ }).click();
+    await screen(page, "toc").getByRole("button", { name: "Long reading" }).click();
+    await shown(h, "Long reading");
+    const reader = page.locator(".ph-reader");
+    const foot = page.getByRole("button", { name: "显示工具栏" });
+    const body = h.frame().locator("body");
+    await expect(reader).toHaveAttribute("data-chrome", "true");
+    // 首个下滑隐藏界面，滚到第 8 段开头并等它的位置送达；随后一帧滚到第 8 段中部，扣住这次滚动的节流尾部。
+    await expect(foot).toContainText(await scrollInto("p3", 0.3));
+    await expect(reader).toHaveAttribute("data-chrome", "false");
+    const before = await scrollInto("p8", 0.1);
+    await expect(foot).toContainText(before);
+    const after = await scrollInto("p8", 0.5, true);
+    await expect.poll(() => body.evaluate(() => (window as unknown as { __positions: Hooks }).__positions.held())).toBeGreaterThan(0);
+    await foot.click();
+    await expect(reader).toHaveAttribute("data-chrome", "true");
+    // 放行点按前的尾部（以及点按后才发出的位置），主界面进度更新到第 8 段中部后界面仍然显示。
+    await body.evaluate(() => {
+      const hooks = (window as unknown as { __positions: Hooks }).__positions;
+      hooks.hold = false;
+      hooks.release();
+    });
+    expect(after).not.toBe(before);
+    await expect(foot).toContainText(after);
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(r, 50)))));
+    expect(await reader.getAttribute("data-chrome")).toBe("true");
+    // 恢复界面后继续下滑（方向未变、没有新的滚动边沿）仍按进度增量隐藏。
+    await scrollInto("p8", 0.9);
+    await expect(reader).toHaveAttribute("data-chrome", "false");
+  });
+
   test("最近页面：自动形成并去重；点卡片回到那一页并增加一步；可移除单页", async ({ page }) => {
     const h = await setup(page, { shell: "phone" });
     const end = page.getByTestId("phone-endnav");
