@@ -21,10 +21,6 @@ abstract class BuildTask : DefaultTask() {
     @Input
     var release: Boolean? = null
 
-    @get:Input
-    @get:org.gradle.api.tasks.Optional
-    abstract val readingFlowId: org.gradle.api.provider.Property<String>
-
     @TaskAction
     fun assemble() {
         val executable = """pnpm""";
@@ -64,11 +60,6 @@ abstract class BuildTask : DefaultTask() {
         execOperations.exec {
             workingDir(File(projectDir, rootDirRel))
             executable(executable)
-            environment.remove("TAURI_CHIMERA_READING_FLOW_ID")
-            readingFlowId.orNull?.let { id ->
-                require(!release && id == "io.github.rene.chimera.debug.readingflow")
-                environment("TAURI_CHIMERA_READING_FLOW_ID", id)
-            }
             args(args)
             if (logger.isEnabled(LogLevel.DEBUG)) {
                 args("-vv")

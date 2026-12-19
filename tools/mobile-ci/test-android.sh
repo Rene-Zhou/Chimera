@@ -29,7 +29,7 @@ echo license >> "$TRACE"
 echo "License not accepted" >&2
 exit 1
 EOF
-echo 'echo apk >> "$TRACE"' > tools/mobile-android/reader/check-apk.sh
+echo '[[ $* == ordinary ]] && echo apk >> "$TRACE"' > tools/mobile-android/reader/check-apk.sh
 cat > "$bin/unzip" <<'EOF'
 #!/bin/bash
 echo lib/arm64-v8a/libchimera_app_lib.so
@@ -48,6 +48,10 @@ if [[ ${0##*/} == pnpm ]]; then
   context="A problem occurred configuring project ':buildSrc'."
   config=classpath
   cause="Could not resolve org.jetbrains.kotlin:kotlin-bom:2.4.21."
+elif [[ $* == '--no-watch-fs -PchimeraDistribution=true :app:processArm64ReleaseMainManifest :app:processArm64DebugMainManifest :app:compileArm64ReleaseKotlin' ]]; then
+  echo distribution >> "$TRACE"
+  [[ $STEP != distribution ]] || exit 42
+  exit 0
 else
   [[ $* == '--no-watch-fs :app:testArm64DebugUnitTest' ]]
   step=test
@@ -118,12 +122,13 @@ check() {
   fi
   count=$((count + 1))
 }
-check build real-recover 0 'build sleep 30 build apk test'
+check build real-recover 0 'build sleep 30 build apk test distribution'
 grep -Fq 'kotlin-gradle-plugins-bom-2.4.21.pom' log
 grep -Fq 'JVM 通过 3 项' log
-check test real-recover 0 'build apk test sleep 30 test'
+check test real-recover 0 'build apk test sleep 30 test distribution'
 grep -Fq 'nativeruntime-dist-compat-1.0.18.jar' log
 grep -Fq 'JVM 通过 3 项' log
+check distribution compile 42 'build apk test distribution'
 check build real-persistent 11 'build sleep 30 build sleep 60 build'
 check test real-persistent 11 'build apk test sleep 30 test sleep 60 test'
 echo '实际日志重放：首次限流后成功 2/2，持续限流后返回 11 共 2/2'
@@ -156,11 +161,11 @@ awk '/Received status/ && !seen++ { sub(/429 from server: Too Many Requests/, "4
 mv mixed.txt build.txt
 check build real-reject 9 build
 
-check build recover 0 'build sleep 30 build apk test'
+check build recover 0 'build sleep 30 build apk test distribution'
 grep -Fq 'kotlin-bom-2.4.21.pom' log
 grep -Fq 'attempt 2' log
 grep -Fq 'JVM 通过 3 项' log
-check test recover 0 'build apk test sleep 30 test'
+check test recover 0 'build apk test sleep 30 test distribution'
 grep -Fq 'nativeruntime-dist-compat-1.0.18.jar' log
 grep -Fq 'JVM 通过 3 项' log
 check test persistent 11 'build apk test sleep 30 test sleep 60 test'

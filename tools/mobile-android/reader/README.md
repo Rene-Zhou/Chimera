@@ -1,10 +1,10 @@
 # Android 独立阅读验收包
 
-三个 debug 包共享[固定父页](../../../app/mobile-reader/README.md)和原生布局。正文数据源由 Gradle 源集决定，运行时不能切换。三个包都使用 Wry 主视图和独立、禁止联网的系统 WebView。移动端产品正文继续禁用。
+普通包和三个 debug 验收包共享[固定父页](../../../app/mobile-reader/README.md)和原生布局。正文数据源由 Gradle 源集决定，运行时不能切换。书页使用独立、禁止联网的系统 WebView，Wry 主视图仅承载应用界面。
 
 | 构建选项 | 包名 | 正文来源 |
 | --- | --- | --- |
-| 默认 | `io.github.rene.chimera.debug` | 无验收入口、阅读资源或验收 JNI |
+| 默认 | `io.github.rene.chimera.debug` | 原生阅读端口和固定父页，无验收入口、样本或验收 JNI |
 | `chimeraReaderSmoke=true` | `io.github.rene.chimera.debug.reader` | Kotlin 合成响应和构建的 bridge |
 | `chimeraReaderChmSmoke=true` 与 Rust feature `mobile-reader-test-host` | `io.github.rene.chimera.debug.readerchm` | [Rust 测试宿主](../../mobile-reader-host/README.md)读取 A 层 CHM 并交付改写结果和内嵌 bridge |
 | `chimeraReaderRuntimeSmoke=true` 与 Rust 双 feature | `io.github.rene.chimera.debug.readerport` | [Runtime](../../../docs/WP4_READER.md) 与真实 Android 系统 WebView，仅打开 A 层 anchors |
@@ -144,7 +144,7 @@ Robolectric API 35 的 [ReaderChannelTest](sharedTest/ReaderChannelTest.kt) 检�
 
 ### 实现范围
 
-- [ReaderSmoke](java/ReaderSmoke.kt) 等待主视图就位，在同一父容器中复用 [ReaderLayer](../../../app/src-tauri/gen/android/app/src/test/java/io/github/rene/chimera/debug/composition/prototype/ReaderLayer.kt) 放置独立系统 WebView。布局和文档同时确认后才允许显示与触摸。
+- [ReaderSmoke](java/ReaderSmoke.kt) 等待主视图就位，在同一父容器中复用 [ReaderLayer](../../../app/src-tauri/mobile-reader-android/composition/ReaderLayer.kt) 放置独立系统 WebView。布局和文档同时确认后才允许显示与触摸。
 - [SampleResources](synthetic/SampleResources.kt) 仅为首次主帧 GET 提供 `http://reader.localhost/index.html`，父页加载期间仅提供固定 JS 和 CSS。正文仅接受本次绑定下的确切合成目标、`_chimera/bridge.js`、`trail.css`、`ridge.svg`。收到的其他请求返回本地空响应。只实现验收所需 GET，其他方法返回 405。保持 [Android 隔离约束](../../../app/src-tauri/SECURITY.md) 和正文的会话前缀 CSP、`sandbox allow-scripts`，禁止文件、content、网络加载、混合内容和缓存复用。
 - [ReaderProbe](java/ReaderProbe.kt) 在顶层加载完成后只向 `http://reader.localhost` 交付一次端口。[ReaderChannel](java/ReaderChannel.kt) 核对随机绑定、递增序号和文档代次。只接受已知的下一页链接。定位必须收到相符的 `revealResult(found=true, resolvedBy=quote)`，再收到 `shown`。未改动[固定父页](../../../app/mobile-reader/README.md)或共享桥。没有注入额外观察脚本。
 - 取消场景令一个独立的合成页 GET 在资源回调线程等待，进入等待流程后通知主线程卸载、撤销。最长等待 2.5 秒，撤销返回空 403，超时返回空 503。旧响应流在关闭、换页或销毁后停止读取。重建时只保留合成页枚举和主题选择，重新生成绑定、地址前缀及端口，再发该页预置的引用。未保存 WebView 历史。
@@ -193,12 +193,12 @@ bash tools/mobile-android/reader/check-apk.sh reader
 
 `attached` 证明原样父页的初始化条件通过，包括可信事件、空 source、一个端口及文档 complete。未单独测量事件的 origin。以上只覆盖该模拟器和 WebView 版本。资源服务为 Kotlin 合成响应，未接 Rust/JNI、真实 CHM、Range 与流量预算、产品导航授权、任意阅读位置或进程重启恢复，也未验收最低系统版本、真机及辅助功能。移动正文继续禁用。
 
-## 普通包排除检查
+## 普通包检查
 
 ```sh
 (
   cd app
-  pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
+  WRY_ANDROID_LIBRARY=chimera_app_lib pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk
 )
 bash tools/mobile-android/reader/check-apk.sh ordinary
 (
@@ -208,4 +208,4 @@ bash tools/mobile-android/reader/check-apk.sh ordinary
 )
 ```
 
-本次普通包为 `io.github.rene.chimera.debug`。清单无验收入口，DEX 无验收类和布局原型，无 `assets/reader/`。单测汇总为 31 项通过。无需在设备上安装普通包。
+普通调试包为 `io.github.rene.chimera.debug`。DEX 必须含 AndroidPort、ReadingFlow 和 ReaderLayer，`assets/reader/` 仅含与源码逐字节一致的三个父页文件。拒绝验收入口、测试宿主 JNI、CHM 样本、网络权限与 VIEW 关联。

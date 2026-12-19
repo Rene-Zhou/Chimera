@@ -4,7 +4,7 @@
 
 在 Robolectric API 35 上，已有的主视图可以保留在原位，将唯一的阅读容器作为兄弟视图叠在上方。容器只占可见矩形，内部阅读视图维持整页视口的测量尺寸。Android 负责裁剪和触摸分发。遮罩出现前要主动取消已有手势，单靠改变可见区域无法结束已经分派的触摸。
 
-[ReaderLayer](../../../app/src-tauri/gen/android/app/src/test/java/io/github/rene/chimera/debug/composition/prototype/ReaderLayer.kt) 和[测试](../../../app/src-tauri/gen/android/app/src/test/java/io/github/rene/chimera/debug/composition/ReaderLayerTest.kt) 在默认配置下只编入 JVM 单测。主视图用可聚焦的 View 代替，阅读视图用带合成文本的 ScrollView 代替。没有产品入口、正文加载、通信桥或权限变更。移动正文保持禁用。
+[ReaderLayer](../../../app/src-tauri/mobile-reader-android/composition/ReaderLayer.kt) 已纳入常规构建。[测试](../../../app/src-tauri/gen/android/app/src/test/java/io/github/rene/chimera/debug/composition/ReaderLayerTest.kt) 在 JVM 上运行，以可聚焦的 View 代替主视图，以带合成文本的 ScrollView 代替阅读视图。
 
 ### 单测复现
 
@@ -41,7 +41,7 @@ grep -h '<testsuite ' app/build/test-results/testArm64DebugUnitTest/TEST-*.xml |
 
 ### 构建与隔离
 
-默认关闭。显式选择 `chimeraCompositionSmoke` 时，只有 debug 源集加入 [Application](java/CompositionSmoke.kt)、[验收控件](java/CompositionProbe.kt) 和单独目录下的 ReaderLayer。不能与 `chimeraSafSmoke` 或 `chimeraDistribution` 同用。包名为 `io.github.rene.chimera.debug.composition`，Kotlin/JNI 命名空间不变。下列命令在本工作树嵌入静态主页面，无需开发服务器。只在这次验收构建传入临时 Tauri 配置。
+默认关闭。显式选择 `chimeraCompositionSmoke` 时，只有 debug 源集加入 [Application](java/CompositionSmoke.kt)和[验收控件](java/CompositionProbe.kt)，复用常规构建的 ReaderLayer。不能与 `chimeraSafSmoke` 或 `chimeraDistribution` 同用。包名为 `io.github.rene.chimera.debug.composition`，Kotlin/JNI 命名空间不变。下列命令在本工作树嵌入静态主页面，无需开发服务器。只在这次验收构建传入临时 Tauri 配置。
 
 ```sh
 source ~/.local/share/chimera/dev-env/android.sh

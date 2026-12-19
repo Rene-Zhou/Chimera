@@ -41,6 +41,8 @@ with zipfile.ZipFile(sys.argv[1]) as apk, tempfile.TemporaryDirectory() as tmp:
     new = 'Java_io_github_rene_chimera_debug_readerport_RuntimeFixture_register'
     if (old in exports) != chm or (new in exports) != (mode == 'runtime'):
         sys.exit('Rust 验收 JNI 导出与验收模式不符')
+    if mode == 'ordinary' and any('ChmNative' in name or 'RuntimeFixture' in name for name in exports):
+        sys.exit('普通 APK 混入测试宿主 JNI 导出')
     with path.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
         for name, blob in samples.items():
             if (lib.find(blob) >= 0) != chm:
@@ -54,13 +56,16 @@ with zipfile.ZipFile(sys.argv[1]) as apk, tempfile.TemporaryDirectory() as tmp:
             if apk.read('assets/reader/' + name) != samples[name]:
                 sys.exit('CHM 与 A 层产物不符')
     count = sum(name.startswith('assets/reader/') for name in apk.namelist())
-    if count != {'ordinary': 0, 'reader': 6, 'chm': 5, 'runtime': 3}[mode]:
+    if count != {'ordinary': 3, 'reader': 6, 'chm': 5, 'runtime': 3}[mode]:
         sys.exit('阅读 assets 数量与验收模式不符')
+    for name in ['index.android.html', 'reader.js', 'reader.css']:
+        if apk.read('assets/reader/' + name) != (Path('app/mobile-reader/www') / name).read_bytes():
+            sys.exit('阅读父页资源与源码不符 ' + name)
     print(f'ARM64 内嵌 CHM {6 if chm else 0}/6，旧 JNI {int(old in exports)}，新 JNI {int(new in exports)}，阅读 assets {count}')
 PYTHON
 if [[ $mode != runtime ]] && { grep -Fq '.readerport.' <<< "$manifest" ||
-    grep -Eq '\.debug\.(readerport|mobileport)\.' <<< "$classes"; }; then
-    echo '混入 Runtime 专用入口或适配类' >&2
+    grep -Fq '.debug.readerport.' <<< "$classes"; }; then
+    echo '混入 Runtime 专用入口' >&2
     exit 1
 fi
 case "$mode" in
@@ -71,18 +76,13 @@ case "$mode" in
             grep -Fqx "$base.$name" <<< "$classes"
         done
         if grep -Fq '.debug.reader.' <<< "$classes" || grep -Ei '[.]chm$' <<< "$entries"; then exit 1; fi
-        for name in index.android.html reader.js reader.css; do
-            unzip -p "$apk" "assets/reader/$name" | cmp "app/mobile-reader/www/$name" -
-        done
         echo 'Runtime 包检查通过，父页三文件一致，DEX 无旧阅读验收，Rust 双 feature 含既有测试宿主'
         ;;
     reader|chm)
+        if grep -Fq '.debug.mobileport.' <<< "$classes"; then exit 1; fi
         grep -Fq "android:name=\"$base.reader.ReaderSmoke\"" <<< "$manifest"
         for name in reader.ReaderSmoke reader.ReaderProbe reader.ReaderChannel composition.ReaderLayer; do
             grep -Fqx "$base.$name" <<< "$classes"
-        done
-        for name in index.android.html reader.js reader.css; do
-            unzip -p "$apk" "assets/reader/$name" | cmp "app/mobile-reader/www/$name" -
         done
         if [[ $mode == reader ]]; then
             [[ $id == "$base.reader" ]]
@@ -101,13 +101,16 @@ case "$mode" in
         ;;
     ordinary)
         [[ $id == "$base" ]]
-        if grep -Eq 'ReaderSmoke|Chimera Reader' <<< "$manifest" ||
-           grep -Eq '\.debug\.(reader\.|composition\.ReaderLayer)' <<< "$classes" ||
-           grep -Eq '^assets/reader/|[.]chm$' <<< "$entries"; then
+        for name in mobileport.AndroidPort mobileport.ReadingFlow composition.ReaderLayer; do
+            grep -Fqx "$base.$name" <<< "$classes"
+        done
+        if grep -Eq 'ReaderSmoke|RuntimeSmoke|Chimera Reader' <<< "$manifest" ||
+           grep -Eq '\.debug\.reader\.|ReaderSmoke|RuntimeSmoke|ChmNative|RuntimeFixture' <<< "$classes" ||
+           grep -Eiq '[.]chm$' <<< "$entries"; then
             echo '普通 APK 混入验收入口、类或资源' >&2
             exit 1
         fi
-        echo '普通 APK 检查通过，清单无验收入口，DEX 无阅读验收类和布局原型，assets 无验收资源'
+        echo '普通 APK 检查通过，DEX 含原生阅读端口、宿主与布局，父页三文件一致，无验收入口或样本'
         ;;
     *) exit 2 ;;
 esac

@@ -19,15 +19,7 @@ val safSmoke = providers.gradleProperty("chimeraSafSmoke").orNull == "true"
 val compositionSmoke = providers.gradleProperty("chimeraCompositionSmoke").orNull == "true"
 val readerSmoke = providers.gradleProperty("chimeraReaderSmoke").orNull == "true"
 val readerChmSmoke = providers.gradleProperty("chimeraReaderChmSmoke").orNull == "true"
-// Tauri CLI 会把外层 TAURI_* 重新交给 Cargo。只允许下方已解析的变体提供此值。
-require(!providers.environmentVariable("TAURI_CHIMERA_READING_FLOW_ID").isPresent) {
-    "TAURI_CHIMERA_READING_FLOW_ID is reserved for the resolved Android debug variant"
-}
-val readingFlow = providers.gradleProperty("chimeraReadingFlow").orNull == "true"
 val runtimeSmoke = providers.gradleProperty("chimeraReaderRuntimeSmoke").orNull == "true"
-require(!readingFlow || !(runtimeSmoke || readerSmoke || readerChmSmoke || safSmoke || compositionSmoke || distribution)) {
-    "chimeraReadingFlow requires a dedicated debug build"
-}
 require(!runtimeSmoke || !(readerSmoke || readerChmSmoke || safSmoke || compositionSmoke || distribution)) {
     "chimeraReaderRuntimeSmoke requires a dedicated debug build"
 }
@@ -55,34 +47,39 @@ android {
     if (distribution) {
         sourceSets["release"].manifest.srcFile("src/distribution/AndroidManifest.xml")
     }
-    if (runtimeSmoke || readingFlow) {
-        val probe = file("../../../../../tools/mobile-android/reader")
+    val readerSources = file("../../../mobile-reader-android")
+    val probe = file("../../../../../tools/mobile-android/reader")
+    if (!readerSmoke && !readerChmSmoke) {
         val runtimeAssets = tasks.register<Sync>("copyReaderRuntimeAssets") {
             from("../../../../mobile-reader/www") {
                 include("index.android.html", "reader.js", "reader.css")
             }
             into(layout.buildDirectory.dir("readerRuntimeAssets/reader"))
         }
-        sourceSets["debug"].apply {
-            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
-            java.srcDir("../../../mobile-reader-android")
-            if (readingFlow) {
-                java.srcDir("../../../reading-flow-android")
-            } else {
-                java.srcDir(probe.resolve("runtime"))
-                manifest.srcFile(probe.resolve("runtime/AndroidManifest.xml"))
-            }
+        sourceSets["main"].apply {
+            java.srcDir(readerSources)
             assets.srcDir(layout.buildDirectory.dir("readerRuntimeAssets").get().asFile)
         }
-        if (runtimeSmoke) sourceSets["testDebug"].java.srcDir(probe.resolve("runtimeTest"))
+        if (!runtimeSmoke) {
+            sourceSets["main"].java.srcDir("../../../reading-flow-android")
+            sourceSets["testDebug"].java.srcDir(probe.resolve("ordinaryTest"))
+        }
         tasks.named("preBuild").configure { dependsOn(runtimeAssets) }
-        buildTypes.getByName("debug").applicationIdSuffix = if (readingFlow) ".readingflow" else ".readerport"
+    }
+    if (runtimeSmoke) {
+        sourceSets["debug"].apply {
+            java.srcDir(probe.resolve("runtime"))
+            manifest.srcFile(probe.resolve("runtime/AndroidManifest.xml"))
+        }
+        sourceSets["testDebug"].java.srcDir(probe.resolve("runtimeTest"))
+        buildTypes.getByName("debug").applicationIdSuffix = ".readerport"
         tasks.matching { it.name.startsWith("pre") && it.name.endsWith("ReleaseBuild") }.configureEach {
-            doFirst { throw GradleException("reader integration is debug only") }
+            doFirst { throw GradleException("chimeraReaderRuntimeSmoke is debug only") }
         }
     }
     if (readerSmoke || readerChmSmoke) {
-        val probe = file("../../../../../tools/mobile-android/reader")
+        // 旧验收宿主仅复用布局，父页与样本在同一个任务中打包。
+        sourceSets["debug"].java.srcDir(readerSources.resolve("composition"))
         val readerAssets = tasks.register<Sync>("copyReaderSmokeAssets") {
             from("../../../../mobile-reader/www") {
                 include("index.android.html", "reader.js", "reader.css")
@@ -102,7 +99,6 @@ android {
             into(layout.buildDirectory.dir("readerSmokeAssets/reader"))
         }
         sourceSets["debug"].apply {
-            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
             java.srcDir(probe.resolve("java"))
             java.srcDir(probe.resolve(if (readerChmSmoke) "chm" else "synthetic"))
             manifest.srcFile(probe.resolve("AndroidManifest.xml"))
@@ -124,7 +120,6 @@ android {
     }
     if (compositionSmoke) {
         sourceSets["debug"].apply {
-            java.srcDir("src/test/java/io/github/rene/chimera/debug/composition/prototype")
             java.srcDir("../../../../../tools/mobile-android/composition/java")
             manifest.srcFile("../../../../../tools/mobile-android/composition/AndroidManifest.xml")
         }
@@ -184,14 +179,6 @@ android {
 }
 
 androidComponents {
-    if (readingFlow) {
-        onVariants(selector().withBuildType("debug")) { variant ->
-            val appId = variant.applicationId
-            tasks.withType<BuildTask>().configureEach {
-                if (release != true) readingFlowId.set(appId)
-            }
-        }
-    }
     if (distribution) {
         onVariants(selector().withBuildType("release")) {
             it.applicationId.set("io.github.rene.chimera")
