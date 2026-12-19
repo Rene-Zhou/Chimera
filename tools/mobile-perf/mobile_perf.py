@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""移动端性能基线。只读取本次测试会话的计时和指定应用进程的 RSS。"""
+"""移动端性能基线。只读取本次测试会话的计时和指定应用进程的内存指标。"""
 
 import argparse
 import json
@@ -86,6 +86,29 @@ def launch_ms(platform, data, app, pid=None):
 def _command(*args):
     return subprocess.run(list(args), check=True, capture_output=True, text=True,
                           timeout=5).stdout.strip()
+
+
+def parse_footprint(summary):
+    """仅提取 vmmap 摘要的当前值与进程峰值，统一换算为十进制 MB。"""
+    diagnostics = {}
+    for line in summary.splitlines():
+        match = re.fullmatch(
+            r"Physical footprint( \(peak\))?:\s*([0-9]{1,15}(?:\.[0-9]{1,9})?)\s*([BKMGT])",
+            line.strip(),
+        )
+        if match:
+            key = "physical_footprint_peak_mb" if match[1] else "physical_footprint_mb"
+            size = Decimal(match[2]) * 1024 ** "BKMGT".index(match[3])
+            diagnostics[key] = float(size / 1_000_000)
+    return diagnostics
+
+
+def read_footprint(pid):
+    """诊断采集独立于 RSS 判定，命令不可用或超时均省略。"""
+    try:
+        return parse_footprint(_command("vmmap", "-summary", pid))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
 
 
 def read_rss(args, bundle):
@@ -183,6 +206,11 @@ def main(argv=None):
         },
         "metrics": metrics,
     }
+    # 只在五次 RSS 均验证进程归属后运行一次，避免干扰采样间隔。
+    if args.platform == "ios" and args.reading_pid and metrics["main_rss"]["value"] is not None:
+        diagnostics = read_footprint(args.reading_pid)
+        if diagnostics:
+            result["diagnostics"] = diagnostics
     print(json.dumps(result, indent=2))
     statuses = {metric["status"] for metric in metrics.values()}
     if "fail" in statuses:

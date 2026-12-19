@@ -185,7 +185,7 @@ object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {ancesto
 pub struct ContentService {
     container: Arc<dyn ContainerRead>,
     opts: ServeOptions,
-    index: PathIndex,
+    index: Arc<PathIndex>,
 }
 
 impl std::fmt::Debug for ContentService {
@@ -197,11 +197,21 @@ impl std::fmt::Debug for ContentService {
 impl ContentService {
     /// 创建服务（会构建路径索引）。
     pub fn new(container: Arc<dyn ContainerRead>, opts: ServeOptions) -> Self {
-        let index = PathIndex::build(container.as_ref());
+        let paths = Arc::new(PathIndex::build(container.as_ref()));
+        Self::with_paths(container, paths, opts)
+    }
+
+    /// 复用同一容器的只读路径索引。调用方须保证索引按该容器的条目顺序构建。
+    /// 地址前缀和嵌入策略仍由每个服务各自的配置决定。
+    pub fn with_paths(
+        container: Arc<dyn ContainerRead>,
+        paths: Arc<PathIndex>,
+        options: ServeOptions,
+    ) -> Self {
         Self {
             container,
-            opts,
-            index,
+            opts: options,
+            index: paths,
         }
     }
 
