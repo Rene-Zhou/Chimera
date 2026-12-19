@@ -1,8 +1,8 @@
-//! 仅供现有 invoke_handler 在主窗口授权通过后调用。仅独立移动调试配置追加本地 main 权限。
+//! 仅供现有 invoke_handler 在主窗口授权通过后调用。只向移动端本地 main 追加权限。
 //! Tauri 的异步命令宏会推迟参数提取；这里同步取得原窗口许可，后台才等待和响应。
 //!
-//! 独立调试包的接入顺序：
-//! 1. 仅已评审、显式安装的移动宿主用 AppState 的同一 Arc<Sessions> 管理一份 Dispatch。
+//! 移动端接入顺序：
+//! 1. 移动宿主用 AppState 的同一 Arc<Sessions> 管理一份 Dispatch。
 //!    主窗口重载先撤销旧租约，等后台 clear 和原生移除确认完成。预检开始即固定新窗口代次。
 //!    原生视图线程借用唯一 Runtime<Native<P>>，核对隔离、离线规则、固定父页信道及随包
 //!    bridge 后用原代次调用 ready。投递闭包只入队，原 owner 在视图线程消费 Task::run。
@@ -28,6 +28,7 @@ pub(crate) use crate::protocol::mobile::runtime::dispatch::Dispatch;
 #[cfg(test)]
 mod tests;
 
+#[cfg(chimera_mobile_reader)]
 impl Dispatch {
     pub(crate) fn reset(&self, state: &AppState) -> bool {
         if !self.owns(&state.sessions) {
@@ -158,7 +159,7 @@ pub(crate) fn handle(invoke: Invoke) -> Option<Invoke> {
 }
 
 /// 仅由本地 main 完成加载时触发。后台等撤销完成，不在视图线程轮询锁。
-#[cfg(chimera_reading_flow)]
+#[cfg(chimera_mobile_reader)]
 pub(crate) fn connect(webview: tauri::WebviewWindow) {
     use crate::protocol::mobile::runtime::native;
     let sessions = webview.state::<AppState>().sessions.clone();

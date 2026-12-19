@@ -1,15 +1,15 @@
 //! Chimera 的 Tauri 宿主。
 
 #[cfg(all(
-    chimera_reading_flow,
+    chimera_mobile_reader,
     not(all(
-        mobile,
-        debug_assertions,
+        any(target_os = "android", target_os = "ios"),
         feature = "mobile-reader-runtime",
-        feature = "custom-protocol"
+        feature = "custom-protocol",
+        not(any(feature = "smoke", feature = "mobile-reader-test-host"))
     ))
 ))]
-compile_error!("reading flow is restricted to packaged mobile debug builds");
+compile_error!("the native reader requires a packaged mobile build without test hosts");
 
 #[cfg(any(target_os = "android", all(test, unix)))]
 mod android_files;
@@ -22,8 +22,8 @@ mod ios;
 mod library;
 mod open_requests;
 mod protocol;
-#[cfg(feature = "mobile-reader-runtime")]
-#[cfg_attr(not(test), allow(dead_code))] // 独立平台和命令入口待逐端评审后安装。
+#[cfg(all(feature = "mobile-reader-runtime", any(mobile, test)))]
+#[cfg_attr(not(any(chimera_mobile_reader, test)), allow(dead_code))]
 mod reader_commands;
 mod search;
 mod session_writes;
@@ -201,7 +201,7 @@ impl AppState {
 
     fn reset_main(manager: &impl Manager<tauri::Wry>) {
         let state = manager.state::<Self>();
-        #[cfg(feature = "mobile-reader-runtime")]
+        #[cfg(chimera_mobile_reader)]
         if let Some(reader) = manager.try_state::<reader_commands::Dispatch>()
             && reader.reset(&state)
         {
@@ -269,7 +269,7 @@ fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) ->
     let order = session_writes::ORDER_HEADER;
     // 预检超时后默认只显示书库。即使延迟的宿主稍后成功，也必须经重载重新选定渲染器。
     // 实际开书许可仍由同一代 Sessions 核验。
-    let guard = if cfg!(chimera_reading_flow) {
+    let guard = if cfg!(chimera_mobile_reader) {
         r#"if (window.chimeraNativeReader !== 1 &&
                         ["open_book", "fork_session", "resolve_open_book"].includes(command))
                         return Promise.reject({code: "content_unavailable"});"#
@@ -344,14 +344,14 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     configure_mobile_window(context.config_mut())?;
     let dev_origin = configure_dev_origin(
         context.config_mut(),
-        !cfg!(chimera_reading_flow) && tauri::is_dev() && smoke.is_none(),
+        !cfg!(chimera_mobile_reader) && tauri::is_dev() && smoke.is_none(),
     );
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
     let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
-    #[cfg(chimera_reading_flow)]
+    #[cfg(chimera_mobile_reader)]
     let script = script + include_str!("reader_commands/bootstrap.js");
 
     #[cfg(target_os = "macos")]
@@ -443,7 +443,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 request.resolver.reject(ApiError::Forbidden);
                 return true;
             }
-            #[cfg(chimera_reading_flow)]
+            #[cfg(chimera_mobile_reader)]
             let Some(request) = reader_commands::handle(request) else {
                 return true;
             };
@@ -460,7 +460,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 state
                     .pending
                     .args(std::env::args_os().skip(1), &std::env::current_dir()?);
-                #[cfg(chimera_reading_flow)]
+                #[cfg(chimera_mobile_reader)]
                 app.manage(reader_commands::Dispatch::new(sessions.clone())?);
                 app.manage(state);
                 let config = app
@@ -492,7 +492,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                         if payload.event() == PageLoadEvent::Started {
                             AppState::reset_main(&webview);
                         }
-                        #[cfg(chimera_reading_flow)]
+                        #[cfg(chimera_mobile_reader)]
                         if payload.event() == PageLoadEvent::Finished
                             && webview.label() == MAIN
                             && is_shell_url(payload.url(), None)

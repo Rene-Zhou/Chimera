@@ -20,10 +20,10 @@ macro_rules! method {
 
 #[cfg(all(feature = "mobile-reader-test-host", debug_assertions))]
 mod fixture;
-#[cfg(chimera_reading_flow)]
+#[cfg(chimera_mobile_reader)]
 mod flow;
 mod transfer;
-#[cfg(chimera_reading_flow)]
+#[cfg(chimera_mobile_reader)]
 pub(crate) use flow::connect;
 
 type Host = Runtime<Native<AndroidPort>>;
@@ -110,6 +110,7 @@ impl AndroidPort {
             method!(focus, "(JZ)V"),
             method!(back, "(J)V"),
             method!(save, "(J)V"),
+            method!(trim_memory, "(J)V"),
         ];
         let class = env.get_object_class(window).ok()?;
         env.register_native_methods(&class, &methods).ok()?;
@@ -227,7 +228,7 @@ extern "system" fn callback(
         return;
     };
     on_ui(owner, |host, _| {
-        #[cfg(chimera_reading_flow)]
+        #[cfg(chimera_mobile_reader)]
         if binding.instance == 0 {
             return match kind {
                 1 => host
@@ -264,7 +265,7 @@ extern "system" fn callback(
 }
 
 extern "system" fn clock(_: JNIEnv, _: JObject, owner: jlong) {
-    #[cfg(chimera_reading_flow)]
+    #[cfg(chimera_mobile_reader)]
     flow::retire(owner);
     on_ui(owner, |h, _| {
         h.tick();
@@ -284,4 +285,8 @@ extern "system" fn back(_: JNIEnv, _: JObject, owner: jlong) {
 
 extern "system" fn save(_: JNIEnv, _: JObject, owner: jlong) {
     on_ui(owner, |h, generation| h.save(generation, SECOND).ok());
+}
+
+extern "system" fn trim_memory(_: JNIEnv, _: JObject, owner: jlong) {
+    on_ui(owner, |host, generation| host.trim_memory(generation).ok());
 }

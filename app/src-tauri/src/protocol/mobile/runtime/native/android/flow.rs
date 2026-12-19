@@ -1,4 +1,4 @@
-//! Android 的独立本地应用联调。沿用 Wry 主视图及其线程，不创建第二个 Tauri 窗口。
+//! Android 阅读器沿用 Wry 主视图及其线程，不创建第二个 Tauri 窗口。
 use super::*;
 use crate::reader_commands::Dispatch;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};

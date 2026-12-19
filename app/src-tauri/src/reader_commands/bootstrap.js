@@ -1,4 +1,4 @@
-// 仅随独立调试包注入。只在已授权的主文档内等待本代预检，不改变现有调用入口。
+// 只在移动端已授权的主文档内等待本代预检，不改变现有调用入口。
 (() => {
   if (window !== window.top || !Object.hasOwn(window, "chimeraInvoke") ||
       !["tauri://localhost", "http://tauri.localhost"].includes(location.protocol + "//" + location.host) ||
@@ -7,6 +7,7 @@
   window.addEventListener("pagehide", () => { active = false; }, { once: true });
   const start = async () => {
     const deadline = performance.now() + 12000;
+    let attempts = 0;
     while (active && performance.now() < deadline) {
       try {
         const batch = await window.chimeraInvoke("reader_poll", { request: { reply: null } });
@@ -14,7 +15,8 @@
         Object.defineProperty(window, "chimeraNativeReader", { value: 1 });
         return batch;
       } catch {
-        await new Promise(resolve => setTimeout(resolve, 50));
+        const delay = attempts++ < 5 ? 15 : 50;
+        await new Promise(resolve => setTimeout(resolve, delay));
       }
     }
     return null;

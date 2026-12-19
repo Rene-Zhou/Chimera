@@ -169,7 +169,7 @@ impl Window {
         }
     }
 
-    #[cfg(all(chimera_reading_flow, target_os = "android"))]
+    #[cfg(all(chimera_mobile_reader, target_os = "android"))]
     pub(super) fn listening(&self) -> bool {
         self.listening
     }
@@ -245,6 +245,20 @@ impl Window {
 }
 
 impl<A: Adapter> Runtime<A> {
+    /// 仅在原窗口的视图线程收缩空闲缓冲。保留在途事件、资源票据和系统回执。
+    pub(crate) fn trim_memory(&mut self, generation: u64) -> ApiResult<()> {
+        if generation != self.window.generation || generation != self.sessions.generation()? {
+            return Err(ApiError::SessionClosed);
+        }
+        self.window.closed.shrink_to_fit();
+        if let Some(view) = &mut self.active {
+            view.queue.events.shrink_to_fit();
+            view.document.trim_memory(&view.phase);
+        }
+        // WP4.3 合入后在这里接入 Sessions::trim_memory()，回收非活动会话的缓存。
+        Ok(())
+    }
+
     /// 只接收已提交的手势。未建立监听或失联时由系统接管。
     pub(crate) fn back(&mut self, generation: u64, limit: Duration) -> ApiResult<()> {
         self.check(generation)?;

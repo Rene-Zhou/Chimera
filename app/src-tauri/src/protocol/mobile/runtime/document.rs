@@ -55,6 +55,15 @@ fn valid_theme(theme: &Theme, paper: &str) -> bool {
 }
 
 impl Document {
+    pub(super) fn trim_memory(&mut self, phase: &Phase) {
+        // 卸载或等待移除确认时不会再发 load 或应用主题。取位仍需保留原页面目标。
+        if matches!(phase, Phase::Unloading(_) | Phase::Destroying(_)) {
+            self.initial = None;
+            self.pending_themes.clear();
+        }
+        self.pending_themes.shrink_to_fit();
+    }
+
     pub(super) fn reserve(
         page: ReaderPage,
         session: &Session,
