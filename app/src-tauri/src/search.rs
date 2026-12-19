@@ -977,10 +977,19 @@ mod tests {
             loop {
                 match jobs.status(&id, generation).unwrap() {
                     Status::Finished { result } => break result,
-                    Status::Running { .. } if Instant::now() < deadline => {
+                    Status::Running { progress } => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "书库检索超时（limit={limit}），已完成 {}/{} 本，当前书 {}/{} 页",
+                            progress.books_done,
+                            progress.books_total,
+                            progress.pages_done,
+                            progress.pages_total
+                        );
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    _ => panic!("合成样本的书库检索未完成"),
+                    Status::Failed { error } => panic!("书库检索失败（limit={limit}）{error:?}"),
+                    Status::Cancelled => panic!("书库检索被取消（limit={limit}）"),
                 }
             }
         };

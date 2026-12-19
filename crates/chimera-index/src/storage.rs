@@ -692,8 +692,11 @@ fn create_with_cleanup(
         index.tokenizers().register("words", Analyzer::Words);
         index.tokenizers().register("singles", Analyzer::Singles);
         index.tokenizers().register("both", Analyzer::Both);
+        // 每个写线程都会生成独立分段，发布时需要逐文件同步。
+        // 至少能为每个线程分配两页时才并行，避免小书为单页多写一套分段文件。
+        let workers = (total / 2).clamp(1, 2);
         let mut writer = index
-            .writer_with_num_threads(2, 64_000_000)
+            .writer_with_num_threads(workers, 64_000_000)
             .map_err(corrupt)?;
         for (i, page) in pages.into_iter().enumerate() {
             let page = page?;
@@ -787,6 +790,23 @@ fn create_with_cleanup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiny_book_publishes_one_segment_for_both_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("index");
+        let pages = ["/index.htm", "/chapter.htm"].map(|path| {
+            Ok(PageInput {
+                path: path.into(),
+                text: "port".into(),
+                ..Default::default()
+            })
+        });
+        BookIndex::create(&dir, BookId::from_content(b"port"), pages, 2, &|_, _| {}).unwrap();
+        let index = BookIndex::open(&dir).unwrap().unwrap();
+        assert_eq!(index.searcher.num_docs(), 2);
+        assert_eq!(index.searcher.segment_readers().len(), 1);
+    }
 
     #[test]
     fn version_mismatch_requests_rebuild() {
