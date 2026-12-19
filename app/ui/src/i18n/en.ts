@@ -1,7 +1,7 @@
 /** English strings. Keys mirror zh-CN.ts; `_one` variants are i18next plural forms. */
 export const en = {
   common: { cancel: "Cancel", save: "Save", close: "Close", clear: "Clear", dismiss: "Dismiss", loading: "Loading…" },
-  nativeReader: { failed: "Couldn’t display this page.", retry: "Retry", unavailable: "The reader couldn’t start.", reload: "Reload", degraded: "Page opened, but the requested passage couldn’t be located." },
+  nativeReader: { failed: "Couldn’t display this page.", retry: "Retry", unavailable: "The reader couldn’t start.", stalled: "The reader couldn’t close the previous page. Reload to continue.", reload: "Reload", degraded: "Page opened, but the requested passage couldn’t be located." },
   activity: { label: "Sidebar views" },
   views: { toc: "Contents", search: "Search", index: "Keywords", bookmarks: "Bookmarks", library: "Library" },
   titlebar: {

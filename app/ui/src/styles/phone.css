@@ -277,8 +277,8 @@
     opacity: 0; transform: translateY(10px); pointer-events: none;
     transition: opacity var(--ch-dur-fast), transform var(--ch-dur-fast) var(--ch-ease-standard), bottom var(--ch-dur-base) var(--ch-ease-standard);
   }
-  /* 只有键盘焦点才提前显示。触摸点按后的焦点（Android、返回时恢复焦点）不能让卡片留在新页面上。 */
-  .ph-endnav[data-show="true"], .ph-endnav:has(:focus-visible) { opacity: 1; transform: none; pointer-events: auto; }
+  /* 只有键盘焦点才提前显示（data-focus-visible 与遮挡登记同源）。触摸点按后的焦点（Android、返回时恢复焦点）不能让卡片留在新页面上。 */
+  .ph-endnav[data-show="true"], .ph-endnav[data-focus-visible="true"] { opacity: 1; transform: none; pointer-events: auto; }
   .ph-reader[data-chrome="false"] .ph-endnav { bottom: var(--ph-safe-bottom); }
   .ph-endnav button { display: grid; align-content: center; gap: 2px; min-height: 56px; padding: 6px 8px; text-align: left; min-width: 0; border-radius: 12px; }
   .ph-endnav button:active { background: color-mix(in srgb, var(--ch-page-ink) 7%, transparent); }

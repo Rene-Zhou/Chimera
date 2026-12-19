@@ -203,6 +203,8 @@ test.describe("手机竖屏", () => {
     await page.keyboard.press("Shift+Tab");
     await page.keyboard.press("Tab");
     await expect.poll(() => end.evaluate((el) => el.matches(":has(:focus-visible)"))).toBe(true);
+    // 显隐与遮挡登记共用同一属性。
+    await expect(end).toHaveAttribute("data-focus-visible", "true");
     await expect.poll(() => end.evaluate((el) => getComputedStyle(el).opacity)).toBe("1");
   });
 

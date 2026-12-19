@@ -167,11 +167,19 @@ function ReaderApp() {
   const canCover = useCanCover();
   // 阅读区域可见时由阅读容器在正文位置提示，这里只在书库、主页等界面保留入口。
   const surfaceVisible = useReadingSurface((s) => s.visible);
+  // 注销失联时宿主尚未确认移除，其他界面仍须等待隐藏回执，只能在这里提供重新加载。
+  const stalled = useReadingSurface((s) => s.stalled);
   return (
     <>
       {readerUnavailable && !surfaceVisible && (
         <div className="native-retry" role="alert" data-testid="native-unavailable">
           <span>{t("nativeReader.unavailable")}</span>
+          <button className="btn" onClick={() => location.reload()}>{t("nativeReader.reload")}</button>
+        </div>
+      )}
+      {nativeReader && stalled && !surfaceVisible && (
+        <div className="native-retry" role="alert" data-testid="native-stalled">
+          <span>{t("nativeReader.stalled")}</span>
           <button className="btn" onClick={() => location.reload()}>{t("nativeReader.reload")}</button>
         </div>
       )}

@@ -243,7 +243,8 @@ function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
   const near = useMemo(() => (model && tab.path ? neighbors(model, tab.path, query) : null), [model, tab.path, query]);
   // 目录可能在首个 atEnd 之后才返回。由实际挂载导航卡的组件登记矩形。
   const innerRef = useRef<HTMLElement>(null);
-  // 硬件键盘 Tab 进入卡片时也显示它（CSS :has(:focus-visible)），原生视图须同样让位。
+  // 硬件键盘 Tab 进入卡片时也显示它。同一布尔值经 data-focus-visible 驱动 CSS 显隐并登记遮挡区，
+  // 保证原生视图让位与卡片实际可见严格同步。
   const [keyboard, setKeyboard] = useState(false);
   useOverlayRect(innerRef, "phone.reader.endnav", top && (show || keyboard) && !!model && !!tab.path);
   if (!model || !tab.path) return null;
@@ -279,6 +280,7 @@ function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
     <nav
       className="ph-endnav"
       data-show={show}
+      data-focus-visible={keyboard}
       aria-label={t("phone.reader.endnav")}
       ref={innerRef}
       data-testid="phone-endnav"
