@@ -33,6 +33,7 @@ export function SearchScreen({ entry, book: boundBook }: { entry: StackEntry; bo
   const activeId = useTabs((st) => st.activeId);
   useRecent((st) => st.activated);
   useBooks((st) => st.sessions);
+  const top = usePhoneNav((st) => st.stack.at(-1)?.id === entry.id);
   const fromReader = usePhoneNav((st) => inReaderContext(st.stack));
   const rawTab = boundBook ? tabForBook(boundBook) : boundBook === null ? null : (tabs.find((x) => x.id === activeId) ?? null);
   const tab = rawTab && !rawTab.closing && (!boundBook || rawTab.bookId === boundBook) && sessionOf(rawTab) ? rawTab : null;
@@ -79,12 +80,13 @@ export function SearchScreen({ entry, book: boundBook }: { entry: StackEntry; bo
   };
 
   useEffect(() => {
+    if (!top) return;
     const timer = setTimeout(() => {
-      if (!useSearch.getState().ran) run();
+      if (!useSearch.getState().ran && usePhoneNav.getState().stack.at(-1)?.id === entry.id) run();
     }, DEBOUNCE_MS);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.query, scope, s.exact, s.countOnly, tab?.session, chapterNode, scope === "library" ? revision : 0]);
+  }, [top, s.query, scope, s.exact, s.countOnly, tab?.session, chapterNode, scope === "library" ? revision : 0]);
 
   const chips: [SearchScope, string, boolean][] = [
     ["book", t("search.scope.book"), Boolean(tab)],

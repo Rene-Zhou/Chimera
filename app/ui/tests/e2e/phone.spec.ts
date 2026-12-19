@@ -163,6 +163,32 @@ test.describe("手机竖屏", () => {
     expect((await h.ipc()).filter((c) => c.command === "search_start")).toHaveLength(1);
   });
 
+  test("书库搜索打开结果后再从阅读页搜索，底层的书库搜索页不抢跑覆盖范围", async ({ page }) => {
+    const h = await setup(page, { shell: "phone" });
+    await page.getByRole("button", { name: "返回Signal Station" }).click();
+    await page.getByRole("button", { name: "返回书库" }).click();
+    await onTop(page, "library");
+    await screen(page, "library").getByRole("button", { name: "搜索" }).click();
+    await onTop(page, "search");
+    const libSearch = screen(page, "search");
+    await libSearch.getByRole("searchbox", { name: "搜索" }).fill("shutter");
+    await expect(libSearch.getByRole("status")).toContainText("5 处");
+    await libSearch.getByRole("button", { name: "Many shutters 第 1 处命中" }).click();
+    await onTop(page, "reader");
+    await shown(h, "Many shutters");
+    // 栈内此时同时挂载底层书库搜索（book=null）和顶层阅读页搜索（book=signal）。
+    await toolbar(page).getByRole("button", { name: "搜索" }).click();
+    await onTop(page, "search");
+    const bookSearch = screen(page, "search");
+    await bookSearch.getByRole("button", { name: "本书", exact: true }).click();
+    await expect(bookSearch.getByRole("button", { name: "本书", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await bookSearch.getByRole("searchbox", { name: "搜索" }).fill("brass shutter");
+    await expect(bookSearch.getByRole("status")).toContainText("处");
+    await expect(bookSearch.getByRole("button", { name: "本书", exact: true })).toHaveAttribute("aria-pressed", "true");
+    const calls = (await h.ipc()).filter((c) => c.command === "search_start");
+    expect(calls.at(-1)?.args).toMatchObject({ request: { query: "brass shutter", scope: { type: "session" } } });
+  });
+
   test("页末“上一篇 · 目录 · 下一篇”按目录顺序跨章节；首篇置灰；导航算一步阅读历史", async ({ page }) => {
     const h = await setup(page, { shell: "phone" });
     const end = page.getByTestId("phone-endnav");

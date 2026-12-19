@@ -645,7 +645,8 @@ test("深色大表格等待首轮配色再显示，历史往返复用原文档�
   await openToc(page, "Tests", "Colors");
   await expect(h.frame().locator("h1")).toHaveText("Colors");
   const table = page.frames().find((f) => f.url().endsWith("/colors.htm"))!;
-  await table.waitForFunction(() => "releaseColors" in window);
+  // 待显示 iframe（data-staged，left: 100%）在视口外会被 Chromium 暂停 rAF，不能用默认 raf 轮询。
+  await table.waitForFunction(() => "releaseColors" in window, undefined, { polling: 50 });
   await expect.poll(() => presentation.evaluate(p => p.received)).toEqual({ position: true, wrongId: true, applied: false });
   // 越过 load 的 350ms 期限，但不推进握手后的 3s 异常兜底。
   expect(await presentation.evaluate(p => p.advanceToLoadDeadline())).toEqual({ loaded: true, remaining: [3000] });
