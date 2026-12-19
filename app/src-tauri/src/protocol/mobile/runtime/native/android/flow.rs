@@ -16,7 +16,7 @@ pub(crate) fn connect(
     let _ = webview.with_webview(move |w| {
         let handle = w.jni_handle();
         let owner = NEXT.fetch_add(1, Ordering::Relaxed);
-        // 旧窗口的时钟会继续驱动销毁。等待与 join 均不在 WebView 线程。
+        // 换代由旧窗口的时钟驱动，Activity 销毁则主动交还宿主。等待与 join 均不在 WebView 线程。
         tauri::async_runtime::spawn_blocking(move || {
             for _ in 0..100 {
                 if sessions.generation() != Ok(generation) {
@@ -100,13 +100,29 @@ pub(super) fn retire(owner: jlong) {
         }
         host.native_port().call("system", None, "retire");
         if let Some(old) = slot.take() {
-            JOINING.store(true, Ordering::Release);
-            let worker = old.shutdown();
-            tauri::async_runtime::spawn_blocking(move || {
-                if worker.join().is_ok() {
-                    JOINING.store(false, Ordering::Release);
-                }
-            });
+            shutdown(old);
         }
+    });
+}
+
+// Kotlin 已停止端口并移除原生视图。此时不再等主窗口换代或 destroyed 回调，
+// 即使预检或正文仍在途也直接撤销。旧 Activity 的迟到通知不能摘下新窗口。
+pub(super) fn activity_destroyed(owner: jlong) {
+    WINDOW.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(old) = slot.take_if(|h| h.adapter.port.owner == owner)
+        {
+            shutdown(old);
+        }
+    });
+}
+
+fn shutdown(old: Host) {
+    JOINING.store(true, Ordering::Release);
+    transfer::replace(None);
+    let worker = old.shutdown();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = worker.join();
+        JOINING.store(false, Ordering::Release);
     });
 }

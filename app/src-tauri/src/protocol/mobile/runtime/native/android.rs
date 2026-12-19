@@ -111,6 +111,8 @@ impl AndroidPort {
             method!(back, "(J)V"),
             method!(save, "(J)V"),
             method!(trim_memory, "(J)V"),
+            #[cfg(chimera_mobile_reader)]
+            method!(activity_destroyed, "(J)V"),
         ];
         let class = env.get_object_class(window).ok()?;
         env.register_native_methods(&class, &methods).ok()?;
@@ -271,6 +273,11 @@ extern "system" fn clock(_: JNIEnv, _: JObject, owner: jlong) {
         h.tick();
         Some(())
     });
+}
+
+#[cfg(chimera_mobile_reader)]
+extern "system" fn activity_destroyed(_: JNIEnv, _: JObject, owner: jlong) {
+    flow::activity_destroyed(owner);
 }
 
 extern "system" fn focus(_: JNIEnv, _: JObject, owner: jlong, focused: jboolean) {

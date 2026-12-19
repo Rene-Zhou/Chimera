@@ -5,8 +5,10 @@ import android.content.res.Configuration
 import android.os.Looper
 import android.webkit.WebView
 import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
 import androidx.annotation.Keep
 import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import io.github.rene.chimera.debug.BuildConfig
 import io.github.rene.chimera.debug.MainActivity
@@ -14,45 +16,57 @@ import io.github.rene.chimera.debug.MainActivity
 /** 接入主窗口的生命周期，所有书籍操作仍由应用界面发起。 */
 @Keep
 internal class ReadingFlow(
-    private val activity: MainActivity,
-    private val main: WebView,
+    private val activity: ComponentActivity,
+    main: WebView,
     owner: Long,
+    private val setReaderBack: ((() -> Unit)?) -> Unit,
 ) : DefaultLifecycleObserver {
-    private var current = true
+    constructor(activity: MainActivity, main: WebView, owner: Long) :
+        this(activity, main, owner, activity::setReaderBack)
+
+    private var current = false
     val port = AndroidPort(owner, main, ::system)
     private val memory = ReaderMemoryCallbacks(port)
 
     init {
         check(Looper.myLooper() == Looper.getMainLooper() &&
             activity.packageName == BuildConfig.APPLICATION_ID &&
+            activity.lifecycle.currentState != Lifecycle.State.DESTROYED &&
             main.parent is FrameLayout && main.isAttachedToWindow)
     }
 
     fun start() {
+        if (current || activity.lifecycle.currentState == Lifecycle.State.DESTROYED) return
+        current = true
         port.begin()
         activity.application.registerComponentCallbacks(memory)
         activity.lifecycle.addObserver(this)
     }
 
-    private fun system(result: String) {
+    internal fun system(result: String) {
         if (!current) return
         when (result) {
-            "listening" -> activity.setReaderBack(port::systemBack)
-            "disconnected" -> activity.setReaderBack(null)
+            "listening" -> setReaderBack(port::systemBack)
+            "disconnected" -> setReaderBack(null)
             "defaultBack" -> {
-                activity.setReaderBack(null)
+                setReaderBack(null)
                 activity.onBackPressedDispatcher.onBackPressed()
-                if (current) activity.setReaderBack(port::systemBack)
+                if (current) setReaderBack(port::systemBack)
             }
-            "retire" -> {
-                current = false
-                activity.setReaderBack(null)
-                activity.application.unregisterComponentCallbacks(memory)
-                activity.lifecycle.removeObserver(this)
-                port.end()
-            }
+            "retire" -> cleanup(destroyed = false)
         }
     }
+
+    private fun cleanup(destroyed: Boolean) {
+        if (!current) return
+        current = false
+        setReaderBack(null)
+        activity.application.unregisterComponentCallbacks(memory)
+        activity.lifecycle.removeObserver(this)
+        if (destroyed) port.activityDestroyed() else port.end()
+    }
+
+    override fun onDestroy(owner: LifecycleOwner) = cleanup(destroyed = true)
 
     override fun onPause(owner: LifecycleOwner) {
         port.focusChanged(false)

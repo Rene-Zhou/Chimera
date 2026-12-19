@@ -1,6 +1,7 @@
 //! 窗口请求不隶属于视图。只要该窗口仍存活，读书、销毁或没有视图都可收发。
 use super::*;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 const MAX_BATCH: usize = 32;
 const BATCH_BYTES: usize = 256 * 1024;
@@ -155,7 +156,12 @@ pub(super) struct Window {
     listening: bool,
     back: Option<Pending>,
     save: Option<Pending>,
+    trim: Arc<AtomicU8>,
 }
+
+const IDLE: u8 = 0;
+const TRIMMING: u8 = 1;
+const REQUESTED: u8 = 2;
 
 impl Window {
     pub(super) fn new(generation: u64) -> Self {
@@ -166,7 +172,35 @@ impl Window {
             back: None,
             save: None,
             closed: VecDeque::new(),
+            trim: Arc::new(AtomicU8::new(IDLE)),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn trimming(&self) -> bool {
+        self.trim.load(Ordering::Acquire) != IDLE
+    }
+
+    fn request_trim(&self, sessions: &Arc<Sessions>) {
+        // 每代最多一个工作任务。清理期间的新通知只要求再取一次会话快照。
+        if self.trim.swap(REQUESTED, Ordering::AcqRel) != IDLE {
+            return;
+        }
+        let state = self.trim.clone();
+        let sessions = sessions.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            loop {
+                state.store(TRIMMING, Ordering::Release);
+                sessions.trim_memory();
+                // 新通知与退出竞争时，要么本任务继续，要么通知方从 IDLE 启动下一轮。
+                if state
+                    .compare_exchange(TRIMMING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        });
     }
 
     #[cfg(all(chimera_mobile_reader, target_os = "android"))]
@@ -245,7 +279,7 @@ impl Window {
 }
 
 impl<A: Adapter> Runtime<A> {
-    /// 在原窗口的视图线程收缩空闲缓冲并清理会话缓存。保留在途事件、资源票据和系统回执。
+    /// 视图线程只收缩空闲缓冲，后台清理会话缓存。保留在途事件、资源票据和系统回执。
     pub(crate) fn trim_memory(&mut self, generation: u64) -> ApiResult<()> {
         if generation != self.window.generation || generation != self.sessions.generation()? {
             return Err(ApiError::SessionClosed);
@@ -255,7 +289,7 @@ impl<A: Adapter> Runtime<A> {
             view.queue.events.shrink_to_fit();
             view.document.trim_memory(&view.phase);
         }
-        self.sessions.trim_memory();
+        self.window.request_trim(&self.sessions);
         Ok(())
     }
 

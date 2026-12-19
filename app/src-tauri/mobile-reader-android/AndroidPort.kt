@@ -50,6 +50,7 @@ internal class AndroidPort(
     private external fun back(owner: Long)
     private external fun save(owner: Long)
     private external fun trim_memory(owner: Long)
+    private external fun activity_destroyed(owner: Long)
     external override fun submit(key: LongArray, number: Long, method: String, url: String, range: String?): Int
     external override fun claim(key: LongArray, number: Long): String?
     external override fun read(key: LongArray, number: Long, length: Int): ByteArray?
@@ -64,6 +65,22 @@ internal class AndroidPort(
     fun end() {
         running = false
         ui.removeCallbacks(timer)
+    }
+
+    /** Activity 先销毁时没有下一次 clock。先停用所有回调、移除视图，再按原 owner 释放宿主。 */
+    fun activityDestroyed() {
+        if (!running) return
+        end()
+        fun detach() {
+            try {
+                surface?.destroy()
+            } finally {
+                surface = null
+                activity_destroyed(owner)
+            }
+        }
+        // WebView 回调可能同步触发生命周期事件，不在 Rust deliver 中重入。
+        if (dispatching) ui.post { detach() } else detach()
     }
 
     fun focusChanged(value: Boolean) {
@@ -91,7 +108,7 @@ internal class AndroidPort(
     // deliver 不得直接回 Rust。只有 text 进入父页，布局、观察地址、身份和系统回执留在原生侧。
     @Suppress("unused")
     private fun deliver(key: LongArray, serialized: String): Boolean {
-        if (!ui.looper.isCurrentThread || dispatching || key.size != 5 || key[0] != owner) return false
+        if (!running || !ui.looper.isCurrentThread || dispatching || key.size != 5 || key[0] != owner) return false
         dispatching = true
         return try {
             applyControl(key, JSONObject(serialized))
