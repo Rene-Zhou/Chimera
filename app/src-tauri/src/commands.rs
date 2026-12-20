@@ -19,7 +19,7 @@ use crate::book::{
 };
 use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
-use crate::protocol::{Session, Sessions, random_token, valid_token};
+use crate::protocol::{OpenPermit, Opening, Session, Sessions, random_token, valid_token};
 use crate::search::{SearchInput, Status};
 use crate::{ApiError, ApiResult, AppState, MAX_LINK, SCHEMA_VERSION};
 
@@ -67,7 +67,17 @@ pub(crate) struct Library {
 pub(crate) struct Sitemap {
     schema_version: u32,
     book: BookId,
-    nodes: Vec<Node>,
+    nodes: Arc<[Node]>,
+}
+
+impl Sitemap {
+    fn toc(book: &Book) -> ApiResult<Self> {
+        Ok(Self {
+            schema_version: SCHEMA_VERSION,
+            book: book.id.clone(),
+            nodes: Arc::clone(&book.toc()?.nodes),
+        })
+    }
 }
 
 const MAX_BOOKMARK_TITLE: usize = 1024;
@@ -114,49 +124,185 @@ async fn blocking<T: Send + 'static>(
 
 #[tauri::command]
 pub(crate) async fn pick_book(app: AppHandle) -> ApiResult<Option<PathBuf>> {
+    #[cfg(target_os = "android")]
+    return blocking(move || crate::android_files::pick(app)).await;
+    #[cfg(not(target_os = "android"))]
     blocking(move || {
-        app.dialog()
-            .file()
-            .add_filter("CHM", &["chm"])
+        let picker = app.dialog().file();
+        // 调试版不注册 CHM 类型，部分文件提供者无法按动态 UTI 过滤。导入时校验扩展名和内容。
+        #[cfg(not(target_os = "ios"))]
+        let picker = picker.add_filter("CHM", &["chm"]);
+        #[cfg(target_os = "ios")]
+        let _guard = crate::ios::begin_picker()?;
+        #[cfg(target_os = "ios")]
+        let picker = picker.set_file_access_mode(tauri_plugin_dialog::FileAccessMode::Copy);
+        let selected = picker
             .blocking_pick_file()
             .map(|file| file.into_path().map_err(|_| ApiError::InvalidInput))
-            .transpose()
+            .transpose()?;
+        #[cfg(target_os = "ios")]
+        let selected = selected
+            .map(|path| crate::ios::import(&app, path))
+            .transpose()?;
+        Ok(selected)
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenOptions {
+    locator: Option<Locator>,
+    expected_book: Option<BookId>,
+    record_open: Option<bool>,
+}
+
+fn open_input(
+    body: &tauri::ipc::InvokeBody,
+    select: impl FnOnce(PathBuf) -> SelectedFile,
+) -> ApiResult<(SelectedFile, OpenOptions)> {
+    let tauri::ipc::InvokeBody::Json(value @ Value::Object(_)) = body else {
+        return Err(ApiError::InvalidInput);
+    };
+    let path = PathBuf::deserialize(value.get("path").ok_or(ApiError::InvalidInput)?)
+        .map_err(|_| ApiError::InvalidInput)?;
+    // 若让 Tauri 逐个解码可选参数，错误会早于函数体，Android 的临时句柄无人回收。
+    let file = select(path);
+    let options = OpenOptions::deserialize(value).map_err(|_| ApiError::InvalidInput)?;
+    Ok((file, options))
 }
 
 #[tauri::command]
 pub(crate) async fn open_book(
     state: State<'_, AppState>,
+    request: tauri::ipc::Request<'_>,
+) -> ApiResult<OpenedBook> {
+    let (file, options) = open_input(request.body(), SelectedFile::new)?;
+    let (pending, work) = begin_open(
+        state.inner(),
+        file,
+        options.locator,
+        options.expected_book,
+        options.record_open,
+    )?;
+    let result = blocking(work).await;
+    drop(pending);
+    result
+}
+
+type PendingFile = Arc<Mutex<Option<SelectedFile>>>;
+
+// 文件服务只丢弃尚未领取的本次选择。进入 Host::open 后由读取租约接管。
+struct SelectedFile {
     path: PathBuf,
+    #[cfg(any(target_os = "android", all(test, unix)))]
+    files: Option<crate::android_files::Host>,
+}
+
+impl SelectedFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            #[cfg(target_os = "android")]
+            files: crate::android_files::host().ok(),
+            #[cfg(all(test, unix, not(target_os = "android")))]
+            files: None,
+        }
+    }
+
+    fn claim(&mut self) -> ApiResult<Book> {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if let Some(files) = self.files.take() {
+            return files.open(&self.path);
+        }
+        Book::open(&self.path)
+    }
+}
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+impl Drop for SelectedFile {
+    fn drop(&mut self) {
+        if let Some(files) = &self.files {
+            files.abandon(&self.path);
+        }
+    }
+}
+
+// 先核对阅读后端，再读书库版本。两者均在排入阻塞线程池前捕获。
+fn begin_open(
+    state: &AppState,
+    file: SelectedFile,
     locator: Option<Locator>,
     expected_book: Option<BookId>,
-) -> ApiResult<OpenedBook> {
-    let state = state.inner().clone();
-    let generation = state.sessions.generation()?;
-    if !crate::CONTENT_ENABLED {
-        return Err(ApiError::ContentUnavailable);
+    record_open: Option<bool>,
+) -> ApiResult<(PendingFile, impl FnOnce() -> ApiResult<OpenedBook> + use<>)> {
+    let permit = state.sessions.open_permit()?;
+    let request = state
+        .library
+        .begin(open_intent(expected_book, record_open)?)?;
+    let state = state.clone();
+    // 等待端取消不会撤掉 spawn_blocking 已排队的闭包。排队、定位校验和
+    // 许可复核期间后台只持弱引用；真正领取前取消就立即释放本次名额。
+    let pending = Arc::new(Mutex::new(Some(file)));
+    let queued = Arc::downgrade(&pending);
+    let claim = move || {
+        let mut file = queued
+            .upgrade()
+            .ok_or(ApiError::Cancelled)?
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .take()
+            .ok_or(ApiError::Cancelled)?;
+        file.claim()
+    };
+    Ok((pending, move || {
+        open_selected(&state, claim, request, locator, permit)
+    }))
+}
+
+fn open_intent(expected: Option<BookId>, record_open: Option<bool>) -> ApiResult<Intent> {
+    if record_open == Some(false) {
+        Ok(Intent::Preview(expected.ok_or(ApiError::InvalidInput)?))
+    } else {
+        Ok(Intent::Open(expected))
     }
-    // 在排入阻塞线程池之前捕获版本，覆盖等待调度、哈希和解析的整个区间。
-    let request = state.library.begin(Intent::Open(expected_book))?;
-    blocking(move || open_requested_file(&state, &path, request, locator, generation)).await
 }
 
 fn checked_book(path: &Path, expected_book: Option<&BookId>) -> ApiResult<Book> {
+    verify_book(Book::open(path)?, expected_book)
+}
+
+fn verify_book(book: Book, expected_book: Option<&BookId>) -> ApiResult<Book> {
     // 比对本次打开的文件句柄计算出的哈希，验证后继续使用同一个 Book。
-    let book = Book::open(path)?;
     if expected_book.is_some_and(|id| id != &book.id) {
         return Err(ApiError::InvalidInput);
     }
     Ok(book)
 }
 
+#[cfg(any(test, feature = "smoke"))]
 fn open_requested_file(
     state: &AppState,
     path: &Path,
     request: Registration,
     locator: Option<Locator>,
     generation: u64,
+) -> ApiResult<OpenedBook> {
+    open_selected(
+        state,
+        || Book::open(path),
+        request,
+        locator,
+        generation.into(),
+    )
+}
+
+fn open_selected(
+    state: &AppState,
+    claim: impl FnOnce() -> ApiResult<Book>,
+    request: Registration,
+    locator: Option<Locator>,
+    permit: OpenPermit,
 ) -> ApiResult<OpenedBook> {
     let expected_book = request.expected();
     if let Some(locator) = &locator {
@@ -165,12 +311,13 @@ fn open_requested_file(
             return Err(ApiError::InvalidInput);
         }
     }
-    let book = checked_book(path, expected_book)?;
+    state.sessions.check_permit(&permit, None)?;
+    let book = verify_book(claim()?, expected_book)?;
     let page = match &locator {
         Some(locator) => book.locator_page(locator)?,
         None => book.default_page()?,
     };
-    activate(state, book, page, locator, generation, None, request)
+    activate(state, book, page, locator, permit, None, request)
 }
 
 fn activate(
@@ -178,26 +325,36 @@ fn activate(
     book: Book,
     page: Page,
     locator: Option<Locator>,
-    generation: u64,
+    permit: impl Into<OpenPermit>,
     source: Option<&Session>,
     request: Registration,
 ) -> ApiResult<OpenedBook> {
     let info = book.info()?;
     // 预检失败不创建会话。准备会话期间仍可能发生变更，写入时再在事务内复核。
-    let prepared = state.library.prepare(request, book.saved(true)?)?;
-    let session = state.sessions.open(Arc::new(book), generation, source)?;
-    finish_open(state, &session, info, page, locator, prepared)
+    let saved = book.saved(!request.is_preview())?;
+    let prepared = state.library.prepare(request, saved)?;
+    let permit = permit.into();
+    let session = state
+        .sessions
+        .open(Arc::new(book), permit.clone(), source)?;
+    let opening = Opening {
+        session: &session,
+        permit,
+        source,
+    };
+    finish_open(state, opening, info, page, locator, prepared)
 }
 
 // 登记成功才把临时会话交给调用方。任一步失败都只撤销本次会话。
 fn finish_open(
     state: &AppState,
-    session: &Session,
+    opening: Opening<'_>,
     info: BookInfo,
     page: Page,
     locator: Option<Locator>,
     prepared: Prepared,
 ) -> ApiResult<OpenedBook> {
+    let session = opening.session;
     let opened = (|| {
         let url = page.url(&session.base)?;
         // 换算不持有写锁。将旧目录与登记一同提交，避免迁移失败时已隐藏旧书。
@@ -208,9 +365,12 @@ fn finish_open(
                 paths,
             ))
         })?;
+        state.sessions.check_open(&opening)?;
         state
             .library
-            .commit_with_toc(prepared, expanded.as_deref())?;
+            .commit_open(prepared, expanded.as_deref(), &opening)?;
+        // 已获准的事务可能已完成，仍不能把失效会话交给调用方。
+        state.sessions.check_open(&opening)?;
         Ok(OpenedBook {
             info,
             session: session.token.clone(),
@@ -231,12 +391,34 @@ fn finish_open(
     opened
 }
 
-#[tauri::command]
-pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
-    state.sessions.close(&session)?;
-    state.jobs.cancel_session(&session);
+fn close(state: &AppState, session: &str) -> ApiResult<()> {
+    state.sessions.close(session)?;
+    state.jobs.cancel_session(session);
     state.library.retry();
     Ok(())
+}
+
+#[cfg(not(all(feature = "mobile-reader-runtime", any(mobile, test))))]
+#[tauri::command]
+pub(crate) fn close_session(state: State<'_, AppState>, session: String) -> ApiResult<()> {
+    close(&state, &session)
+}
+
+#[cfg(all(feature = "mobile-reader-runtime", any(mobile, test)))]
+#[tauri::command]
+pub(crate) async fn close_session(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    session: String,
+) -> ApiResult<()> {
+    use tauri::Manager;
+    if let Some(reader) = app.try_state::<crate::reader_commands::Dispatch>()
+        && reader.owns(&state.sessions)
+    {
+        let state = state.inner().clone();
+        return reader.close(move || close(&state, &session)).await;
+    }
+    close(&state, &session)
 }
 
 #[derive(Deserialize)]
@@ -263,18 +445,23 @@ pub(crate) async fn fork_session(
     request: tauri::ipc::Request<'_>,
 ) -> ApiResult<OpenedBook> {
     let input = fork_input(request.body())?;
-    let generation = state.sessions.generation()?;
+    let permit = state.sessions.open_permit()?;
     let source = state.sessions.get(&input.session)?;
     let sessions = state.sessions.clone();
-    blocking(move || fork_book(&sessions, &source, generation)).await
+    blocking(move || fork_book(&sessions, &source, permit)).await
 }
 
-fn fork_book(sessions: &Sessions, source: &Session, generation: u64) -> ApiResult<OpenedBook> {
-    sessions.while_current(generation, Some(source), || Ok(()))?;
+fn fork_book(
+    sessions: &Sessions,
+    source: &Session,
+    permit: impl Into<OpenPermit>,
+) -> ApiResult<OpenedBook> {
+    let permit = permit.into();
+    sessions.while_current(permit.generation, Some(source), || Ok(()))?;
     let book = &source.book;
     let info = book.info()?;
     let page = book.default_page()?;
-    let session = sessions.open(book.clone(), generation, Some(source))?;
+    let session = sessions.open(book.clone(), permit, Some(source))?;
     let url = page.url(&session.base).inspect_err(|_| {
         let _ = sessions.close(&session.token);
     })?;
@@ -309,7 +496,14 @@ pub(crate) async fn library_add(
     expected_book: Option<BookId>,
 ) -> ApiResult<LibraryBook> {
     let state = state.inner().clone();
-    let request = state.library.begin(Intent::Add(expected_book))?;
+    let request = state.library.begin(Intent::Add(expected_book));
+    #[cfg(target_os = "android")]
+    if request.is_err()
+        && let Ok(files) = crate::android_files::host()
+    {
+        files.abandon(&path);
+    }
+    let request = request?;
     blocking(move || add_requested_file(&state, &path, request)).await
 }
 
@@ -332,14 +526,7 @@ pub(crate) async fn library_remove(state: State<'_, AppState>, book: BookId) -> 
 #[tauri::command]
 pub(crate) async fn book_toc(state: State<'_, AppState>, session: String) -> ApiResult<Sitemap> {
     let session = state.sessions.get(&session)?;
-    blocking(move || {
-        Ok(Sitemap {
-            schema_version: SCHEMA_VERSION,
-            book: session.book.id.clone(),
-            nodes: session.book.toc()?.nodes.clone(),
-        })
-    })
-    .await
+    blocking(move || Sitemap::toc(&session.book)).await
 }
 
 #[tauri::command]
@@ -617,15 +804,36 @@ pub(crate) async fn position_get(
 }
 
 #[tauri::command]
-pub(crate) async fn position_set(state: State<'_, AppState>, locator: Locator) -> ApiResult<()> {
+pub(crate) async fn position_set(
+    state: State<'_, AppState>,
+    locator: Locator,
+    first_read_session: Option<String>,
+) -> ApiResult<()> {
+    blocking(position_write(&state, locator, first_read_session)?).await
+}
+
+// 排队前就纳入退出等待，执行时再核对会话和书库版本。
+fn position_write(
+    state: &AppState,
+    locator: Locator,
+    first_read_session: Option<String>,
+) -> ApiResult<impl FnOnce() -> ApiResult<()> + Send + 'static> {
     validate_locator(&locator)?;
     let store = state.store.clone();
+    let library = state.library.clone();
     let writing = state.session_writes.begin();
-    blocking(move || {
+    Ok(move || {
         let _writing = writing;
-        Ok(store.set_position(&locator)?)
+        let Some(session) = first_read_session else {
+            return Ok(store.set_position(&locator)?);
+        };
+        library.consume_preview(&session, &locator.book, |revision, path| {
+            if !store.set_first_read_position(revision, path, &locator)? {
+                return Err(ApiError::NotFound);
+            }
+            Ok(())
+        })
     })
-    .await
 }
 
 #[tauri::command]
@@ -954,15 +1162,16 @@ pub(crate) async fn resolve_open_book(
     session: String,
     href: String,
 ) -> ApiResult<OpenedBook> {
+    let permit = state.sessions.open_permit()?;
     let request = state.library.begin(Intent::CrossBook)?;
-    let generation = state.sessions.generation()?;
     let source = state.sessions.get(&session)?;
     let state = state.inner().clone();
     blocking(move || {
+        state.sessions.check_permit(&permit, Some(&source))?;
         let cross = parse_cross_link(&source, &href)?;
         let book = find_other_book(&source.book, &state.store.books()?, &cross.file)?;
         let page = book.cross_book_page(&cross.path, cross.fragment.as_deref())?;
-        activate(&state, book, page, None, generation, Some(&source), request)
+        activate(&state, book, page, None, permit, Some(&source), request)
     })
     .await
 }
@@ -1126,7 +1335,23 @@ mod smoke_commands {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "mobile-reader-runtime")]
+    mod mobile_sessions;
+    mod preview;
     mod registration;
+
+    #[test]
+    fn toc_response_shares_nodes_and_serializes_as_an_array() {
+        let book = crate::tests::sample("basic-utf8.chm");
+        let toc = book.toc().unwrap();
+        let response = Sitemap::toc(&book).unwrap();
+        assert!(!response.nodes.is_empty());
+        assert!(Arc::ptr_eq(&response.nodes, &toc.nodes));
+        assert_eq!(
+            serde_json::to_value(response).unwrap()["nodes"],
+            serde_json::to_value(&toc.nodes[..]).unwrap()
+        );
+    }
 
     fn open_file(
         state: &AppState,
@@ -1661,6 +1886,13 @@ mod tests {
                 { "path": "sample.chm", "locator": locator },
                 { "path": "moved.chm", "expectedBook": book, "locator": locator },
                 { "path": "moved.chm", "expectedBook": book },
+                { "path": "sample.chm", "recordOpen": true },
+                { "path": "moved.chm", "expectedBook": book, "recordOpen": false, "locator": locator },
+                { "path": "moved.chm", "expectedBook": book, "recordOpen": false },
+            ],
+            "position_set": [
+                { "locator": locator },
+                { "locator": locator, "firstReadSession": opened.session },
             ],
             "opened": opened,
             "forked": forked,

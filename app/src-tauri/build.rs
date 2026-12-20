@@ -5,6 +5,15 @@ macro_rules! names {
 }
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(chimera_ios_port_probe)");
+    println!("cargo:rustc-check-cfg=cfg(chimera_mobile_reader)");
+    let target = std::env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let mobile_reader = matches!(target.as_str(), "android" | "ios")
+        && cfg!(all(
+            feature = "mobile-reader-runtime",
+            feature = "custom-protocol"
+        ))
+        && !cfg!(any(feature = "smoke", feature = "mobile-reader-test-host"));
     check_debug_bundle();
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let bridge = "../bridge/dist/_chimera/bridge.js";
@@ -14,11 +23,64 @@ fn main() {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
         Vec::new()
     });
-    std::fs::write(out_dir.join("bridge.js"), bytes).expect("copy bridge.js");
+    std::fs::write(out_dir.join("bridge.js"), &bytes).expect("copy bridge.js");
     select_frontend(&out_dir);
 
+    let commands = if mobile_reader {
+        production_commands!(
+            names,
+            reader_mount,
+            reader_update,
+            reader_poll,
+            reader_unmount
+        )
+    } else {
+        app_commands!(names) as &[&str]
+    };
     let attributes = tauri_build::Attributes::new()
-        .app_manifest(tauri_build::AppManifest::new().commands(app_commands!(names)));
+        .app_manifest(tauri_build::AppManifest::new().commands(commands));
+    let attributes = if mobile_reader {
+        // select_frontend 已检查发布包的 index.html。调试检查可以尚未构建前端，
+        // 此时 Runtime::start 会拒绝缺少 bridge 的原生阅读视图。
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            assert!(
+                !bytes.is_empty(),
+                "bridge.js is missing or empty: run `pnpm --filter @chimera/bridge build` first"
+            );
+        }
+        println!("cargo:rustc-cfg=chimera_mobile_reader");
+        if target == "ios" {
+            // Tauri 同时编译 cdylib 和 staticlib。仅前者允许这两个 Swift 引用延迟绑定。
+            // Xcode 只链接 staticlib，应用必须提供并解析完整的两个符号。
+            for symbol in ["_chimera_flow_attach", "_chimera_reader_deliver"] {
+                println!("cargo:rustc-cdylib-link-arg=-Wl,-U,{symbol}");
+            }
+        }
+        println!("cargo:rerun-if-changed=capabilities/main.json");
+        let mut main: serde_json::Value =
+            serde_json::from_str(include_str!("capabilities/main.json")).unwrap();
+        assert!(
+            main["identifier"] == "main"
+                && main["local"] == true
+                && main["webviews"] == serde_json::json!(["main"])
+                && main.get("windows").is_none()
+                && main.get("remote").is_none(),
+            "native reader permissions require a local main-only capability"
+        );
+        main["permissions"].as_array_mut().unwrap().extend(
+            commands
+                .iter()
+                .filter(|name| name.starts_with("reader_"))
+                .map(|name| serde_json::Value::String(format!("allow-{}", name.replace('_', "-")))),
+        );
+        let capability = out_dir.join("main-mobile-reader.json");
+        std::fs::write(&capability, main.to_string()).expect("write local main capability");
+        attributes.capabilities_path_pattern(Box::leak(
+            capability.to_string_lossy().into_owned().into_boxed_str(),
+        ))
+    } else {
+        attributes
+    };
     #[cfg(feature = "smoke")]
     let attributes = {
         println!("cargo:rerun-if-changed=capabilities/main.json");
@@ -90,18 +152,22 @@ fn check_debug_bundle() {
     if std::env::var("PROFILE").as_deref() != Ok("debug") {
         return;
     }
-    let Some(overrides) = std::env::var_os("TAURI_CONFIG") else {
-        return;
-    };
-    let overrides: serde_json::Value =
-        serde_json::from_str(overrides.to_str().expect("UTF-8 Tauri configuration"))
-            .expect("JSON Tauri configuration");
-    let identifier = overrides["identifier"].as_str();
-    let file_associations = &overrides["bundle"]["fileAssociations"];
+    let base: serde_json::Value = serde_json::from_str(include_str!("tauri.conf.json")).unwrap();
+    let overrides: serde_json::Value = std::env::var_os("TAURI_CONFIG")
+        .map(|value| {
+            serde_json::from_str(value.to_str().expect("UTF-8 Tauri configuration"))
+                .expect("JSON Tauri configuration")
+        })
+        .unwrap_or_default();
+    let identifier = overrides.get("identifier").unwrap_or(&base["identifier"]);
+    let file_associations = overrides["bundle"]
+        .get("fileAssociations")
+        .unwrap_or(&base["bundle"]["fileAssociations"]);
+    // Android 的 Tauri 标识是 JNI 命名空间，最终 applicationId 由 Gradle 逐变体校验。
     assert!(
-        identifier.is_none_or(|id| id == "io.github.rene.chimera.debug")
+        identifier == "io.github.rene.chimera.debug"
             && (file_associations.is_null()
                 || file_associations.as_array().is_some_and(Vec::is_empty)),
-        "Debug bundles must use io.github.rene.chimera.debug and have no file associations"
+        "Debug bundles must use the approved debug identifier and have no file associations"
     );
 }

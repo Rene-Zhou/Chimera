@@ -1,4 +1,5 @@
 /** Chimera IPC 契约。只在顶层应用文档中导入。 */
+import type { MobileReaderCommands } from "./mobile-reader";
 import type { Locator } from "../bridge/protocol";
 
 /** 文件内容的 SHA-256，小写十六进制。 */
@@ -209,8 +210,13 @@ export interface Commands {
   pick_book: { args: undefined; result: string | null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。
    * 按 ID 打开时传 expectedBook，位置失效回退默认页时也须保留。文件或 locator.book
-   * 与 expectedBook 不符时，在创建会话、登记书籍前返回 invalid_input。 */
-  open_book: { args: { path: string; locator?: Locator; expectedBook?: BookId }; result: OpenedBook };
+   * 与 expectedBook 不符时，在创建会话、登记书籍前返回 invalid_input。
+   * recordOpen 省略或为 true 时照常记录最近打开。仅书籍主页预载传 false，必须带
+   * expectedBook（缺失为 invalid_input），仅可打开仍在库且路径匹配的书（否则 not_found）。
+   * 预载保留旧时间和位置，默认页重试也要保留 false 与 expectedBook。
+   * 加入标签前按 session 标记预载，首次阅读前排除出 session.tabs 快照、最近页面和
+   * 普通位置写入，包括切换外壳和退出时。丢弃迟到结果时关闭会话。 */
+  open_book: { args: { path: string; locator?: Locator; expectedBook?: BookId; recordOpen?: boolean }; result: OpenedBook };
   close_session: { args: { session: SessionId }; result: null };
   /** 只能由主界面根据已授权的同书 navigate（newTab）调用，返回新标签独立会话。 */
   fork_session: { args: { session: SessionId }; result: OpenedBook };
@@ -243,7 +249,14 @@ export interface Commands {
   /** 仅由主界面的目录展开或收起操作触发。整体替换，最多 100000 个先序序号（0–99999）。 */
   toc_expansion_set: { args: { book: BookId; ids: number[] }; result: null };
   position_get: { args: { book: BookId }; result: Locator | null };
-  position_set: { args: { locator: Locator }; result: null };
+  /** 仅预载会话首次进入正文时传 firstReadSession。阅读容器可见且已取得当前页位置后
+   * 立即按书串行提交，短页主动采集，无需等滚动、节流或 pagehide。关闭会话前等待提交。
+   * 同一会话只成功一次，时间与位置一起落库。成功后刷新书库和标签快照，后续滚动省略
+   * 此字段，只更新位置。不要让迟到回执清除其他会话的标记或覆盖更新的位置。
+   * storage 回滚后可用同一有效会话和最新位置重试。session_closed 表示关闭或重载，
+   * not_found 表示书库归属已变化，invalid_input 表示位置无效、跨书、非预载或已提交。
+   * 失败时不可去掉会话参数重发首次写入。 */
+  position_set: { args: { locator: Locator; firstReadSession?: SessionId }; result: null };
   settings_get: { args: undefined; result: JsonObject };
   /** 按顶层键合并。macOS 主窗口和设置窗口对 reading.defaults 仅提交有改动的子字段。 */
   settings_merge: { args: { patch: JsonObject }; result: null };
@@ -261,12 +274,16 @@ export interface Commands {
   take_open_requests: { args: undefined; result: OpenRequest[] };
 }
 
-type Command = keyof Commands;
-type Args<C extends Command> = Commands[C]["args"];
-type Result<C extends Command> = Commands[C]["result"];
+// 只扩展调用方类型。候选移动命令由宿主单独授权。
+type InvokeCommands = Commands & MobileReaderCommands;
+type Command = keyof InvokeCommands;
+type Args<C extends Command> = InvokeCommands[C]["args"];
+type Result<C extends Command> = InvokeCommands[C]["result"];
 
 declare global {
   interface Window {
+    /** 仅由已接入阅读视图的主窗口在顶层文档启动前定义。 */
+    readonly chimeraNativeReader?: 1;
     /** macOS 原生窗口类型，由宿主在本地顶层文档中注入。 */
     chimeraMacWindow?: "main" | "preferences";
     /** 由本地主 WebView 的初始化脚本提供。 */

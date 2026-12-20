@@ -1,0 +1,33 @@
+/* 固定顶层只承载一个正文 iframe。纸色由宿主随 load/theme 下发，未确认的文档保持隐藏。 */
+:root {
+  color-scheme: light dark;
+  --chimera-reader-paper: Canvas;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--chimera-reader-paper);
+}
+
+#stage {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+}
+
+#stage > iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
+/* 用 visibility 而非 display:none，隐藏期间书页仍有布局，定位和主题批次照常完成。 */
+#stage > iframe[data-state="hidden"] {
+  visibility: hidden;
+}

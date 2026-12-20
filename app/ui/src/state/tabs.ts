@@ -48,18 +48,35 @@ export interface Tab {
   selection: { text: string; locator: Locator | null } | null;
   scroll: ScrollState | null;
   pendingReveal: PendingReveal | null;
+  /** 正在执行程序化定位（reveal 尚未收到 revealResult），供手机沉浸模式区分程序滚动与用户滚动。 */
+  revealing: boolean;
+  /** 最近一次 reveal 结束后的短稳定截止时间戳（performance.now()）；0 表示本次加载无程序化定位。 */
+  revealSettledAt: number;
   error: TabError | null;
   /** 正在关闭（等待位置采集）：不再接受导航、新标签与跨书结果。 */
   closing: boolean;
+  /**
+   * 仅因手机书籍主页预加载创建的会话：绑定到实际 `session`（与当前 `session` 一致时生效），
+   * 在标签加入/激活前即标记，用于排除重启快照 `session.tabs`、最近页面和普通位置写入。
+   * 正文可见并带 firstReadSession 提交位置成功后清除。
+   */
+  previewSession: SessionId | null;
+}
+
+/** 该标签的预载会话是否尚未成功提交首次阅读。 */
+export function isPreviewTab(tab: Pick<Tab, "session" | "previewSession"> | null | undefined): boolean {
+  return Boolean(tab && tab.previewSession !== null && tab.previewSession === tab.session);
 }
 
 interface TabsState {
   tabs: Tab[];
   activeId: string | null;
+  /** 手机主页或书内搜索临时激活另一标签时，保留之前的阅读选择。 */
+  priorReadingId: string | null;
   add(tab: Tab, opts?: { after?: string | null; activate?: boolean }): void;
   update(id: string, patch: Partial<Tab> | ((tab: Tab) => Partial<Tab>)): void;
   remove(id: string): void;
-  activate(id: string): void;
+  activate(id: string, opts?: { contextOnly: boolean }): void;
 }
 
 let seq = 0;
@@ -83,8 +100,11 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
     selection: null,
     scroll: null,
     pendingReveal: null,
+    revealing: false,
+    revealSettledAt: 0,
     error: null,
     closing: false,
+    previewSession: null,
     ...p,
   };
 }
@@ -92,13 +112,16 @@ export function makeTab(p: Pick<Tab, "kind" | "session" | "bookId" | "title"> & 
 export const useTabs = create<TabsState>((set) => ({
   tabs: [],
   activeId: null,
+  priorReadingId: null,
   add(tab, opts = {}) {
     set((st) => {
       const tabs = [...st.tabs];
       const after = opts.after === undefined ? st.activeId : opts.after;
       const i = after ? tabs.findIndex((t) => t.id === after) : -1;
       tabs.splice(i >= 0 ? i + 1 : tabs.length, 0, tab);
-      return { tabs, activeId: opts.activate === false && st.activeId ? st.activeId : tab.id };
+      if (opts.activate === false && st.activeId) return { tabs };
+      // 新预载自身已有 previewSession，快照会按真实激活顺序回落到可恢复的标签。
+      return { tabs, activeId: tab.id, priorReadingId: isPreviewTab(tab) ? st.priorReadingId : null };
     });
   },
   update(id, patch) {
@@ -111,15 +134,25 @@ export const useTabs = create<TabsState>((set) => ({
       const i = st.tabs.findIndex((t) => t.id === id);
       if (i < 0) return st;
       const tabs = st.tabs.filter((t) => t.id !== id);
-      let activeId = st.activeId;
-      if (activeId === id) activeId = tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
-      return { tabs, activeId };
+      const prior = st.priorReadingId === id ? null : st.priorReadingId;
+      if (st.activeId !== id) return { tabs, priorReadingId: prior };
+      const activeId = prior ?? tabs[Math.min(i, tabs.length - 1)]?.id ?? null;
+      return { tabs, activeId, priorReadingId: null };
     });
   },
-  activate(id) {
-    set((st) => (st.tabs.some((t) => t.id === id) ? { activeId: id } : st));
+  activate(id, opts) {
+    set((st) => {
+      if (!st.tabs.some(t => t.id === id)) return st;
+      const prior = opts?.contextOnly ? readingTabId(st) : null;
+      return { activeId: id, priorReadingId: prior === id ? null : prior };
+    });
   },
 }));
+
+/** 快照和最近页面使用的阅读选择，独立于书籍主页操作所用的活动会话。 */
+export function readingTabId(state: TabsState): string | null {
+  return state.priorReadingId ?? state.activeId;
+}
 
 export function activeTab(): Tab | null {
   const { tabs, activeId } = useTabs.getState();

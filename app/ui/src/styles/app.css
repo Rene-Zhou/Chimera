@@ -7,6 +7,7 @@
 @import "../design/tokens.css";
 @import "../design/theme.css";
 @import "./scrollbars.css" layer(base);
+@import "./phone.css";
 
 @layer base {
   *, *::before, *::after { box-sizing: border-box; }
@@ -62,7 +63,10 @@
   [data-tip]::after { content: attr(data-tip); position: absolute; z-index: 70; pointer-events: none; opacity: 0; transition: opacity var(--ch-dur-fast) 0s; white-space: nowrap; font-size: 12px; line-height: 1; padding: 6px 8px; border-radius: var(--ch-radius-sm); background: var(--ch-fg); color: var(--ch-bg-surface); top: calc(100% + 6px); left: 50%; transform: translateX(-50%); }
   [data-tip][data-tip-pos="end"]::after { left: auto; right: 0; transform: none; }
   [data-tip][data-tip-pos="right"]::after { top: 50%; left: calc(100% + 8px); transform: translateY(-50%); }
-  [data-tip]:hover::after { opacity: 1; transition-delay: 450ms; }
+  /* 触控设备没有悬停：点按不应先弹出提示（iPadOS 还会因此吞掉第一下点按）。 */
+  @media (hover: hover) and (pointer: fine) {
+    [data-tip]:hover::after { opacity: 1; transition-delay: 450ms; }
+  }
   [data-tip]:focus-visible::after { opacity: 1; }
 
   .main { flex: 1; min-height: 0; display: flex; position: relative; }
@@ -176,8 +180,12 @@
   .bm .p span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
   .bm .p .when { color: var(--ch-fg-subtle); flex: none; }
   .bm .n { grid-column: 1; font-size: 12px; color: var(--ch-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .bm .acts { grid-row: 1 / span 3; grid-column: 2; display: flex; opacity: 0; }
-  .bm:hover .acts, .bm:focus-within .acts { opacity: 1; }
+  .bm .acts { grid-row: 1 / span 3; grid-column: 2; display: flex; }
+  /* 与书库相同：只在可悬停的精细指针上按悬停和焦点显示，触摸设备始终可见、首次点按直达。 */
+  @media (hover: hover) and (pointer: fine) {
+    .bm .acts { opacity: 0; }
+    .bm:hover .acts, .bm:focus-within .acts { opacity: 1; }
+  }
   .bm .acts .ibtn { width: 24px; height: 24px; }
   .bm[aria-current="true"] .t { color: var(--ch-accent); }
   .bm .edit { grid-column: 1 / span 2; margin-top: 4px; }
@@ -193,8 +201,11 @@
   .book[aria-current="true"] { background: var(--ch-bg-selected); }
   .book .t { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
   .book .m { color: var(--ch-fg-muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-  .book .acts { opacity: 0; }
-  .book:hover .acts, .book:focus-within .acts { opacity: 1; }
+  /* iPad 上首次触摸会先显示悬停控件，导致书名需要再点一次。 */
+  @media (hover: hover) and (pointer: fine) {
+    .book .acts { opacity: 0; }
+    .book:hover .acts, .book:focus-within .acts { opacity: 1; }
+  }
   .cover { width: 34px; height: 44px; flex: none; border-radius: 3px 5px 5px 3px; display: flex; justify-content: flex-start; align-items: center; padding-top: 4px; color: var(--ch-fg-on-spine); font-size: 9px; line-height: 1.05; font-weight: 600; writing-mode: vertical-rl; overflow: hidden; box-shadow: inset 3px 0 0 rgb(0 0 0 / .16); }
   .cover.latin { writing-mode: horizontal-tb; padding: 5px 3px 0 6px; align-items: flex-start; font-size: 8px; line-height: 1.15; overflow-wrap: anywhere; }
   .pbtn { display: flex; align-items: center; justify-content: center; gap: 6px; height: 30px; margin: 0 10px 10px; border-radius: var(--ch-radius-md); border: 1px solid var(--ch-border-strong); background: var(--ch-bg-surface); font-weight: 500; width: calc(100% - 20px); }
@@ -209,8 +220,12 @@
   .tab[aria-selected="true"] { background: var(--ch-bg-surface); color: var(--ch-fg); }
   .tab[aria-selected="true"]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: var(--ch-bg-surface); }
   .tab .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-  .tab .x { width: 20px; height: 20px; opacity: 0; }
-  .tab:hover .x, .tab[aria-selected="true"] .x, .tab .x:focus-visible { opacity: 1; }
+  .tab .x { width: 20px; height: 20px; }
+  /* 触摸设备上关闭按钮始终可见：避免点到看不见的按钮，也避免首次点按只显示按钮。 */
+  @media (hover: hover) and (pointer: fine) {
+    .tab .x { opacity: 0; }
+    .tab:hover .x, .tab[aria-selected="true"] .x, .tab .x:focus-visible { opacity: 1; }
+  }
   .tab .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
   .tab-add { width: 36px; flex: none; display: grid; place-items: center; color: var(--ch-fg-muted); }
   .tab-add:hover { color: var(--ch-fg); background: var(--ch-bg-hover); }
@@ -223,6 +238,19 @@
   .crumbs .sep .i { width: 12px; height: 12px; }
   .ibtn.bm-active { color: var(--ch-accent); }
   .ibtn.bm-active svg { fill: currentColor; }
+  /* 刘海、灵动岛和 Home 指示条之内（宿主未约束 WebView 时由 env() 提供）。 */
+  .native-retry {
+    position: fixed; z-index: 1000; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 2rem);
+    inset: auto calc(1rem + var(--ph-safe-right)) calc(1rem + var(--ph-safe-bottom)) auto;
+    padding: 6px 6px 6px 14px; border-radius: var(--ch-radius-md); background: var(--ch-bg-elevated); color: var(--ch-fg); box-shadow: var(--ch-shadow-popover);
+  }
+  .native-error {
+    position: absolute; inset: 0; z-index: 1; display: grid; place-content: center; justify-items: center; gap: 12px;
+    padding: 24px;
+    text-align: center; overflow-wrap: anywhere; color: var(--ch-frame-ink, var(--ch-page-ink)); background: var(--ch-frame-paper, var(--ch-page-paper));
+  }
+  .native-error .btn { min-height: 36px; padding-inline: 16px; }
+  :root[data-shell="phone"] .native-error .btn { min-height: 44px; font-size: 16px; }
   .doc { flex: 1; min-height: 0; position: relative; overflow: clip; background: var(--ch-frame-paper, var(--ch-page-paper)); }
   /* iframe 底色跟随书页配色（reader/theme.ts 在 .doc 上设置 --ch-frame-paper；“书的原样”时为白纸），
      书页加载与主题下发之前也不会闪出与书页不同的底色。 */

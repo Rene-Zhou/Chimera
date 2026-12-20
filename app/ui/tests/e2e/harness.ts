@@ -81,6 +81,18 @@ const COLORS = `<!doctype html><html><head><meta charset="utf-8"><title>Colors</
 <p><font id="font" color="black">font tag</font></p>
 </body></html>`;
 
+/** 连续正文长页：检验手机阅读页首个向下滚动立即隐藏工具栏，且任意滚动位置都呈现可读正文。 */
+const LONG = `<!doctype html><html><head><meta charset="utf-8"><title>Long reading</title></head><body>
+<h1>Long reading</h1>
+${Array.from({ length: 24 }, (_, i) => `${i % 6 === 0 ? `<h2>Section ${i / 6 + 1}</h2>` : ""}<p id="p${i + 1}">Paragraph ${i + 1}: The watchkeeper checks the signal shutter, logs the harbor bearing, and inspects the brass lamp glass before the evening fog settles across the outer breakwater.</p>`).join("\n")}
+</body></html>`;
+
+/** 跨书全库搜索用多处命中合成页（位于 Anchors 书中）。 */
+const ANCHOR_NOTES = `<!doctype html><html><head><meta charset="utf-8"><title>Anchor notes</title></head><body>
+<h1>Anchor notes</h1>
+${Array.from({ length: 5 }, (_, i) => `<p id="m${i + 1}">Entry ${i + 1} records lantern mark #${i + 1} along the harbor pier.</p><div style="height:260px"></div>`).join("\n")}
+</body></html>`;
+
 const BIG = "3".repeat(64);
 /** 9000 项目录：10 个一级章节，每章 899 个子项。 */
 function bigToc(): Node[] {
@@ -109,10 +121,10 @@ export const BOOKS: BookDef[] = [
           { title: "Logbook", path: "/log.htm", image_number: 11 },
         ],
       },
-      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
+      { title: "Tests", path: null, children: [{ title: "Links", path: "/links.htm" }, { title: "Many shutters", path: "/many.htm" }, { title: "Long reading", path: "/long.htm" }, { title: "Evil page", path: "/evil.htm" }, { title: "Colors", path: "/colors.htm" }] },
     ],
     index: [{ title: "Beacon", path: "/beacon.htm" }, { title: "Logbook", path: "/log.htm" }, { title: "Shutter", path: "/many.htm" }, { title: "Shutter", path: "/beacon.htm" }],
-    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/evil.htm": EVIL, "/colors.htm": COLORS },
+    extra: { "/links.htm": LINKS, "/many.htm": MANY, "/long.htm": LONG, "/evil.htm": EVIL, "/colors.htm": COLORS },
   },
   {
     key: "anchors",
@@ -123,7 +135,7 @@ export const BOOKS: BookDef[] = [
     defaultPage: "/index.htm",
     toc: [{ title: "Introduction", path: "/index.htm", fragment: "intro" }, { title: "Photo notes", path: "/chapter.htm", fragment: "after-image" }],
     index: [{ title: "Topics", path: "/index.htm" }],
-    extra: {},
+    extra: { "/notes.htm": ANCHOR_NOTES },
   },
   {
     key: "big",
@@ -169,8 +181,17 @@ function mockIpc(data: {
   type Book = (typeof data.books)[number];
   const w = window as unknown as Record<string, unknown>;
   const log: { command: string; args: unknown }[] = [];
+  const positionWrites: { locator: unknown; firstReadSession: string | null }[] = [];
   w.__ipcLog = log;
+  w.__positionWrites = positionWrites;
   const sessions = new Map<string, { book: Book; base: string }>();
+  const previewSessions = new Map<string, { book: string; file: string; stale: boolean }>();
+  // 仅同书或同路径的登记变化会撤销预载资格。移出后再登记到原址也不能复活旧会话。
+  function invalidatePreviews(book: string, file: string) {
+    for (const preview of previewSessions.values()) {
+      if (preview.book === book || preview.file === file) preview.stale = true;
+    }
+  }
   // 设置、书签、位置、目录展开存在 sessionStorage 中：同一测试内重新加载页面（模拟重启应用）后仍在。
   const store = <T,>(key: string, fallback: T): T => JSON.parse(sessionStorage.getItem(key) ?? "null") ?? fallback;
   const save = (key: string, value: unknown) => sessionStorage.setItem(key, JSON.stringify(value));
@@ -180,7 +201,9 @@ function mockIpc(data: {
   const positions: Record<string, unknown> = store("mock-positions", {});
   const expansion: Record<string, number[]> = store("mock-toc", {});
   const allBooks = data.books.map((b, i) => ({ book: b.id, file: b.file, title: b.title, size: 1, mtime: 1, added_at: 1_700_000_000 + i, last_opened_at: null as number | null }));
-  const library = store<typeof allBooks>("mock-library", data.emptyLibrary ? [] : allBooks);
+  // 目录、可见书库和移出后保留的元数据各自独立，移出不能从合成文件目录中删书。
+  const library = store<typeof allBooks>("mock-library", data.emptyLibrary ? [] : structuredClone(allBooks));
+  const removed = store<Record<string, (typeof allBooks)[number]>>("mock-removed", {});
   let seq = Number(sessionStorage.getItem("mock-seq") ?? "0");
   // 系统打开请求只在第一次加载时出现（重新加载页面模拟重启，不再重复）。
   let initial = sessionStorage.getItem("mock-initial-taken") ? null : data.initial;
@@ -202,14 +225,20 @@ function mockIpc(data: {
   const canonicalPath = (book: Book, path: string) =>
     book.pages.find(p => p === path) ?? book.pages.find(p => p.toLowerCase() === path.toLowerCase());
   function register(book: Book, reading: boolean) {
-    const old = library.find(b => b.book === book.id) ?? allBooks.find(b => b.book === book.id)!;
+    const old = library.find(b => b.book === book.id) ?? removed[book.id] ?? allBooks.find(b => b.book === book.id)!;
+    delete removed[book.id];
+    for (const other of library) {
+      if (other.book !== book.id && other.file === book.file) removed[other.book] = other;
+    }
+    save("mock-removed", removed);
+    if (!reading || old.file !== book.file) invalidatePreviews(book.id, book.file);
     const updated = { ...old, file: book.file, last_opened_at: reading ? 1_800_000_000 + seq : old.last_opened_at };
     const keep = library.filter(b => b.book !== book.id && b.file !== book.file);
     library.splice(0, library.length, ...keep, updated);
     save("mock-library", library);
     return updated;
   }
-  const open = (book: Book, locator: Mark["locator"] | null = null, fork = false) => {
+  const open = (book: Book, locator: Mark["locator"] | null = null, fork = false, preview = false) => {
     seq += 1;
     sessionStorage.setItem("mock-seq", String(seq));
     const token = `TOKEN${seq}`.padEnd(43, "x");
@@ -218,8 +247,9 @@ function mockIpc(data: {
     sessions.set(session, { book, base });
     tokens.set(session, token);
     pending.push(registry("open", token, book.id));
-    // open_book 在返回前提交路径和阅读时间。fork 和关闭只操作会话，不会重新登记或撤销登记。
-    if (!fork) register(book, true);
+    // open_book 在返回前提交路径和阅读时间；recordOpen:false 仅预载，保留原时间与位置。fork 和关闭只操作会话。
+    if (!fork && !preview) register(book, true);
+    if (preview) previewSessions.set(session, { book: book.id, file: book.file, stale: false });
     return {
       info: { schema_version: 1, book: book.id, file: book.file, title: book.title, default_topic: book.defaultPage, lcid: 1033, encoding: "utf-8", entry_count: 10, keyword_count: book.index.length },
       session,
@@ -279,7 +309,13 @@ function mockIpc(data: {
     library_list: () => ({ schema_version: 1, books: structuredClone(library) }),
     library_remove: (a) => {
       const i = library.findIndex((l) => l.book === a.book);
-      if (i >= 0) library.splice(i, 1);
+      if (i >= 0) {
+        const prior = library[i]!;
+        removed[prior.book] = prior;
+        save("mock-removed", removed);
+        invalidatePreviews(prior.book, prior.file);
+        library.splice(i, 1);
+      }
       save("mock-library", library);
       return null;
     },
@@ -291,15 +327,22 @@ function mockIpc(data: {
     },
     open_book: (a) => {
       const locator = a.locator as Mark["locator"] | undefined;
+      const recordOpen = a.recordOpen !== false;
+      if (!recordOpen && !a.expectedBook) return fail("invalid_input");
       if (a.expectedBook && locator && locator.book !== a.expectedBook) return fail("invalid_input");
       const book = byFile(a.path);
       if (a.expectedBook && a.expectedBook !== book.id) return fail("invalid_input");
-      if (!locator) return open(book);
+      if (!recordOpen) {
+        const registered = library.find((l) => l.book === book.id);
+        if (!registered || registered.file !== book.file) return fail("not_found");
+      }
+      if (!locator) return open(book, null, false, !recordOpen);
       const path = canonicalPath(book, locator.path);
       if (!path || locator.book !== book.id) return fail("not_found");
-      return open(book, { ...locator, path });
+      return open(book, { ...locator, path }, false, !recordOpen);
     },
     close_session: (a) => {
+      previewSessions.delete(a.session as string);
       if (!sessions.delete(a.session as string)) fail("session_closed");
       pending.push(registry("close", tokens.get(a.session as string) ?? ""));
       return null;
@@ -378,9 +421,24 @@ function mockIpc(data: {
     },
     position_get: (a) => positions[a.book as string] ?? null,
     position_set: (a) => {
-      const locator = a.locator as { book: string };
+      const locator = a.locator as { book: string; path?: string };
+      const firstReadSession = a.firstReadSession as string | undefined;
+      if (!locator || typeof locator.book !== "string" || typeof locator.path !== "string") return fail("invalid_input");
+      if (firstReadSession !== undefined) {
+        if (!sessions.has(firstReadSession)) return fail("session_closed");
+        const preview = previewSessions.get(firstReadSession);
+        if (!preview || preview.book !== locator.book) return fail("invalid_input");
+        const registered = library.find((l) => l.book === preview.book);
+        if (!registered || registered.file !== preview.file || preview.stale) return fail("not_found");
+        previewSessions.delete(firstReadSession);
+        seq += 1;
+        sessionStorage.setItem("mock-seq", String(seq));
+        const target = data.books.find((b) => b.id === preview.book)!;
+        register({ ...target, file: registered.file }, true);
+      }
       positions[locator.book] = locator;
       save("mock-positions", positions);
+      positionWrites.push({ locator: structuredClone(locator), firstReadSession: firstReadSession ?? null });
       return null;
     },
     toc_expansion_get: (a) => expansion[a.book as string] ?? [],
@@ -424,12 +482,21 @@ function mockIpc(data: {
       return opened;
   }
   w.chimeraInvoke = async (command: string, args: Record<string, unknown> = {}) => {
+    if (command.startsWith("reader_") && typeof w.__nativeInvoke === "function") {
+      return w.__nativeInvoke(command, structuredClone(args.request));
+    }
     if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
     const h = handlers[command];
     if (!h) throw { code: "internal" };
     if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
+    if (command === "library_add" && w.__holdRegistration) await w.__holdRegistration;
+    if (command === "position_set" && w.__holdPosition) await w.__holdPosition;
     const delay = delays()[command];
     if (delay) await new Promise((r) => setTimeout(r, delay));
+    if (command === "position_set" && Array.isArray(w.__failPositionQueue) && w.__failPositionQueue.length > 0) {
+      const queued = (w.__failPositionQueue as string[]).shift();
+      if (queued) throw { code: queued };
+    }
     const failure = failures()[command];
     if (failure) throw { code: failure };
     const result = structuredClone(await h(args));
@@ -466,6 +533,8 @@ export interface SetupOptions {
   metadata?: Pick<BookDef, "toc" | "index">;
   /** 预置的设置（模拟上次运行留下的设置）。 */
   settings?: Record<string, unknown>;
+  /** 打开书后等待的界面：宽屏标签（默认）或手机阅读页。 */
+  shell?: "wide" | "phone";
 }
 
 export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harness> {
@@ -544,7 +613,10 @@ export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harnes
     ipc: () => page.evaluate(() => (window as unknown as { __ipcLog: { command: string; args: unknown }[] }).__ipcLog),
   };
   if (opts.open !== false) {
-    await expect(page.getByRole("tab", { name: "Signal Station" })).toBeVisible();
+    if (opts.shell === "phone") {
+      await expect(page.getByTestId("phone-reader")).toHaveAttribute("data-pos", "top");
+      await expect(page.locator('iframe[data-testid="content-frame"]:not([hidden])')).not.toHaveAttribute("data-staged", /.*/);
+    } else await expect(page.getByRole("tab", { name: "Signal Station" })).toBeVisible();
     await expect(h.frame().locator("h1")).toHaveText("Signal Station");
   }
   return h;

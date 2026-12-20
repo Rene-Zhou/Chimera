@@ -18,6 +18,41 @@ pub(crate) fn sample(name: &str) -> Arc<Book> {
 }
 
 #[test]
+fn mobile_window_keeps_the_shell_config_and_drops_desktop_minimums() {
+    let mut config: tauri::Config =
+        serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    let main = config
+        .app
+        .windows
+        .iter_mut()
+        .find(|w| w.label == MAIN)
+        .unwrap();
+    assert_eq!((main.min_width, main.min_height), (Some(640.), Some(480.)));
+    assert!(!main.create);
+    // 即便平台配置误开自动创建，也必须由 setup 安装宿主脚本后再建窗。
+    main.create = true;
+    let mut other = main.clone();
+    other.label = "other".into();
+    config.app.windows.insert(0, other);
+    let mut expected = config.clone();
+    let expected_main = &mut expected.app.windows[1];
+    expected_main.create = false;
+    expected_main.min_width = None;
+    expected_main.min_height = None;
+
+    crate::configure_mobile_window(&mut config).unwrap();
+    assert_eq!(config, expected);
+}
+
+#[test]
+fn mobile_window_requires_the_configured_main_label() {
+    let mut config = tauri::Config::default();
+    config.app.windows.clear();
+    assert!(crate::configure_mobile_window(&mut config).is_err());
+    assert!(config.app.windows.is_empty());
+}
+
+#[test]
 fn application_capability_is_local_and_matches_all_commands() {
     let app: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
     let capability: Value =

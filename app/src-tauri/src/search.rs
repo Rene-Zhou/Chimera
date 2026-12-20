@@ -27,6 +27,60 @@ const MAX_JOBS: usize = 8;
 const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
 const RESULT_TTL: Duration = Duration::from_secs(5 * 60);
 
+#[cfg(debug_assertions)]
+mod perf {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    pub(super) enum Metric {
+        FirstIndex,
+        IndexedSearch,
+    }
+
+    impl Metric {
+        // 不接收书籍、查询、错误文本或自由格式的标签。
+        pub(super) fn line(&self, elapsed: Option<Duration>) -> String {
+            let label = match self {
+                Self::FirstIndex => "first_index",
+                Self::IndexedSearch => "indexed_search",
+            };
+            let value =
+                elapsed.map_or_else(|| "failed".to_owned(), |d| d.as_micros().max(1).to_string());
+            format!("CHIMERA_PERF {label} {value}")
+        }
+    }
+
+    pub(super) fn start() -> Option<Instant> {
+        (std::env::var("CHIMERA_PERF_LOG").as_deref() == Ok("1")).then(Instant::now)
+    }
+
+    // 只在确认样本符合条件后创建。提前返回、取消或工作线程展开均记为失败。
+    pub(super) struct Sample {
+        metric: Metric,
+        started: Instant,
+        pub(super) success: bool,
+    }
+
+    impl Sample {
+        pub(super) fn new(metric: Metric, started: Instant) -> Self {
+            Self {
+                metric,
+                started,
+                success: false,
+            }
+        }
+    }
+
+    impl Drop for Sample {
+        fn drop(&mut self) {
+            let line = self
+                .metric
+                .line(self.success.then(|| self.started.elapsed()));
+            let _ = writeln!(std::io::stderr().lock(), "{line}");
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum SearchScope {
@@ -48,7 +102,12 @@ pub(crate) struct SearchInput {
 }
 
 enum Target {
-    Session(Arc<Book>, Option<TocNodeId>),
+    Session {
+        book: Arc<Book>,
+        toc_node: Option<TocNodeId>,
+        #[cfg(debug_assertions)]
+        started: Option<Instant>,
+    },
     Library(Vec<chimera_store::Book>),
 }
 
@@ -229,9 +288,16 @@ impl Jobs {
         }
         let (target, owner, usage) = match &request.scope {
             SearchScope::Session { session, toc_node } => {
+                #[cfg(debug_assertions)]
+                let started = perf::start();
                 let (source, usage) = library.session(session)?;
                 (
-                    Target::Session(source.book.clone(), *toc_node),
+                    Target::Session {
+                        book: source.book.clone(),
+                        toc_node: *toc_node,
+                        #[cfg(debug_assertions)]
+                        started,
+                    },
                     Some(source),
                     usage,
                 )
@@ -252,7 +318,7 @@ impl Jobs {
         let progress = Progress {
             books_done: 0,
             books_total: match &target {
-                Target::Session(..) => 1,
+                Target::Session { .. } => 1,
                 Target::Library(books) => books.len(),
             },
             pages_done: 0,
@@ -287,9 +353,9 @@ impl Jobs {
             let jobs = jobs.clone();
             let job_id = job_id.clone();
             tauri::async_runtime::spawn_blocking(move || {
-                let _usage = usage;
                 run_search(
                     &target,
+                    &usage,
                     request,
                     &index_root,
                     progress,
@@ -386,6 +452,7 @@ fn check_cancelled(cancelled: &AtomicBool) -> ApiResult<()> {
 
 fn run_search(
     target: &Target,
+    usage: &crate::library::IndexUse,
     request: SearchInput,
     index_root: &Path,
     mut progress: Progress,
@@ -409,37 +476,52 @@ fn run_search(
     };
     let mut budget = ReportBudget(MAX_REPORT_BYTES - 128); // 报告、状态与空数组的外层字段。
 
+    #[cfg(debug_assertions)]
+    let mut sample = None;
     check_cancelled(cancelled)?;
     match target {
-        Target::Session(book, toc_node) => {
+        Target::Session {
+            book,
+            toc_node,
+            #[cfg(debug_assertions)]
+            started,
+        } => {
             if let Some(id) = toc_node {
                 if book.toc()?.nodes.get(*id as usize).is_none() {
                     return Err(ApiError::NotFound);
                 }
                 query.scope = Scope::TocSubtree(*id);
             }
-            let result = find(book, index_root, &query, cancelled, &|done, total| {
+            let ready = index_for(book, index_root, cancelled, &|done, total| {
                 update(Progress {
                     pages_done: done,
                     pages_total: total,
                     ..progress
                 });
             })?;
+            #[cfg(debug_assertions)]
+            if ready.cache_hit
+                && let Some(started) = started
+            {
+                sample = Some(perf::Sample::new(perf::Metric::IndexedSearch, *started));
+            }
+            let result = find(ready.index, &query, cancelled)?;
             budget.push_group(&mut report, BookHits::new(&book.id, result)?)?;
         }
         Target::Library(books) => {
             for saved in books {
                 check_cancelled(cancelled)?;
                 update(progress);
-                let result = match Book::open(&saved.path) {
+                let result = match usage.open(saved) {
                     Ok(book) if book.id == saved.id => {
-                        find(&book, index_root, &query, cancelled, &|done, total| {
+                        index_for(&book, index_root, cancelled, &|done, total| {
                             update(Progress {
                                 pages_done: done,
                                 pages_total: total,
                                 ..progress
                             });
                         })
+                        .and_then(|ready| find(ready.index, &query, cancelled))
                         .and_then(|result| BookHits::new(&book.id, result))
                     }
                     _ => Err(ApiError::NotFound),
@@ -463,6 +545,10 @@ fn run_search(
         }
     }
     check_cancelled(cancelled)?;
+    #[cfg(debug_assertions)]
+    if let Some(mut sample) = sample {
+        sample.success = true;
+    }
     Ok(report)
 }
 
@@ -566,12 +652,18 @@ impl Drop for BuildGuard<'_> {
     }
 }
 
+struct ReadyIndex {
+    index: BookIndex,
+    #[cfg(debug_assertions)]
+    cache_hit: bool,
+}
+
 fn index_for(
     book: &Book,
     index_root: &Path,
     cancelled: &AtomicBool,
     progress: chimera_index::Progress<'_>,
-) -> ApiResult<BookIndex> {
+) -> ApiResult<ReadyIndex> {
     check_cancelled(cancelled)?;
     let dir = index_directory(index_root, &book.id)?;
     let cached = || {
@@ -580,27 +672,42 @@ fn index_for(
             .map_err(|_| ApiError::Search)
     };
     if let Some(index) = cached()? {
-        return Ok(index);
+        return Ok(ReadyIndex {
+            index,
+            #[cfg(debug_assertions)]
+            cache_hit: true,
+        });
     }
     let guard = BuildGuard::acquire(&dir, cancelled, progress)?;
     check_cancelled(cancelled)?;
-    match cached()? {
-        Some(index) => Ok(index),
-        None => build(book, &dir, cancelled, &|done, total| {
+    // 等待其他构建后才命中的查询同样不属于热索引样本。
+    let index = if let Some(index) = cached()? {
+        index
+    } else {
+        #[cfg(debug_assertions)]
+        let mut sample = perf::start().map(|t| perf::Sample::new(perf::Metric::FirstIndex, t));
+        let index = build(book, &dir, cancelled, &|done, total| {
             guard.report(done, total);
             progress(done, total);
-        }),
-    }
+        })?;
+        #[cfg(debug_assertions)]
+        if let Some(sample) = &mut sample {
+            sample.success = true;
+        }
+        index
+    };
+    Ok(ReadyIndex {
+        index,
+        #[cfg(debug_assertions)]
+        cache_hit: false,
+    })
 }
 
 fn find(
-    book: &Book,
-    index_root: &Path,
+    index: BookIndex,
     query: &SearchQuery,
     cancelled: &AtomicBool,
-    progress: chimera_index::Progress<'_>,
 ) -> ApiResult<chimera_index::SearchResults> {
-    let index = index_for(book, index_root, cancelled, progress)?;
     check_cancelled(cancelled)?;
     index.search(query).map_err(|error| match error {
         IndexError::InvalidQuery(_) => ApiError::InvalidInput,
@@ -783,6 +890,90 @@ pub(crate) fn wire_sample(book: &BookId) -> [Status; 4] {
 mod tests {
     use super::*;
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn perf_lines_only_contain_fixed_labels_and_positive_microseconds_or_failure() {
+        use perf::Metric::{FirstIndex, IndexedSearch};
+        assert_eq!(
+            FirstIndex.line(Some(Duration::ZERO)),
+            "CHIMERA_PERF first_index 1"
+        );
+        assert_eq!(
+            IndexedSearch.line(Some(Duration::from_nanos(999))),
+            "CHIMERA_PERF indexed_search 1"
+        );
+        assert_eq!(
+            IndexedSearch.line(Some(Duration::from_micros(1234))),
+            "CHIMERA_PERF indexed_search 1234"
+        );
+        assert_eq!(FirstIndex.line(None), "CHIMERA_PERF first_index failed");
+        assert_eq!(
+            IndexedSearch.line(None),
+            "CHIMERA_PERF indexed_search failed"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn only_an_initial_cache_hit_qualifies_for_indexed_search() {
+        let root = tempfile::tempdir().unwrap();
+        let book = crate::tests::sample("basic-utf8.chm");
+        let cancelled = AtomicBool::new(false);
+        let load = || index_for(&book, root.path(), &cancelled, &|_, _| {}).unwrap();
+        assert!(!load().cache_hit);
+        assert!(load().cache_hit);
+    }
+
+    #[test]
+    fn session_search_retries_cancelled_build_then_uses_the_published_index() {
+        let root = tempfile::tempdir().unwrap();
+        let book = crate::tests::sample("basic-utf8.chm");
+        let cancelled = AtomicBool::new(false);
+        let interrupted = index_for(&book, root.path(), &cancelled, &|_, _| {
+            cancelled.store(true, Ordering::Relaxed);
+        });
+        assert!(matches!(interrupted, Err(ApiError::Cancelled)));
+        let sessions = Arc::new(Sessions::default());
+        let session = sessions.open(book, 0, None).unwrap();
+        let store = Arc::new(chimera_store::Store::open(Path::new(":memory:")).unwrap());
+        let library = Library::new(store, sessions.clone(), root.path().to_owned());
+        let jobs = Arc::new(Jobs::default());
+        let search = |query: String| {
+            let request = SearchInput {
+                scope: SearchScope::Session {
+                    session: session.token.clone(),
+                    toc_node: None,
+                },
+                query,
+                exact: true,
+                limit: 1,
+            };
+            let id = jobs.start(request, &sessions, &library, 0).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                match jobs.status(&id, 0).unwrap() {
+                    Status::Running { .. } => {
+                        assert!(Instant::now() < deadline, "本书检索超时");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    status => break status,
+                }
+            }
+        };
+        for _ in 0..2 {
+            let Status::Finished { result } = search("brass shutter".into()) else {
+                panic!("本书检索失败");
+            };
+            assert_eq!(result.groups[0].hits[0].summary.path, "/beacon.htm");
+        }
+        assert!(matches!(
+            search("x".repeat(513)),
+            Status::Failed {
+                error: ApiError::InvalidInput
+            }
+        ));
+    }
+
     #[test]
     fn report_budget_keeps_counts_and_ranked_prefix() {
         let book = BookId::from_content(b"budget");
@@ -864,19 +1055,20 @@ mod tests {
             .unwrap()
             .id;
         let progress = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let ready = index_for(&book, cache.path(), &cancelled, &|done, _| {
+            progress.store(done, Ordering::Relaxed);
+        })
+        .unwrap();
         let result = find(
-            &book,
-            cache.path(),
+            ready.index,
             &SearchQuery {
                 text: "brass shutter".into(),
                 mode: MatchMode::ExactPhrase,
                 scope: Scope::TocSubtree(chapter),
                 limit: 10,
             },
-            &AtomicBool::new(false),
-            &|done, _| {
-                progress.store(done, Ordering::Relaxed);
-            },
+            &cancelled,
         )
         .unwrap();
         assert_eq!(progress.load(Ordering::Relaxed), 3);
@@ -976,10 +1168,19 @@ mod tests {
             loop {
                 match jobs.status(&id, generation).unwrap() {
                     Status::Finished { result } => break result,
-                    Status::Running { .. } if Instant::now() < deadline => {
+                    Status::Running { progress } => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "书库检索超时（limit={limit}），已完成 {}/{} 本，当前书 {}/{} 页",
+                            progress.books_done,
+                            progress.books_total,
+                            progress.pages_done,
+                            progress.pages_total
+                        );
                         std::thread::sleep(Duration::from_millis(10));
                     }
-                    _ => panic!("合成样本的书库检索未完成"),
+                    Status::Failed { error } => panic!("书库检索失败（limit={limit}）{error:?}"),
+                    Status::Cancelled => panic!("书库检索被取消（limit={limit}）"),
                 }
             }
         };

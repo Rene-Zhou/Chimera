@@ -1,0 +1,5 @@
+<resources>
+    <string name="external_book_title">导入并打开此 CHM 文件？</string>
+    <string name="external_book_message">其他应用请求打开 CHM 文件。确认后，Chimera 会在应用内保存副本，校验通过后将书加入书库并打开阅读。取消则不会访问或导入该文件。</string>
+    <string name="external_book_accept">导入并打开</string>
+</resources>

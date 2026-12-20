@@ -1,16 +1,37 @@
 //! Chimera 的 Tauri 宿主。
 
+#[cfg(all(
+    chimera_mobile_reader,
+    not(all(
+        any(target_os = "android", target_os = "ios"),
+        feature = "mobile-reader-runtime",
+        feature = "custom-protocol",
+        not(any(feature = "smoke", feature = "mobile-reader-test-host"))
+    ))
+))]
+compile_error!("the native reader requires a packaged mobile build without test hosts");
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod android_files;
 mod book;
 mod commands;
 #[cfg(target_os = "macos")]
 mod desktop;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios;
 mod library;
 mod open_requests;
 mod protocol;
+#[cfg(all(feature = "mobile-reader-runtime", any(mobile, test)))]
+#[cfg_attr(not(any(chimera_mobile_reader, test)), allow(dead_code))]
+mod reader_commands;
 mod search;
 mod session_writes;
 mod smoke;
 include!("command_names.rs");
+
+#[cfg(feature = "mobile-reader-test-host")]
+pub use protocol::mobile::test_host as mobile_reader_test_host;
 
 #[cfg(test)]
 mod tests;
@@ -149,6 +170,9 @@ impl AppState {
         } else {
             library::Library::start(store.clone(), sessions.clone(), index_root)?
         };
+        #[cfg(target_os = "android")]
+        let library =
+            library.with_android_files(android_files::bind(store.clone(), pending.clone())?);
         Ok(Self {
             store,
             session_writes: Default::default(),
@@ -174,9 +198,24 @@ impl AppState {
             self.external.clear(generation);
         }
     }
+
+    fn reset_main(manager: &impl Manager<tauri::Wry>) {
+        let state = manager.state::<Self>();
+        #[cfg(chimera_mobile_reader)]
+        if let Some(reader) = manager.try_state::<reader_commands::Dispatch>()
+            && reader.reset(&state)
+        {
+            return;
+        }
+        state.reset_window();
+    }
 }
 
 pub(crate) fn env_path(name: &str) -> Option<PathBuf> {
+    // 移动端只用 Tauri 在应用沙盒内解析的数据与缓存目录。
+    if cfg!(mobile) {
+        return None;
+    }
     std::env::var_os(name)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
@@ -228,6 +267,15 @@ fn valid_key(headers: &HeaderMap, secret: &str) -> bool {
 fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) -> String {
     let dev = serde_json::to_string(&dev_origin).expect("serialize development origin");
     let order = session_writes::ORDER_HEADER;
+    // 预检超时后默认只显示书库。即使延迟的宿主稍后成功，也必须经重载重新选定渲染器。
+    // 实际开书许可仍由同一代 Sessions 核验。
+    let guard = if cfg!(chimera_mobile_reader) {
+        r#"if (window.chimeraNativeReader !== 1 &&
+                        ["open_book", "fork_session", "resolve_open_book"].includes(command))
+                        return Promise.reject({code: "content_unavailable"});"#
+    } else {
+        ""
+    };
     format!(
         r#"(() => {{
             const origin = location.protocol + "//" + location.host;
@@ -236,6 +284,7 @@ fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) ->
             let tabOrder = 0;
             Object.defineProperty(window, "chimeraInvoke", {{
                 value: (command, args = {{}}) => {{
+                    {guard}
                     const headers = {{ "{IPC_HEADER}": "{secret}" }};
                     if (command === "settings_merge" && args.patch?.["session.tabs"] !== undefined) {{
                         headers["{order}"] = String(++tabOrder);
@@ -248,12 +297,35 @@ fn initialization_script(secret: &str, smoke: bool, dev_origin: Option<&str>) ->
     )
 }
 
+#[cfg(desktop)]
 fn focus_main(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN) {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+#[cfg(mobile)]
+#[tauri::mobile_entry_point]
+fn mobile_main() {
+    run().expect("Chimera 移动宿主启动失败");
+}
+
+#[cfg(any(mobile, test))]
+fn configure_mobile_window(config: &mut tauri::Config) -> anyhow::Result<()> {
+    let main = config
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == MAIN)
+        .context("缺少主窗口配置")?;
+    // 主窗口必须在 setup 中安装导航与初始化脚本后创建。Wry 在移动端
+    // 已忽略初始宽高，但仍会把桌面最小尺寸传给系统窗口。
+    main.create = false;
+    main.min_width = None;
+    main.min_height = None;
+    Ok(())
 }
 
 /// 启动应用及其本地协议工作线程。
@@ -268,12 +340,21 @@ pub fn run() -> anyhow::Result<()> {
 
 fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let mut context = tauri::generate_context!();
-    let dev_origin = configure_dev_origin(context.config_mut(), tauri::is_dev() && smoke.is_none());
+    #[cfg(mobile)]
+    configure_mobile_window(context.config_mut())?;
+    let dev_origin = configure_dev_origin(
+        context.config_mut(),
+        !cfg!(chimera_mobile_reader) && tauri::is_dev() && smoke.is_none(),
+    );
     let sessions = Arc::new(Sessions::with_dev_origin(dev_origin.clone()));
     let pending = Arc::new(OpenRequests::default());
-    let workers = WorkerQueue::start(sessions.clone(), smoke.clone())?;
+    let workers = CONTENT_ENABLED
+        .then(|| WorkerQueue::start(sessions.clone(), smoke.clone()))
+        .transpose()?;
     let secret = random_token()?;
     let script = initialization_script(&secret, smoke.is_some(), dev_origin.as_deref());
+    #[cfg(chimera_mobile_reader)]
+    let script = script + include_str!("reader_commands/bootstrap.js");
 
     #[cfg(target_os = "macos")]
     let preferences = desktop::Preferences::new(dev_origin.clone())?;
@@ -302,7 +383,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     "#,
     );
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(desktop)]
     let builder = if smoke.is_some() {
         builder
     } else {
@@ -331,7 +412,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 .build(),
         )
         .register_asynchronous_uri_scheme_protocol("chm", move |context, request, responder| {
-            if !CONTENT_ENABLED {
+            let Some(workers) = &workers else {
                 let mut response = protocol::empty(tauri::http::StatusCode::NOT_IMPLEMENTED);
                 response.headers_mut().insert(
                     tauri::http::header::CONTENT_TYPE,
@@ -339,7 +420,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 );
                 responder.respond(response);
                 return;
-            }
+            };
             workers.submit(context.webview_label(), request, move |response| {
                 responder.respond(response)
             });
@@ -364,6 +445,10 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 request.resolver.reject(ApiError::Forbidden);
                 return true;
             }
+            #[cfg(chimera_mobile_reader)]
+            let Some(request) = reader_commands::handle(request) else {
+                return true;
+            };
             invoke(request)
         })
         .setup(move |app| {
@@ -373,8 +458,12 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     return Err("Tauri channel plugin registration changed".into());
                 }
                 let state = AppState::setup(app, sessions.clone(), pending.clone(), smoke.clone())?;
-                let cwd = std::env::current_dir()?;
-                state.pending.args(std::env::args_os().skip(1), &cwd);
+                #[cfg(desktop)]
+                state
+                    .pending
+                    .args(std::env::args_os().skip(1), &std::env::current_dir()?);
+                #[cfg(chimera_mobile_reader)]
+                app.manage(reader_commands::Dispatch::new(sessions.clone())?);
                 app.manage(state);
                 let config = app
                     .config()
@@ -403,7 +492,14 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .on_new_window(|_, _| NewWindowResponse::Deny)
                     .on_page_load(move |webview, payload| {
                         if payload.event() == PageLoadEvent::Started {
-                            webview.state::<AppState>().reset_window();
+                            AppState::reset_main(&webview);
+                        }
+                        #[cfg(chimera_mobile_reader)]
+                        if payload.event() == PageLoadEvent::Finished
+                            && webview.label() == MAIN
+                            && is_shell_url(payload.url(), None)
+                        {
+                            reader_commands::connect(webview.clone());
                         }
                     })
                     .build()?;
@@ -445,10 +541,14 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
         RunEvent::Opened { urls } => {
             if let Some(state) = app.try_state::<AppState>() {
+                #[cfg(target_os = "ios")]
+                ios::opened(app.clone(), state.pending.clone(), urls);
+                #[cfg(not(target_os = "ios"))]
                 for url in urls {
                     state.pending.url(url.as_str());
                 }
             }
+            #[cfg(desktop)]
             focus_main(app);
         }
         #[cfg(target_os = "macos")]
@@ -475,7 +575,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
             if let Some(preferences) = app.get_webview_window("preferences") {
                 let _ = preferences.close();
             }
-            app.state::<AppState>().reset_window();
+            AppState::reset_main(app);
             if let Some(smoke) = &smoke_events
                 && smoke.fail(format_args!("window-destroyed"))
             {

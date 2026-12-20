@@ -21,6 +21,10 @@ const WORKERS: usize = 2;
 const QUEUE_CAPACITY: usize = 64;
 const HTTP_MAPPING: bool = cfg!(any(windows, target_os = "android"));
 
+// 移动端的独立阅读视图须另行评审，不能通过开启 main 的内容协议接入。
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const _: () = assert!(!CONTENT_ENABLED, "移动端主窗口必须禁用书页协议");
+
 pub(crate) fn random_token() -> ApiResult<String> {
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| ApiError::Internal)?;
@@ -72,8 +76,12 @@ fn address(uri: &Uri, mapped: bool) -> Option<Address<'_>> {
     Some(Address { book, token, path })
 }
 
-// 只保留当前会话已经改写的 HTML。会话最多 64 个，合计正文上限 64 MiB。
-const PAGE_CACHE_BYTES: usize = 1024 * 1024;
+// 只保留当前会话已经改写的 HTML。64 个会话合计正文上限移动端 16 MiB、桌面端 64 MiB。
+const PAGE_CACHE_BYTES: usize = if cfg!(any(target_os = "android", target_os = "ios")) {
+    256 * 1024
+} else {
+    1024 * 1024
+};
 type RecentPages = VecDeque<(String, Option<String>, ContentResponse)>;
 
 pub(crate) struct Session {
@@ -94,6 +102,34 @@ pub(crate) struct PageTarget {
 }
 
 impl Session {
+    fn new(
+        book: Arc<Book>,
+        mapped: bool,
+        ancestors: impl FnOnce(&str) -> Vec<String>,
+    ) -> ApiResult<Arc<Self>> {
+        let token = random_token()?;
+        let base = base_url(&book.id, &token, mapped);
+        let service = ContentService::with_paths(
+            book.chm.container().clone(),
+            book.path_index(),
+            ServeOptions {
+                book: book.id.clone(),
+                book_encoding: book.document_encoding,
+                path_encoding: book.path_encoding,
+                origin_base: base.clone(),
+                inject_theme: false,
+                frame_ancestors: ancestors(&base),
+            },
+        );
+        Ok(Arc::new(Self {
+            token,
+            base,
+            book,
+            service,
+            pages: Mutex::default(),
+        }))
+    }
+
     fn content(
         &self,
         path: &str,
@@ -169,11 +205,64 @@ impl Session {
 struct Registry {
     generation: u64,
     records: HashMap<String, Arc<Session>>,
+    #[cfg(feature = "mobile-reader-runtime")]
+    backend: Option<mobile::sessions::Backend>,
+}
+
+/// 排入文件工作线程前捕获。只有桌面可以单凭窗口代次打开。
+#[derive(Clone)]
+pub(crate) struct OpenPermit {
+    pub generation: u64,
+    #[cfg(feature = "mobile-reader-runtime")]
+    native: Option<Arc<mobile::sessions::Grant>>,
+}
+
+/// 等待书库和文件服务期间，保留请求发起时的许可与来源。
+pub(crate) struct Opening<'a> {
+    pub session: &'a Arc<Session>,
+    pub permit: OpenPermit,
+    pub source: Option<&'a Session>,
+}
+
+impl From<u64> for OpenPermit {
+    fn from(generation: u64) -> Self {
+        Self {
+            generation,
+            #[cfg(feature = "mobile-reader-runtime")]
+            native: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TauriContent {
+    Disabled,
+    Desktop { mapped: bool },
+}
+
+// 独立阅读视图与会话共用注册表写锁。桌面和默认移动构建均不创建阅读服务。
+#[derive(Default)]
+struct Host {
+    sessions: Registry,
+    #[cfg(any(
+        test,
+        feature = "mobile-reader-test-host",
+        feature = "mobile-reader-runtime"
+    ))]
+    view: Option<mobile::View>,
+    #[cfg(feature = "mobile-reader-runtime")]
+    reader: std::sync::Weak<mobile::Resources>,
 }
 
 pub(crate) struct Sessions {
-    registry: RwLock<Registry>,
-    mapped: bool,
+    #[cfg(feature = "mobile-reader-runtime")]
+    platform: Option<mobile::Platform>,
+    // 首次写入和书库登记都在取得书库活动锁后才取此锁。撤销不用活动锁。
+    // 视图和资源线程只取注册表锁。
+    #[cfg(feature = "mobile-reader-runtime")]
+    operations: RwLock<()>,
+    registry: Arc<RwLock<Host>>,
+    content: TauriContent,
     dev_origin: Option<String>,
 }
 
@@ -185,9 +274,27 @@ impl Default for Sessions {
 
 impl Sessions {
     pub fn new(mapped: bool) -> Self {
+        Self::for_platform(std::env::consts::OS, mapped)
+    }
+
+    fn for_platform(os: &str, mapped: bool) -> Self {
+        // 映射只决定桌面地址的形式。即使桌面测试进程允许内容，也能走完整的移动端关闭路径。
+        let content = if CONTENT_ENABLED && !matches!(os, "ios" | "android") {
+            TauriContent::Desktop { mapped }
+        } else {
+            TauriContent::Disabled
+        };
         Self {
-            registry: RwLock::default(),
-            mapped,
+            #[cfg(feature = "mobile-reader-runtime")]
+            platform: match os {
+                "ios" => Some(mobile::Platform::Ios),
+                "android" => Some(mobile::Platform::Android),
+                _ => None,
+            },
+            #[cfg(feature = "mobile-reader-runtime")]
+            operations: RwLock::new(()),
+            registry: Arc::default(),
+            content,
             dev_origin: None,
         }
     }
@@ -199,54 +306,124 @@ impl Sessions {
         }
     }
 
+    /// 内存压力下释放会话的 HTML 和 LZX 缓存。等待缓存锁、释放缓冲区时不持有注册表锁。
+    #[cfg_attr(not(test), allow(dead_code))] // 移动端原生内存通知在集成时接入。
+    pub(crate) fn trim_memory(&self) {
+        let sessions: Vec<_> = {
+            let Ok(host) = self.registry.read() else {
+                return;
+            };
+            host.sessions.records.values().cloned().collect()
+        };
+        for session in sessions {
+            if let Ok(mut pages) = session.pages.lock() {
+                pages.clear();
+            }
+            session.book.chm.clear_cache();
+        }
+    }
+
     pub fn generation(&self) -> ApiResult<u64> {
         Ok(self
             .registry
             .read()
             .map_err(|_| ApiError::Internal)?
+            .sessions
             .generation)
+    }
+
+    /// 在解析文件和读取书库之前，原子获取窗口与后端身份。
+    pub fn open_permit(&self) -> ApiResult<OpenPermit> {
+        let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+        let generation = host.sessions.generation;
+        match self.content {
+            TauriContent::Desktop { .. } => Ok(generation.into()),
+            #[cfg(feature = "mobile-reader-runtime")]
+            TauriContent::Disabled => Ok(OpenPermit {
+                generation,
+                native: Some(host.sessions.native_grant()?.clone()),
+            }),
+            #[cfg(not(feature = "mobile-reader-runtime"))]
+            TauriContent::Disabled => Err(ApiError::ContentUnavailable),
+        }
     }
 
     pub fn open(
         &self,
         book: Arc<Book>,
-        generation: u64,
+        permit: impl Into<OpenPermit>,
         source: Option<&Session>,
     ) -> ApiResult<Arc<Session>> {
-        if !CONTENT_ENABLED {
+        let permit = permit.into();
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(grant) = permit.native {
+            return self.open_native(book, permit.generation, source, &grant);
+        }
+        let TauriContent::Desktop { mapped } = self.content else {
             return Err(ApiError::ContentUnavailable);
-        }
-        let token = random_token()?;
-        let base = base_url(&book.id, &token, self.mapped);
-        let service = ContentService::new(
-            book.chm.container().clone(),
-            ServeOptions {
-                book: book.id.clone(),
-                book_encoding: book.document_encoding,
-                path_encoding: book.path_encoding,
-                origin_base: base.clone(),
-                inject_theme: false,
-                frame_ancestors: frame_ancestors(&base, self.dev_origin.as_deref()),
-            },
-        );
-        let session = Arc::new(Session {
-            token: token.clone(),
-            base,
-            book,
-            service,
-            pages: Mutex::default(),
-        });
-        let mut registry = self.registry.write().map_err(|_| ApiError::Internal)?;
-        registry.check(generation, source)?;
-        let records = &mut registry.records;
-        if records.len() >= MAX_SESSIONS {
-            return Err(ApiError::Busy);
-        }
-        if records.contains_key(&token) {
-            return Err(ApiError::Internal);
-        }
-        records.insert(token, session.clone());
+        };
+        let session = Session::new(book, mapped, |base| {
+            frame_ancestors(base, self.dev_origin.as_deref())
+        })?;
+        self.registry
+            .write()
+            .map_err(|_| ApiError::Internal)?
+            .sessions
+            .register(permit.generation, source, &session)?;
         Ok(session)
+    }
+
+    /// 文件领取前及登记时复核原始许可，不能从同代重建的适配器补领。
+    pub fn check_permit(&self, permit: &OpenPermit, source: Option<&Session>) -> ApiResult<()> {
+        self.check_request(permit, source, None)
+    }
+
+    pub fn check_open(&self, opening: &Opening<'_>) -> ApiResult<()> {
+        self.check_request(&opening.permit, opening.source, Some(opening.session))
+    }
+
+    fn check_request(
+        &self,
+        permit: &OpenPermit,
+        source: Option<&Session>,
+        target: Option<&Session>,
+    ) -> ApiResult<()> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if matches!(self.content, TauriContent::Disabled) {
+            let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+            let registry = &host.sessions;
+            let grant = registry.native_grant()?;
+            if !permit
+                .native
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, grant))
+            {
+                return Err(ApiError::ContentUnavailable);
+            }
+            registry.check(permit.generation, source)?;
+            registry.check(permit.generation, target)?;
+        }
+        let _ = (permit, source, target);
+        Ok(())
+    }
+
+    /// 最终复核通过即授权一次不可撤销的书库事务。只在活动锁内调用，
+    /// 与首次写入一样，SQLite 执行期间不持注册表锁。
+    pub fn commit_open<T>(
+        &self,
+        opening: Option<&Opening<'_>>,
+        work: impl FnOnce() -> ApiResult<T>,
+    ) -> ApiResult<T> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(opening) = opening
+            && matches!(self.content, TauriContent::Disabled)
+        {
+            let _commit = self.operations.read().map_err(|_| ApiError::Internal)?;
+            self.check_open(opening)?;
+            return work();
+        }
+        let _ = opening;
+        work()
     }
 
     pub fn while_current<T>(
@@ -255,17 +432,35 @@ impl Sessions {
         source: Option<&Session>,
         work: impl FnOnce() -> ApiResult<T>,
     ) -> ApiResult<T> {
+        #[cfg(feature = "mobile-reader-runtime")]
+        {
+            let _operation = self.operations.read().map_err(|_| ApiError::Internal)?;
+            self.while_registered(generation, source, || Ok(()))?;
+            work()
+        }
+        #[cfg(not(feature = "mobile-reader-runtime"))]
+        self.while_registered(generation, source, work)
+    }
+
+    // 视图只在此锁内做身份检查或非阻塞交接。后台慢操作用 while_current，
+    // 撤销在其结束后取得注册表写锁，仍与每一次实际交付互斥。
+    fn while_registered<T>(
+        &self,
+        generation: u64,
+        source: Option<&Session>,
+        work: impl FnOnce() -> ApiResult<T>,
+    ) -> ApiResult<T> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
-        registry.check(generation, source)?;
+        registry.sessions.check(generation, source)?;
         work()
     }
 
     pub fn get(&self, token: &str) -> ApiResult<Arc<Session>> {
-        self.registry
-            .read()
-            .map_err(|_| ApiError::Internal)?
+        let host = self.registry.read().map_err(|_| ApiError::Internal)?;
+        host.sessions
             .records
             .get(token)
+            .filter(|_| host.sessions.accessible())
             .cloned()
             .ok_or(ApiError::SessionClosed)
     }
@@ -275,6 +470,7 @@ impl Sessions {
         let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
         Ok(registry
+            .sessions
             .records
             .keys()
             .any(|key| query.contains(key) || decoded.contains(key)))
@@ -282,27 +478,59 @@ impl Sessions {
 
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
         let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
+        if !registry.sessions.accessible() {
+            return Ok(None);
+        }
         Ok(registry
+            .sessions
             .records
             .values()
             .find(|session| &session.book.id == id)
             .map(|session| session.book.clone()))
     }
 
+    #[cfg(feature = "mobile-reader-runtime")]
+    fn revocation(&self) -> ApiResult<std::sync::RwLockWriteGuard<'_, ()>> {
+        self.operations.write().map_err(|_| ApiError::Internal)
+    }
+
     pub fn close(&self, token: &str) -> ApiResult<()> {
-        self.registry
-            .write()
-            .map_err(|_| ApiError::Internal)?
-            .records
-            .remove(token);
+        #[cfg(feature = "mobile-reader-runtime")]
+        let _revoke = self.revocation()?;
+        let mut host = self.registry.write().map_err(|_| ApiError::Internal)?;
+        #[cfg(any(
+            test,
+            feature = "mobile-reader-test-host",
+            feature = "mobile-reader-runtime"
+        ))]
+        host.revoke(token);
+        let removed = host.sessions.records.remove(token);
+        drop(host);
+        drop(removed);
         Ok(())
     }
 
     pub fn clear(&self) -> Option<u64> {
-        let mut registry = self.registry.write().ok()?;
-        let previous = registry.generation;
-        registry.generation = previous.wrapping_add(1);
-        registry.records.clear();
+        #[cfg(feature = "mobile-reader-runtime")]
+        let _revoke = self.revocation().ok()?;
+        let mut host = self.registry.write().ok()?;
+        let previous = host.sessions.generation;
+        #[cfg(any(
+            test,
+            feature = "mobile-reader-test-host",
+            feature = "mobile-reader-runtime"
+        ))]
+        {
+            host.view = None;
+        }
+        #[cfg(feature = "mobile-reader-runtime")]
+        let backend = host.sessions.backend.take();
+        let records = std::mem::take(&mut host.sessions.records);
+        host.sessions.generation = previous.checked_add(1)?;
+        drop(host);
+        drop(records);
+        #[cfg(feature = "mobile-reader-runtime")]
+        drop(backend);
         Some(previous)
     }
 
@@ -311,13 +539,13 @@ impl Sessions {
         webview: &str,
         uri: &'a Uri,
     ) -> Result<(Arc<Session>, &'a str), Verdict> {
-        if !CONTENT_ENABLED {
+        let TauriContent::Desktop { mapped } = self.content else {
             return Err(Verdict::Disabled);
-        }
+        };
         if webview != MAIN {
             return Err(Verdict::WrongWebview);
         }
-        let address = address(uri, self.mapped).ok_or(Verdict::Malformed)?;
+        let address = address(uri, mapped).ok_or(Verdict::Malformed)?;
         let session = self.get(address.token).map_err(|_| Verdict::Closed)?;
         if session.book.id.as_str() != address.book {
             return Err(Verdict::WrongBook);
@@ -326,10 +554,13 @@ impl Sessions {
     }
 
     pub fn allows_navigation(&self, url: &str) -> bool {
+        let TauriContent::Desktop { mapped } = self.content else {
+            return false;
+        };
         url.split('#')
             .next()
             .and_then(|url| url.parse().ok())
-            .is_some_and(|uri| CONTENT_ENABLED && address(&uri, self.mapped).is_some())
+            .is_some_and(|uri| address(&uri, mapped).is_some())
     }
 
     fn prepare(&self, webview: &str, request: &Request<Vec<u8>>, smoke: bool) -> Prepared {
@@ -346,28 +577,17 @@ impl Sessions {
                 };
             }
         };
-        let response = if matches!(*request.method(), Method::GET | Method::HEAD) {
-            let (range, invalid_range) = request_range(request);
-            let range = if invalid_range {
-                Some(ByteRange::Suffix(0))
-            } else {
-                range
-            };
-            let content = if path == "_chimera/bridge.js" {
-                bridge(smoke)
-            } else {
-                crate::smoke::resource(path, smoke)
-                    .unwrap_or_else(|| session.content(path, request.uri().query(), range))
-            };
-            respond(
+        let response = match read_resource(request, path, smoke, |query, range| {
+            session.content(path, query, range)
+        }) {
+            Ok(content) => respond(
                 content,
                 &session.base,
                 self.dev_origin.as_deref(),
                 request.method() == Method::HEAD,
                 smoke.then_some(path),
-            )
-        } else {
-            empty(StatusCode::METHOD_NOT_ALLOWED)
+            ),
+            Err(status) => empty(status),
         };
         Prepared {
             session: Some(session),
@@ -387,7 +607,7 @@ impl Sessions {
         let registry = self.registry.read();
         if registry
             .as_ref()
-            .is_ok_and(|guard| guard.contains(&session))
+            .is_ok_and(|guard| guard.sessions.contains(&session))
         {
             // 保持读锁直到调用 responder。撤销在获得同一把锁的写锁后生效。
             deliver(prepared.verdict, prepared.response)
@@ -410,10 +630,38 @@ impl Sessions {
 }
 
 impl Registry {
+    // 失去适配器后，后台仍可能在等已提交的首次写入，旧记录不得再授权。
+    fn accessible(&self) -> bool {
+        #[cfg(feature = "mobile-reader-runtime")]
+        if let Some(backend) = &self.backend {
+            return backend.active();
+        }
+        true
+    }
+
+    fn register(
+        &mut self,
+        generation: u64,
+        source: Option<&Session>,
+        session: &Arc<Session>,
+    ) -> ApiResult<()> {
+        self.check(generation, source)?;
+        if self.records.len() >= MAX_SESSIONS {
+            return Err(ApiError::Busy);
+        }
+        if self.records.contains_key(&session.token) {
+            return Err(ApiError::Internal);
+        }
+        self.records.insert(session.token.clone(), session.clone());
+        Ok(())
+    }
+
     fn contains(&self, session: &Session) -> bool {
-        self.records
-            .get(&session.token)
-            .is_some_and(|current| std::ptr::eq(current.as_ref(), session))
+        self.accessible()
+            && self
+                .records
+                .get(&session.token)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), session))
     }
 
     fn check(&self, generation: u64, source: Option<&Session>) -> ApiResult<()> {
@@ -439,6 +687,27 @@ struct Prepared {
     session: Option<Arc<Session>>,
     response: Response<Vec<u8>>,
     verdict: Verdict,
+}
+
+fn read_resource(
+    request: &Request<Vec<u8>>,
+    path: &str,
+    smoke: bool,
+    read: impl FnOnce(Option<&str>, Option<ByteRange>) -> ContentResponse,
+) -> Result<ContentResponse, StatusCode> {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return Err(StatusCode::METHOD_NOT_ALLOWED);
+    }
+    if path == "_chimera/bridge.js" {
+        return Ok(bridge(smoke));
+    }
+    let (range, invalid) = request_range(request);
+    let range = if invalid {
+        Some(ByteRange::Suffix(0))
+    } else {
+        range
+    };
+    Ok(crate::smoke::resource(path, smoke).unwrap_or_else(|| read(request.uri().query(), range)))
 }
 
 fn bridge(smoke: bool) -> ContentResponse {
@@ -475,7 +744,13 @@ fn respond(
     head: bool,
     probe: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let policy = csp(&frame_ancestors(base, dev_origin)).replacen("'self'", base, 1);
+    let policy = content_policy(base, &frame_ancestors(base, dev_origin));
+    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    build_response(content, policy, cors, head)
+}
+
+fn content_policy(base: &str, ancestors: &[String]) -> String {
+    let policy = csp(ancestors).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
         // Chromium 不允许通过 frame-ancestors 匹配不透明的书页祖先。
         // 同书嵌入由父页 frame-src 和协议会话约束，所有响应仍使用 sandbox。
@@ -487,8 +762,15 @@ fn respond(
     } else {
         policy
     };
-    let policy = policy + "; sandbox allow-scripts";
-    let (policy, cors) = crate::smoke::policy(policy, probe, base);
+    policy + "; sandbox allow-scripts"
+}
+
+fn build_response(
+    content: ContentResponse,
+    policy: String,
+    cors: bool,
+    head: bool,
+) -> Response<Vec<u8>> {
     let mut response = Response::builder()
         .status(content.status)
         .header(header::CONTENT_TYPE, content.mime)
@@ -648,6 +930,15 @@ impl WorkerQueue {
     }
 }
 
+#[cfg(any(
+    test,
+    feature = "mobile-reader-test-host",
+    feature = "mobile-reader-runtime"
+))]
+// 尚无产品调用方。独立 feature 只让后续平台适配器能链接内部入口。
+#[cfg_attr(all(feature = "mobile-reader-runtime", not(test)), allow(dead_code))]
+pub(crate) mod mobile;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,6 +951,148 @@ mod tests {
             .uri(format!("{}{path}", session.base))
             .body(Vec::new())
             .unwrap()
+    }
+
+    #[test]
+    fn mobile_content_open_stays_unavailable_without_registering_a_session() {
+        let book = sample("anchors.chm");
+        for os in ["ios", "android"] {
+            for mapped in [false, true] {
+                let sessions = Sessions::for_platform(os, mapped);
+                let generation = sessions.generation().unwrap();
+                let error = sessions.open(book.clone(), generation, None).err().unwrap();
+                assert_eq!(error, ApiError::ContentUnavailable);
+                assert_eq!(
+                    serde_json::to_value(error).unwrap(),
+                    serde_json::json!({"code": "content_unavailable"})
+                );
+                assert!(sessions.book(&book.id).unwrap().is_none());
+                assert_eq!(sessions.generation().unwrap(), generation);
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_content_navigation_and_resource_requests_stay_disabled() {
+        let book = sample("anchors.chm");
+        for (os, mapped) in [("ios", false), ("android", true)] {
+            let mut sessions = Sessions::for_platform(os, mapped);
+            sessions.dev_origin = Some("http://localhost:5173".into());
+            let base = base_url(&book.id, &"a".repeat(43), mapped);
+            for (method, path, range) in [
+                (Method::GET, "index.htm", None),
+                (Method::GET, "_chimera/bridge.js", None),
+                (Method::GET, "tall.png", Some("bytes=1-2")),
+                (Method::HEAD, "tall.png", Some("bytes=-2")),
+            ] {
+                let url = format!("{base}{path}");
+                assert!(!sessions.allows_navigation(&url));
+                let mut request = Request::builder().method(method).uri(url);
+                if let Some(range) = range {
+                    request = request.header(header::RANGE, range);
+                }
+                let request = request.body(Vec::new()).unwrap();
+                assert!(address(request.uri(), mapped).is_some());
+                let prepared = sessions.prepare(MAIN, &request, false);
+                assert!(prepared.session.is_none());
+                sessions.complete(prepared, |verdict, response| {
+                    assert_eq!(verdict, Verdict::Disabled);
+                    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+                    assert!(response.body().is_empty());
+                    let headers = response.headers();
+                    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+                    assert_eq!(
+                        headers[header::CONTENT_SECURITY_POLICY],
+                        "default-src 'none'"
+                    );
+                    assert_eq!(headers[header::REFERRER_POLICY], "no-referrer");
+                    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+                    assert!(!headers.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_content_policy_preserves_desktop_documents_and_byte_ranges() {
+        let book = sample("anchors.chm");
+        for (os, mapped) in [("macos", false), ("linux", false), ("windows", true)] {
+            let sessions = Sessions::for_platform(os, mapped);
+            let session = sessions.open(book.clone(), 0, None).unwrap();
+            let page = request(&session, "index.htm");
+            assert!(sessions.allows_navigation(&page.uri().to_string()));
+            let html = sessions.serve(MAIN, &page, false);
+            assert_eq!(html.status(), StatusCode::OK);
+            assert!(!html.body().is_empty());
+            let mut image = request(&session, "tall.png");
+            image
+                .headers_mut()
+                .insert(header::RANGE, "bytes=1-2".parse().unwrap());
+            let partial = sessions.serve(MAIN, &image, false);
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(partial.body(), b"PN");
+            sessions.close(&session.token).unwrap();
+            let closed = sessions.serve(MAIN, &page, false);
+            assert_eq!(closed.status(), StatusCode::FORBIDDEN);
+            assert!(closed.body().is_empty());
+        }
+    }
+
+    #[test]
+    fn same_book_shares_paths_but_keeps_session_authorization_separate() {
+        let sessions = Sessions::new(false);
+        let book = sample("basic-utf8.chm");
+        let paths = book.path_index();
+        let before = Arc::strong_count(&paths);
+        let first = sessions.open(book.clone(), 0, None).unwrap();
+        let second = sessions.open(book, 0, Some(&first)).unwrap();
+        assert_eq!(Arc::strong_count(&paths), before + 2);
+        assert_ne!(first.token, second.token);
+        assert_ne!(first.base, second.base);
+        let page = request(&first, "index.htm");
+        let other = request(&second, "index.htm");
+        for (req, own, foreign) in [(&page, &first, &second), (&other, &second, &first)] {
+            let response = sessions.serve(MAIN, req, false);
+            let html = std::str::from_utf8(response.body()).unwrap();
+            assert!(html.contains(&own.base));
+            assert!(!html.contains(&foreign.base));
+        }
+        sessions.close(&first.token).unwrap();
+        assert_eq!(
+            sessions.serve(MAIN, &page, false).status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(sessions.serve(MAIN, &other, false).status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn trim_memory_clears_all_sessions_and_preserves_content_service() {
+        let sessions = Sessions::new(false);
+        let first = sessions.open(sample("anchors.chm"), 0, None).unwrap();
+        let second = sessions.open(first.book.clone(), 0, Some(&first)).unwrap();
+        let pages = [&first, &second].map(|session| {
+            let page = request(session, "index.htm?variant=1");
+            let response = sessions.serve(MAIN, &page, false);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+            (session, page, response)
+        });
+        sessions.trim_memory();
+        sessions.trim_memory();
+        for (session, page, before) in pages {
+            assert!(session.pages.lock().unwrap().is_empty());
+            let after = sessions.serve(MAIN, &page, false);
+            assert_eq!(after.status(), StatusCode::OK);
+            assert_eq!(after.body(), before.body());
+            assert_eq!(session.pages.lock().unwrap().len(), 1);
+            let mut image = request(session, "tall.png");
+            image
+                .headers_mut()
+                .insert(header::RANGE, "bytes=1-2".parse().unwrap());
+            let partial = sessions.serve(MAIN, &image, false);
+            assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+            assert_eq!(partial.body(), b"PN");
+        }
     }
 
     #[test]
@@ -749,7 +1182,15 @@ mod tests {
         for open in opens {
             assert!(matches!(open.join().unwrap(), Err(ApiError::SessionClosed)));
         }
-        assert!(sessions.registry.read().unwrap().records.is_empty());
+        assert!(
+            sessions
+                .registry
+                .read()
+                .unwrap()
+                .sessions
+                .records
+                .is_empty()
+        );
     }
 
     #[test]
@@ -833,6 +1274,7 @@ mod tests {
             .registry
             .write()
             .unwrap()
+            .sessions
             .records
             .insert(session.token.clone(), session.clone());
         let mut request = request(&session, "large.png");

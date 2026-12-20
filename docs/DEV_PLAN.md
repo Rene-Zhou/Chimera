@@ -3,32 +3,21 @@
 > 配套：[PRD](PRD.md) · [架构](ARCHITECTURE.md) · [CHM 兼容性](CHM_COMPAT.md)
 > 本计划沿用 v1 `docs/v1/PERF_REVIEW.md` 中验证过的做法：**先合入契约，再按文件独占划分工作流，各工作流在独立 worktree 中并行开发，最后统一验收。**
 
-## 1. 角色与模型分工
+## 1. 协作分工
 
-| 角色 | 模型 | 适合的任务 | 默认推理强度 |
-|---|---|---|---|
-| **编排者 / 架构师** | Claude Opus 5.5（主线程） | 规划、契约设计、集成、阶段验收、与首要用户沟通 | high |
-| **前端与设计** | Claude Opus 5.5（子任务） | 设计体系、UI/UX、React 组件、交互、响应式与移动端布局、文案 | high；设计体系阶段用 xhigh |
-| **复杂后端** | GPT 6.3 Astra（2026-12-12 起替代 6.2 Astra） | CHM 解析与 LZX、内容管线与路径解析、Locator 解析算法、检索与分词、agent 循环、安全评审 | high；解析器与检索用 xhigh |
-| **通用工程** | GPT 6.2 Sol | 脚手架、CI、CLI/MCP、存储与迁移、测试集工程与工具、Tauri 外壳、打包发布、移动端构建配置 | medium；Tauri 安全相关用 high |
-
-**交叉评审规则**：每个工作包合入阶段分支之前，由另一个模型评审，评审作为新的委派任务发起。
-
-- Sol 写的后端代码 → Astra 评审（medium）
-- Astra 写的后端代码 → Sol 评审正确性与测试覆盖（medium）；涉及解析器或安全时，再加一轮 Astra 评审（high，用新的上下文）
-- Opus 写的前端代码 → Sol 评审工程质量（medium）；视觉与交互由首要用户在阶段关卡验收
-- 工作包合入阶段分支前，由编排者做集成检查；阶段 PR 另有 Codex 自动审查和三平台 CI
+- **主代理（编排者）**：负责规划、契约维护、文档同步、拆分并委派并行子代理、集成合入与向首要用户汇报，不直接承担大块业务编码。
+- **并行子代理**（同时最多 5 个）：在隔离 worktree 中按声明的独占文件范围完成实现与自测，交付清晰的验收证据（命令与实际测试计数）。模型偏好：前端/UI 优先委派 **Claude Opus 5.5**（`high`），后端/移动端原生/性能/工程优先委派 **GPT 6.3 Astra**（`high` / `xhigh`）。
+- **评审**：涉及解析器、内容隔离、Tauri capabilities/FFI/JNI 安全边界的改动，在集成前安排独立复核；阶段 PR 合入前跑三平台与移动端 CI。
 
 ## 2. 协作约定
 
-1. **契约先行**：每个阶段开始前，由编排者把跨工作包的接口（Rust trait/类型、JSON Schema、postMessage 协议、IPC commands）合入集成分支 `v2`，工作包只能实现契约，不得擅自修改。需要改契约时，先回报编排者。
-2. **文件独占**：每个工作包列出自己独占的目录或文件，不得修改范围之外的文件。根目录 `Cargo.toml` 由编排者统一修改（已预先登记 lzxd、lol_html、tantivy、zhconv、rusqlite、cc）。工作包需要新依赖时，可以直接在**自己 crate 的** `Cargo.toml` 中添加（固定精确版本），并在交付报告中说明；`Cargo.lock` 的合并冲突由编排者重新生成解决。
-3. **隔离与分支**（2026-12-12 起，第 1 阶段开始执行）：**任何开发都不直接提交到 `main`**。
-   - **每个阶段一个分支**，通常从集成分支 `v2` 拉出 `phase-N`，不再为每个工作包开 PR。第 3 阶段按首要用户指定改用 `v3`，集成目标仍为 `v2`。[v2 CI](../.github/workflows/ci-v2.yml) 对 `v3` 的 push 和阶段 PR 均按原有路径过滤。
-   - 需要并行时，用 **worktree 隔离开发环境**：每个 worktree 使用一个本地临时分支（如 `wp/1.1-container`，不能用 `v2/` 前缀），只提交、不推送、不开 PR；交叉评审通过后，由编排者在本地合并进阶段分支并推送，然后删除临时分支。串行或互不冲突的小改动可以直接在阶段分支上提交。
-   - 阶段结束时，阶段分支以**一个 PR** 合入 `v2`（三平台 CI 加 Codex 自动审查），经首要用户在关卡确认后合并。`v2` 在阶段关卡（最迟 G2 桌面版达到对等时）经首要用户确认后，再以 PR 合入 `main`。
-   - `main` 只接收纯文档 PR 和 v1 的维护修复（同样走 PR）。v2 代码都在新目录中，不影响 v1 的构建和发布流水线。
-4. **完成定义**：`cargo fmt --check`、`cargo clippy -D warnings`、`cargo test` 全部通过（前端为 lint、typecheck、Vitest）；验收标准中列出的证据写进交付报告和合并提交说明（阶段 PR 汇总引用）；新增的公共 API 有文档注释。
+1. **契约与自主权**：跨工作包的既有接口（线格式、IPC commands、FFI/JNI 签名）在并行前约定好；独占范围内的**向后兼容增量扩展**（新增公开方法、默认实现的 trait 方法、可选字段）由子代理自主落地并在交付报告说明，无需中途打断请示。仅当涉及破坏性变更或须改动共享文件时回报编排者。
+2. **文件独占**：每个工作包列出自己独占的目录或文件，不得修改范围之外的文件。工作包需要新依赖时，可在自己 crate 的 `Cargo.toml` 中添加并在交付报告中说明；`Cargo.lock` 冲突由编排者统一解决。
+3. **隔离与分支**：**任何开发都不直接提交到 `main`**。
+   - 每个阶段一个分支（如 `phase-4`，从集成分支 `v2` 拉出；第 3 阶段曾使用 `v3`）。
+   - 并行子代理使用隔离 worktree / 临时分支提交，只提交、不推送、不开 PR；验证通过后由编排者合并进阶段分支。
+   - 阶段结束时，阶段分支以一个 PR 合入 `v2`，经首要用户确认后合并；`v2` 经关卡确认后合入 `main`。
+4. **完成定义**：改动涉及的模块须通过对应检查（Rust：`cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`；前端：`pnpm lint`、`pnpm typecheck`、`pnpm test`；移动端：对应平台构建/单测），并在交付报告贴出命令与实际测试计数；集成收尾前执行全量回归。
 5. **测试驱动**：解析与检索类工作包先写测试（A 层样本 + `expected.json`），再写实现。
 6. **基准书门控**：基准书和 C 层的书都位于 `fixtures/corpus-c/`（不入库）。依赖它们的测试在文件不存在时跳过（沿用 v1 的做法）；在 worktree 中需要设置 `CHIMERA_CORPUS_C` 为主仓库该目录的绝对路径。
 7. **阶段关卡**：每个阶段结束时，由首要用户确认后才进入下一阶段（标记 👤 的项需要首要用户参与）。
@@ -156,13 +145,29 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 
 ### 第 4 阶段：移动端（iPad、Android 平板与折叠屏、手机）
 
-> 前置条件 👤：安装完整 Xcode（当前只有 Command Line Tools）、JDK 和 Android SDK/NDK；决定是否申请 Apple 开发者账号。
+**2026-12-19 · `phase-4` 本地开发、安全复审（PASS）与双端模拟器实测全部完成，G4 待首要用户验收确认。**
 
-| WP | 内容 | 模型 / 强度 | 验收 |
-|---|---|---|---|
-| 4.1 | **先解决移动端内容隔离**（WP2.2 安全评审 B1：Android 不支持 `DOCUMENT_START_SCRIPT` 时 Wry 会把含 IPC 授权值的初始化脚本注入自定义协议响应；Tauri 把 `chm` 协议也认作 `Local`。WP2.2 在移动端禁用了内容协议，本 WP 需给出经 Astra 安全评审的方案后再启用）；iOS 与 Android 构建配置；文档类型与打开方式；Android SAF 的 `RandomAccess` 实现；生命周期与 WebView 状态恢复；CI 移动端构建 | Sol / high | 真机上能打开基准书；折叠屏展开或折叠后状态不丢失 |
-| 4.2 | `shell-phone` 实现（PRD U2b）：书库首页、书籍主页、沉浸式阅读页、"最近页面"栈、全屏会话、底部工具栏与手势、返回行为规则；中屏浮层；折叠屏切换外壳时保持状态 | **Opus / high** | 👤 首要用户在 iPad、手机、Android 宽屏上验收 |
-| 4.3 | 移动端性能：内存上限、后台建索引、启动优化 | Astra / medium | 满足 PRD §8 的移动端指标 |
+- ✅ **WP4.0 移动宿主基线**：共享 `chimera_app_lib`、iOS/iPadOS 17+ XcodeGen 工程与 Copy 导入、Android API 29+ Gradle/Kotlin 工程与 SAF `RandomAccess`（含管道超时、API 29 NDK `fcntl`、外部 VIEW 确认与回收）、移动 CI（`.github/workflows/ci-v2.yml`）。
+- ✅ **WP4.1 & WP4.4a/b/c 移动端隔离与原生阅读器正式转正**：
+  - 移动主窗口永久保持 `CONTENT_ENABLED = false`（`chm://` 返回 501，省略闲置桌面协议工作线程）；独立同级原生 WebView 方案已合入常规 Debug 与分发 Release 构建（`chimera_mobile_reader`），彻底移除 `readingflow` 原型开关与 `basic-utf8.chm` 样本硬校验。
+  - iOS（iPhone + iPad、模拟器 + 真机）与 Android（手机 + 平板 + 折叠屏、Debug + R8 分发 Release）均保持每代实例 0 无资源预检、`didReceiveMemoryWarning` / `onTrimMemory` 后台合并清理缓存、以及调试包零 `.chm` 文档关联卫生。
+- ✅ **WP4.2 & WP4.2b 移动端外壳与 UX 收口**：`shell-phone`（书库首页、书籍主页预载与首次阅读提交、沉浸阅读页、页末导航、最近页面栈、返回规则）与宽/中/窄屏切壳均接入原生阅读视图；修复触控 `:hover` 陷阱、页末卡片焦点与遮挡同步、原生阅读器 2.5 s 超时对齐与代次隔离、预检失败标签快照保护及卸载失联统一恢复。
+- ✅ **WP4.3 移动端性能与内存优化**：
+  - 移动端预算落地：LZX 缓存 128 → 32 块（支持 `clear_cache()`）、每会话 HTML 缓存 1 MiB → 256 KiB、Tantivy 单写线程 24 MB 堆预算、共享 `Arc<PathIndex>` 与 `Arc<[Node]>` 目录节点、后台合并 `Sessions::trim_memory()`。
+  - 7,028 页基准书单线程 24 MB 建索引中位数 **5.401 s**（远低于 30 s 门槛），Top-3 命中率保持 **94.29%**；接入仅调试显式开启（`CHIMERA_PERF_LOG=1`）的 `first_index` / `indexed_search` 计时输出与 iOS `physical_footprint` 诊断采样。
+- ✅ **最终验收与独立安全复审证据（截至 `ebfc6b4`）**：
+
+| 验收项 | 实际结果 |
+|---|---|
+| 独立安全与架构复审（B1–B5、N2/N3、Wave 3a/3b 全闭环） | **PASS（可放行 G4）** |
+| Rust 全量检查（`fmt`、`clippy --all-targets -D warnings`、`test --workspace`） | **576 通过，0 失败，5 忽略**；桌面正式配置 **230 通过**；`mobile-reader-test-host` **106 通过** |
+| 前端与契约检查（IPC、`lint`、`typecheck`、`pnpm test`、`mobile-reader`） | IPC **7/7**；Vitest **383/383**；UI Playwright **322 通过**（6 截图按设计跳过，含 `native-reader` **54/54**）；`mobile-reader` 双浏览器 **34/34** |
+| iOS 双目标未签名归档（`aarch64-sim` + `aarch64`）与 `check.py` | 双归档链接通过，`check.py` **4/4 通过** |
+| Android ARM64 Debug APK、`check-apk.sh ordinary`、JVM 单测、离线 CI 单测 | APK 与 R8 保留验证通过；JVM **79/79**；`test-android.sh` **40/40**；`mobile-perf` **20/20** |
+| iPadOS 27.3 模拟器实测（iPad Pro 13-inch，常规调试包） | 公开样本全流程 + **36.7 MB 基准书默认页/目录第 2 项/重启恢复**全部通过；物理内存 **55.26 MB**（峰值 **55.99 MB**，宿主 `ps` RSS 411.29 MB 含 325+ MiB 模拟器系统共享只读映射） |
+| Android 17 (API 37) 模拟器实测（常规 ARM64 Debug APK） | SAF 选书、双样本打开、手机分屏与宽屏外壳、正文链接、系统返回、多命中搜索高亮与重启恢复全通（Debug APK `ps` RSS 319.8–323.2 MB） |
+
+👤 **G4 待首要用户确认**：在真机（iPad / iPhone / Android 手机或平板）体验核心阅读与搜索流程、核对 Release 真机冷启动与内存占用、决定是否申请 Apple 开发者账号 / 发布渠道，确认后发起 `phase-4 → v2` PR。
 
 ### 第 5 阶段：AI（v2.x）
 
@@ -184,6 +189,9 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | 第 4 阶段之前 | 安装 Xcode、JDK、Android SDK；决定是否申请 Apple 开发者账号 |
 | 每个关卡 | 实际使用并验收 |
 
-## 5. 本地环境现状（2026-12-12）
+## 5. 本地环境现状（2026-12-19）
 
-已有：rustc/cargo 1.98.1、Node 26、pnpm 11、fpc（含 chmcmd、chmls）、7zz。缺少：Xcode（iOS 构建必需）、JDK 和 Android SDK（Android 构建必需）。详见 [`DEV_ENV.md`](DEV_ENV.md)。
+- **核心工具链**：rustc/cargo 1.98.1（含 `aarch64-apple-ios`、`aarch64-apple-ios-sim`、`aarch64-linux-android` 等目标）、Node 26、pnpm 11、fpc（`chmcmd`/`chmls`）、7zz。
+- **iOS**：Xcode 27.3（27C47）、iOS 27.3 / 27.2 模拟器运行时、XcodeGen 2.49.1；环境脚本 `~/.local/share/chimera/dev-env/ios.sh`。
+- **Android**：OpenJDK 21、Android SDK 37、Build Tools 37.0.0、NDK 28.2.13676358、AVD `Chimera_API_37_ARM64`；环境脚本 `~/.local/share/chimera/dev-env/android.sh`。
+- 详见 [`DEV_ENV.md`](DEV_ENV.md)。

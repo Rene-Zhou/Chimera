@@ -11,14 +11,16 @@
  * - 书页发起的请求返回时来源已转到后台：新标签在后台打开，不抢占前台，也不弹出窗口。
  */
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
-import { FrameConnection, requestId, type FrameBinding } from "../bridge/connection";
+import { type ContentConnection, requestId, type FrameBinding } from "../bridge/connection";
 import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
+import { peekHistory } from "../reader/history";
+import { forgetPositionSession, waitForSessionPosition } from "../reader/positions";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
-import { makeTab, tabById, useTabs, type Tab } from "./tabs";
+import { isPreviewTab, makeTab, tabById, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
 import { libraryFile, unavailableFile, useLibrary, withBookOperation } from "./library";
 import type { SavedTab } from "./settings";
@@ -27,20 +29,28 @@ import i18n from "../i18n";
 
 // ───────────── 每个标签的 bridge 连接 ─────────────
 
-const connections = new Map<string, FrameConnection>();
+/** 宿主释放视图后再关闭逻辑会话，换书和关闭标签共用这一顺序。 */
+let releaseReader: ((session: string) => Promise<void>) | null = null;
 
-export function registerConnection(tabId: string, connection: FrameConnection) {
+/** 主窗口安装或移除原生阅读视图的收尾钩子。 */
+export function setReaderRelease(release: typeof releaseReader) {
+  releaseReader = release;
+}
+
+const connections = new Map<string, ContentConnection>();
+
+export function registerConnection(tabId: string, connection: ContentConnection) {
   const old = connections.get(tabId);
   if (old && old !== connection) old.close();
   connections.set(tabId, connection);
 }
 
-export function unregisterConnection(tabId: string, connection: FrameConnection) {
+export function unregisterConnection(tabId: string, connection: ContentConnection) {
   connection.close();
   if (connections.get(tabId) === connection) connections.delete(tabId);
 }
 
-export function connectionFor(tabId: string): FrameConnection | null {
+export function connectionFor(tabId: string): ContentConnection | null {
   return connections.get(tabId) ?? null;
 }
 
@@ -52,7 +62,9 @@ export function sendToTab(tabId: string, message: HostToContent): boolean {
 /** 让书页定位并（可选）闪烁高亮。返回 requestId；书页未就绪时返回 null。 */
 export function revealInTab(tabId: string, locator: PageLocator, highlight: boolean): number | null {
   const id = requestId();
-  return sendToTab(tabId, { type: "reveal", payload: { requestId: id, locator, highlight } }) ? id : null;
+  if (!sendToTab(tabId, { type: "reveal", payload: { requestId: id, locator, highlight } })) return null;
+  useTabs.getState().update(tabId, { revealing: true, revealSettledAt: 0 });
+  return id;
 }
 
 /**
@@ -83,6 +95,8 @@ export function isActiveTab(tabId: string): boolean {
  * 过期的 fork、跨书结果（从未交给任何标签的会话）也经这里释放，失败时同样提示。
  */
 export async function closeSession(session: string): Promise<void> {
+  if (releaseReader) await releaseReader(session);
+  forgetPositionSession(session);
   useBooks.getState().removeSession(session);
   try {
     await invokeCommand("close_session", { session });
@@ -93,32 +107,33 @@ export async function closeSession(session: string): Promise<void> {
   }
 }
 
-/** 加载目录（按 BookId 缓存）。 */
-export async function loadToc(tab: Tab) {
+// 完成的目录与关键词按书复用，加载中的请求只归发起它的会话所有。
+const loadingSessions = new WeakMap<object, string>();
+
+async function loadSitemap(tab: Tab, kind: "toc" | "index") {
   const books = useBooks.getState();
-  const st = books.data[tab.bookId]?.toc;
+  const st = books.data[tab.bookId]?.[kind];
   if (st && st.status !== "idle" && st.status !== "error") return;
-  books.setData(tab.bookId, "toc", { status: "loading" });
+  const loading = { status: "loading" } as const;
+  loadingSessions.set(loading, tab.session);
+  books.setData(tab.bookId, kind, loading);
+  const current = () => useBooks.getState().data[tab.bookId]?.[kind] === loading;
   try {
-    const sitemap = await invokeCommand("book_toc", { session: tab.session });
-    useBooks.getState().setData(tab.bookId, "toc", { status: "ready", value: treeFrom(sitemap) });
+    const sitemap = await invokeCommand(kind === "toc" ? "book_toc" : "book_index", { session: tab.session });
+    if (current()) books.setData(tab.bookId, kind, { status: "ready", value: treeFrom(sitemap) });
   } catch (e) {
-    useBooks.getState().setData(tab.bookId, "toc", { status: "error", code: errorCode(e) });
+    if (current()) books.setData(tab.bookId, kind, { status: "error", code: errorCode(e) });
   }
 }
 
+/** 加载目录（按 BookId 缓存）。 */
+export function loadToc(tab: Tab) {
+  return loadSitemap(tab, "toc");
+}
+
 /** 加载关键词索引（按 BookId 缓存）。 */
-export async function loadIndex(tab: Tab) {
-  const books = useBooks.getState();
-  const st = books.data[tab.bookId]?.index;
-  if (st && st.status !== "idle" && st.status !== "error") return;
-  books.setData(tab.bookId, "index", { status: "loading" });
-  try {
-    const sitemap = await invokeCommand("book_index", { session: tab.session });
-    useBooks.getState().setData(tab.bookId, "index", { status: "ready", value: treeFrom(sitemap) });
-  } catch (e) {
-    useBooks.getState().setData(tab.bookId, "index", { status: "error", code: errorCode(e) });
-  }
+export function loadIndex(tab: Tab) {
+  return loadSitemap(tab, "index");
 }
 
 function stripBook(locator: Locator): PageLocator {
@@ -150,6 +165,11 @@ interface BookTarget {
   locator?: Locator;
   query?: string | null;
   valid?: () => boolean;
+  /**
+   * 仅预览书籍主页的后台预加载：按实际打开的 session 绑定 `previewSession`，
+   * 用 `recordOpen: false` 打开，首次提交成功前排除重启快照。
+   */
+  preview?: boolean;
 }
 
 /** 用户主动选文件：先绑定实际文件，再在同一会话内解析该书的位置。失效位置保留默认页。 */
@@ -165,9 +185,19 @@ async function resumeFile(opened: OpenedBook, valid: () => boolean): Promise<Ope
   return validOpened(resumed, opened.info.book, false) ? resumed : opened;
 }
 
-/** 按 ID 打开时，连默认页重试也必须由宿主校验同一身份。 */
-async function openById(path: string, expectedBook: string, locator: Locator | null, exact: boolean, valid: () => boolean) {
-  const args = { path, expectedBook };
+/**
+ * 按 ID 打开时，连默认页重试也必须由宿主校验同一身份；书籍主页预载传 `recordOpen: false`
+ * 且在默认页重试时一并保留，避免污染书库的最近打开时间与位置。
+ */
+async function openById(
+  path: string,
+  expectedBook: string,
+  locator: Locator | null,
+  exact: boolean,
+  valid: () => boolean,
+  preview = false,
+) {
+  const args = preview ? { path, expectedBook, recordOpen: false } : { path, expectedBook };
   const request = async (target?: Locator) => {
     try {
       return await invokeCommand("open_book", target ? { ...args, locator: target } : args);
@@ -211,7 +241,7 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       if (expectedBook) {
         const locator = target.locator ?? (restore ? restore.locator : await hooksOpenLocator(expectedBook));
         if (!valid()) return null;
-        const result = await openById(path, expectedBook, locator, exact, valid);
+        const result = await openById(path, expectedBook, locator, exact, valid, Boolean(target.preview));
         if (!result) return null;
         opened = result;
       } else {
@@ -259,7 +289,7 @@ function openForTab(path: string, target: BookTarget, restore?: SavedTab): Promi
       }
       const tab = adoptOpened(opened, restore
         ? { newTab: true, activate: false, after: useTabs.getState().tabs.at(-1)?.id ?? null, highlight: false, home: restore.kind === "home" }
-        : { newTab: true, highlight: exact });
+        : { newTab: true, highlight: exact, ...(target.preview && { preview: true }) });
       if (!restore) void useLibrary.getState().refresh();
       return tab;
     } catch (e) {
@@ -299,13 +329,17 @@ export async function restoreBookTab(entry: SavedTab): Promise<Tab | null> {
 /** 登记新会话并在新标签中显示，或替换指定标签（换书：旧会话随即关闭）。 */
 export function adoptOpened(
   opened: OpenedBook,
-  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean },
+  opts: { newTab: boolean; replace?: Tab | null; activate?: boolean; after?: string | null; highlight?: boolean; home?: boolean; preview?: boolean },
 ): Tab {
   const s = useBooks.getState().addSession(opened);
   const locator = opened.locator;
+  const previewSession = opts.preview ? s.session : null;
   const tab = opts.home
-    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title })
-    : pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {});
+    ? makeTab({ kind: "home", session: s.session, bookId: s.bookId, title: s.info.title, previewSession })
+    : {
+        ...pageTabFor(s, locator ? { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: stripBook(locator), highlight: opts.highlight ?? true } } : {}),
+        previewSession,
+      };
   const tabs = useTabs.getState();
   if (!opts.newTab && opts.replace) {
     // 同一标签换书：新会话 → ContentFrame 以新的 key 换一个 iframe 元素（不同书不共享浏览上下文）。
@@ -319,7 +353,9 @@ export function adoptOpened(
     lastRecorded.delete(current.id);
     connections.get(current.id)?.invalidate();
     tabs.update(current.id, replaced);
-    if (current.session !== s.session) void closeSession(current.session);
+    if (current.session !== s.session) {
+      void waitForSessionPosition(current.bookId, current.session).then(() => closeSession(current.session));
+    }
     void loadToc(replaced);
     return replaced;
   }
@@ -340,8 +376,12 @@ export async function pickAndOpen(): Promise<boolean> {
 }
 
 /** 从书库、最近阅读和书切换器按身份打开。 */
-export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">) {
-  return openBookFile(book.file, { expectedBook: book.book });
+export function openLibraryBook(book: Pick<LibraryBook, "book" | "file">, opts: { valid?: () => boolean; preview?: boolean } = {}) {
+  return openBookFile(book.file, {
+    expectedBook: book.book,
+    ...(opts.valid && { valid: opts.valid }),
+    ...(opts.preview && { preview: true }),
+  });
 }
 
 /**
@@ -503,7 +543,13 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
   await (leaving ?? capturePosition(tab));
   if (!navigationCurrent()) return null;
-  callHooks("beforeNavigate", tab, { path, fragment, query: resolved.query, ...(target.historyDirection && { historyDirection: target.historyDirection }) });
+  callHooks("beforeNavigate", tab, {
+    path,
+    fragment,
+    query: resolved.query,
+    ...(reveal && !target.historyDirection && { reveal: reveal.locator }),
+    ...(target.historyDirection && { historyDirection: target.historyDirection }),
+  });
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {
@@ -530,6 +576,8 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     selection: null,
     scroll: null,
     error: null,
+    revealing: false,
+    revealSettledAt: 0,
     pendingReveal: target.reveal || fragment ? { path, locator, highlight } : null,
   }));
   return tabById(tab.id);
@@ -562,15 +610,51 @@ export async function closeTab(id: string): Promise<void> {
   const tab = tabById(id);
   if (!tab || tab.closing) return;
   useTabs.getState().update(id, { closing: true });
-  await capturePosition(tab);
+  if (releaseReader) await releaseReader(tab.session);
+  else await capturePosition(tab);
   const final = tabById(id);
   if (!final) return;
+  await waitForSessionPosition(final.bookId, final.session);
+  const latest = tabById(id);
+  if (!latest) return;
+  detachTab(id);
+  void closeSession(latest.session);
+}
+
+function detachTab(id: string) {
   useTabs.getState().remove(id);
   const conn = connections.get(id);
   if (conn) unregisterConnection(id, conn);
   lastRecorded.delete(id);
   forgetTab(id);
-  void closeSession(final.session);
+}
+
+/**
+ * 主动重新登记会撤销同书预载资格，移出、改址和路径被其他书占用也会使旧预载失效。
+ * 同步解绑以阻止旧页面、搜索或位置回执进入新会话。普通刷新和正式阅读的标签不受影响。
+ */
+export function watchPreviewRegistrations(): () => void {
+  return useLibrary.subscribe((s, prev) => {
+    if (s.revision === prev.revision) return;
+    const change = s.registration !== prev.registration ? s.registration : null;
+    for (const tab of useTabs.getState().tabs) {
+      if (!isPreviewTab(tab)) continue;
+      const file = sessionOf(tab)?.info.file;
+      const registered = libraryFile(tab.bookId);
+      const replaced = file && (change?.file === file || (registered && registered !== file));
+      if (tab.bookId !== change?.book && !replaced) continue;
+      detachTab(tab.id);
+      // 已完成的目录和索引按内容身份复用。在途请求绑定旧会话，不能压住下次加载。
+      const books = useBooks.getState();
+      for (const kind of ["toc", "index"] as const) {
+        const request = books.data[tab.bookId]?.[kind];
+        if (request?.status === "loading" && loadingSessions.get(request) === tab.session) {
+          books.setData(tab.bookId, kind, { status: "idle" });
+        }
+      }
+      void waitForSessionPosition(tab.bookId, tab.session, { registrationRevoked: true }).then(() => closeSession(tab.session));
+    }
+  });
 }
 
 export function switchToIndex(i: number) {
@@ -595,6 +679,8 @@ export function openDefaultPage(tabId: string) {
     path: null,
     fragment: null,
     pendingReveal: null,
+    revealing: false,
+    revealSettledAt: 0,
     error: null,
     position: null,
     selection: null,
@@ -610,6 +696,53 @@ export function confirmDocument(tab: Tab, readyPath: string, query: string | nul
   const path = entryPath(readyPath);
   if (pageUrl(s.contentBase, path) !== tab.docUrl.split("?", 1)[0]) return null;
   return pageUrl(s.contentBase, path, null, query);
+}
+
+/**
+ * 外壳切换（宽屏 ⇄ 手机）前调用：两套外壳各自放置阅读容器，切换后书页 iframe 重新加载。为每个书页标签记下当前的
+ * 语义位置（Locator，C9），新文档就绪时按它定位，字号与宽度改变后仍回到同一段落。
+ */
+export function prepareFramesForRemount() {
+  const tabs = useTabs.getState();
+  for (const tab of tabs.tabs) {
+    if (tab.kind !== "page" || tab.closing || !tab.path) continue;
+    const s = sessionOf(tab);
+    const pos = tab.position;
+    const locator: PageLocator | null = pos && pos.book === tab.bookId && pos.path === tab.path
+      ? stripBook(pos)
+      : tab.pendingReveal?.path === tab.path ? tab.pendingReveal.locator : tab.fragment ? { path: tab.path, fragment: tab.fragment } : null;
+    // 书页脚本可能已自行切换同路径查询串（或路径）：tab.docUrl 已确认最新文档，而 tab.url 仍是旧地址。
+    // 重挂前同步为已确认的文档地址（不含旧锚点，精确定位交由 pendingReveal），保留无/空/转义原始查询串。
+    let nextUrl = tab.url;
+    let nextDocUrl = tab.docUrl;
+    if (s) {
+      if (tab.docUrl && tab.docUrl.startsWith(s.contentBase)) {
+        nextUrl = tab.docUrl;
+      } else {
+        const hist = peekHistory(tab.id);
+        const query = hist && hist.session === tab.session && hist.current?.path === tab.path ? hist.current.query : null;
+        if (query === null || (isDocumentQuery(query) && !queryContainsSession(query, tab.session))) {
+          const rebuilt = pageUrl(s.contentBase, entryPath(tab.path), null, query);
+          if (rebuilt && rebuilt.startsWith(s.contentBase)) {
+            nextUrl = rebuilt;
+            nextDocUrl = rebuilt;
+          }
+        }
+      }
+    }
+    lastRecorded.delete(tab.id);
+    tabs.update(tab.id, {
+      url: nextUrl,
+      docUrl: nextDocUrl,
+      ready: false,
+      position: null,
+      scroll: null,
+      selection: null,
+      revealing: false,
+      revealSettledAt: 0,
+      pendingReveal: locator ? { path: tab.path, locator, highlight: false } : null,
+    });
+  }
 }
 
 /** 书页自己导航（不经主界面）或同路径重载：该标签的位置去重记录失效。 */
@@ -655,18 +788,26 @@ export async function openExternal(session: string, url: string, binding?: Frame
 
 // ───────────── 系统打开请求（文件关联、单实例、深链接） ─────────────
 
+/** 系统打开请求成功打开书后通知外壳（手机外壳据此进入阅读页）。宽屏外壳不需要。 */
+let openedExternally: (() => void) | null = null;
+
+export function onExternalOpen(fn: (() => void) | null) {
+  openedExternally = fn;
+}
+
 export async function handleOpenRequests() {
   const requests = await invokeCommand("take_open_requests");
   for (const r of requests) {
     if (r.type === "rejected") {
       notify(i18n.t(`errors.open.${r.error.code}`, { defaultValue: i18n.t("errors.open.default") }), "danger");
     } else if (r.type === "file") {
-      await openBookFile(r.path);
+      if (await openBookFile(r.path)) openedExternally?.();
     } else {
       await useLibrary.getState().refresh();
       const book = useLibrary.getState().books.find((b) => b.book === r.locator.book);
-      if (book) await openBookFile(book.file, { expectedBook: book.book, locator: r.locator });
-      else notify(i18n.t("errors.deepLinkMissing"));
+      if (book) {
+        if (await openBookFile(book.file, { expectedBook: book.book, locator: r.locator })) openedExternally?.();
+      } else notify(i18n.t("errors.deepLinkMissing"));
     }
   }
 }

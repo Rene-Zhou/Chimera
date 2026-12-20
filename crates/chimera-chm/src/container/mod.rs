@@ -90,7 +90,7 @@ pub struct Limits {
     pub max_concurrent_read_bytes: u64,
     /// 并行预取的线程数，None 自动检测，最多 8 个。0 或 1 关闭预取。
     pub prefetch_workers: Option<usize>,
-    /// LZX 解压块 LRU 缓存的块数（性能参数，不是安全上限）。
+    /// LZX 解压块 LRU 缓存的块数。默认移动端 32 块，桌面端 128 块。
     pub cache_blocks: usize,
 }
 
@@ -107,7 +107,11 @@ impl Default for Limits {
             max_extra_decode_bytes: 4 * 1024 * 1024,
             max_concurrent_read_bytes: 512 * 1024 * 1024,
             prefetch_workers: None,
-            cache_blocks: 128,
+            cache_blocks: if cfg!(any(target_os = "android", target_os = "ios")) {
+                32
+            } else {
+                128
+            },
         }
     }
 }
@@ -117,6 +121,9 @@ impl Default for Limits {
 /// 由纯 Rust 的 [`Container`] 实现，也由 `chimera-testkit` 中的 chmlib 参考读取器实现，
 /// 两者必须对同一文件给出逐字节相同的结果（差分测试）。实现必须线程安全。
 pub trait ContainerRead: Send + Sync {
+    /// 释放可重建的解压缓存，保留打开的容器和条目。没有此类缓存的实现无需处理。
+    fn clear_cache(&self) {}
+
     /// 全部条目，按 `(path 的字节序, raw_path 的字节序)` 排序（两个原始名有损解码成同一 `path` 时，
     /// 以 `raw_path` 决胜）。在打开时排序一次，之后**下标稳定**，可作为条目的标识
     /// （`chimera_content::path::PathIndex` 返回的就是这个下标）。
@@ -174,6 +181,13 @@ impl Container {
         })
     }
 
+    /// 释放已缓存的 LZX 块和顺序解码状态。条目仍然有效，读取时按需重新解压。
+    pub fn clear_cache(&self) {
+        if let Some(compressed) = &self.compressed {
+            compressed.clear_cache();
+        }
+    }
+
     fn read_entry(&self, entry: &Entry, range: Range<u64>, full: bool) -> Result<Vec<u8>> {
         // Entry 的字段公开，先验证它确实来自本目录（包括同名条目）。
         if !self.directory.contains(entry) {
@@ -224,6 +238,10 @@ impl Drop for Reservation<'_> {
 }
 
 impl ContainerRead for Container {
+    fn clear_cache(&self) {
+        Container::clear_cache(self);
+    }
+
     fn entries(&self) -> &[Entry] {
         &self.directory.entries
     }
@@ -259,6 +277,27 @@ mod tests {
             offset: 0,
             length: 0,
         }
+    }
+
+    #[test]
+    fn clearing_lzx_cache_preserves_the_default_page() {
+        let fixture = chimera_testkit::built_fixtures("chmcmd")
+            .unwrap()
+            .into_iter()
+            .find(|fixture| fixture.case() == "basic-utf8")
+            .unwrap();
+        let expected = fixture.expected().unwrap();
+        let path = &expected.system.default_topic;
+        let book = crate::Chm::open_path(fixture.chm_path()).unwrap();
+        let entry = book.container().entry(path).unwrap();
+        assert_eq!(entry.section, Section::Compressed);
+        let page = book.container().read(entry).unwrap();
+        assert_eq!(
+            page,
+            std::fs::read(fixture.source_dir().join(&expected.files[path])).unwrap()
+        );
+        book.clear_cache();
+        assert_eq!(book.container().read(entry).unwrap(), page);
     }
 
     #[test]

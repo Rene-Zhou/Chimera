@@ -5,7 +5,8 @@
  * `appearance.mode`、`appearance.scheme`、`appearance.customSchemes`、`reading.pageScheme`、
  * `reading.defaults`（字体、字号、行高、行宽、优化排版；WP2.5 读取后经 `buildThemePayload()` 下发书页）、
  * `ui.language`、`toc.autoReveal`（C8 开关）、`layout.panels`、`reading.zoom`（书页缩放百分比）、
- * `session.tabs`（重启后恢复的标签，见 reader/restore.ts）、`onboarding.v1Import`（v1 导入引导的结果）。
+ * `session.tabs`（重启后恢复的标签，见 reader/restore.ts）、`onboarding.v1Import`（v1 导入引导的结果）、
+ * `phone.recentPages`（手机外壳的最近页面记录，见 state/recent.ts）。
  * 读取时逐项校验，非法值回退默认值（设置库也可能含 v1 导入或旧版本写入的键）。
  *
  * WP2.4 曾用 `bookmarks.notes`、`toc.expanded` 暂存书签备注与目录展开状态；WP2.2b 契约提供了
@@ -17,6 +18,7 @@ import {
   defaultReadingSettings,
   isCustomSchemeId,
   isHex6,
+  layout,
   presetSchemeIds,
   presetSchemes,
   readingSchemeIds,
@@ -65,7 +67,25 @@ export interface Settings {
   sessionTabs: SavedTabs | null;
   /** v1 导入引导：`done` 已导入，`dismissed` 用户选择暂不导入，null 未询问。 */
   v1Import: "done" | "dismissed" | null;
+  /** 最近页面记录（手机外壳的“最近页面”，见 state/recent.ts）。 */
+  recentPages: SavedRecentPage[];
 }
+
+/** 一条最近页面记录：BookId、Locator 写法的路径、原始查询串、标题、上级章节与停留位置（不含会话凭证）。 */
+export interface SavedRecentPage {
+  book: string;
+  path: string;
+  /** 原始查询串（不含问号）；null 表示无查询。 */
+  query: string | null;
+  title: string;
+  section: string[];
+  locator: Locator | null;
+  /** 最近一次显示的时间（毫秒）。 */
+  at: number;
+}
+
+/** 最近页面上限（DESIGN §10 决定 3）。 */
+export const MAX_RECENT_PAGES = layout.phone.recentPagesMax;
 
 /** 重启后恢复的标签：书文件路径、BookId 与阅读位置（不含任何会话凭证）。 */
 export interface SavedTab {
@@ -97,6 +117,7 @@ export const SETTING_KEYS = {
   zoom: "reading.zoom",
   sessionTabs: "session.tabs",
   v1Import: "onboarding.v1Import",
+  recentPages: "phone.recentPages",
 } as const satisfies Record<keyof Settings, string>;
 
 const { pageScheme: _omit, ...readingDefaults } = defaultReadingSettings;
@@ -113,6 +134,7 @@ export const defaultSettings: Settings = {
   zoom: ZOOM_DEFAULT,
   sessionTabs: null,
   v1Import: null,
+  recentPages: [],
 };
 
 /** 旧设置键（WP2.4），只用于迁移。 */
@@ -211,7 +233,31 @@ export function parseSettings(raw: JsonObject): Settings {
   s.sessionTabs = parseSavedTabs(raw[k.sessionTabs]);
   const v1 = raw[k.v1Import];
   if (v1 === "done" || v1 === "dismissed") s.v1Import = v1;
+  s.recentPages = parseRecentPages(raw[k.recentPages]);
   return s;
+}
+
+/** 解析最近页面记录（逐项校验，非法项与重复项丢弃）。 */
+export function parseRecentPages(v: unknown): SavedRecentPage[] {
+  if (!Array.isArray(v)) return [];
+  const out: SavedRecentPage[] = [];
+  const seen = new Set<string>();
+  for (const raw of v.slice(0, MAX_RECENT_PAGES)) {
+    if (!isObj(raw) || typeof raw.book !== "string" || !BOOK_ID.test(raw.book)) continue;
+    if (typeof raw.path !== "string" || !raw.path.startsWith("/") || raw.path.length > 1024) continue;
+    const query = raw.query === null || raw.query === undefined ? null : isDocumentQuery(raw.query) ? raw.query : undefined;
+    if (query === undefined) continue;
+    const title = typeof raw.title === "string" ? raw.title.slice(0, 600) : "";
+    const section = Array.isArray(raw.section) ? raw.section.filter((x): x is string => typeof x === "string").slice(0, 16).map((x) => x.slice(0, 300)) : [];
+    const locator = raw.locator == null ? null : parseLocator(raw.locator, raw.book);
+    if (locator && locator.path !== raw.path) continue;
+    const at = typeof raw.at === "number" && Number.isFinite(raw.at) && raw.at > 0 ? raw.at : 0;
+    const key = JSON.stringify([raw.book, raw.path, query]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ book: raw.book, path: raw.path, query, title, section, locator, at });
+  }
+  return out;
 }
 
 const BOOK_ID = /^[0-9a-f]{64}$/;
@@ -277,13 +323,19 @@ let saving: Promise<void> | null = null;
 let queuedTabs: Json | undefined;
 const tabWrites = new Set<Promise<void>>();
 
+// 即使合并已在 save 到达前完成，也不能把尚未写入的快照报告为成功。
+const failedKeys = new Set<string>();
+let latestTabs: Promise<void> | null = null;
+
 function sendTabs() {
   if (queuedTabs === undefined) return;
   const patch = { [SETTING_KEYS.sessionTabs]: queuedTabs };
   queuedTabs = undefined;
-  const write = invokeCommand("settings_merge", { patch }).catch(() => {
-    // 存储失败保留本地选择，后续快照仍可提交。
-  }).then(() => { tabWrites.delete(write); });
+  const write: Promise<void> = invokeCommand("settings_merge", { patch }).then(
+    () => { if (latestTabs === write) failedKeys.delete(SETTING_KEYS.sessionTabs); },
+    () => { if (latestTabs === write) failedKeys.add(SETTING_KEYS.sessionTabs); },
+  ).finally(() => { tabWrites.delete(write); });
+  latestTabs = write;
   tabWrites.add(write);
 }
 
@@ -293,7 +345,7 @@ export function persistRaw(key: string, value: Json) {
 }
 
 /** 等待本窗口的偏好与标签快照提交。 */
-export async function flushSettings(): Promise<void> {
+export async function flushSettings(): Promise<boolean> {
   if (flushTimer) clearTimeout(flushTimer);
   flushTimer = null;
   while (saving || pending.size || queuedTabs !== undefined || tabWrites.size) {
@@ -301,12 +353,14 @@ export async function flushSettings(): Promise<void> {
     if (!saving && pending.size) {
       const patch: JsonObject = Object.fromEntries(pending);
       pending.clear();
-      saving = invokeCommand("settings_merge", { patch }).catch(() => {
-        // 存储失败保留当前窗口的本地选择。
-      }).then(() => { saving = null; });
+      saving = invokeCommand("settings_merge", { patch }).then(
+        () => { for (const key of Object.keys(patch)) failedKeys.delete(key); },
+        () => { for (const key of Object.keys(patch)) failedKeys.add(key); },
+      ).finally(() => { saving = null; });
     }
     await Promise.all([saving, ...tabWrites]);
   }
+  return failedKeys.size === 0;
 }
 
 function macWindow() {

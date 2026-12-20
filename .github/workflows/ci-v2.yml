@@ -52,21 +52,22 @@ jobs:
       - name: 检查格式
         if: matrix.os == 'ubuntu-latest'
         run: cargo fmt --all --check
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 构建内容桥接脚本
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @chimera/bridge build
       - name: 运行 Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: 运行测试
         run: cargo test --workspace
-      - uses: pnpm/action-setup@v4
-        if: matrix.os == 'ubuntu-latest'
-      - uses: actions/setup-node@v5
-        if: matrix.os == 'ubuntu-latest'
-        with:
-          node-version: 24
-          cache: pnpm
       - name: 测试正式配置
         if: matrix.os == 'ubuntu-latest'
         run: |
-          pnpm install --frozen-lockfile
           pnpm build
           TAURI_CONFIG="$(cat app/src-tauri/tauri.release.conf.json)" cargo test --release -p chimera-app
 
@@ -81,6 +82,13 @@ jobs:
           cache: pnpm
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
+      - name: 校验桌面与移动阅读器 IPC 契约
+        run: |
+          pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler \
+            ../ipc/contract.test.ts ../ipc/mobile-reader.test.ts
+          node --test app/ipc/commands.test.mjs app/ipc/mobile-reader.test.mjs
+      - name: Android CI 离线回归
+        run: bash tools/mobile-ci/test-android.sh
       - name: 安装 Playwright 浏览器
         run: pnpm --filter @chimera/bridge exec playwright install --with-deps chromium webkit
       - name: Lint
@@ -89,6 +97,81 @@ jobs:
         run: pnpm typecheck
       - name: 测试
         run: pnpm test
+      - name: 移动阅读器独立检查与双浏览器测试
+        shell: bash
+        run: |
+          # pnpm test 已构建 bridge，移动阅读器不属于 pnpm workspace。
+          test -s app/bridge/dist/_chimera/bridge.js
+          cd app/mobile-reader
+          bin=../bridge/node_modules/.bin
+          "$bin/oxlint" --deny-warnings www/reader.js tests playwright.config.ts
+          "$bin/tsc" --noEmit -p tsconfig.json
+          export PLAYWRIGHT_JUNIT_OUTPUT_FILE="$RUNNER_TEMP/reader.xml"
+          "$bin/playwright" test -c playwright.config.ts --forbid-only --workers=1 \
+            --output "$RUNNER_TEMP/reader" --reporter=list,junit
+          python3 ../../tools/mobile-ci/check-tests.py reader "$PLAYWRIGHT_JUNIT_OUTPUT_FILE"
+      - name: 移动性能工具单元测试
+        shell: bash
+        run: |
+          PYTHON_COLORS=0 python3 -B -m unittest discover -s tools/mobile-perf -v 2>&1 | tee "$RUNNER_TEMP/perf.log"
+          grep -E '^Ran [1-9][0-9]* tests? ' "$RUNNER_TEMP/perf.log"
+          grep -qE '\.\.\. ok$' "$RUNNER_TEMP/perf.log"
+
+  mobile:
+    name: 移动构建 (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Android
+            os: ubuntu-24.04
+          - platform: iOS
+            os: macos-26
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CHIMERA_STATE_DIR: ${{ github.workspace }}/target/mobile-state
+      CHIMERA_CACHE_DIR: ${{ github.workspace }}/target/mobile-cache
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - name: 安装仓库固定的工具链与前端依赖
+        run: |
+          rustup toolchain install --no-self-update
+          pnpm install --frozen-lockfile
+      - name: 缓存 Android 公共 Gradle 依赖
+        if: matrix.platform == 'Android'
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-2.*
+          key: >-
+            android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}-${{
+            hashFiles('app/src-tauri/gen/android/**/*.gradle', 'app/src-tauri/gen/android/**/*.gradle.kts', 'app/src-tauri/gen/android/gradle.properties', 'Cargo.lock') }}
+          restore-keys: |
+            android-gradle-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('app/src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties') }}-
+      - name: Android ARM64 普通调试 APK 与 JVM 单元测试
+        if: matrix.platform == 'Android'
+        run: bash tools/mobile-ci/android.sh
+      - name: iOS ARM64 模拟器与真机未签名归档
+        if: matrix.platform == 'iOS'
+        env:
+          DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+        run: bash tools/mobile-ci/ios.sh
+      - name: 确认构建未改写依赖锁
+        run: git diff --exit-code -- Cargo.lock pnpm-lock.yaml
 
   app-smoke:
     strategy:
@@ -117,11 +200,9 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm --filter @chimera/bridge build
-      - name: 校验 IPC 契约
+      - name: 测试冒烟外壳
         if: matrix.os == 'ubuntu-latest'
-        run: |
-          pnpm --filter @chimera/bridge exec tsc --strict --noEmit --target ES2022 --module ESNext --moduleResolution Bundler ../ipc/contract.test.ts
-          node --test app/ipc/commands.test.mjs app/src-tauri/tests/placeholder-shell.test.mjs
+        run: node --test app/src-tauri/tests/placeholder-shell.test.mjs
       - name: 构建冒烟程序
         run: cargo build -p chimera-app --features smoke
       - name: macOS 和 Linux WebView 冒烟

@@ -22,6 +22,8 @@ interface BookmarksState {
   remove(id: number, book: string): Promise<boolean>;
   /** 修改备注（空字符串清空）。成功时更新本地列表。 */
   setNote(id: number, book: string, note: string): Promise<boolean>;
+  /** 修改名称（去掉首尾空白后不能为空，至多 1024 个字符）。成功时更新本地列表。 */
+  rename(id: number, book: string, title: string): Promise<boolean>;
   /** 清空缓存（v1 导入之后）。 */
   reset(): void;
 }
@@ -91,6 +93,17 @@ export const useBookmarks = create<BookmarksState>((set, get) => ({
         }),
       },
     }));
+    return true;
+  },
+  async rename(id, book, title) {
+    const text = [...title.trim()].slice(0, 1024).join("");
+    if (!text) return false;
+    try {
+      await invokeCommand("bookmark_update", { id, patch: { title: text } });
+    } catch {
+      return false;
+    }
+    set((s) => ({ byBook: { ...s.byBook, [book]: (s.byBook[book] ?? []).map((b) => (b.id === id ? { ...b, title: text } : b)) } }));
     return true;
   },
   reset() {

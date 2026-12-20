@@ -4,25 +4,26 @@
 
 ## v2 工具链(Rust + Tauri v2)
 
-| 工具 | 用途 | 现状(2026-12-12) |
+| 工具 | 用途 | 现状(2026-12-19) |
 |---|---|---|
-| rustup / rustc / cargo 1.98.1 | Rust workspace | ✅ 已安装 |
+| rustup / rustc / cargo 1.98.1 | Rust workspace（含 iOS/Android 目标） | ✅ 已安装 |
 | Node 26 + pnpm 11 | 前端 `app/ui`、bridge | ✅ 已安装 |
-| Tauri CLI | 桌面构建 | 打包版本及参数见[发布说明](RELEASE_V2.md) |
+| Tauri CLI 2.13.0 | 桌面与移动端构建 | 通过 `pnpm dlx @tauri-apps/cli@2.13.0` 调用 |
 | fpc(含 `chmcmd`、`chmls`) | 编译和检查 A 层样本 | ✅ 已安装(Homebrew) |
 | `7zz` | 解包 CHM(排查问题、构建金标时查看内容) | ✅ 已安装 |
 | HTML Help Workshop `hhc.exe` | 另一种样本编译器 | 仅在 CI Windows runner 上使用 |
-| 完整 Xcode | iOS 构建(Tauri iOS 需要 xcodebuild) | ❌ 仅 CLT,第 4 阶段前安装 |
-| JDK 17+、Android SDK/NDK | Android 构建 | ❌ 缺失,第 4 阶段前安装 |
-| cargo-fuzz(nightly) | 解析器模糊测试 | ⏳ WP1.1 时安装 |
+| 完整 Xcode 27.3（27C47）+ XcodeGen | iOS/iPadOS 构建与模拟器验证 | ✅ 已安装，构建前 `source ~/.local/share/chimera/dev-env/ios.sh` |
+| OpenJDK 21、Android SDK 37 / NDK 28.2 | Android 构建与 AVD 验证 | ✅ 已安装，构建前 `source ~/.local/share/chimera/dev-env/android.sh` |
+| cargo-fuzz(nightly) | 解析器模糊测试 | 按需安装 |
 
 在仓库根目录安装依赖、验收并运行桌面调试版。真实 WebView 冒烟步骤见[桌面外壳说明](../app/src-tauri/README.md)。
 
 ```bash
 pnpm install --frozen-lockfile
+pnpm --filter @chimera/bridge build   # 新 worktree 跑 Rust 测试前须先生成 bridge.js
 pnpm --filter @chimera/bridge exec playwright install chromium webkit
 cargo fmt --check
-cargo clippy --workspace -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace            # 基准书测试按文件存在门控
 pnpm lint
 pnpm typecheck
@@ -36,6 +37,22 @@ cargo run -p chimera-app
 - `CHIMERA_BENCHMARK_CHM`:基准书路径(默认 `fixtures/corpus-c/DND.26.09.13.chm`;注意 v1 的 Swift 测试仍然读取 `~/Downloads/DND.26.09.13.chm`)
 - `CHIMERA_CORPUS_B`:B 层下载缓存目录;`CHIMERA_CORPUS_C`:C 层私有书目录(默认 `fixtures/corpus-c/`,已 gitignore;**在 worktree 中必须用绝对路径指向主仓库的这个目录**,见 [CHM_COMPAT](CHM_COMPAT.md) §1.4)
 - `CHIMERA_STATE_DIR`:隔离状态目录(沿用 v1 语义,冒烟/测试用)
+
+### 移动端快速构建与自测
+
+```bash
+# iOS（模拟器与真机未签名归档 + 校验）
+source ~/.local/share/chimera/dev-env/ios.sh
+tools/mobile-ios/prepare.sh
+(cd app/src-tauri && pnpm dlx @tauri-apps/cli@2.13.0 ios build --ci --debug --no-sign --archive-only --target aarch64-sim)
+
+# Android（ARM64 调试 APK + JVM 单测）
+source ~/.local/share/chimera/dev-env/android.sh
+(cd app && WRY_ANDROID_LIBRARY=chimera_app_lib pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk)
+(cd app/src-tauri/gen/android && ./gradlew --no-watch-fs :app:testArm64DebugUnitTest)
+```
+
+详细步骤见 [iOS 工程说明](../tools/mobile-ios/README.md) 与 [Android 工程说明](../tools/mobile-android/README.md)。
 
 > ⚠️ 下文 v1 的「LaunchServices 卫生」规则同样适用于 v2:调试包必须使用 `io.github.rene.chimera.debug` 之类的独立 bundle id,且不声明 `.chm` 文档类型;只有正式发布包才使用 `io.github.rene.chimera`。
 

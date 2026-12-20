@@ -312,7 +312,11 @@ fn store_path_conflict_closes_only_the_provisional_session() {
     assert_rejected(&state, &a.id, || {
         finish_open(
             &state,
-            &provisional,
+            Opening {
+                session: &provisional,
+                permit: 0.into(),
+                source: None,
+            },
             a.info()?,
             a.default_page()?,
             None,

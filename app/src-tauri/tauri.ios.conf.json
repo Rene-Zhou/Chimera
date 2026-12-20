@@ -1,0 +1,8 @@
+{
+  "version": "0.1.0",
+  "identifier": "io.github.rene.chimera.debug",
+  "bundle": {
+    "iOS": { "minimumSystemVersion": "17.0" },
+    "fileAssociations": []
+  }
+}

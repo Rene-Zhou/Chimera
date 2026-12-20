@@ -15,14 +15,20 @@
 import { BRIDGE_PROTOCOL_VERSION, type ContentToHost, type HostToContent, type PageLocator } from "../../../bridge/protocol";
 import { parseContentMessage } from "./validate";
 
+/** 标签对当前文档的操作。原生视图与 iframe 共用同一份绑定和消息处理。 */
+export type ContentConnection = Pick<FrameConnection,
+  "isReady" | "isClosed" | "currentGeneration" | "send" | "requestPosition" | "invalidate" | "close">;
+
 export interface FrameBinding {
+  /** 原生父页负责初始定位。自行重载时不重复定位或查找。 */
+  readonly native?: { initialReveal: boolean; reload: boolean };
   readonly tabId: string;
   readonly bookId: string;
   readonly session: string;
   /** 加载代次：每次 load 与主界面发起的导航都递增。 */
   readonly generation: number;
   /** 发出消息的连接实例（iframe 元素换掉后是另一个实例）。 */
-  readonly connection: FrameConnection;
+  readonly connection: ContentConnection;
 }
 
 export type MessageHandler = (message: ContentToHost, binding: FrameBinding) => void;

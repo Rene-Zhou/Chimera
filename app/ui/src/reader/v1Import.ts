@@ -1,5 +1,6 @@
 /**
- * v1 数据导入引导：首次启动（尚未询问过、书库为空、macOS——v1 只有 macOS 版）时询问是否从 Chimera v1
+ * v1 数据导入引导：首次启动（尚未询问过、书库为空、桌面 macOS——v1 只有 macOS 桌面版；iOS、iPadOS 与
+ * Android 按运行平台排除，不按屏幕宽度判断）时询问是否从 Chimera v1
  * 导入书库、书签与阅读位置；用户确认后调用 `import_v1`（只由这里的用户操作触发），显示结果。
  * 设置“通用”中可以再次打开。
  *
@@ -8,7 +9,7 @@
  */
 import { create } from "zustand";
 import { errorCode, invokeCommand, type ImportReport } from "../ipc/client";
-import { isMac } from "../lib/platform";
+import { isDesktopMac } from "../lib/platform";
 import { useBookmarks } from "../state/bookmarks";
 import { useLibrary } from "../state/library";
 import { flushSettings, useSettings } from "../state/settings";
@@ -26,13 +27,14 @@ interface V1ImportState {
 
 export const useV1Import = create<V1ImportState>(() => ({ open: false, phase: "ask", report: null, error: null, firstRun: false }));
 
-/** 设置中“从 v1 导入…”。 */
+/** 设置中“从 v1 导入…”（只在桌面 macOS 提供入口）。 */
 export function openV1Import() {
+  if (!isDesktopMac()) return;
   useV1Import.setState({ open: true, phase: "ask", report: null, error: null, firstRun: false });
 }
 
 /** 首次启动：满足条件时弹出引导。 */
-export function maybePromptV1Import(mac = isMac()): boolean {
+export function maybePromptV1Import(mac = isDesktopMac()): boolean {
   const s = useSettings.getState();
   if (!mac || s.v1Import !== null) return false;
   const lib = useLibrary.getState();

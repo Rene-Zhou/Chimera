@@ -1,6 +1,7 @@
 /**
- * 应用入口组件：启动时读取设置与书库、轮询系统打开请求，应用外观与语言，注册全局快捷键。
- * 外壳选择（DESIGN §5.1 `shellFor`）：本阶段只有宽屏外壳；手机外壳（shell-phone）在第 4 阶段实现。
+ * 应用入口组件：启动时读取设置与书库、轮询系统打开请求，应用外观与语言，注册全局快捷键与系统返回。
+ * 外壳选择（DESIGN §5.1 `shellFor(width, height)`，state/shell.ts）：手机外壳（shell-phone）或宽屏外壳（shell-wide）。
+ * 两套外壳共用 state/；切换前为书页记下语义位置（书页在新外壳的阅读容器中重新加载后回到同一段落）。
  */
 import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
@@ -10,6 +11,8 @@ import { SettingsDialog } from "../components/SettingsDialog";
 import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
 import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client";
+import { installNativeReader } from "../reader/native";
+import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from "../reader/surface";
 import { installReader, startReader } from "../reader";
 import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
@@ -23,7 +26,14 @@ import { cancelDraft } from "../state/schemeDraft";
 import { finishPreferences } from "./desktop";
 import { notify, useUi } from "../state/ui";
 import { WideShell } from "../shell-wide/WideShell";
+import { PhoneShell } from "../shell-phone/PhoneShell";
+import { useOccluder } from "../components/ReadingSurface";
+import { prepareFramesForRemount } from "../state/actions";
+import { watchRecent } from "../state/recent";
+import { useShell, watchShell } from "../state/shell";
+import { useV1Import } from "../reader/v1Import";
 import { applyAppearance } from "./appearance";
+import { watchSystemBack } from "./back";
 
 const OPEN_POLL_MS = 500;
 
@@ -118,18 +128,68 @@ function useReader() {
   useEffect(() => installReader(), []);
 }
 
+/** 外壳选择、最近页面与系统返回（两套外壳共用）。 */
+function useShellSelection() {
+  const shell = useShell((s) => s.shell);
+  useEffect(() => watchShell(nativeReader ? undefined : prepareFramesForRemount), []);
+  useEffect(() => watchRecent(), []);
+  useEffect(() => watchSystemBack(), []);
+  useEffect(() => {
+    document.documentElement.dataset.shell = shell;
+  }, [shell]);
+  return shell;
+}
+
+/** 覆盖阅读区域的对话框与浮层（reader/surface.ts），供原生阅读视图隐藏正文。 */
+function useGlobalOccluders() {
+  const settings = useUi((s) => s.settings !== null);
+  const palette = useUi((s) => s.palette);
+  const klink = useUi((s) => s.klink !== null);
+  const overlay = useLayout((s) => s.overlay);
+  const v1 = useV1Import((s) => s.open);
+  const shell = useShell((s) => s.shell);
+  useOccluder("app.settings", settings ? "dialog" : null);
+  useOccluder("app.palette", palette ? "palette" : null);
+  useOccluder("app.klink", klink ? "dialog" : null);
+  useOccluder("app.v1import", v1 ? "dialog" : null);
+  useOccluder("wide.overlay", shell === "wide" && overlay ? "panel" : null);
+}
+
 function ReaderApp() {
+  const { t } = useTranslation();
   useReader();
   useBootstrap();
   usePanelPersistence();
   useKeyboard();
+  useGlobalOccluders();
+  const shell = useShellSelection();
+  useEffect(installNativeReader, []);
+  const canCover = useCanCover();
+  // 阅读区域可见时由阅读容器在正文位置提示，这里只在书库、主页等界面保留入口。
+  const surfaceVisible = useReadingSurface((s) => s.visible);
+  // 注销失联时宿主尚未确认移除，其他界面仍须等待隐藏回执，只能在这里提供重新加载。
+  const stalled = useReadingSurface((s) => s.stalled);
   return (
     <>
-      <WideShell />
-      <CommandPalette />
-      <SettingsDialog />
-      <KlinkDialog />
-      <V1ImportDialog />
+      {readerUnavailable && !surfaceVisible && (
+        <div className="native-retry" role="alert" data-testid="native-unavailable">
+          <span>{t("nativeReader.unavailable")}</span>
+          <button className="btn" onClick={() => location.reload()}>{t("nativeReader.reload")}</button>
+        </div>
+      )}
+      {nativeReader && stalled && !surfaceVisible && (
+        <div className="native-retry" role="alert" data-testid="native-stalled">
+          <span>{t("nativeReader.stalled")}</span>
+          <button className="btn" onClick={() => location.reload()}>{t("nativeReader.reload")}</button>
+        </div>
+      )}
+      {shell === "phone" ? <PhoneShell /> : <WideShell />}
+      {canCover && <>
+        <CommandPalette />
+        <SettingsDialog />
+        <KlinkDialog />
+        <V1ImportDialog />
+      </>}
       <Toast />
     </>
   );

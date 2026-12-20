@@ -1,0 +1,7 @@
+body { margin: 0; color: white; font: bold 16px sans-serif; }
+label, span { position: fixed; inset: 0; }
+span { display: grid; place-items: end center; padding: 12px; background: #365171; }
+input:checked + span { background: #765083; }
+input:checked + span::after { content: "WRY · ON"; }
+input:checked + span { font-size: 0; }
+input:checked + span::after { font-size: 16px; }

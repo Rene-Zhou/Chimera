@@ -4,6 +4,7 @@
  *
  * 用不依赖额外组件库的轻量弹层：Esc 或点击外部关闭，关闭后焦点回到 Aa 按钮（DESIGN §6）。
  */
+import { useReaderPopup } from "../components/ReadingSurface";
 import { openSettings } from "../app/desktop";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -19,7 +20,7 @@ import { useSystemDarkValue } from "./theme";
 
 export function ReadingButton() {
   const { t } = useTranslation();
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useReaderPopup("wide.reading");
   const button = useRef<HTMLButtonElement>(null);
   const close = (restoreFocus: boolean) => {
     setOpen(false);

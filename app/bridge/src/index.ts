@@ -5,9 +5,9 @@ import { clipped, pagePath } from "./input";
 import { gestures, navigation } from "./events";
 import { headings, position, resolve, selected } from "./locator";
 import {
-  all, cancel, disconnectResize, intoView, later, listen, listenOn, messageData, messagePorts, messageSource,
-  nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
-  clientHeightOf, scrollHeightOf, scrollTopOf,
+  all, cancel, cancelFrame, disconnectResize, holdAnimation, intoView, later, listen, listenOn, messageData, messagePorts,
+  messageSource, nextFrame, now, observeResize, reducedMotion, removeAttr, sendPort, setAttr, startPort, stop,
+  transitionsOf, clientHeightOf, scrollHeightOf, scrollTopOf,
 } from "./native";
 import { matches } from "./search";
 import { markMatches, textIndex } from "./text";
@@ -138,16 +138,49 @@ for (const name of ["touchstart", "pointerdown", "keydown"]) {
 listen("load", realign, true);
 listenOn.call(document.fonts, "loadingdone", realign);
 
+/** 静置后淡出的时长，与主界面书页主题中的过渡一致；书页样式拉长过渡时最多等到 {@link MAX_FADE_MS}。 */
+const FADE_MS = 1600;
+const MAX_FADE_MS = 2400;
+/** 淡出的过渡属性：命中标记淡出轮廓，其他目标淡出底色。 */
+const FADE_PROPERTIES = ["outline-color", "background-color"] as const;
+/**
+ * 单帧最多计入的显示时长。书页暂停渲染时（待显示的 iframe 在视口外、后台窗口、渲染卡顿）定时器照常触发但没有帧，
+ * 按挂钟切换和撤销会让淡出一帧都没画出就结束。静置与淡出因此都按实际渲染的帧计时，并由此推进淡出过渡。
+ */
+const MAX_FRAME_MS = 100;
+
 let clearFlash: (() => void) | undefined;
 function flash(el: Element) {
   const original = el.getAttribute(attr.flash);
   setAttr.call(el, attr.flash, "");
   const hold = reducedMotion.matches ? 1200 : 700;
-  const fade = later(() => setAttr.call(el, attr.flash, "done"), hold);
-  const finish = later(() => clearFlash?.(), hold + 1600);
+  let shown = 0, last = -1, frame = 0, fading = false, fade = FADE_MS, drive = Boolean(transitionsOf);
+  const tick = (time: number) => {
+    if (last >= 0) shown += Math.min(Math.max(0, time - last), MAX_FRAME_MS);
+    last = time;
+    if (!fading && shown >= hold) {
+      fading = true;
+      setAttr.call(el, attr.flash, "done");
+    }
+    if (fading) {
+      const elapsed = shown - hold;
+      // 不支持（或无法操作）Web Animations 时过渡按挂钟自行播放，仍按渲染时长撤销。
+      if (drive) {
+        try {
+          const transitions = transitionsOf!(el, FADE_PROPERTIES);
+          if (transitions.length) fade = Math.min(MAX_FADE_MS, Math.max(...transitions.map(t => t.duration)));
+          for (const t of transitions) holdAnimation(t.animation, Math.min(elapsed, t.duration));
+        } catch {
+          drive = false;
+        }
+      }
+      if (elapsed >= fade) return clearFlash?.();
+    }
+    frame = nextFrame(tick);
+  };
+  frame = nextFrame(tick);
   clearFlash = () => {
-    cancel(fade);
-    cancel(finish);
+    cancelFrame(frame);
     if (original === null) removeAttr.call(el, attr.flash);
     else setAttr.call(el, attr.flash, original);
     clearFlash = undefined;

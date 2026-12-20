@@ -27,12 +27,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::path::{MAX_LINK, PathIndex, resolve_other_book_path};
-use chimera_chm::Entry;
-use html_escape::encode_text;
-
-use chimera_chm::ContainerRead;
 use chimera_chm::encoding::Encoding;
+use chimera_chm::{ChmError, ContainerRead, Entry};
 use chimera_locator::BookId;
+use html_escape::encode_text;
 
 /// 服务配置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +92,74 @@ pub struct ContentResponse {
     pub body: Vec<u8>,
 }
 
+/// 已解析的二进制响应体。独占读取游标，容器与条目下标在准备时一并固定。
+pub struct BinaryBody {
+    container: Arc<dyn ContainerRead>,
+    index: usize,
+    span: Range<u64>,
+}
+
+impl BinaryBody {
+    /// 选定区间内尚未读出的字节数。
+    pub fn remaining(&self) -> u64 {
+        self.span.end - self.span.start
+    }
+
+    /// 按顺序读取至多 `max` 字节。仅在 EOF 返回空向量。
+    ///
+    /// `max` 必须在 1 到 65536 之间（含两端），即使已到 EOF 也一样。
+    /// 参数无效、容器读取失败或返回长度不符时返回错误，游标保持不变。
+    pub fn read_chunk(&mut self, max: usize) -> chimera_chm::Result<Vec<u8>> {
+        if !(1..=64 * 1024).contains(&max) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        let size = self.remaining().min(max as u64);
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let end = self.span.start.checked_add(size).ok_or(ChmError::Corrupt {
+            what: "binary chunk end",
+            offset: Some(self.span.start),
+        })?;
+        let bytes = self
+            .container
+            .read_range(self.entry()?, self.span.start..end)?;
+        if bytes.len() as u64 != size {
+            return Err(ChmError::Corrupt {
+                what: "binary chunk length",
+                offset: Some(self.span.start),
+            });
+        }
+        self.span.start = end;
+        Ok(bytes)
+    }
+
+    fn entry(&self) -> chimera_chm::Result<&Entry> {
+        self.container
+            .entries()
+            .get(self.index)
+            .ok_or(ChmError::Corrupt {
+                what: "binary entry index",
+                offset: None,
+            })
+    }
+
+    fn read_all(&self, partial: bool) -> Option<Vec<u8>> {
+        let size = self.remaining();
+        if size > MAX_BODY as u64 {
+            return None;
+        }
+        let entry = self.entry().ok()?;
+        let bytes = if partial {
+            self.container.read_range(entry, self.span.clone())
+        } else {
+            self.container.read(entry)
+        }
+        .ok()?;
+        (bytes.len() as u64 == size).then_some(bytes)
+    }
+}
+
 /// 内容页的 Content-Security-Policy。
 ///
 /// - 禁止一切网络访问（离线策略）：资源只能来自 `'self'`（内容 origin）与 `data:`/`blob:`；
@@ -119,7 +185,7 @@ object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {ancesto
 pub struct ContentService {
     container: Arc<dyn ContainerRead>,
     opts: ServeOptions,
-    index: PathIndex,
+    index: Arc<PathIndex>,
 }
 
 impl std::fmt::Debug for ContentService {
@@ -131,11 +197,21 @@ impl std::fmt::Debug for ContentService {
 impl ContentService {
     /// 创建服务（会构建路径索引）。
     pub fn new(container: Arc<dyn ContainerRead>, opts: ServeOptions) -> Self {
-        let index = PathIndex::build(container.as_ref());
+        let paths = Arc::new(PathIndex::build(container.as_ref()));
+        Self::with_paths(container, paths, opts)
+    }
+
+    /// 复用同一容器的只读路径索引。调用方须保证索引按该容器的条目顺序构建。
+    /// 地址前缀和嵌入策略仍由每个服务各自的配置决定。
+    pub fn with_paths(
+        container: Arc<dyn ContainerRead>,
+        paths: Arc<PathIndex>,
+        options: ServeOptions,
+    ) -> Self {
         Self {
             container,
-            opts,
-            index,
+            opts: options,
+            index: paths,
         }
     }
 
@@ -153,10 +229,32 @@ impl ContentService {
         query: Option<&str>,
         range: Option<ByteRange>,
     ) -> ContentResponse {
+        let (mut response, stream) = self.prepare(raw_path, query, range);
+        if let Some(stream) = stream {
+            let Some(body) = stream.read_all(response.status == 206) else {
+                return self.read_error();
+            };
+            response.body = body;
+        }
+        response
+    }
+
+    /// 按 [`Self::serve`] 的路径、查询与区间规则准备响应。
+    ///
+    /// 普通二进制 200/206 返回 `Some(BinaryBody)`，此时 `ContentResponse.body` 为空，
+    /// `Content-Length` 对应实际选段长度。可直接丢弃读取句柄以响应 HEAD。
+    /// 未知 MIME 最多嗅探 512 字节。HTML、CSS 仍完整读取并改写，和错误响应一样
+    /// 返回完整的 `ContentResponse` 与 `None`。后续分段读取失败时应中止传输。
+    pub fn prepare(
+        &self,
+        raw_path: &str,
+        query: Option<&str>,
+        range: Option<ByteRange>,
+    ) -> (ContentResponse, Option<BinaryBody>) {
         // 查询参数由页面脚本读取，不参与 CHM 条目查找。
         let _ = query;
-        let resolved = self.resolve_request_path(raw_path);
-        let Some((_, Some(entry))) = &resolved else {
+        let resolved = self.resolve_index(raw_path);
+        let Some((_, Some(index))) = &resolved else {
             let display = resolved.as_ref().map_or_else(
                 || {
                     if raw_path.len() <= MAX_LINK {
@@ -167,7 +265,7 @@ impl ContentService {
                 },
                 |(path, _)| path.as_str(),
             );
-            return self.response(
+            let missing = self.response(
                 404,
                 HTML,
                 format!(
@@ -176,35 +274,57 @@ impl ContentService {
                 )
                 .into_bytes(),
             );
+            return (missing, None);
         };
-        self.read(entry, range)
-            .unwrap_or_else(|| self.response(500, "text/plain; charset=utf-8", b"500".to_vec()))
+        self.prepare_entry(*index, range)
+            .unwrap_or_else(|| (self.read_error(), None))
+    }
+
+    fn read_error(&self) -> ContentResponse {
+        self.response(500, "text/plain; charset=utf-8", b"500".to_vec())
     }
 
     /// 解析内容会话前缀之后的 URL 路径。无效或保留路径返回 `None`。
     /// 其余返回规范化请求路径与实际条目，存在时按精确路径优先匹配。
     pub fn resolve_request_path(&self, raw_path: &str) -> Option<(String, Option<&Entry>)> {
+        let (path, index) = self.resolve_index(raw_path)?;
+        Some((path, index.and_then(|i| self.container.entries().get(i))))
+    }
+
+    fn resolve_index(&self, raw_path: &str) -> Option<(String, Option<usize>)> {
         let path = resolve_other_book_path(raw_path, self.opts.path_encoding)?;
         if reserved(&path) {
             return None;
         }
-        let entry = self
-            .entry(&path)
-            .filter(|e| !e.is_dir() && !reserved(&e.path));
-        Some((path, entry))
+        let index = self.index.lookup(&path).filter(|&i| {
+            self.container
+                .entries()
+                .get(i)
+                .is_some_and(|e| !e.is_dir() && !reserved(&e.path))
+        });
+        Some((path, index))
     }
 
     fn entry(&self, path: &str) -> Option<&Entry> {
         self.container.entries().get(self.index.lookup(path)?)
     }
 
-    fn read(&self, entry: &Entry, range: Option<ByteRange>) -> Option<ContentResponse> {
+    fn prepare_entry(
+        &self,
+        index: usize,
+        range: Option<ByteRange>,
+    ) -> Option<(ContentResponse, Option<BinaryBody>)> {
+        let entry = self.container.entries().get(index)?;
         let len = entry.length;
         let mime = match mime_type(&entry.path) {
             Some(mime) => mime,
             None => {
                 // 仅未知类型需要读取文件头。Range 可能从文件中间开始。
-                let prefix = self.container.read_range(entry, 0..len.min(512)).ok()?;
+                let size = len.min(512);
+                let prefix = self.container.read_range(entry, 0..size).ok()?;
+                if prefix.len() as u64 != size {
+                    return None;
+                }
                 sniff(&prefix)
             }
         };
@@ -222,60 +342,57 @@ impl ContentService {
             } else {
                 rewrite::html(self, &entry.path, &bytes)?
             };
-            return Some(self.response(200, mime, body));
+            return Some((self.response(200, mime, body), None));
         }
 
         let mut content_range = None;
-        let (status, body) = if let Some(request) = range {
+        let (status, span) = if let Some(request) = range {
             if let Some(span) = request.span(len) {
-                let size = span.end - span.start;
-                if size > MAX_BODY as u64 {
-                    return None;
-                }
                 content_range = Some(format!("bytes {}-{}/{len}", span.start, span.end - 1));
-                let bytes = self.container.read_range(entry, span).ok()?;
-                if bytes.len() as u64 != size {
-                    return None;
-                }
-                (206, bytes)
+                (206, Some(span))
             } else {
                 content_range = Some(format!("bytes */{len}"));
-                (416, Vec::new())
+                (416, None)
             }
         } else {
-            if len > MAX_BODY as u64 {
-                return None;
-            }
-            let bytes = self.container.read(entry).ok()?;
-            if bytes.len() as u64 != len {
-                return None;
-            }
-            (200, bytes)
+            (200, Some(0..len))
         };
-        let mut response = self.response(status, mime, body);
+        let stream = span.map(|span| BinaryBody {
+            container: self.container.clone(),
+            index,
+            span,
+        });
+        let size = stream.as_ref().map_or(0, BinaryBody::remaining);
+        let mut response = self.response_head(status, mime, size);
         response
             .headers
             .push(("Accept-Ranges".into(), "bytes".into()));
         if let Some(value) = content_range {
             response.headers.push(("Content-Range".into(), value));
         }
-        Some(response)
+        Some((response, stream))
     }
 
     fn response(&self, status: u16, mime: &str, body: Vec<u8>) -> ContentResponse {
+        let mut response = self.response_head(status, mime, body.len() as u64);
+        response.body = body;
+        response
+    }
+
+    fn response_head(&self, status: u16, mime: &str, size: u64) -> ContentResponse {
         let headers = vec![
             (
                 "Content-Security-Policy".into(),
                 csp(&self.opts.frame_ancestors),
             ),
             ("X-Content-Type-Options".into(), "nosniff".into()),
-            ("Content-Length".into(), body.len().to_string()),
+            ("Content-Length".into(), size.to_string()),
         ];
         ContentResponse {
             status,
             mime: mime.to_owned(),
             headers,
-            body,
+            body: Vec::new(),
         }
     }
 }
