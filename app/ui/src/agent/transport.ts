@@ -2,7 +2,7 @@ import { invokeAgent, type AgentCommandError, type AgentErrorCode, type Provider
 
 /** SDK 的 URL、请求头一概不转发。只有 Rust 按保存的提供方决定目的地和鉴权。 */
 export function ipcFetch(
-  { id: providerId, endpoint, host }: Provider,
+  { id: providerId, revision, endpoint, host }: Provider,
   beforeSend: (body: string) => Promise<void>,
   failed: (code: AgentErrorCode, status?: number) => void,
 ): typeof fetch {
@@ -37,7 +37,7 @@ export function ipcFetch(
     signal.addEventListener("abort", abort, { once: true });
     try {
       const response = await invokeAgent("ai_fetch_start", {
-        request: { requestId, providerId, endpoint, body },
+        request: { requestId, providerId, revision, endpoint, body },
       }).catch(report);
       signal.throwIfAborted();
       if (response.host !== host) {

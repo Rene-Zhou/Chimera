@@ -19,11 +19,17 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
     frame = undefined;
     const incomplete = !finished || answer.status !== "complete";
     const snapshot = structuredClone({ ...answer, ...ground(answer.text, issued, incomplete) });
+    if (!snapshot.citations.some(c => c.number === snapshot.suggested)) delete snapshot.suggested;
     try { handlers.onUpdate(snapshot); } catch { /* 界面卸载不影响 done。 */ }
     return snapshot;
   }
   function update() {
     if (!finished && frame === undefined) frame = requestAnimationFrame(publish);
+  }
+
+  function fail(error: AgentCommandError): never {
+    answer.error = error.code;
+    throw error;
   }
 
   async function start() {
@@ -44,10 +50,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       // 选区也先通过 Rust 复核范围，不向模型传 Locator 中未选择的前后文。
       const page = await invokeAgent("agent_read", { request: {
         scope, book, path: locator.path, maxChars: selection ? 1 : 8000,
-      } }).catch((error: AgentCommandError) => {
-        answer.error = error.code;
-        throw error;
-      });
+      } }).catch(fail);
       signal.throwIfAborted();
       books.add(book);
       context.push(evidence.context({
@@ -64,6 +67,9 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
         controller.abort();
       }
       signal.throwIfAborted();
+      // 用户确认期间范围也可能撤销。每一轮都复核，包括无新片段以及只有上下文的请求。
+      await invokeAgent("agent_scope_check", { scope, books: [...books] }).catch(fail);
+      signal.throwIfAborted();
       answer.requests.push(request);
       update();
     }, (code, status) => {
@@ -71,7 +77,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       if (status) answer.httpStatus = status;
     });
     await streamAnswer({ ...input, provider, scope }, context, fetch, signal, evidence,
-      books, issued, answer, update, handlers.open);
+      books, issued, answer, update);
   }
 
   const cancelled = new Promise<void>(resolve => {
