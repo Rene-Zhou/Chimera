@@ -29,6 +29,8 @@ export interface SentExcerpt {
 export interface OutgoingRequest {
   host: string;
   model: string;
+  /** 实发的历史问答消息数及其正文 Unicode 字符数，不含本次提问和工具循环。 */
+  history?: { messages: number; chars: number };
   /** 此请求包含的全部原文片段，含前几轮已经发送过的。 */
   excerpts: SentExcerpt[];
   /** 本次首次发送的片段在 excerpts 中的下标。 */
@@ -53,7 +55,7 @@ export interface Citation extends AgentCitation {
 }
 
 export type AnswerStatus = "complete" | "step_limit" | "length" | "cancelled" | "declined" | "error";
-/** cited：至少一条已核验引用。not_found：声明书中未找到。uncited：两者皆无，界面须警示。 */
+/** cited：至少一条已核验引用。not_found：模型用固定标记声明未找到依据。uncited：两者皆无，界面须警示。 */
 export type Grounding = "cited" | "not_found" | "uncited";
 
 export interface Answer {
