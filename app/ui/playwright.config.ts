@@ -10,6 +10,9 @@ export default defineConfig({
   projects: [
     { name: "chromium", use: { browserName: "chromium" } },
     { name: "webkit", use: { browserName: "webkit" } },
+    // 独立进程运行正式 CSP 下的问答测试，避免与阅读器累积 WebKit 上下文。
+    { name: "agent-chromium", testDir: "tests/agent", use: { browserName: "chromium" } },
+    { name: "agent-webkit", testDir: "tests/agent", use: { browserName: "webkit" } },
   ],
   use: { viewport: { width: 1360, height: 820 }, baseURL: `http://127.0.0.1:${port}`, locale: "zh-CN" },
   webServer: {
@@ -19,7 +22,7 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 30_000,
   },
-  // macOS WebKit 单进程累计超过 ~60 个上下文后易在 page.goto 卡住；用 3 个 worker 将每进程分摊到 ~35 个用例。
-  workers: process.platform === "darwin" ? 3 : 2,
+  // macOS WebKit 单进程累计超过 ~60 个上下文后易在 page.goto 卡住；阅读器约 167 项，用 5 个 worker 将每进程分摊到 ~34 个用例。
+  workers: process.platform === "darwin" ? 5 : 2,
   reporter: "list",
 });
