@@ -3,7 +3,7 @@ import type { AiConfig, Provider } from "../../../ipc/agent";
 import { installIpc, type IpcMock } from "../test/ipc";
 import { activeProvider, checkBaseUrl, isLocalHost, keyMissing, loadAiConfig, originChanged, refreshAiConfig, resetAiConfig, saveKey, saveProvider, useAiConfig, validKey } from "./aiConfig";
 
-const provider = (patch: Partial<Provider> = {}): Provider => ({ id: "p1", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", host: "api.example.com", insecure: false, hasKey: false, ...patch });
+const provider = (patch: Partial<Provider> = {}): Provider => ({ id: "p1", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: false, keyStatus: "missing", ...patch });
 const config = (patch: Partial<AiConfig> = {}): AiConfig => ({ schema_version: 1, enabled: true, activeProvider: "p1", confirmBeforeSend: false, providers: [provider()], ...patch });
 let ipc: IpcMock;
 beforeEach(() => {
@@ -56,10 +56,11 @@ describe("问答配置", () => {
   it("Key 只出现在 ai_key_set 的参数中，成功与失败都不进入状态或错误", async () => {
     const key = "k".repeat(24);
     ipc.handlers.ai_key_set = () => null;
-    await saveKey("p1", "api.example.com", key);
+    await saveKey("p1", "r1", key);
+    expect(ipc.calls[0]!.args).toEqual({ id: "p1", revision: "r1", key });
     expect(ipc.calls.filter((c) => JSON.stringify(c).includes(key)).map((c) => c.command)).toEqual(["ai_key_set"]);
     ipc.handlers.ai_key_set = () => { throw { code: "credential_unavailable" }; };
-    const error: unknown = await saveKey("p1", "api.example.com", key).catch((e: unknown) => e);
+    const error: unknown = await saveKey("p1", "r1", key).catch((e: unknown) => e);
     expect(error).toEqual({ code: "credential_unavailable" });
     expect(JSON.stringify(useAiConfig.getState())).not.toContain(key);
   });
@@ -83,6 +84,7 @@ describe("问答配置", () => {
     expect(originChanged("https://a.example/v1", "https://a.example/v2")).toBe(false);
     expect(originChanged("https://a.example/v1", "https://a.example:8443/v1")).toBe(true);
     expect(keyMissing(provider())).toBe(true);
+    expect(keyMissing(provider({ keyStatus: "unavailable" }))).toBe(false);
     expect(keyMissing(provider({ host: "localhost:8080", insecure: true }))).toBe(false);
   });
 });

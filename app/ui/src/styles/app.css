@@ -327,7 +327,7 @@
 
   /* 问答（DESIGN §4.13）。宽屏右栏与手机整页共用，手机的尺寸差异见 phone.css。 */
   .agent, .agent-main { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
-  .agent-scroll { flex: 1; min-height: 0; overflow: auto; padding: 4px 14px 16px; overscroll-behavior: contain; }
+  .agent-scroll { flex: 1; min-height: 0; overflow: auto; overflow-anchor: none; padding: 4px 14px 16px; overscroll-behavior: contain; }
   .agent-scroll:focus-visible { outline-offset: -2px; }
   .agent .x, .send-confirm .x { white-space: pre-wrap; overflow-wrap: anywhere; }
   .msg-u { margin: 12px 0 14px; padding: 9px 12px; border-radius: var(--ch-radius-lg); background: var(--ch-bg-surface); border: 1px solid var(--ch-border); font-size: 14px; line-height: 1.6; }
@@ -372,10 +372,10 @@
   .card .h .i { color: var(--ch-fg-subtle); }
   .card .q { margin-top: 5px; font-size: 13px; line-height: 1.65; color: var(--ch-fg); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
   .card .q .ctx { color: var(--ch-fg-subtle); }
-  .egress { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; color: var(--ch-fg-subtle); margin: 2px 0 6px; flex-wrap: wrap; }
-  .egress .i { width: 13px; height: 13px; align-self: center; }
+  .egress { display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px; color: var(--ch-fg-subtle); margin: 2px 0 6px; line-height: 1.5; }
+  .egress .i { width: 13px; height: 13px; margin-top: 2px; }
   .egress span { min-width: 0; overflow-wrap: anywhere; }
-  .egress button { color: var(--ch-fg-muted); text-decoration: underline; text-underline-offset: 2px; }
+  .egress button { flex: none; color: var(--ch-fg-muted); text-decoration: underline; text-underline-offset: 2px; }
   .egress button:hover { color: var(--ch-fg); }
   .egress-detail { font-size: 12px; color: var(--ch-fg-muted); background: var(--ch-bg-sunken); border-radius: var(--ch-radius-md); padding: 8px 10px; margin-bottom: 10px; line-height: 1.6; }
   .egress-detail p { margin: 0 0 4px; }
@@ -397,6 +397,11 @@
   .a-note.bar { margin: 0 12px 8px; }
   .agent .acts, .dbody .acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .agent .acts.quiet .btn { height: 26px; margin-left: -12px; font-size: 12px; font-weight: 400; }
+  .new-dest { flex-basis: 100%; font-weight: 500; }
+  .older { display: grid; justify-items: center; gap: 4px; padding: 6px 0; }
+  .older .btn { font-weight: 400; }
+  .acts.suggested { margin: 0 0 8px; }
+  .acts.suggested .hint { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .a-empty { margin: 24px 0; text-align: center; color: var(--ch-fg-muted); }
   .agent .hint { margin: 0; font-size: 12px; color: var(--ch-fg-subtle); line-height: 1.6; }
   .to-end { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; background: var(--ch-bg-elevated); border: 1px solid var(--ch-border-strong); box-shadow: var(--ch-shadow-popover); color: var(--ch-fg-muted); }
@@ -609,6 +614,7 @@
   .key-form { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   .key-form .txt { flex: 1 1 180px; min-width: 0; height: 30px; }
   .key-form > p { flex-basis: 100%; }
+  .dbody .warn.insecure { padding: 8px 10px; border-radius: var(--ch-radius-md); background: var(--ch-warning-soft); color: var(--ch-fg); font-weight: 500; overflow-wrap: anywhere; }
   .choices { gap: 0; border: 1px solid var(--ch-border-strong); border-radius: var(--ch-radius-md); background: var(--ch-bg-surface); overflow: hidden; }
   .choices li + li { border-top: 1px solid var(--ch-border); }
   .choices button { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 38px; padding: 0 12px; text-align: left; }

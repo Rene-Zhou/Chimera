@@ -330,7 +330,7 @@
   .phone .card .h { font-size: 13px; }
   .phone .card .q { font-size: 15px; }
   .phone .egress { font-size: 12px; }
-  .phone .egress button { min-height: 32px; padding: 0 6px; }
+  .phone .egress button { min-height: 32px; margin: -7px 0; padding: 0 6px; }
   .phone .egress-detail { font-size: 13px; border-radius: 14px; padding: 12px 14px; }
   .phone .excerpts summary { padding: 8px 0; }
   .phone .excerpts .x { font-size: 14px; }

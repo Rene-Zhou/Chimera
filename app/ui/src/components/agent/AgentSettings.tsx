@@ -58,7 +58,7 @@ export function AgentSettings() {
         onBack={() => setPage(page.draft.id ? { kind: "main" } : { kind: "choose" })}
         onSaved={(provider) => {
           const { before } = page.draft;
-          setSaved({ id: provider.id, rekey: Boolean(before?.hasKey && !provider.hasKey) });
+          setSaved({ id: provider.id, rekey: Boolean(before?.keyStatus === "present" && provider.keyStatus === "missing") });
           setPage({ kind: "main" });
         }}
       />
@@ -103,7 +103,7 @@ export function AgentSettings() {
                     provider={p}
                     active={p.id === config.activeProvider}
                     fresh={saved?.id === p.id}
-                    rekey={saved?.id === p.id && saved.rekey && !p.hasKey}
+                    rekey={saved?.id === p.id && saved.rekey && p.keyStatus === "missing"}
                     onActivate={() => void attempt(() => patchAiConfig({ activeProvider: p.id }))}
                     onEdit={() => {
                       const { name, endpoint, baseUrl, model, preset } = p;
@@ -229,7 +229,7 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
   const id = useId();
   const patch = (p: Partial<ProviderInput>) => setInput((cur) => ({ ...cur, ...p }));
   const url = checkBaseUrl(input.baseUrl);
-  const losesKey = Boolean(draft.before?.hasKey && url !== "invalid" && originChanged(draft.before.baseUrl, input.baseUrl.trim()));
+  const losesKey = Boolean(draft.before && draft.before.keyStatus !== "missing" && url !== "invalid" && originChanged(draft.before.baseUrl, input.baseUrl.trim()));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();

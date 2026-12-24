@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowDown, Copy, History as HistoryIcon, MessageCircleQuestionMark, SquarePen, TriangleAlert } from "lucide-react";
 import type { StoredMessage } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
-import { chatScroll, newConversation, retryAnswer, setAgentView, useAgent, type ChatMessage } from "../../state/agent";
+import { chatScroll, loadOlderMessages, newConversation, retryAnswer, setAgentView, useAgent, type ChatMessage } from "../../state/agent";
 import { activeProvider, loadAiConfig, useAiConfig } from "../../state/aiConfig";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
@@ -145,11 +145,23 @@ function UserMessage({ message }: { message: Extract<StoredMessage, { role: "use
 }
 
 const NEAR_BOTTOM = 40;
+const NEAR_TOP = 80;
 
 function Messages({ messages }: { messages: ChatMessage[] }) {
   const { t } = useTranslation();
   const running = useAgent((s) => s.running);
+  const older = useAgent((s) => s.older);
   const ref = useRef<HTMLDivElement>(null);
+  /** 插入更早的消息之前的滚动高度与位置。 */
+  const anchor = useRef<{ height: number; top: number } | null>(null);
+  const loadOlder = () =>
+    void loadOlderMessages(() => {
+      const el = ref.current;
+      if (!el) return;
+      anchor.current = { height: el.scrollHeight, top: el.scrollTop };
+      // 全部读完后按钮消失，焦点留在消息区。
+      if (document.activeElement?.closest(".older")) el.focus({ preventScroll: true });
+    });
   const [pinned, setPinned] = useState(chatScroll.pinned);
   const last = messages.at(-1);
   const answer = last?.message?.role === "assistant" ? last.message.answer : null;
@@ -166,7 +178,12 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
   // 停在末尾时跟随新内容。用户向上翻看后不再移动，直到自己回到末尾或发出新问题。
   useLayoutEffect(() => {
     const el = ref.current;
-    if (el && chatScroll.pinned) {
+    if (el && anchor.current) {
+      // 上方插入内容后，正在看的消息留在原处。
+      el.scrollTop = anchor.current.top + el.scrollHeight - anchor.current.height;
+      chatScroll.top = el.scrollTop;
+      anchor.current = null;
+    } else if (el && chatScroll.pinned) {
       el.scrollTop = el.scrollHeight;
       chatScroll.top = el.scrollTop;
       setPinned(true);
@@ -206,8 +223,16 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
           if (el.scrollHeight - el.clientHeight - el.scrollTop <= NEAR_BOTTOM) chatScroll.pinned = true;
           else if (up) chatScroll.pinned = false;
           setPinned(chatScroll.pinned);
+          // 失败后不随滚动反复重试，由按钮重试。
+          if (up && el.scrollTop < NEAR_TOP && older.before !== null && older.status === "idle") loadOlder();
         }}
       >
+        {older.before !== null && (
+          <div className="older">
+            {older.status === "error" && <p className="hint" role="alert">{t("agent.older.error")}</p>}
+            <button className="btn ghost" aria-disabled={older.status === "loading"} onClick={loadOlder}>{t(older.status === "loading" ? "common.loading" : older.status === "error" ? "agent.retry" : "agent.older.load")}</button>
+          </div>
+        )}
         {body}
         {last?.message?.role === "user" && (
           <div className="a-note" data-tone="muted">

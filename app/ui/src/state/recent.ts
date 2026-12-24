@@ -171,12 +171,6 @@ export function recentItems(): RecentItem[] {
   return mergeRecent(state.pages, liveTabPages(selection.tabs, state), readingTabId(selection));
 }
 
-/** 把一页放到最近页面最前。用于没有实际打开、但需要留给用户查看的页面。 */
-export function rememberRecent(page: RecentPage) {
-  useRecent.setState({ pages: touchRecent(useRecent.getState().pages, page) });
-  schedulePersist();
-}
-
 /** 移除一条记录（不关闭标签）。 */
 export function forgetRecent(key: string) {
   const pages = useRecent.getState().pages.filter((p) => keyOf(p) !== key);

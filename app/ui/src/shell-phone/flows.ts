@@ -8,7 +8,7 @@
 import type { Locator } from "../../../bridge/protocol";
 import type { LibraryBook, OpenedBook } from "../ipc/client";
 import { entryPath } from "../lib/paths";
-import { ancestors, chapterOf, sectionPath } from "../lib/sitemap";
+import { ancestors, chapterOf } from "../lib/sitemap";
 import { peekHistory } from "../reader/history";
 import { savedPosition } from "../reader/positions";
 import { tocNodeFor } from "../reader/tocSync";
@@ -19,10 +19,10 @@ import { tocModel } from "../state/books";
 import type { AgentShell } from "../state/agent";
 import { closeOverlayPanel, leftVisible, rightVisible, showLeft, showRight, useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
-import { rememberRecent, useRecent, type RecentItem } from "../state/recent";
+import { useRecent, type RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
 import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
-import { notify, toast } from "../state/ui";
+import { notify } from "../state/ui";
 import i18n from "../i18n";
 import { beginReading, captureOrigin, enterReader, markFromChat, navUp, openChat, push, readerIndex, resetStack, topScreen, usePhoneNav, type NavOrigin, type Screen } from "./nav";
 
@@ -224,16 +224,6 @@ export async function readCitation(locator: Locator): Promise<void> {
 export const phoneAgentShell: AgentShell = {
   // 手机没有“在新标签中打开”，一律进入阅读页。
   openCitation: (locator) => readCitation(locator),
-  // 模型不能让用户离开对话：放进最近页面，由用户自己打开。
-  async openForModel(locator, valid) {
-    const known = tabForBook(locator.book) ?? useLibrary.getState().books.find((b) => b.book === locator.book);
-    if (!known || !valid()) throw { code: "not_found" };
-    const title = pageTitle(locator.book, locator.path, null, locator.fragment ?? null);
-    const model = tocModel(locator.book);
-    const node = model ? tocNodeFor(model, locator.path, locator.fragment ?? null, null) : null;
-    rememberRecent({ book: locator.book, path: locator.path, query: null, title, section: model && node !== null ? sectionPath(model, node).slice(0, -1) : [], locator, at: Date.now() });
-    toast(i18n.t("agent.openedRecent", { title }));
-  },
   async openBook(book) {
     const origin = captureOrigin();
     const tab = await bookContext(book, origin.valid);

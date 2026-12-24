@@ -19,6 +19,7 @@ describe("数据去向", () => {
     expect(egressOf(emptyAnswer)).toBeNull();
     expect(egressOf(answer({ status: "error", error: "credential_missing", requests: [req([ex("x")])] }))).toBeNull();
     expect(egressOf(answer({ status: "error", error: "network_error", httpStatus: 401, requests: [req([ex("x")])] }))?.chars).toBe(1);
+    expect(egressOf(answer({ status: "error", error: "provider_changed", requests: [req([]), req([ex("x")])] }))).toMatchObject({ requests: 1, chars: 0 });
     // 结果不确定时按已发送说明。
     expect(egressOf(answer({ status: "error", error: "timeout", requests: [req([ex("x")])] }))?.chars).toBe(1);
   });
@@ -54,6 +55,15 @@ describe("存储", () => {
     const requests = Array.from({ length: 200 }, (_, i) => req([ex(`${i}` + "书".repeat(8000))]));
     const content = serializeMessage({ v: 1, role: "assistant", answer: answer({ requests }) });
     expect(new TextEncoder().encode(content).length).toBeLessThan(1024 * 1024);
+  });
+
+  it("suggested 只在对应引用存在时保留", () => {
+    const citations = [{ number: 1, title: "t", section_path: [], locator: { book: BOOK, path: "/a.htm" } }];
+    const read = (suggested: unknown) => {
+      const m = parseMessage(JSON.stringify({ v: 1, role: "assistant", answer: { ...emptyAnswer, citations, suggested } }));
+      return m?.role === "assistant" ? m.answer.suggested : null;
+    };
+    expect([1, 2, "1", undefined].map(read)).toEqual([1, undefined, undefined, undefined]);
   });
 
   it("认不出的内容返回 null，畸形字段被丢弃", () => {

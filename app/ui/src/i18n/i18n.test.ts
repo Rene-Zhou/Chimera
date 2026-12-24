@@ -52,7 +52,7 @@ describe("i18n 动态键", () => {
       ...["name", "baseUrl", "model"].map((s) => `agent.form.${s}`),
       ...["book", "library"].map((s) => `agent.scope.${s}`),
       ...["disabled", "unconfigured"].map((s) => `agent.setup.${s}`),
-      ...["hostChanged", "gone", "unavailable", "failed"].map((s) => `agent.key.error.${s}`),
+      ...["changed", "format", "gone", "unavailable", "failed"].map((s) => `agent.key.error.${s}`),
       "klink.title",
       "klink.titleAlink",
     ];

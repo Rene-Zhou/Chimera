@@ -3,8 +3,8 @@ import type { AiConfig, ConversationSummary } from "../../../ipc/agent";
 import type { AgentRuntime, Answer, AskHandlers, AskInput, OutgoingRequest, StoredMessage } from "../agent/types";
 import { installIpc, type IpcMock } from "../test/ipc";
 import {
-  attachedContext, availableContext, clearConversations, collapseRetries, conversationTitle, newConversation, openConversation, removeConversation, resetAgent, resolveTarget, retryAnswer,
-  sendQuestion, setAgentScope, setAgentShell, stopAnswer, useAgent, watchAgentConfig, type Target,
+  attachedContext, availableContext, clearConversations, collapseRetries, loadOlderMessages, conversationTitle, newConversation, openConversation, removeConversation, resetAgent, resolveTarget, retryAnswer,
+  sendQuestion, setAgentScope, stopAnswer, useAgent, watchAgentConfig, type Target,
 } from "./agent";
 import { emptyAnswer } from "./agentAnswer";
 import { setRuntimeLoader } from "./agentRuntime";
@@ -16,7 +16,7 @@ import { makeTab, useTabs } from "./tabs";
 const A = "a".repeat(64), B = "b".repeat(64);
 const config: AiConfig = {
   schema_version: 1, enabled: true, activeProvider: "p", confirmBeforeSend: false,
-  providers: [{ id: "p", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", host: "api.example.com", insecure: false, hasKey: true }],
+  providers: [{ id: "p", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: true, keyStatus: "present" }],
 };
 const session = (book: string) => ({ info: { book } }) as unknown as OpenSession;
 const row = (book: string) => ({ book, file: `/${book[0]}.chm`, title: book[0]! }) as never;
@@ -241,7 +241,7 @@ describe("对话切换", () => {
 
   it("打开历史：恢复范围，认不出的消息单独说明，后到的打开结果作废", async () => {
     const summary: ConversationSummary = { id: "old", title: "旧", scope: { type: "book", book: B }, created_at: 1, updated_at: 1 };
-    ipc.handlers.conversation_get = () => ({ summary, messages: [{ seq: 1, content: '{"v":1,"role":"user","text":"q","context":[]}' }, { seq: 2, content: "坏" }] });
+    ipc.handlers.conversation_get = () => ({ summary, messages: [{ seq: 1, content: '{"v":1,"role":"user","text":"q","context":[]}' }, { seq: 2, content: "坏" }], next_before: null });
     await openConversation("old");
     expect(state()).toMatchObject({ bound: { type: "book", book: B }, conversation: { id: "old" } });
     expect(state().messages.map((m) => m.message?.role ?? null)).toEqual(["user", null]);
@@ -252,19 +252,58 @@ describe("对话切换", () => {
     expect(state().messages).toEqual([]);
   });
 
-  it("模型至多打开一页，停止后不再打开", async () => {
-    const openForModel = vi.fn(async () => {});
-    setAgentShell({ openForModel, openCitation: async () => {}, openBook: async () => {} });
-    await send();
-    const { open } = asks[0]!.handlers;
-    await open({ book: A, path: "/a.htm" });
-    await expect(open({ book: A, path: "/a.htm" })).rejects.toEqual({ code: "forbidden" });
-    stopAnswer();
+  const user = (text: string) => JSON.stringify({ v: 1, role: "user", text, context: [] });
+  const reply = (text: string) => JSON.stringify({ v: 1, role: "assistant", answer: { ...emptyAnswer, text } });
+  const texts = () => state().messages.map(({ message: m }) => (m?.role === "user" ? m.text : m?.answer.text));
+
+  it("分页读取：跨页的重试只留最后一条，切换对话后到的一页作废", async () => {
+    const all = [user("一"), reply("旧"), reply("新"), user("二"), reply("二答")];
+    const summary: ConversationSummary = { id: "old", title: "旧", scope: { type: "book", book: A }, created_at: 1, updated_at: 1 };
+    const sizes = [3, 2];
+    ipc.handlers.conversation_get = (a) => {
+      const { before = 6 } = a as { before?: number };
+      const size = sizes[before === 6 ? 0 : 1]!;
+      const from = Math.max(1, before - size);
+      return { summary, messages: all.slice(from - 1, before - 1).map((content, i) => ({ seq: from + i, content })), next_before: from > 1 ? from : null };
+    };
+    await openConversation("old");
+    expect(texts()).toEqual(["新", "二", "二答"]);
+    expect(state().older).toEqual({ before: 3, status: "idle" });
+    const beforeInsert = vi.fn(() => expect(texts()).toHaveLength(3));
+    await loadOlderMessages(beforeInsert);
+    expect(beforeInsert).toHaveBeenCalledTimes(1);
+    expect(texts()).toEqual(["一", "新", "二", "二答"]);
+    expect(state().older.before).toBeNull();
+    newConversation();
+    await openConversation("old");
+    const late = loadOlderMessages();
+    newConversation();
+    await late;
+    expect(state()).toMatchObject({ messages: [], older: { before: null, status: "idle" } });
+  });
+
+  it("最新一页没有提问时继续往前读，使重试可用", async () => {
+    const summary: ConversationSummary = { id: "old", title: "旧", scope: { type: "book", book: A }, created_at: 1, updated_at: 1 };
+    ipc.handlers.conversation_get = (a) => (a as { before?: number }).before ? { summary, messages: [{ seq: 1, content: user("问") }], next_before: null } : { summary, messages: [{ seq: 2, content: reply("答") }], next_before: 2 };
+    await openConversation("old");
+    expect(texts()).toEqual(["问", "答"]);
+    void retryAnswer();
     await flush();
+    expect(asks[0]!.input.question).toBe("问");
+  });
+
+  it("provider_changed 后重新读取配置，不自动重发", async () => {
+    const changed = { ...config, providers: [{ ...config.providers[0]!, revision: "r2", origin: "https://new.example" }] };
+    ipc.handlers.ai_config_get = () => changed;
     await send();
-    stopAnswer();
-    await expect(asks[1]!.handlers.open({ book: A, path: "/a.htm" })).rejects.toEqual({ code: "cancelled" });
-    expect(openForModel).toHaveBeenCalledTimes(1);
+    asks[0]!.end({ status: "error", error: "provider_changed", requests: [request] });
+    await flush();
+    expect(asks).toHaveLength(1);
+    expect(useAiConfig.getState().config).toEqual(changed);
+    expect(lastAnswer()?.error).toBe("provider_changed");
+    void retryAnswer();
+    await flush();
+    expect(asks[1]!.input.provider.revision).toBe("r2");
   });
 });
 

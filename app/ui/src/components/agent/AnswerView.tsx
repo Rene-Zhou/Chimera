@@ -7,9 +7,10 @@ import type { Answer, Citation, ToolStep } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
 import { egressOf, explainError, stepLabel } from "../../state/agentAnswer";
 import { newConversation, openCitation, retryAnswer } from "../../state/agent";
+import { activeProvider, useAiConfig } from "../../state/aiConfig";
 import { Icon } from "../Icon";
 import { useLibrary } from "../../state/library";
-import { Excerpts, SentHistoryLine } from "./Excerpts";
+import { Excerpts } from "./Excerpts";
 import { Markdown } from "./Markdown";
 
 const TOOL_ICON: Record<ToolStep["tool"], LucideIcon> = { search: Search, read: FileText, toc: ListTree, cite: Quote, open: ArrowUpRight };
@@ -107,7 +108,7 @@ function EgressLine({ answer, running }: { answer: Answer; running: boolean }) {
     <>
       <div className="egress" data-testid="agent-egress">
         <Icon icon={ShieldCheck} size="sm" />
-        <span>{count ? t("agent.egress.line", { host, count, chars: egress.chars }) : t("agent.egress.lineNone", { host })}{egress.history && <SentHistoryLine history={egress.history} />}</span>
+        <span>{count ? t("agent.egress.line", { host, count, chars: egress.chars }) : t("agent.egress.lineNone", { host })}{egress.history && t("agent.egress.history", { count: egress.history.messages, chars: egress.history.chars })}</span>
         {!running && (
           <button aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
             {t(open ? "agent.egress.hide" : "agent.egress.show")}
@@ -121,6 +122,22 @@ function EgressLine({ answer, running }: { answer: Answer; running: boolean }) {
           <Excerpts items={egress.excerpts} />
         </div>
       )}
+    </>
+  );
+}
+
+/** 服务配置在别处改过：写明新的去向，用户点击才按它重新发送。 */
+function Resend() {
+  const { t } = useTranslation();
+  const provider = useAiConfig((s) => activeProvider(s.config));
+  if (!provider) return <button className="btn" onClick={() => void openSettings("agent")}>{t("agent.setup.open")}</button>;
+  return (
+    <>
+      <p className="new-dest" data-testid="agent-new-dest">
+        {t(provider.insecure ? "agent.resend.insecure" : "agent.resend.dest", { origin: provider.origin, model: provider.model })}
+      </p>
+      <button className="btn" onClick={() => void retryAnswer()}>{t("agent.resend.send")}</button>
+      <button className="btn ghost" onClick={() => void openSettings("agent")}>{t("agent.resend.check")}</button>
     </>
   );
 }
@@ -140,7 +157,7 @@ function Outcome({ answer, last }: { answer: Answer; last: boolean }) {
                 <button className="btn" onClick={() => void openSettings("agent")}>{t(view.action === "key" ? "agent.key.goto" : "agent.setup.open")}</button>
               )}
               {view.action === "new" && <button className="btn" onClick={() => newConversation()}>{t("agent.new")}</button>}
-              <button className="btn" onClick={() => void retryAnswer()}>{t("agent.retry")}</button>
+              {view.action === "resend" ? <Resend /> : <button className="btn" onClick={() => void retryAnswer()}>{t("agent.retry")}</button>}
             </div>
           )}
         </div>
@@ -188,6 +205,7 @@ export const AnswerView = memo(function AnswerView({ answer, running, last }: { 
     [citations, hot, t],
   );
   const text = answer.text.trim();
+  const suggested = running ? undefined : citations.find((c) => c.number === answer.suggested);
   return (
     <div className="msg-a" data-testid="agent-answer" data-status={running ? "running" : answer.status} aria-busy={running}>
       <Steps answer={answer} running={running} started={Boolean(text)} />
@@ -207,6 +225,14 @@ export const AnswerView = memo(function AnswerView({ answer, running, last }: { 
       {citations.length > 0 && (
         <div className="cards" role="group" aria-label={t("agent.cite.list")}>
           {[...citations].sort((a, b) => a.number - b.number).map((c) => <CitationCard key={c.number} citation={c} hot={hot === c.number} onHot={setHot} />)}
+        </div>
+      )}
+      {suggested && (
+        <div className="acts suggested">
+          <button className="btn" title={suggested.section_path.join(" › ") || suggested.title} onClick={(e) => void openCitation(suggested.locator, newTab(e))}>
+            <Icon icon={ArrowUpRight} size="sm" />{t("agent.openSource")}
+          </button>
+          <span className="hint">{suggested.title}</span>
         </div>
       )}
       <EgressLine answer={answer} running={running} />

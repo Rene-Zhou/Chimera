@@ -18,7 +18,7 @@ const excerptKey = (e: SentExcerpt) => JSON.stringify([e.book, e.path, e.title, 
 
 /** Rust 在发出任何字节之前就会返回的错误：此时最后一个请求并没有离开本机。 */
 const NOT_SENT: ReadonlySet<AgentErrorCode> = new Set([
-  "ai_disabled", "provider_not_configured", "credential_missing", "credential_unavailable", "request_too_large", "busy", "invalid_input", "forbidden",
+  "ai_disabled", "provider_not_configured", "credential_missing", "credential_unavailable", "request_too_large", "busy", "invalid_input", "forbidden", "provider_changed",
 ]);
 
 export interface Egress {
@@ -157,6 +157,11 @@ export function parseMessage(content: string): StoredMessage | null {
     const excerpts = list<SentExcerpt>(r.excerpts, (e) => ({ book: str(e.book), path: str(e.path), title: str(e.title), text: str(e.text), source: oneOf(e.source, ["context", "search", "read", "toc"], "read") }));
     return { host: str(r.host), model: str(r.model), excerpts, fresh: Array.isArray(r.fresh) ? r.fresh.filter((i): i is number => Number.isInteger(i)) : [], chars: num(r.chars), ...(history && { history }) };
   });
+  const citations = list<Citation>(a.citations, (c) => {
+    const locator = parseLocator(c.locator);
+    return locator && Number.isInteger(c.number) ? { number: c.number as number, locator, title: str(c.title), section_path: strings(c.section_path) } : null;
+  });
+  const suggested = citations.find((c) => c.number === a.suggested)?.number;
   return {
     v: 1,
     role: "assistant",
@@ -170,10 +175,8 @@ export function parseMessage(content: string): StoredMessage | null {
         label: str(s.label),
         ...(typeof s.count === "number" && { count: s.count }),
       })),
-      citations: list<Citation>(a.citations, (c) => {
-        const locator = parseLocator(c.locator);
-        return locator && Number.isInteger(c.number) ? { number: c.number as number, locator, title: str(c.title), section_path: strings(c.section_path) } : null;
-      }),
+      citations,
+      ...(suggested !== undefined && { suggested }),
       requests,
       status: oneOf(a.status, STATUSES, "error"),
       grounding: oneOf(a.grounding, GROUNDINGS, "uncited"),
@@ -201,7 +204,7 @@ export function stepLabel(step: ToolStep, answer: Pick<Answer, "requests" | "cit
 // ───────────── 错误说明 ─────────────
 
 /** 用户能做的下一步。 */
-export type ErrorAction = "retry" | "key" | "settings" | "new" | null;
+export type ErrorAction = "retry" | "key" | "settings" | "new" | "resend" | null;
 
 export interface ErrorView {
   /** 文案键，位于 `agent.error.` 之下。 */
@@ -223,10 +226,11 @@ const BY_CODE: Partial<Record<AgentErrorCode, [string, ErrorAction]>> = {
   request_too_large: ["requestTooLarge", "new"],
   response_too_large: ["responseTooLarge", "retry"],
   request_expired: ["expired", "retry"],
+  provider_changed: ["providerChanged", "resend"],
   session_closed: ["sessionClosed", "retry"],
   content_unavailable: ["bookUnavailable", null],
   book: ["bookUnavailable", null],
-  not_found: ["bookUnavailable", null],
+  not_found: ["scopeGone", null],
   search: ["search", "retry"],
   storage: ["storage", "retry"],
   io: ["storage", "retry"],

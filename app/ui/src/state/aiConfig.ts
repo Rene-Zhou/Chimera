@@ -1,6 +1,6 @@
 /**
  * 问答配置（WP5.5）。保存在后端独立的表中，不进入通用设置。主窗口与 macOS 独立设置窗口共用本模块，
- * 因此只能调用 PREFERENCES_AGENT_COMMANDS 中的命令。API Key 只写不读：这里不保存它，状态中只有是否已保存（`hasKey`）。
+ * 因此只能调用 PREFERENCES_AGENT_COMMANDS 中的命令。API Key 只写不读：这里不保存它，状态中只有条目是否存在（`keyStatus`）。
  */
 import { create } from "zustand";
 import { invokeAgent, type AgentCommandError, type AgentCommands, type AgentErrorCode, type AiConfig, type Provider, type ProviderInput } from "../../../ipc/agent";
@@ -68,12 +68,12 @@ export async function removeProvider(id: string): Promise<void> {
 }
 
 /**
- * 保存 Key。只写：Key 只在这次调用的参数中出现，不进入任何状态、错误或日志。`host` 是录入时界面显示的目标，
- * 由 Rust 核对。目标已变化时拒绝，并重新读取配置。
+ * 保存 Key。只写：Key 只在这次调用的参数中出现，不进入任何状态、错误或日志。`revision` 是开始录入时的配置版本，
+ * 由 Rust 核对。配置已变化时拒绝（`provider_changed`），并重新读取配置。
  */
-export async function saveKey(id: string, host: string, key: string): Promise<void> {
+export async function saveKey(id: string, revision: string, key: string): Promise<void> {
   try {
-    await invokeAgent("ai_key_set", { id, host, key });
+    await invokeAgent("ai_key_set", { id, revision, key });
   } finally {
     await loadAiConfig();
   }
@@ -106,7 +106,7 @@ export function isLocalHost(host: string): boolean {
 
 /** 看起来需要 Key 却没有保存。只用于提示，是否放行由 Rust 决定。 */
 export function keyMissing(provider: Provider): boolean {
-  return !provider.hasKey && !provider.insecure && !isLocalHost(provider.host);
+  return provider.keyStatus === "missing" && !provider.insecure && !isLocalHost(provider.host);
 }
 
 /** 保存后已存的 Key 会失效：scheme、host 或 port 有变化。 */

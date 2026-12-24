@@ -4,16 +4,14 @@ import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { charCount, historyOf } from "../../state/agentAnswer";
 import { useAgent } from "../../state/agent";
-import { activeProvider, useAiConfig } from "../../state/aiConfig";
-import { Excerpts, SentHistoryLine } from "./Excerpts";
+import { Excerpts } from "./Excerpts";
 
 export function ConfirmSend() {
   const { t } = useTranslation();
   const pending = useAgent((s) => s.confirm);
-  const insecure = useAiConfig((s) => activeProvider(s.config)?.insecure ?? false);
   const content = useRef<HTMLDivElement>(null);
   if (!pending) return null;
-  const { request, answer } = pending;
+  const { request, insecure, answer } = pending;
   const fresh = request.fresh.flatMap((i) => request.excerpts[i] ?? []);
   const chars = fresh.reduce((n, e) => n + charCount(e.text), 0);
   const history = historyOf(request);
@@ -39,7 +37,7 @@ export function ConfirmSend() {
             <h2>{t("agent.confirm.title")}</h2>
           </Dialog.Title>
           <div id="agent-confirm-d">
-            <p>{t("agent.confirm.body", { host: request.host, model: request.model, count: fresh.length, chars })}{history && <SentHistoryLine history={history} />}</p>
+            <p>{t("agent.confirm.body", { host: request.host, model: request.model, count: fresh.length, chars })}{history && t("agent.confirm.history", { count: history.messages, chars: history.chars })}</p>
             {insecure && <p className="warn">{t("agent.confirm.insecure")}</p>}
             {earlier > 0 && <p>{t("agent.confirm.earlier", { count: earlier })}</p>}
           </div>

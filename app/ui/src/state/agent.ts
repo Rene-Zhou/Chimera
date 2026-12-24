@@ -10,10 +10,10 @@ import type { AgentRun, Answer, ContextItem, OutgoingRequest, StoredMessage } fr
 import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary } from "../../../ipc/agent";
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { agentErrorCode, activeProvider, useAiConfig } from "./aiConfig";
+import { agentErrorCode, activeProvider, loadAiConfig, useAiConfig } from "./aiConfig";
 import { emptyAnswer, parseMessage, serializeMessage, withoutRequest } from "./agentAnswer";
 import { loadRuntime } from "./agentRuntime";
-import { openBookFile, openLibraryBook, openPage } from "./actions";
+import { openLibraryBook } from "./actions";
 import { useBooks, type OpenSession } from "./books";
 import { useLibrary } from "./library";
 import { openLocator } from "./openHit";
@@ -31,6 +31,8 @@ export interface ChatMessage {
 
 export interface PendingConfirm {
   request: OutgoingRequest;
+  /** 提问时的服务以明文 http 发送。 */
+  insecure: boolean;
   answer(ok: boolean): void;
 }
 
@@ -39,6 +41,8 @@ interface AgentState {
   /** 已保存的会话。新对话在第一次提问时创建。 */
   conversation: ConversationSummary | null;
   messages: ChatMessage[];
+  /** 更早的消息。`before` 为 null 表示已全部读取。 */
+  older: { before: number | null; status: "idle" | "loading" | "error" };
   /** 对话在第一次提问时确定的范围，此后不变。 */
   bound: ConversationScope | null;
   /** 新对话的范围。 */
@@ -59,10 +63,13 @@ interface AgentState {
   focusAt: number;
 }
 
+const allLoaded: AgentState["older"] = { before: null, status: "idle" };
+
 const initial = (): AgentState => ({
   view: "chat",
   conversation: null,
   messages: [],
+  older: allLoaded,
   bound: null,
   scope: "book",
   draft: "",
@@ -90,8 +97,6 @@ export const chatScroll = { top: 0, pinned: true };
 export interface AgentShell {
   /** 用户点击引用。 */
   openCitation(locator: Locator, newTab: boolean): Promise<void>;
-  /** 模型请求打开一页。不得关闭问答，也不得抢走输入焦点。失败时拒绝。 */
-  openForModel(locator: Locator, valid: () => boolean): Promise<void>;
   /** 为继续提问打开对话所属的书。 */
   openBook(book: string): Promise<void>;
 }
@@ -99,15 +104,6 @@ export interface AgentShell {
 const wideShell: AgentShell = {
   async openCitation(locator, newTab) {
     await openLocator(locator, { newTab, highlight: true });
-  },
-  async openForModel(locator, valid) {
-    const source = tabOfBook(locator.book);
-    const { book: _book, ...page } = locator;
-    const entry = source ? null : useLibrary.getState().books.find((b) => b.book === locator.book);
-    const opened = source
-      ? await openPage(source.id, { path: locator.path, fragment: locator.fragment ?? null, reveal: { locator: page, highlight: true }, valid, newTab: true })
-      : entry && (await openBookFile(entry.file, { locator, expectedBook: entry.book, valid }));
-    if (!opened) throw { code: "not_found" };
   },
   async openBook(book) {
     const entry = useLibrary.getState().books.find((b) => b.book === book);
@@ -289,7 +285,7 @@ function resetChat(patch: Partial<AgentState> = {}) {
   current = null;
   chatScroll.top = 0;
   chatScroll.pinned = true;
-  set({ view: "chat", conversation: null, messages: [], bound: null, unsaved: false, opening: null, dismissedPage: null, ...patch });
+  set({ view: "chat", conversation: null, messages: [], older: allLoaded, bound: null, unsaved: false, opening: null, dismissedPage: null, ...patch });
 }
 
 /** 新对话。未发送的草稿保留。 */
@@ -313,13 +309,24 @@ export async function openConversation(id: string): Promise<void> {
   const mine = openSeq;
   set({ opening: id });
   try {
-    const { summary, messages } = await invokeAgent("conversation_get", { id });
+    const page = await invokeAgent("conversation_get", { id });
     if (mine !== openSeq) return;
+    const { summary } = page;
+    let messages = page.messages.map((m) => parseMessage(m.content));
+    let before = page.next_before;
+    // 重试要用到最近一次提问。最新一页没有提问时继续往前读。
+    while (before !== null && !messages.some((m) => m?.role === "user")) {
+      const earlier = await invokeAgent("conversation_get", { id, before });
+      if (mine !== openSeq) return;
+      messages = [...earlier.messages.map((m) => parseMessage(m.content)), ...messages];
+      before = earlier.next_before;
+    }
     resetChat({
       conversation: summary,
       bound: summary.scope,
       scope: summary.scope.type,
-      messages: collapseRetries(messages.map((m) => parseMessage(m.content))).map(chat),
+      messages: collapseRetries(messages).map(chat),
+      older: { before, status: "idle" },
     });
     current = { id, scope: summary.scope, title: summary.title, chain: Promise.resolve(), dead: false, failed: false };
   } catch (e) {
@@ -327,6 +334,26 @@ export async function openConversation(id: string): Promise<void> {
     set({ opening: null });
     notify(i18n.t(agentErrorCode(e) === "not_found" ? "agent.history.gone" : "agent.history.openFailed"));
     void loadConversations();
+  }
+}
+
+/** 读取更早的一页，插在现有消息之前。`beforeInsert` 在插入前同步调用，供界面记下滚动位置。 */
+export async function loadOlderMessages(beforeInsert?: () => void): Promise<void> {
+  const { conversation, older } = get();
+  if (!conversation || older.before === null || older.status === "loading") return;
+  const mine = openSeq;
+  set({ older: { ...older, status: "loading" } });
+  try {
+    const page = await invokeAgent("conversation_get", { id: conversation.id, before: older.before });
+    if (mine !== openSeq) return;
+    const { messages } = get();
+    // 重试留下的回答可能跨页：上一页末尾的回答已被这一页开头的回答取代。
+    const head = messages[0]?.message ?? null;
+    const earlier = collapseRetries([...page.messages.map((m) => parseMessage(m.content)), head]).slice(0, -1);
+    beforeInsert?.();
+    set({ messages: [...earlier.map(chat), ...messages], older: { before: page.next_before, status: "idle" } });
+  } catch {
+    if (mine === openSeq) set({ older: { ...older, status: "error" } });
   }
 }
 
@@ -402,7 +429,7 @@ interface Run {
   conversation: Conversation;
   handle: AgentRun | null;
   cancelled: boolean;
-  opened: boolean;
+  insecure: boolean;
   /** 等待确认或已被拒绝的请求，不计入“已发往”。 */
   held: OutgoingRequest | null;
   last: Answer;
@@ -457,7 +484,7 @@ function askConfirm(r: Run, request: OutgoingRequest): Promise<boolean> {
       resolve(ok);
       show(r, r.last);
     };
-    set({ confirm: { request, answer } });
+    set({ confirm: { request, insecure: r.insecure, answer } });
   });
 }
 
@@ -468,7 +495,7 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
   const previous = get();
   const answer = chat({ v: 1, role: "assistant", answer: emptyAnswer });
   const conversation = current ?? (current = { id: null, scope: target.stored, title: conversationTitle(question), chain: Promise.resolve(), dead: false, failed: false });
-  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, opened: false, held: null, last: emptyAnswer };
+  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, insecure: provider.insecure, held: null, last: emptyAnswer };
   run = r;
   chatScroll.pinned = true;
   set({
@@ -498,13 +525,6 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
           {
             onUpdate: (next) => show(r, next),
             confirm: (request) => askConfirm(r, request),
-            open: async (locator) => {
-              if (r.opened) throw { code: "forbidden" };
-              const valid = () => run === r && !r.cancelled;
-              if (!valid()) throw { code: "cancelled" };
-              r.opened = true;
-              await shell.openForModel(locator, valid);
-            },
           },
         );
         final = await r.handle.done;
@@ -519,9 +539,14 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
     if (run !== r) return;
     run = null;
     if (previous.conversation === null && !previous.messages.length) current = null;
-    set({ messages: previous.messages, bound: previous.bound, running: null, unavailable: true, ...(!isRetry && !get().draft && { draft: question, dismissedSelection: previous.dismissedSelection }) });
+    // 等待期间可能读入了更早的消息，一并保留。
+    const now = get().messages;
+    const earlier = now.slice(0, Math.max(0, now.findIndex((m) => m.id === previous.messages[0]?.id)));
+    set({ messages: [...earlier, ...previous.messages], bound: previous.bound, running: null, unavailable: true, ...(!isRetry && !get().draft && { draft: question, dismissedSelection: previous.dismissedSelection }) });
     return;
   }
+  // 配置在别处改过。先读到新的去向再由用户决定，不自动重发。
+  if (final.error === "provider_changed") await loadAiConfig();
   show(r, final);
   save(conversation, { v: 1, role: "assistant", answer: withoutRequest(final, r.held) });
   if (run === r) {

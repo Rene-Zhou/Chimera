@@ -81,7 +81,7 @@ test.describe("问答栏", () => {
     await ask(page);
     const request = { ...m.request([m.excerpt()]), history: { messages: 4, chars: 321 } };
     await m.requestConfirm(page, request);
-    await expect(page.getByTestId("agent-confirm")).toContainText("另含历史对话 4 条（321 字）");
+    await expect(page.getByTestId("agent-confirm")).toContainText("共 48 字。另含历史对话 4 条（321 字）。");
     await page.getByTestId("agent-confirm").getByRole("button", { name: "发送", exact: true }).click();
     await m.finish(page, { text: "好", requests: [request] });
     await expect(page.getByTestId("agent-egress")).toContainText("另含历史对话 4 条（321 字）");
@@ -223,6 +223,48 @@ test.describe("问答栏", () => {
     });
   }
 
+  test("服务配置已变化：列出新的去向，用户点击才重新发送", async ({ page }) => {
+    await openPanel(page);
+    await ask(page);
+    await page.evaluate(() => {
+      const w = window as unknown as { __agentHandlers: Record<string, (a: object) => unknown> };
+      w.__agentHandlers.ai_provider_save!({ id: "p1", provider: { name: "Example AI", endpoint: "chat", baseUrl: "http://10.0.0.2:8080/v1", model: "example-2" } });
+    });
+    await m.finish(page, { status: "error", error: "provider_changed", requests: [m.request([m.excerpt()])] });
+    await expect(answer(page).getByRole("alert")).toContainText("地址、接口或模型已被修改，这次回答已终止");
+    await expect(page.getByTestId("agent-new-dest")).toHaveText("新的去向：http://10.0.0.2:8080（example-2），以明文发送");
+    await expect(page.getByTestId("agent-dest")).toHaveText("将以明文发往 10.0.0.2:8080");
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
+    expect(await m.runs(page)).toHaveLength(1);
+    await answer(page).getByRole("button", { name: "按新去向重新发送" }).click();
+    await m.waitForRun(page, 2);
+    const [before, after] = (await m.runs(page)).map((r) => r.input.provider);
+    expect(after).toMatchObject({ origin: "http://10.0.0.2:8080", model: "example-2" });
+    expect(after!.revision).not.toBe(before!.revision);
+  });
+
+  for (const [error, text] of [["not_found", "书已不在提问范围内"], ["session_closed", "这本书的标签已关闭"]] as const) {
+    test(`范围失效：${error}`, async ({ page }) => {
+      await openPanel(page);
+      await ask(page);
+      await m.finish(page, { status: "error", error });
+      await expect(answer(page).getByRole("alert")).toContainText(text);
+      expect(await m.runs(page)).toHaveLength(1);
+    });
+  }
+
+  test("模型建议打开原文时只显示按钮，点击才跳转", async ({ page }) => {
+    const h = await openPanel(page);
+    await ask(page);
+    await m.finish(page, { ...m.citedAnswer, suggested: 1 });
+    const button = answer(page).getByRole("button", { name: "打开原文", exact: true });
+    await expect(button).toBeVisible();
+    await expect(h.frame().locator("h1")).toHaveText("Signal Station");
+    await button.click();
+    await expect(h.frame().locator("h1")).toHaveText("Many shutters");
+    await expect(page.getByRole("tab")).toHaveCount(1);
+  });
+
   test("步数上限与书中未找到", async ({ page }) => {
     await openPanel(page);
     await ask(page);
@@ -283,7 +325,7 @@ test.describe("发送前确认", () => {
   });
 
   test("明文 http 在输入区与确认清单中提示", async ({ page }) => {
-    const local = m.provider({ insecure: true, host: "192.168.1.8:11434", baseUrl: "http://192.168.1.8:11434/v1", hasKey: false });
+    const local = m.provider({ baseUrl: "http://192.168.1.8:11434/v1", keyStatus: "missing" });
     await openPanel(page, { config: { ...config, providers: [local] } });
     await expect(page.getByTestId("agent-dest")).toHaveText("将以明文发往 192.168.1.8:11434");
     await expect(page.getByTestId("agent-key-missing")).toHaveCount(0);
@@ -323,6 +365,34 @@ test.describe("历史对话", () => {
     await expect(list.locator(".conv")).toHaveCount(2);
     await openHistory(page);
     await expect(page.getByTestId("agent-answer")).toHaveCount(0);
+  });
+
+  test("长对话先显示最新一页，向上滚动或点击加载更早的消息，位置不变", async ({ page }) => {
+    const messages = Array.from({ length: 30 }, (_, i) => [m.asked(`问题 ${i}`), m.answered({ text: `回答 ${i}\n\n第二段\n\n第三段` })]).flat();
+    const h = await openPanel(page, { conversations: [m.conversation("long", "长对话", messages)], pageSize: 20 });
+    await openHistory(page);
+    await page.getByRole("button", { name: /^长对话/ }).click();
+    const log = page.getByTestId("agent-messages");
+    await expect(log.locator(".msg-u")).toHaveCount(10);
+    await expect(log.getByText("回答 29")).toBeInViewport();
+    const first = log.getByText("问题 20", { exact: true });
+    const top = () => first.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    // 滚到接近顶部时自动加载，正在看的消息不移动。
+    await log.evaluate((e) => { e.scrollTop = 40; });
+    const before = await top();
+    await expect(log.locator(".msg-u")).toHaveCount(20);
+    expect(Math.abs((await top()) - before)).toBeLessThanOrEqual(1);
+    // 失败后由按钮重试，不随滚动反复请求。
+    await page.evaluate(() => Object.assign(window, { __failures: { conversation_get: "storage" } }));
+    await log.evaluate((e) => { e.scrollTop = 0; });
+    await expect(log.getByRole("alert")).toContainText("没有读取到更早的消息");
+    await page.evaluate(() => Object.assign(window, { __failures: {} }));
+    await log.getByRole("button", { name: "重试" }).first().click();
+    await expect(log.locator(".msg-u")).toHaveCount(30);
+    await expect(log.locator(".older")).toHaveCount(0);
+    await expect(log).toBeFocused();
+    await expect(log.locator(".msg-u").first()).toContainText("问题 0");
+    expect((await h.ipc()).filter((c) => c.command === "conversation_get")).toHaveLength(4);
   });
 
   test("书没有打开时可以打开后继续，已移出书库时只能查看", async ({ page }) => {
@@ -368,13 +438,13 @@ test.describe("设置 › 问答与隐私", () => {
       await page.getByRole("button", { name: "保存", exact: true }).click();
       await expect(provider(page)).toContainText("还没有 Key");
       await expect(password(page)).toBeFocused();
-      await expect(provider(page)).toContainText("Key 只会发往 api.openai.com");
+      await expect(provider(page)).toContainText("Key 只会发往 https://api.openai.com");
       for (const [name, value] of [["autocomplete", "off"], ["autocorrect", "off"], ["autocapitalize", "off"], ["spellcheck", "false"]] as const) await expect(password(page)).toHaveAttribute(name, value);
       await password(page).fill(KEY);
       await password(page).press("Enter");
       await expect(provider(page)).toContainText("Key 已保存");
       await expect(password(page)).toHaveCount(0);
-      expect(await m.keySets(page)).toEqual([{ id: "new-1", host: "api.openai.com", length: KEY.length }]);
+      expect(await m.keySets(page)).toEqual([{ id: "new-1", revision: expect.any(String), length: KEY.length }]);
       await expect(provider(page).getByRole("button", { name: "替换" })).toBeVisible();
       // 界面、持久化存储与其余命令中都没有 Key。
       expect(await page.evaluate((key) => document.documentElement.outerHTML.includes(key) || JSON.stringify({ ...localStorage }).includes(key) || JSON.stringify({ ...sessionStorage }).includes(key), KEY)).toBe(false);
@@ -388,7 +458,7 @@ test.describe("设置 › 问答与隐私", () => {
   }
 
   test("保存失败：清空、说明原因、不恢复原值；切换页面也清空", async ({ page }) => {
-    await openAgentSettings(page, { config: m.enabledConfig({ providers: [m.provider({ hasKey: false })] }) }, false);
+    await openAgentSettings(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) }, false);
     await page.evaluate(() => Object.assign(window, { __failures: { ai_key_set: "credential_unavailable" } }));
     await password(page).fill(KEY);
     await page.getByRole("button", { name: "保存 Key" }).click();
@@ -413,19 +483,67 @@ test.describe("设置 › 问答与隐私", () => {
     expect(await m.keySets(page)).toEqual([]);
   });
 
-  test("地址在别处改变后拒绝保存，并按新地址重新录入", async ({ page }) => {
-    await openAgentSettings(page, { config: m.enabledConfig({ providers: [m.provider({ hasKey: false })] }) }, false);
-    // 模拟另一个窗口改了地址，本窗口还没有收到通知。
-    await page.evaluate(() => {
+  /** 模拟另一个窗口改了配置。 */
+  const changeElsewhere = (page: Page, baseUrl: string, model = "example-1") =>
+    page.evaluate(([baseUrl, model]) => {
       const w = window as unknown as { __agentHandlers: Record<string, (a: object) => unknown> };
-      w.__agentHandlers.ai_provider_save!({ id: "p1", provider: { name: "Example AI", endpoint: "chat", baseUrl: "https://other.example/v1", model: "example-1" } });
-    });
+      w.__agentHandlers.ai_provider_save!({ id: "p1", provider: { name: "Example AI", endpoint: "chat", baseUrl, model } });
+    }, [baseUrl, model] as const);
+
+  test("录入期间协议在别处被改：提交旧版本被拒绝，清空并按新地址重新录入", async ({ page }) => {
+    await openAgentSettings(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) }, false);
+    await expect(provider(page)).toContainText("Key 只会发往 https://api.example.com");
+    // host 不变，只降为 http：本窗口还没有收到通知。
+    await changeElsewhere(page, "http://api.example.com/v1");
     await password(page).fill(KEY);
     await password(page).press("Enter");
-    await expect(provider(page)).toContainText("Key 只会发往 other.example");
-    await expect(provider(page).getByRole("alert")).toContainText("地址已在别处更改");
-    await expect(password(page)).toHaveValue("");
+    await expect(provider(page).getByRole("alert")).toContainText("服务地址已被修改");
     expect(await m.keySets(page)).toEqual([]);
+    // 明文 http 可以不带 Key，因此收起录入框，由用户决定是否再录入。
+    await expect(provider(page)).toContainText("使用明文 http");
+    if ((await password(page).count()) === 0) await provider(page).getByRole("button", { name: "录入 Key" }).click();
+    await expect(password(page)).toHaveValue("");
+    await expect(provider(page).locator(".insecure")).toContainText("以明文 http 发往 http://api.example.com");
+  });
+
+  test("录入期间收到配置变化通知：立即清空并说明", async ({ page }) => {
+    await page.addInitScript(() => Object.assign(window, { chimeraMacWindow: "preferences", chimeraSection: "agent" }));
+    await m.prepareAgent(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) });
+    await setup(page, { open: false });
+    await password(page).fill(KEY);
+    await changeElsewhere(page, "https://other.example/v1");
+    await page.evaluate(() => window.dispatchEvent(new Event("chimera-preferences")));
+    await expect(provider(page)).toContainText("Key 只会发往 https://other.example");
+    await expect(password(page)).toHaveValue("");
+    await expect(provider(page).getByRole("alert")).toContainText("服务地址已被修改");
+    // 名称等无关变化不影响录入。
+    await password(page).fill(KEY);
+    await page.evaluate(() => window.dispatchEvent(new Event("chimera-preferences")));
+    await expect(password(page)).toHaveValue(KEY);
+    await password(page).press("Enter");
+    await expect(provider(page)).toContainText("Key 已保存");
+    await expect(provider(page).getByRole("alert")).toHaveCount(0);
+  });
+
+  test("单项 Key 状态未知只影响该项，仍可停用与删除，重新检查后恢复", async ({ page }) => {
+    const providers = [m.provider({ keyStatus: "unavailable" }), m.provider({ id: "p2", name: "Second", baseUrl: "https://second.example/v1" })];
+    await openAgentSettings(page, { config: m.enabledConfig({ providers }) }, false);
+    const [first, second] = [provider(page).first(), provider(page).nth(1)];
+    await expect(first).toContainText("无法确认 Key 状态");
+    await expect(second).toContainText("Key 已保存");
+    await expect(page.getByTestId("ai-config-error")).toHaveCount(0);
+    await expect(password(page)).toHaveCount(0);
+    await page.getByRole("switch", { name: "启用问答" }).click();
+    await expect(page.getByRole("switch", { name: "启用问答" })).not.toBeChecked();
+    await page.evaluate(() => {
+      const w = window as unknown as { __agentHandlers: Record<string, (a: object) => unknown> };
+      w.__agentHandlers.ai_key_clear!({ id: "p1" });
+    });
+    await first.getByRole("button", { name: "重新检查" }).click();
+    await expect(first).toContainText("还没有 Key");
+    await first.getByRole("button", { name: "移除 Example AI" }).click();
+    await first.getByRole("button", { name: "确认移除" }).click();
+    await expect(provider(page)).toHaveCount(1);
   });
 
   test("更改地址使 Key 失效时事先提示，保存后要求重新录入；删除 Key 需要二次点击", async ({ page }) => {

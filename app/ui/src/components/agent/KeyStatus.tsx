@@ -6,22 +6,23 @@
  */
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { KeyRound } from "lucide-react";
+import { KeyRound, TriangleAlert } from "lucide-react";
 import type { AgentErrorCode, Provider } from "../../../../ipc/agent";
-import { agentErrorCode, clearKey, isLocalHost, keyMissing, saveKey, validKey } from "../../state/aiConfig";
+import { agentErrorCode, clearKey, isLocalHost, keyMissing, loadAiConfig, saveKey, validKey } from "../../state/aiConfig";
 import { openSettings } from "../../app/desktop";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { ConfirmButton } from "./ConfirmButton";
 
 const SAVE_ERROR: Partial<Record<AgentErrorCode, string>> = {
-  invalid_input: "hostChanged",
+  invalid_input: "format",
+  provider_changed: "changed",
   not_found: "gone",
   provider_not_configured: "gone",
   credential_unavailable: "unavailable",
 };
 
-/** 密码框。`host` 显示在旁边，并随 Key 一起提交供 Rust 核对。 */
+/** 密码框。`provider` 在录入期间不变：`revision` 变化时外层换一个新的表单。旁边显示的 origin 与随 Key 提交的 revision 属于同一份配置。 */
 function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
   provider: Provider;
   autoFocus: boolean;
@@ -64,7 +65,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
     setBusy(true);
     onError(null);
     try {
-      await saveKey(provider.id, provider.host, key);
+      await saveKey(provider.id, provider.revision, key);
       toast(t("agent.key.savedToast"));
       onSaved();
     } catch (err) {
@@ -99,7 +100,10 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
       />
       <button className="btn primary" type="submit" disabled={busy}>{t("agent.key.save")}</button>
       {onCancel && <button className="btn" type="button" onClick={onCancel}>{t("common.cancel")}</button>}
-      <p className="hint" id={hint}>{t(provider.insecure ? "agent.key.sentToInsecure" : "agent.key.sentTo", { host: provider.host })}</p>
+      <p className={provider.insecure ? "warn insecure" : "hint"} id={hint}>
+        {provider.insecure && <Icon icon={TriangleAlert} size="sm" />}
+        {t(provider.insecure ? "agent.key.sentToInsecure" : "agent.key.sentTo", { origin: provider.origin })}
+      </p>
       {error && <p className="err" role="alert">{error}</p>}
     </form>
   );
@@ -113,7 +117,22 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
   const [error, setError] = useState<string | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const optional = provider.insecure || isLocalHost(provider.host);
-  const form = editing || (!provider.hasKey && !optional);
+  const { keyStatus, revision } = provider;
+  const present = keyStatus === "present";
+  const unknown = keyStatus === "unavailable";
+  const form = editing || (keyStatus === "missing" && !optional);
+  // 录入期间配置变了（多半来自另一个窗口）：下面的 key 会换掉整个密码框，已输入的内容随之清空，这里说明原因。
+  const [pinned, setPinned] = useState(revision);
+  if (pinned !== revision) {
+    setPinned(revision);
+    setError(form ? t("agent.key.error.changed") : null);
+  }
+  const recheck = async () => {
+    setBusy(true);
+    setError(null);
+    await loadAiConfig();
+    setBusy(false);
+  };
   const remove = async () => {
     setBusy(true);
     setError(null);
@@ -128,17 +147,18 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
   };
   return (
     <div ref={root} className="key-status" data-testid="key-status">
-      <span className="s" data-state={provider.hasKey ? "ok" : optional ? "none" : "missing"}>
+      <span className="s" data-state={present ? "ok" : unknown || !optional ? "missing" : "none"}>
         <Icon icon={KeyRound} size="sm" />
-        {t(provider.hasKey ? "agent.key.saved" : optional ? "agent.key.optional" : "agent.key.none")}
+        {t(present ? "agent.key.saved" : unknown ? "agent.key.unknown" : optional ? "agent.key.optional" : "agent.key.none")}
       </span>
-      {!form && <button className="btn" onClick={() => setEditing(true)}>{t(provider.hasKey ? "agent.key.replace" : "agent.key.enter")}</button>}
-      {provider.hasKey && !form && <ConfirmButton label={t("agent.key.clear")} confirm={t("agent.key.clearConfirm")} disabled={busy} onConfirm={() => void remove()} />}
+      {unknown && !form && <button className="btn" disabled={busy} onClick={() => void recheck()}>{t("agent.key.recheck")}</button>}
+      {!unknown && !form && <button className="btn" onClick={() => setEditing(true)}>{t(present ? "agent.key.replace" : "agent.key.enter")}</button>}
+      {present && !form && <ConfirmButton label={t("agent.key.clear")} confirm={t("agent.key.clearConfirm")} disabled={busy} onConfirm={() => void remove()} />}
       {error && !form && <p className="err" role="alert">{error}</p>}
-      {/* 地址变化后换一个空的密码框，避免把为旧地址输入的 Key 发往新地址。 */}
+      {/* 配置变化后换一个空的密码框，避免把为旧地址输入的 Key 发往新地址。 */}
       {form && (
         <KeyForm
-          key={provider.host}
+          key={revision}
           provider={provider}
           autoFocus={editing || fresh}
           error={error}
@@ -148,7 +168,7 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
             // 密码框随即消失，焦点留在这一项的操作上。
             setTimeout(() => root.current?.querySelector("button")?.focus());
           }}
-          onCancel={provider.hasKey || optional ? () => { setEditing(false); setError(null); } : undefined}
+          onCancel={keyStatus !== "missing" || optional ? () => { setEditing(false); setError(null); } : undefined}
         />
       )}
     </div>
