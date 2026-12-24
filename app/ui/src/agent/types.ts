@@ -10,6 +10,7 @@ import type { Locator } from "../../../bridge/protocol";
 export interface ContextItem {
   kind: "page" | "selection";
   book: BookId;
+  /** 仅供界面显示，不得来自书页上报的 document.title。发给模型的标题由运行时取自 agent_read。 */
   title: string;
   locator: Locator;
   /** 选中文字。当前页省略，由运行时读取。 */
@@ -30,7 +31,7 @@ export interface OutgoingRequest {
   host: string;
   model: string;
   /** 实发的历史问答消息数及其正文 Unicode 字符数，不含本次提问和工具循环。 */
-  history?: { messages: number; chars: number };
+  history?: { messages: number; chars: number; /** 因来源书已不在范围内而略去的问答轮数。 */ omitted?: number };
   /** 此请求包含的全部原文片段，含前几轮已经发送过的。 */
   excerpts: SentExcerpt[];
   /** 本次首次发送的片段在 excerpts 中的下标。 */
@@ -64,6 +65,8 @@ export interface Answer {
   steps: ToolStep[];
   citations: Citation[];
   requests: OutgoingRequest[];
+  /** 本回答依据的全部书，含所带历史的来源。作为后续历史时须一并授权。缺少此字段的旧回答不进入历史。 */
+  sources?: BookId[];
   status: AnswerStatus;
   grounding: Grounding;
   /** 模型建议打开的引用编号，必在 citations 中。界面只显示按钮，用户点击才打开。 */
@@ -90,8 +93,11 @@ export interface AskInput {
 export interface AskHandlers {
   /** 每次有变化时给出完整的不可变快照，按动画帧合并。 */
   onUpdate(answer: Answer): void;
-  /** 仅在 fresh 非空且用户开启发送前确认时调用。返回 false 则不发送，回答以 declined 结束。 */
-  confirm?(request: OutgoingRequest): Promise<boolean>;
+  /**
+   * fresh 非空时调用。declined 则不发送，回答以 declined 结束。
+   * required 为 true 表示 Rust 以 confirmation_required 拒绝过本次请求，必须弹出确认框，不得返回 not_required。
+   */
+  confirm(request: OutgoingRequest, required: boolean): Promise<"confirmed" | "not_required" | "declined">;
 }
 
 export interface AgentRun {

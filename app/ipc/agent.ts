@@ -20,6 +20,7 @@ const agentErrorCodes = [
   "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
   "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
   "request_too_large", "response_too_large", "request_expired", "provider_changed",
+  "confirmation_required", "credential_pending", "history_cleared",
 ] as const;
 export type AgentErrorCode = CommandErrorCode | typeof agentErrorCodes[number];
 export interface AgentCommandError { code: AgentErrorCode }
@@ -50,8 +51,11 @@ export interface Provider extends ProviderInput {
   insecure: boolean;
   /** 等价于 keyStatus === "present"。 */
   hasKey: boolean;
-  /** 只表示条目是否存在，不含 Key 的任何片段。unavailable 只影响本项，不使整个配置读取失败。 */
-  keyStatus: "present" | "missing" | "unavailable";
+  /**
+   * 只表示条目是否存在，不含 Key 的任何片段。unavailable 只影响本项，不使整个配置读取失败。
+   * pending：写入或删除尚未得到系统答复，结果未定。界面每 2 秒重新读取配置，直到状态改变。
+   */
+  keyStatus: "present" | "missing" | "unavailable" | "pending";
 }
 
 export interface AiConfig {
@@ -71,9 +75,30 @@ export interface AiFetchStart {
   revision: string;
   /** 须与已保存配置一致，否则 endpoint_denied。 */
   endpoint: AiEndpoint;
-  /** JSON 对象文本。model 须与已保存配置一致，UTF-8 至多 2 MiB。 */
+  /** JSON 对象文本。model 须与已保存配置一致，UTF-8 至多 2 MiB。含任一有效书页会话凭证时返回 invalid_input。 */
   body: string;
+  /** 本轮提问开始时由 agent_grant_open 签发。 */
+  grant: AgentGrantId;
+  /** body 中全部书籍原文的来源，含历史回答的来源。撤销任何一本都不得发送。 */
+  books: BookId[];
+  /**
+   * confirmed：用户已在确认框中同意本次内容。none_new：没有新片段。not_required：有新片段，前端认为无需确认。
+   * Rust 发送前读取当前 confirmBeforeSend，开启时拒绝 not_required，返回 confirmation_required，不联网。
+   */
+  confirmation: "confirmed" | "none_new" | "not_required";
 }
+
+/** 不透明，只在当前进程内有效。 */
+export type AgentGrantId = string;
+
+export interface AgentGrant {
+  grant: AgentGrantId;
+  /** 请求的 books 中当前仍在范围内的部分。 */
+  allowed: BookId[];
+}
+
+/** 不透明。每次清空全部会话后换新值。 */
+export type HistoryEpoch = string;
 
 export interface AiFetchStarted {
   /** 上游的 4xx / 5xx 也正常返回，由 SDK 处理。重定向不跟随，返回 endpoint_denied。 */
@@ -182,22 +207,30 @@ export interface AgentCommands {
   /** 领取问答发起的 search_start 结果。交付前按 scope 复核每本书，剔除已撤销的书。
    * 问答不得使用 search_status，后者保留启动时的快照。 */
   agent_search_status: { args: { scope: AgentScope; job: SearchJobId }; result: SearchStatus };
-  /** 全部书仍在范围内才成功，否则返回 not_found 或 session_closed。每次发送前调用。 */
+  /** 签发本轮授权，绑定会话对象或此刻的书库登记版本。移出后重新加入的书不属于旧授权。
+   * books 为历史回答的来源。同一窗口保留最近 8 个授权，更早的失效。 */
+  agent_grant_open: { args: { scope: AgentScope; books: BookId[] }; result: AgentGrant };
+  /** 全部书仍在范围内才成功，否则返回 not_found 或 session_closed。
+   * 只用于在弹出确认框前尽早失败，不能代替 ai_fetch_start 的复核。 */
   agent_scope_check: { args: { scope: AgentScope; books: BookId[] }; result: null };
   agent_toc: { args: { scope: AgentScope; book: BookId }; result: Sitemap };
   agent_read: { args: { request: AgentReadInput }; result: AgentPage };
   /** 引文不在该页时返回 not_found。 */
   agent_cite: { args: { request: AgentCiteInput }; result: AgentCitation };
 
-  /** 按 updated_at 倒序，至多 200 条。 */
-  conversations_list: { args: undefined; result: ConversationSummary[] };
-  conversation_create: { args: { title: string; scope: ConversationScope }; result: ConversationSummary };
+  /** 按 updated_at 倒序，至多 200 条。epoch 与列表取自同一时刻。 */
+  conversations_list: { args: undefined; result: { epoch: HistoryEpoch; items: ConversationSummary[] } };
+  /** epoch 须为提问开始时的值。其间清空过则返回 history_cleared，不创建。 */
+  conversation_create: {
+    args: { epoch: HistoryEpoch; title: string; scope: ConversationScope };
+    result: ConversationSummary;
+  };
   /** 从最新消息往前分页，页内按 seq 升序，每页正文合计至多 4 MiB。next_before 传给下次的 before，读完为 null。 */
   conversation_get: {
     args: { id: ConversationId; before?: number };
     result: { summary: ConversationSummary; messages: ConversationMessage[]; next_before: number | null };
   };
-  /** 返回新的 seq。单条至多 1 MiB，每个会话至多 500 条且合计 32 MiB。 */
+  /** 返回新的 seq。content 含任一有效书页会话凭证时返回 invalid_input。单条至多 1 MiB，每个会话至多 500 条且合计 32 MiB。 */
   conversation_append: { args: { id: ConversationId; content: string }; result: number };
   conversation_rename: { args: { id: ConversationId; title: string }; result: null };
   conversation_remove: { args: { id: ConversationId }; result: null };
