@@ -267,10 +267,7 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
                         Some(v)
                             if !v.eq_ignore_ascii_case("refresh")
                                 && !v.eq_ignore_ascii_case("x-dns-prefetch-control")
-                                && !v.eq_ignore_ascii_case("link") =>
-                        {
-                            ()
-                        }
+                                && !v.eq_ignore_ascii_case("link") => {}
                         _ => el.remove(),
                     }
                 }

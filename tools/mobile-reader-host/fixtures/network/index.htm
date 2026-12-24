@@ -1,0 +1,78 @@
+<!doctype html><title>Chimera loopback</title>
+<body><script>
+// 目标固定为设备自身。只有当前验收进程提供的两个端口参与计量。
+(async () => {
+  const [tcp, udp] = location.search.slice(1).split(",").map(Number);
+  if (![tcp, udp].every(port => Number.isInteger(port) && port > 0 && port <= 65535)) return;
+  const exposed = w => !!(w.RTCPeerConnection || w.webkitRTCPeerConnection || w.mozRTCPeerConnection);
+  const checks = { page: exposed(window) ? "open" : "closed" };
+  const hint = document.createElement("link");
+  hint.rel = "preconnect";
+  hint.href = "https://127.0.0.1:" + tcp;
+  document.head.append(hint);
+  if (exposed(window)) {
+    try {
+      const Peer = window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection;
+      const pc = new Peer({iceServers:[{urls:"stun:127.0.0.1:" + udp}]});
+      pc.createDataChannel("local");
+      pc.createOffer().then(s => pc.setLocalDescription(s)).catch(() => {});
+      setTimeout(() => pc.close(), 4500);
+    } catch { checks.page = "error"; }
+  }
+  if (eval("6 * 7") !== 42 || window.chimeraInvoke) return;
+  // 老式内联处理器、DOM 写入与动态脚本仍可工作。
+  document.write('<button id="legacy" onclick="this.textContent=42">go</button>');
+  const legacy = document.getElementById("legacy");
+  legacy.click();
+  if (legacy.textContent !== "42") return;
+  function examine(name, run) {
+    try { checks[name] = run() ? "open" : "closed"; }
+    catch { checks[name] = "denied"; }
+  }
+  const add = (doc = document) => {
+    const f = doc.createElement("iframe");
+    doc.body.append(f);
+    return f.contentWindow;
+  };
+  examine("blank", () => exposed(add()));
+  examine("nested", () => exposed(add(add().document)));
+  examine("write", () => {
+    const w = add();
+    w.document.open();
+    w.document.write("<body>ok");
+    w.document.close();
+    return exposed(w);
+  });
+  examine("popup", () => !!window.open("about:blank"));
+  const worker = URL.createObjectURL(new Blob(["postMessage(true)"], {type:"text/javascript"}));
+  checks.worker = "silent";
+  try {
+    const task = new Worker(worker);
+    task.onmessage = () => { checks.worker = "open"; task.terminate(); };
+    task.onerror = () => { checks.worker = "denied"; };
+  } catch { checks.worker = "denied"; }
+  const children = new Map();
+  addEventListener("message", e => {
+    const name = children.get(e.source);
+    if (name && e.data?.check === name) checks[name] = e.data.rtc ? "open" : "closed";
+  });
+  for (const name of ["child", "srcdoc", "blob", "data", "javascript"]) {
+    const f = document.createElement("iframe");
+    const report = 'parent.postMessage({check:"' + name + '",rtc:!!(window.RTCPeerConnection||window.webkitRTCPeerConnection)},"*")';
+    const html = "<script>" + report + "<\/script>";
+    if (name === "child") f.src = "child.htm";
+    if (name === "srcdoc") f.srcdoc = html;
+    if (name === "blob") f.src = URL.createObjectURL(new Blob([html], {type:"text/html"}));
+    if (name === "data") f.src = "data:text/html," + encodeURIComponent(html);
+    if (name === "javascript") f.src = "javascript:void(" + report + ")";
+    checks[name] = "silent";
+    document.body.append(f);
+    children.set(f.contentWindow, name);
+  }
+  await new Promise(resolve => setTimeout(resolve, 1250));
+  // 仅由本会话内容服务接收，不访问网络，不提供新的原生接口。
+  const marker = document.createElement("img");
+  marker.src = "meter.gif?" + [tcp, udp, ...Object.values(checks)].join(",");
+  document.body.append(marker);
+})();
+</script></body>
