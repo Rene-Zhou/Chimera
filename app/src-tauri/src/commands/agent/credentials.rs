@@ -42,6 +42,10 @@ impl Secret {
 }
 
 pub(super) trait Vault: Send + Sync {
+    // 存在性查询不能退化为 get。
+    fn present(&self, _account: &str) -> ApiResult<bool> {
+        Err(UNAVAILABLE)
+    }
     fn get(&self, account: &str) -> ApiResult<Option<Secret>>;
     fn set(&self, account: &str, value: &Secret) -> ApiResult<()>;
     fn clear(&self, account: &str) -> ApiResult<()>;
@@ -50,19 +54,22 @@ pub(super) struct System;
 #[cfg(target_os = "android")]
 pub(super) mod android;
 #[cfg(target_vendor = "apple")]
-mod apple;
-#[cfg(any(windows, target_os = "linux"))]
+pub(super) mod apple;
+#[cfg(target_os = "linux")]
 fn entry(account: &str) -> ApiResult<keyring::Entry> {
     keyring::Entry::new("io.github.rene.chimera.agent", account).map_err(|_| UNAVAILABLE)
 }
 #[cfg(any(windows, test))]
 mod windows;
-#[cfg(windows)]
-struct CredentialManager;
 #[cfg(target_os = "linux")]
-type CredentialManager = System;
-#[cfg(any(windows, target_os = "linux"))]
-impl Vault for CredentialManager {
+impl Vault for System {
+    fn present(&self, account: &str) -> ApiResult<bool> {
+        match entry(account)?.get_attributes() {
+            Ok(_) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err(UNAVAILABLE),
+        }
+    }
     fn get(&self, account: &str) -> ApiResult<Option<Secret>> {
         match entry(account)?.get_secret() {
             Ok(value) => Ok(Some(Secret::new(

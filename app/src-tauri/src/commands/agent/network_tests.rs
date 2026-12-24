@@ -21,6 +21,9 @@ async fn received(socket: &mut tokio::net::TcpStream) -> String {
 #[derive(Default)]
 pub(super) struct Memory(Mutex<std::collections::HashMap<String, String>>);
 impl Vault for Memory {
+    fn present(&self, account: &str) -> ApiResult<bool> {
+        Ok(self.0.lock().unwrap().contains_key(account))
+    }
     fn get(&self, account: &str) -> ApiResult<Option<Secret>> {
         Ok(self
             .0
@@ -55,6 +58,7 @@ fn request(provider: &Provider) -> Fetch {
     Fetch {
         request_id: uuid::Uuid::new_v4().to_string(),
         provider_id: provider.id.clone(),
+        revision: provider.revision.clone(),
         endpoint: provider.input.endpoint,
         body: r#"{"model":"demo"}"#.into(),
     }
@@ -76,7 +80,7 @@ fn setup(url: &str, endpoint: Endpoint, key: Option<&str>) -> (AppState, Provide
         store_key(
             &state,
             &provider.id,
-            &provider.host,
+            &provider.revision,
             Secret::new(value.into()),
         )
         .unwrap();
@@ -98,8 +102,8 @@ fn origin_changes_clear_before_save_and_setting_is_separate() {
     assert!(!update("https://example.com:8443/v2").unwrap().has_key);
     assert!(state.agent.vault.get(&old).unwrap().is_none());
     assert!(matches!(
-        store_key(&state, &p.id, &p.host, Secret::new("late".into())),
-        Err(ApiError::InvalidInput)
+        store_key(&state, &p.id, &p.revision, Secret::new("late".into())),
+        Err(ApiError::ProviderChanged)
     ));
     assert_ne!(
         p.account().unwrap(),
@@ -304,17 +308,18 @@ async fn cancel_before_start_during_headers_and_pending_poll() {
 }
 
 #[test]
-fn key_is_write_only_trimmed_and_bound_to_the_displayed_host() {
+fn key_is_write_only_trimmed_and_bound_to_revision() {
     let (state, p) = setup("https://example.com:8443/v1", Endpoint::Chat, None);
-    let set = |host: &str, value: &str| store_key(&state, &p.id, host, Secret::new(value.into()));
+    let set =
+        |revision: &str, value: &str| store_key(&state, &p.id, revision, Secret::new(value.into()));
     let account = p.account().unwrap();
-    assert_eq!(set("example.com", "wrong"), Err(ApiError::InvalidInput));
+    assert_eq!(set("example.com", "wrong"), Err(ApiError::ProviderChanged));
     assert!(state.agent.vault.get(&account).unwrap().is_none());
     for invalid in ["\n ", "x y", "x\ny", "x\u{7f}", "é", &"a".repeat(4097)] {
-        assert_eq!(set(&p.host, invalid), Err(ApiError::InvalidInput));
+        assert_eq!(set(&p.revision, invalid), Err(ApiError::InvalidInput));
     }
-    set(&p.host, &"x".repeat(4096)).unwrap();
-    set(&p.host, "\n\t unit-sensitive-42  ").unwrap();
+    set(&p.revision, &"x".repeat(4096)).unwrap();
+    set(&p.revision, "\n\t unit-sensitive-42  ").unwrap();
     let current = state.agent.vault.get(&account).unwrap().unwrap();
     assert!(current.as_str() == "unit-sensitive-42");
     let config = serde_json::to_string(&config(&state).unwrap()).unwrap();
@@ -337,7 +342,7 @@ fn key_is_write_only_trimmed_and_bound_to_the_displayed_host() {
         input("https://other.test", Endpoint::Chat),
     )
     .unwrap();
-    assert_eq!(set(&p.host, "late"), Err(ApiError::InvalidInput));
+    assert_eq!(set(&p.revision, "late"), Err(ApiError::ProviderChanged));
     assert!(state.agent.vault.get(&account).unwrap().is_none());
 }
 
@@ -488,7 +493,7 @@ async fn unavailable_vault_never_falls_back_or_changes_origin() {
     state.agent = Arc::new(Agent::new(Arc::new(Locked)));
     let error = ApiError::CredentialUnavailable;
     assert_eq!(
-        store_key(&state, &p.id, &p.host, Secret::new("synthetic".into())),
+        store_key(&state, &p.id, &p.revision, Secret::new("synthetic".into())),
         Err(error)
     );
     assert!(matches!(
@@ -507,14 +512,15 @@ async fn unavailable_vault_never_falls_back_or_changes_origin() {
 }
 
 #[test]
-fn host_check_and_key_write_exclude_other_window_changes() {
+fn key_write_only_excludes_same_provider_changes() {
     struct CheckingVault(std::sync::Weak<Agent>);
     impl Vault for CheckingVault {
-        fn set(&self, _: &str, _: &Secret) -> ApiResult<()> {
+        fn set(&self, account: &str, _: &Secret) -> ApiResult<()> {
             let agent = self.0.upgrade().unwrap();
+            assert!(agent.gate.try_lock().is_ok());
             assert!(matches!(
-                agent.gate.try_lock(),
-                Err(std::sync::TryLockError::WouldBlock)
+                agent.work.reserve(account[..36].into()),
+                Err(ApiError::Busy)
             ));
             Ok(())
         }
@@ -527,7 +533,7 @@ fn host_check_and_key_write_exclude_other_window_changes() {
     }
     let (mut state, p) = setup("https://example.test", Endpoint::Chat, None);
     state.agent = Arc::new_cyclic(|agent| Agent::new(Arc::new(CheckingVault(agent.clone()))));
-    store_key(&state, &p.id, &p.host, Secret::new("synthetic".into())).unwrap();
+    store_key(&state, &p.id, &p.revision, Secret::new("synthetic".into())).unwrap();
 }
 
 #[tokio::test]
@@ -551,4 +557,166 @@ async fn invalid_tls_returns_only_the_error_code() {
         serde_json::json!({"code":"tls_error"})
     );
     task.await.unwrap();
+}
+
+#[test]
+fn review_stale_input_after_scheme_change_and_aba() {
+    let (state, p) = setup("https://127.0.0.1/v1", Endpoint::Chat, None);
+    let revision = p.revision.clone();
+    let update = |input| save(&state, Some(p.id.clone()), input).unwrap();
+    let mut renamed = input("https://127.0.0.1/v1", Endpoint::Chat);
+    renamed.name = "renamed".into();
+    assert_eq!(update(renamed).revision, revision);
+    let http = update(input("http://127.0.0.1/v1", Endpoint::Chat));
+    assert_eq!(p.host, http.host);
+    let err = store_key(&state, &p.id, &revision, Secret::new("synthetic".into())).err();
+    assert_eq!(serde_json::json!(err)["code"], "provider_changed");
+    assert!(
+        state
+            .agent
+            .vault
+            .get(&http.account().unwrap())
+            .unwrap()
+            .is_none()
+    );
+    let back = update(input("https://127.0.0.1/v1", Endpoint::Chat));
+    assert_ne!(back.revision, revision);
+    let path = update(input("https://127.0.0.1/v2", Endpoint::Chat));
+    assert_ne!(path.revision, back.revision);
+    let ep = update(input("https://127.0.0.1/v2", Endpoint::Responses));
+    assert_ne!(ep.revision, path.revision);
+    let mut model = input("https://127.0.0.1/v2", Endpoint::Responses);
+    model.model = "changed".into();
+    assert_ne!(update(model).revision, ep.revision);
+}
+#[tokio::test]
+async fn review_old_confirmation_never_connects_to_changed_path() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (state, p) = setup(&url, Endpoint::Chat, None);
+    let confirmed = request(&p);
+    save(
+        &state,
+        Some(p.id.clone()),
+        input(&format!("{url}/other"), Endpoint::Chat),
+    )
+    .unwrap();
+    tokio::select! {
+        _=listener.accept()=>panic!("旧确认已发往新地址"),
+        result=start(&state,confirmed)=>assert_eq!(serde_json::json!(result.err())["code"],"provider_changed"),
+    }
+}
+#[tokio::test]
+async fn review_queued_start_cannot_survive_reload_or_disable_enable() {
+    for reload in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (state, p) = setup(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Endpoint::Chat,
+            None,
+        );
+        let future = start(&state, request(&p));
+        if reload {
+            state.reset_window()
+        } else {
+            for enabled in [false, true] {
+                configure(
+                    &state,
+                    Patch {
+                        enabled: Some(enabled),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            }
+        }
+        tokio::select! {
+            _=listener.accept()=>panic!("旧代请求已连接"),
+            result=future=>assert!(matches!(result,Err(ApiError::Cancelled))),
+        }
+    }
+}
+#[test]
+fn review_bad_entry_does_not_block_read_disable_or_removal() {
+    struct Broken;
+    impl Vault for Broken {
+        fn get(&self, _: &str) -> ApiResult<Option<Secret>> {
+            panic!("状态查询读取了明文")
+        }
+        fn set(&self, _: &str, _: &Secret) -> ApiResult<()> {
+            unreachable!()
+        }
+        fn clear(&self, _: &str) -> ApiResult<()> {
+            Err(ApiError::CredentialUnavailable)
+        }
+    }
+    let (mut state, p) = setup("https://example.test", Endpoint::Chat, None);
+    state.agent = Arc::new(Agent::new(Arc::new(Broken)));
+    let result = config(&state).unwrap();
+    assert_eq!(
+        serde_json::json!(result)["providers"][0]["keyStatus"],
+        "unavailable"
+    );
+    assert!(
+        !configure(
+            &state,
+            Patch {
+                enabled: Some(false),
+                ..Default::default()
+            }
+        )
+        .unwrap()
+        .settings
+        .enabled
+    );
+    assert!(remove(&state, &p.id).unwrap().providers.is_empty());
+}
+#[test]
+fn review_bounded_providers_and_presets() {
+    let (state, _) = setup("https://example.test", Endpoint::Chat, None);
+    for value in ["x".repeat(65), "中文".to_string()] {
+        let mut p = input("https://example.test", Endpoint::Chat);
+        p.preset = Some(value);
+        assert!(matches!(save(&state, None, p), Err(ApiError::InvalidInput)));
+    }
+    for _ in 1..50 {
+        save(&state, None, input("https://example.test", Endpoint::Chat)).unwrap();
+    }
+    assert!(matches!(
+        save(&state, None, input("https://example.test", Endpoint::Chat)),
+        Err(ApiError::InvalidInput)
+    ));
+}
+
+#[test]
+fn review_android_lan_permission_precedes_local_dns_even_for_keyed_https() {
+    for raw in [
+        "https://reader.local./v1",
+        "https://reader.local/v1",
+        "https://192.168.1.12",
+        "https://[fd00::2]",
+        "http://inference",
+        "https://router.home.arpa",
+    ] {
+        assert!(needs_lan(&url::Url::parse(raw).unwrap()));
+    }
+    for raw in [
+        "https://api.openai.com",
+        "https://api.example.org",
+        "http://127.0.0.1",
+        "https://[::1]",
+        "https://localhost",
+        "https://example.local.evil.org",
+    ] {
+        assert!(!needs_lan(&url::Url::parse(raw).unwrap()));
+    }
+    let source = include_str!("network.rs");
+    assert!(
+        source
+            .find("blocking(credentials::android::request_lan)")
+            .unwrap()
+            < source
+                .find("resolve_before(until, destination(&url))")
+                .unwrap()
+    );
 }

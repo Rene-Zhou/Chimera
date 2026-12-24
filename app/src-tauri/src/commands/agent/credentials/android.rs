@@ -4,7 +4,7 @@ use jni::objects::{JByteArray, JValue};
 use std::{sync::mpsc, time::Duration};
 use tauri::wry::prelude::{dispatch, find_class, jni};
 
-fn call(op: i32, account: &str, input: &[u8]) -> ApiResult<Option<Secret>> {
+fn call(op: i32, account: &str, input: &[u8]) -> ApiResult<Option<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
     dispatch(move |env, activity, _| {
         let result = env
@@ -55,18 +55,34 @@ fn call(op: i32, account: &str, input: &[u8]) -> ApiResult<Option<Secret>> {
             let _ = env.exception_clear();
             UNAVAILABLE
         })?;
-    output
-        .map(|value| {
-            String::from_utf8(value)
-                .map(Secret::new)
-                .map_err(|_| UNAVAILABLE)
-        })
-        .transpose()
+    Ok(output)
+}
+
+// Tauri Android 的 app_local_data_dir 为 Activity.dataDir。使用系统返回的
+// noBackupFilesDir 而非硬编码子目录名，同时拒绝离开本机应用目录的路径。
+pub(in crate::commands::agent) fn no_backup_dir(
+    root: &std::path::Path,
+) -> ApiResult<std::path::PathBuf> {
+    let bytes = call(6, "", &[]).ok().flatten().ok_or(ApiError::Storage)?;
+    let dir = std::path::PathBuf::from(String::from_utf8(bytes).map_err(|_| ApiError::Storage)?);
+    if !dir.starts_with(root) || dir == root {
+        return Err(ApiError::Storage);
+    }
+    Ok(dir)
 }
 
 impl Vault for System {
+    fn present(&self, account: &str) -> ApiResult<bool> {
+        Ok(call(5, account, &[])?.is_some())
+    }
     fn get(&self, account: &str) -> ApiResult<Option<Secret>> {
-        call(1, account, &[])
+        call(1, account, &[])?
+            .map(|value| {
+                String::from_utf8(value)
+                    .map(Secret::new)
+                    .map_err(|_| UNAVAILABLE)
+            })
+            .transpose()
     }
     fn set(&self, account: &str, value: &Secret) -> ApiResult<()> {
         call(2, account, value.as_str().as_bytes()).map(drop)

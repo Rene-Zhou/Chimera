@@ -378,6 +378,10 @@ impl Library {
         }
     }
 
+    pub(crate) fn search_revision(&self) -> ApiResult<LibraryRevision> {
+        Ok(self.shared.store.library_revision()?)
+    }
+
     pub fn snapshot(&self) -> ApiResult<(Vec<Book>, IndexUse)> {
         let mut activity = self.shared.lock()?;
         let books = self.shared.store.books()?;

@@ -232,3 +232,116 @@ pub(crate) async fn agent_cite(
     let state = state.inner().clone();
     blocking(move || cite(&state, request)).await
 }
+
+use crate::search::Status;
+use std::collections::HashSet;
+
+// 会话按对象复核。全库按搜索开始时的登记版本排除移出后重新加入的旧命中。
+// 重新打开并哈希候选来源，最后再统一核对登记，避免核验后一本书时前一本书被移出。
+fn allowed_books(
+    state: &AppState,
+    scope: &AgentScope,
+    ids: &[BookId],
+    revision: Option<chimera_store::LibraryRevision>,
+) -> ApiResult<HashSet<BookId>> {
+    let wanted = ids.iter().collect::<HashSet<_>>();
+    let mut allowed = HashSet::new();
+    match scope {
+        AgentScope::Session { session } => {
+            let current = state.sessions.get(session)?;
+            let id = &current.book.id;
+            if !current.book.source_unchanged()
+                || !Arc::ptr_eq(&current, &state.sessions.get(session)?)
+            {
+                return Err(ApiError::SessionClosed);
+            }
+            if matches!(state.store.book_location(id)?, BookLocation::Hidden) {
+                return Err(ApiError::NotFound);
+            }
+            if wanted.contains(id) {
+                allowed.insert(id.clone());
+            }
+        }
+        AgentScope::Library if !wanted.is_empty() => {
+            let revision = match revision {
+                Some(rev) => rev,
+                None => state.store.library_revision()?,
+            };
+            let (books, usage) = state.library.snapshot()?;
+            let mut verified = Vec::new();
+            for saved in &books {
+                if wanted.contains(&saved.id)
+                    && state.store.registration_current(revision, saved)?
+                    && usage.open(saved).is_ok_and(|book| book.id == saved.id)
+                {
+                    verified.push(saved);
+                }
+            }
+            for saved in verified {
+                if state.store.registration_current(revision, saved)?
+                    && state.store.book_location(&saved.id)?
+                        == BookLocation::Visible(saved.path.clone())
+                {
+                    allowed.insert(saved.id.clone());
+                }
+            }
+        }
+        AgentScope::Library => {}
+    }
+    Ok(allowed)
+}
+
+pub(super) fn check_scope(state: &AppState, scope: &AgentScope, ids: &[BookId]) -> ApiResult<()> {
+    let generation = state.sessions.generation()?;
+    let allowed = allowed_books(state, scope, ids, None)?;
+    if generation != state.sessions.generation()? {
+        return Err(ApiError::SessionClosed);
+    }
+    if ids.iter().all(|id| allowed.contains(id)) {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
+pub(super) fn search_delivery(state: &AppState, scope: &AgentScope, id: &str) -> ApiResult<Status> {
+    let generation = state.sessions.generation()?;
+    let token = match scope {
+        AgentScope::Session { session } => Some(session.as_str()),
+        AgentScope::Library => None,
+    };
+    let (status, revision) = state.jobs.for_agent(id, generation, token)?;
+    if let Some(session) = token {
+        state.sessions.get(session)?;
+    }
+    let result = if matches!(status, Status::Finished { .. }) {
+        let allowed = allowed_books(state, scope, &status.hit_books(), revision)?;
+        status.for_books(&allowed)
+    } else {
+        status
+    };
+    let owner = token.map(|token| state.sessions.get(token)).transpose()?;
+    state
+        .sessions
+        .while_current(generation, owner.as_deref(), || Ok(result))
+}
+
+#[tauri::command]
+pub(crate) async fn agent_search_status(
+    state: State<'_, AppState>,
+    scope: AgentScope,
+    job: String,
+) -> ApiResult<Status> {
+    let state = state.inner().clone();
+    blocking(move || search_delivery(&state, &scope, &job)).await
+}
+
+#[tauri::command]
+pub(crate) async fn agent_scope_check(
+    state: State<'_, AppState>,
+    scope: AgentScope,
+    books: Vec<BookId>,
+) -> ApiResult<()> {
+    let state = state.inner().clone();
+    blocking(move || check_scope(&state, &scope, &books)).await
+}

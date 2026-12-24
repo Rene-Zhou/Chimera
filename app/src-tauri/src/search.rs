@@ -242,10 +242,60 @@ pub(crate) enum Status {
     Cancelled,
 }
 
+impl Status {
+    pub(crate) fn hit_books(&self) -> Vec<BookId> {
+        match self {
+            Self::Finished { result } => result
+                .groups
+                .iter()
+                .filter(|g| !g.hits.is_empty())
+                .map(|g| g.book.clone())
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    pub(crate) fn for_books(&self, allowed: &std::collections::HashSet<BookId>) -> Self {
+        let Self::Finished { result } = self else {
+            return self.clone();
+        };
+        let mut remaining = 8;
+        let mut groups = Vec::new();
+        for group in &result.groups {
+            if remaining == 0 {
+                break;
+            }
+            if !allowed.contains(&group.book) || group.hits.is_empty() {
+                continue;
+            }
+            let hits = group
+                .hits
+                .iter()
+                .take(remaining)
+                .cloned()
+                .collect::<Vec<_>>();
+            remaining -= hits.len();
+            groups.push(BookHits {
+                book: group.book.clone(),
+                total_pages: group.total_pages,
+                hits,
+            });
+        }
+        Self::Finished {
+            result: Arc::new(SearchReport {
+                schema_version: result.schema_version,
+                groups,
+                unavailable_books: Vec::new(),
+            }),
+        }
+    }
+}
+
 struct Job {
     id: String,
     generation: u64,
     session: Option<String>,
+    library_revision: Option<chimera_store::LibraryRevision>,
     status: Status,
     updated: Instant,
     cancelled: Arc<AtomicBool>,
@@ -286,6 +336,9 @@ impl Jobs {
         {
             return Err(ApiError::InvalidInput);
         }
+        let library_revision = matches!(request.scope, SearchScope::Library { .. })
+            .then(|| library.search_revision())
+            .transpose()?;
         let (target, owner, usage) = match &request.scope {
             SearchScope::Session { session, toc_node } => {
                 #[cfg(debug_assertions)]
@@ -338,6 +391,7 @@ impl Jobs {
             records.push_back(Job {
                 id: id.clone(),
                 generation,
+                library_revision,
                 session: owner.as_ref().map(|source| source.token.clone()),
                 status: Status::Running { progress },
                 updated: Instant::now(),
@@ -387,6 +441,23 @@ impl Jobs {
 
     pub fn status(&self, id: &str, generation: u64) -> ApiResult<Status> {
         self.with_job(id, generation, |job| job.status.clone())
+    }
+
+    // 只从任务锁内复制快照。文件核验在锁外完成，普通搜索始终保留原结果。
+    pub(crate) fn for_agent(
+        &self,
+        id: &str,
+        generation: u64,
+        session: Option<&str>,
+    ) -> ApiResult<(Status, Option<chimera_store::LibraryRevision>)> {
+        self.with_job(id, generation, |job| {
+            if job.session.as_deref() != session
+                || job.library_revision.is_some() != session.is_none()
+            {
+                return Err(ApiError::NotFound);
+            }
+            Ok((job.status.clone(), job.library_revision))
+        })?
     }
 
     pub fn cancel(&self, id: &str, generation: u64) -> ApiResult<()> {
@@ -1221,6 +1292,7 @@ mod tests {
             id: "job".into(),
             generation: 7,
             session: Some("owner".into()),
+            library_revision: None,
             status: Status::Running {
                 progress: Progress {
                     books_done: 0,

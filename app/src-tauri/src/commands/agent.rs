@@ -1,4 +1,4 @@
-//! 问答 IPC。凭据处理、配置变更与载入请求参数共用一把锁，网络 I/O 不持锁。
+//! 问答 IPC。短锁保护配置事务，凭据按提供方独立串行写入。
 mod credentials;
 mod network;
 #[cfg(test)]
@@ -6,6 +6,7 @@ mod network_tests;
 #[cfg(test)]
 mod tests;
 mod tools;
+mod vault_work;
 
 use super::{Sitemap, blocking};
 use crate::{ApiError, ApiResult, AppState, SCHEMA_VERSION};
@@ -21,6 +22,7 @@ use url::Url;
 pub(crate) struct Agent {
     network: Network,
     gate: Mutex<()>,
+    work: Arc<vault_work::Work>,
     vault: Arc<dyn Vault>,
 }
 
@@ -34,6 +36,7 @@ impl Agent {
         Self {
             network: Default::default(),
             gate: Mutex::new(()),
+            work: Default::default(),
             vault,
         }
     }
@@ -81,6 +84,9 @@ pub(crate) struct ProviderInput {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Provider {
+    revision: String,
+    origin: String,
+    key_status: KeyStatus,
     id: String,
     #[serde(flatten)]
     input: ProviderInput,
@@ -88,7 +94,19 @@ pub(crate) struct Provider {
     insecure: bool,
     has_key: bool,
 }
+#[derive(Clone, Copy, Serialize, PartialEq, Debug)]
+#[serde(rename_all = "lowercase")]
+enum KeyStatus {
+    Present,
+    Missing,
+    Unavailable,
+}
+
 impl Provider {
+    fn status(&mut self, status: KeyStatus) {
+        self.key_status = status;
+        self.has_key = status == KeyStatus::Present;
+    }
     fn new(id: String, mut input: ProviderInput) -> ApiResult<Self> {
         let raw = &input.base_url;
         let invalid = ApiError::InvalidInput;
@@ -96,6 +114,10 @@ impl Provider {
             || input.name.chars().count() > 80
             || input.model.trim().is_empty()
             || input.model.chars().count() > 200
+            || input
+                .preset
+                .as_ref()
+                .is_some_and(|v| v.len() > 64 || !v.is_ascii())
             || raw.len() > crate::MAX_LINK
             || raw.contains(['\\', '?', '#'])
             || raw.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -122,6 +144,9 @@ impl Provider {
         let host = url[url::Position::BeforeHost..url::Position::AfterPort].to_owned();
         input.base_url = url.as_str().trim_end_matches('/').to_owned();
         Ok(Self {
+            revision: String::new(),
+            origin: url.origin().ascii_serialization(),
+            key_status: KeyStatus::Unavailable,
             id,
             input,
             host,
@@ -132,24 +157,20 @@ impl Provider {
     fn account(&self) -> ApiResult<String> {
         use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
         use sha2::{Digest, Sha256};
-        let origin = Url::parse(&self.input.base_url)
-            .map_err(|_| ApiError::InvalidInput)?
-            .origin()
-            .ascii_serialization();
         Ok(format!(
             "{}-{}",
             self.id,
-            URL_SAFE_NO_PAD.encode(Sha256::digest(origin.as_bytes()))
+            URL_SAFE_NO_PAD.encode(Sha256::digest(self.origin.as_bytes()))
         ))
     }
-    fn load(p: db::Provider) -> ApiResult<Self> {
+    fn load((p, revision): (db::Provider, String)) -> ApiResult<Self> {
         let endpoint = match p.endpoint.as_str() {
             "chat" => Endpoint::Chat,
             "responses" => Endpoint::Responses,
             "messages" => Endpoint::Messages,
             _ => return Err(ApiError::Storage),
         };
-        Self::new(
+        let mut provider = Self::new(
             p.id,
             ProviderInput {
                 name: p.name,
@@ -158,7 +179,9 @@ impl Provider {
                 model: p.model,
                 preset: p.preset,
             },
-        )
+        )?;
+        provider.revision = revision;
+        Ok(provider)
     }
 }
 
@@ -166,9 +189,9 @@ fn provider(state: &AppState, id: &str) -> ApiResult<Provider> {
     Provider::load(
         state
             .store
-            .ai_providers()?
+            .ai_provider_snapshots()?
             .into_iter()
-            .find(|p| p.id == id)
+            .find(|(p, _)| p.id == id)
             .ok_or(ApiError::ProviderNotConfigured)?,
     )
 }
@@ -181,11 +204,11 @@ pub(crate) struct Config {
     providers: Vec<Provider>,
 }
 
-fn config(state: &AppState) -> ApiResult<Config> {
-    let mut providers = vec![];
-    for row in state.store.ai_providers()? {
+fn snapshot(state: &AppState) -> ApiResult<Config> {
+    let mut providers = Vec::new();
+    for row in state.store.ai_provider_snapshots()? {
         let mut p = Provider::load(row)?;
-        p.has_key = state.agent.vault.get(&p.account()?)?.is_some();
+        p.status(state.agent.work.cached(&p.account()?));
         providers.push(p);
     }
     Ok(Config {
@@ -193,6 +216,30 @@ fn config(state: &AppState) -> ApiResult<Config> {
         settings: state.store.ai_settings()?,
         providers,
     })
+}
+
+pub(crate) fn retry_credentials(state: &AppState) {
+    vault_work::cleanup(state)
+}
+
+fn config(state: &AppState) -> ApiResult<Config> {
+    retry_credentials(state);
+    let mut result = {
+        let _lock = state.agent.lock()?;
+        snapshot(state)?
+    };
+    vault_work::refresh(&state.agent, &mut result.providers);
+    // 查询期间可能发生配置变更，不返回已经失效的设置和地址。
+    let _lock = state.agent.lock()?;
+    snapshot(state)
+}
+
+fn confirmed(state: &AppState, id: &str, revision: &str) -> ApiResult<Provider> {
+    let p = provider(state, id)?;
+    if p.revision != revision {
+        return Err(ApiError::ProviderChanged);
+    }
+    Ok(p)
 }
 
 #[derive(Default, Deserialize)]
@@ -230,25 +277,49 @@ fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
     if let Some(confirm) = patch.confirm_before_send {
         settings.confirm_before_send = confirm;
     }
+    let mut result = snapshot(state)?;
     state.store.set_ai_settings(&settings)?;
-    if !settings.enabled {
-        state.agent.reset();
+    if result.settings.enabled != settings.enabled {
+        state.agent.network.enable_changed();
     }
-    config(state)
+    result.settings = settings;
+    Ok(result)
 }
+
 fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult<Provider> {
-    let _lock = state.agent.lock()?;
+    let mut p = Provider::new(id.clone().unwrap_or_else(new_id), input)?;
+    let lease = state.agent.work.reserve(p.id.clone())?;
     let old = id.as_deref().map(|id| provider(state, id)).transpose()?;
-    let mut p = Provider::new(id.unwrap_or_else(new_id), input)?;
     let account = p.account()?;
-    if let Some(old) = old {
+    if let Some(old) = old.as_ref().filter(|old| old.origin != p.origin) {
+        let revision = old.revision.clone();
         let previous = old.account()?;
-        if previous != account {
-            state.agent.vault.clear(&previous)?;
-        } else {
-            p.has_key = state.agent.vault.get(&account)?.is_some();
-        }
+        let vault = state.agent.vault.clone();
+        let s = state.clone();
+        let work = s.agent.work.clone();
+        return vault_work::run(lease, move || {
+            vault.clear(&previous)?;
+            work.remember(previous, KeyStatus::Missing);
+            let _lock = s.agent.lock()?;
+            confirmed(&s, &p.id, &revision)?;
+            p.status(KeyStatus::Missing);
+            commit_provider(&s, p, account)
+        });
     }
+    let _lock = state.agent.lock()?;
+    if let Some(old) = old {
+        confirmed(state, &p.id, &old.revision)?;
+        p.status(state.agent.work.cached(&account));
+    } else {
+        if state.store.ai_provider_snapshots()?.len() >= 50 {
+            return Err(ApiError::InvalidInput);
+        }
+        p.status(KeyStatus::Missing);
+    }
+    commit_provider(state, p, account)
+}
+
+fn commit_provider(state: &AppState, mut p: Provider, account: String) -> ApiResult<Provider> {
     let ProviderInput {
         name,
         endpoint,
@@ -256,7 +327,7 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
         model,
         preset,
     } = &p.input;
-    state.store.save_ai_provider(&db::Provider {
+    p.revision = state.store.save_ai_provider_revision(&db::Provider {
         id: p.id.clone(),
         name: name.clone(),
         endpoint: endpoint.name().into(),
@@ -264,13 +335,24 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
         model: model.clone(),
         preset: preset.clone(),
     })?;
+    state.agent.work.remember(account, p.key_status);
     Ok(p)
 }
+
 fn remove(state: &AppState, id: &str) -> ApiResult<Config> {
-    let _lock = state.agent.lock()?;
-    state.agent.vault.clear(&provider(state, id)?.account()?)?;
-    state.store.remove_ai_provider(id)?;
-    config(state)
+    let mut result = {
+        let _lock = state.agent.lock()?;
+        let mut config = snapshot(state)?;
+        let account = provider(state, id)?.account()?;
+        state.store.retire_ai_provider(id, &account)?;
+        config.providers.retain(|p| p.id != id);
+        config
+    };
+    if result.settings.active_provider.as_deref() == Some(id) {
+        result.settings.active_provider = None;
+    }
+    retry_credentials(state);
+    Ok(result)
 }
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
@@ -294,11 +376,7 @@ async fn change<T: Send + 'static>(
 #[tauri::command]
 pub(crate) async fn ai_config_get(state: State<'_, AppState>) -> ApiResult<Config> {
     let state = state.inner().clone();
-    blocking(move || {
-        let _lock = state.agent.lock()?;
-        config(&state)
-    })
-    .await
+    blocking(move || config(&state)).await
 }
 #[tauri::command]
 pub(crate) async fn ai_config_set(
@@ -326,14 +404,19 @@ pub(crate) async fn ai_provider_remove(
     change(window, &state, move |s| remove(s, &id)).await
 }
 
-fn store_key(state: &AppState, id: &str, host: &str, secret: Secret) -> ApiResult<()> {
-    let _lock = state.agent.lock()?;
-    let p = provider(state, id)?;
-    if p.host != host {
-        return Err(ApiError::InvalidInput);
-    }
+fn store_key(state: &AppState, id: &str, revision: &str, secret: Secret) -> ApiResult<()> {
+    let lease = state.agent.work.reserve(id.to_owned())?;
+    let p = confirmed(state, id, revision)?;
     let secret = secret.trimmed()?;
-    state.agent.vault.set(&p.account()?, &secret)
+    let state = state.clone();
+    vault_work::run(lease, move || {
+        let account = p.account()?;
+        confirmed(&state, &p.id, &p.revision)?;
+        state.agent.vault.set(&account, &secret)?;
+        drop(secret);
+        state.agent.work.remember(account, KeyStatus::Present);
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -341,10 +424,10 @@ pub(crate) async fn ai_key_set(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: String,
-    host: String,
+    revision: String,
     key: Secret,
 ) -> ApiResult<()> {
-    change(window, &state, move |s| store_key(s, &id, &host, key)).await
+    change(window, &state, move |s| store_key(s, &id, &revision, key)).await
 }
 #[tauri::command]
 pub(crate) async fn ai_key_clear(
@@ -353,10 +436,26 @@ pub(crate) async fn ai_key_clear(
     id: String,
 ) -> ApiResult<()> {
     change(window, &state, move |s| {
-        let _lock = s.agent.lock()?;
-        s.agent.vault.clear(&provider(s, &id)?.account()?)
+        let lease = s.agent.work.reserve(id.clone())?;
+        let account = provider(s, &id)?.account()?;
+        let agent = s.agent.clone();
+        vault_work::run(lease, move || {
+            agent.vault.clear(&account)?;
+            agent.work.remember(account, KeyStatus::Missing);
+            Ok(())
+        })
     })
     .await
+}
+
+pub(crate) fn history_directory(root: &std::path::Path) -> ApiResult<std::path::PathBuf> {
+    #[cfg(target_os = "android")]
+    let root = credentials::android::no_backup_dir(root)?;
+    let dir = root.join("agent-history");
+    std::fs::create_dir_all(&dir).map_err(|_| ApiError::Storage)?;
+    #[cfg(target_os = "ios")]
+    credentials::apple::exclude_backup(&dir)?;
+    Ok(dir)
 }
 
 fn now() -> i64 {
@@ -367,8 +466,8 @@ fn now() -> i64 {
 }
 #[tauri::command]
 pub(crate) async fn conversations_list(state: State<'_, AppState>) -> ApiResult<Vec<db::Summary>> {
-    let store = state.store.clone();
-    blocking(move || Ok(store.conversations()?)).await
+    let history = state.history.clone();
+    blocking(move || Ok(history.open()?.conversations()?)).await
 }
 #[tauri::command]
 pub(crate) async fn conversation_create(
@@ -376,16 +475,34 @@ pub(crate) async fn conversation_create(
     title: String,
     scope: db::Scope,
 ) -> ApiResult<db::Summary> {
-    let store = state.store.clone();
-    blocking(move || Ok(store.create_conversation(&new_id(), &title, scope, now())?)).await
+    if !db::valid_title(&title) {
+        return Err(ApiError::InvalidInput);
+    }
+    let history = state.history.clone();
+    blocking(move || {
+        Ok(history
+            .open()?
+            .create_conversation(&new_id(), &title, scope, now())?)
+    })
+    .await
 }
 #[tauri::command]
 pub(crate) async fn conversation_get(
     state: State<'_, AppState>,
     id: String,
+    before: Option<i64>,
 ) -> ApiResult<db::Conversation> {
-    let store = state.store.clone();
-    blocking(move || store.conversation(&id)?.ok_or(ApiError::NotFound)).await
+    if before.is_some_and(|n| !(1..=501).contains(&n)) {
+        return Err(ApiError::InvalidInput);
+    }
+    let history = state.history.clone();
+    blocking(move || {
+        history
+            .open()?
+            .conversation_page(&id, before)?
+            .ok_or(ApiError::NotFound)
+    })
+    .await
 }
 #[tauri::command]
 pub(crate) async fn conversation_append(
@@ -393,12 +510,14 @@ pub(crate) async fn conversation_append(
     id: String,
     content: String,
 ) -> ApiResult<i64> {
-    let store = state.store.clone();
-    blocking(move || match store.append_message(&id, &content, now())? {
-        db::Append::Missing => Err(ApiError::NotFound),
-        db::Append::Full => Err(ApiError::InvalidInput),
-        db::Append::Saved(seq) => Ok(seq),
-    })
+    let history = state.history.clone();
+    blocking(
+        move || match history.open()?.append_message(&id, &content, now())? {
+            db::Append::Missing => Err(ApiError::NotFound),
+            db::Append::Full => Err(ApiError::InvalidInput),
+            db::Append::Saved(seq) => Ok(seq),
+        },
+    )
     .await
 }
 #[tauri::command]
@@ -407,9 +526,13 @@ pub(crate) async fn conversation_rename(
     id: String,
     title: String,
 ) -> ApiResult<()> {
-    let store = state.store.clone();
+    if !db::valid_title(&title) {
+        return Err(ApiError::InvalidInput);
+    }
+    let history = state.history.clone();
     blocking(move || {
-        store
+        history
+            .open()?
             .rename_conversation(&id, &title, now())?
             .then_some(())
             .ok_or(ApiError::NotFound)
@@ -418,9 +541,10 @@ pub(crate) async fn conversation_rename(
 }
 #[tauri::command]
 pub(crate) async fn conversation_remove(state: State<'_, AppState>, id: String) -> ApiResult<()> {
-    let store = state.store.clone();
+    let history = state.history.clone();
     blocking(move || {
-        store
+        history
+            .open()?
             .remove_conversation(&id)?
             .then_some(())
             .ok_or(ApiError::NotFound)
@@ -432,5 +556,8 @@ pub(crate) async fn conversations_clear(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> ApiResult<()> {
-    change(window, &state, |s| Ok(s.store.clear_conversations()?)).await
+    change(window, &state, |s| {
+        Ok(s.history.open()?.clear_conversations()?)
+    })
+    .await
 }

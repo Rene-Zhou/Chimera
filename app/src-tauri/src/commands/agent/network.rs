@@ -25,6 +25,7 @@ const CHUNK: usize = 32 * 1024;
 pub(crate) struct Fetch {
     pub(super) request_id: String,
     pub(super) provider_id: String,
+    pub(super) revision: String,
     pub(super) endpoint: Endpoint,
     pub(super) body: String,
 }
@@ -43,8 +44,15 @@ pub(crate) struct Chunk {
 #[derive(Default, Clone)]
 pub(crate) struct Network(Arc<Mutex<Registry>>);
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Epoch {
+    window: u64,
+    enable: u64,
+}
+
 #[derive(Default)]
 struct Registry {
+    epoch: Epoch,
     active: HashMap<String, Arc<Slot>>,
     // cancel 可能比 start 先被调度。过载时拒绝新请求，不能通过驱逐取消记录恢复发送。
     cancelled: HashMap<String, Instant>,
@@ -91,9 +99,24 @@ fn check_id(id: &str) -> ApiResult<()> {
 }
 
 impl Network {
-    fn register(&self, id: &str) -> ApiResult<(Arc<Slot>, mpsc::Sender<Vec<u8>>)> {
+    fn epoch(&self) -> ApiResult<Epoch> {
+        Ok(self.0.lock().map_err(|_| ApiError::Internal)?.epoch)
+    }
+
+    fn verify(&self, epoch: Epoch, id: &str) -> ApiResult<()> {
+        let reg = self.0.lock().map_err(|_| ApiError::Internal)?;
+        if reg.epoch != epoch || !reg.active.contains_key(id) {
+            return Err(ApiError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn register(&self, id: &str, epoch: Epoch) -> ApiResult<(Arc<Slot>, mpsc::Sender<Vec<u8>>)> {
         check_id(id)?;
         let mut reg = self.0.lock().map_err(|_| ApiError::Internal)?;
+        if reg.epoch != epoch {
+            return Err(ApiError::Cancelled);
+        }
         let now = Instant::now();
         reg.cancelled.retain(|_, until| *until > now);
         if reg.cancelled.contains_key(id) {
@@ -146,8 +169,19 @@ impl Network {
         }
         Ok(())
     }
+    pub(super) fn enable_changed(&self) {
+        self.revoke(false)
+    }
     pub(super) fn cancel_all(&self) {
+        self.revoke(true)
+    }
+    fn revoke(&self, window: bool) {
         if let Ok(mut reg) = self.0.lock() {
+            if window {
+                reg.epoch.window = reg.epoch.window.wrapping_add(1)
+            } else {
+                reg.epoch.enable = reg.epoch.enable.wrapping_add(1)
+            }
             for (_, slot) in reg.active.drain() {
                 slot.stop.send_replace(Some(ApiError::Cancelled));
             }
@@ -193,17 +227,47 @@ impl Network {
     }
 }
 
-pub(super) async fn start(state: &AppState, request: Fetch) -> ApiResult<Started> {
+// 必须在 invoke_handler 同步执行，不能将代次读取放入 async fn 的首次 poll。
+pub(crate) fn ai_fetch_start(invoke: tauri::ipc::Invoke) {
+    use tauri::{Manager, ipc::InvokeBody};
+    let window = invoke.message.webview_ref();
+    let state = window.state::<AppState>();
+    let epoch = state.agent.network.epoch();
+    let InvokeBody::Json(body) = invoke.message.payload() else {
+        invoke.resolver.reject(ApiError::InvalidInput);
+        return;
+    };
+    let Ok(request) = Fetch::deserialize(&body["request"]) else {
+        invoke.resolver.reject(ApiError::InvalidInput);
+        return;
+    };
+    let state = state.inner().clone();
+    let resolver = invoke.resolver;
+    tauri::async_runtime::spawn(async move {
+        match begin(&state, request, epoch).await {
+            Ok(started) => resolver.resolve(started),
+            Err(error) => resolver.reject(error),
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn start(state: &AppState, request: Fetch) -> impl Future<Output = ApiResult<Started>> {
+    begin(state, request, state.agent.network.epoch())
+}
+
+async fn begin(state: &AppState, request: Fetch, epoch: ApiResult<Epoch>) -> ApiResult<Started> {
+    let epoch = epoch?;
     let net = state.agent.network.clone();
     let id = request.request_id.clone();
-    let (slot, tx) = net.register(&id)?;
+    let (slot, tx) = net.register(&id, epoch)?;
     let (head, rx) = oneshot::channel();
     let state = state.clone();
     let worker = slot.clone();
     let end = Instant::now() + TOTAL;
     tokio::spawn(async move {
         let run = async {
-            let (mut response, started, key) = connect(state, request).await?;
+            let (mut response, started, key) = connect(state, request, epoch).await?;
             worker
                 .deadline
                 .send_replace(Some(Instant::now() + UNPOLLED));
@@ -228,13 +292,6 @@ pub(super) async fn start(state: &AppState, request: Fetch) -> ApiResult<Started
     }
 }
 
-#[tauri::command]
-pub(crate) async fn ai_fetch_start(
-    state: State<'_, AppState>,
-    request: Fetch,
-) -> ApiResult<Started> {
-    start(&state, request).await
-}
 #[tauri::command]
 pub(crate) async fn ai_fetch_poll(
     state: State<'_, AppState>,
@@ -292,6 +349,24 @@ async fn resolve_before(
         .map_err(|_| ApiError::Timeout)?
 }
 
+// 只按显式的本地目标判断，不为普通公网 HTTPS 预先解析或弹出授权。
+pub(super) fn needs_lan(url: &Url) -> bool {
+    if let Some(ip) = literal(url) {
+        return local(ip) && !ip.to_canonical().is_loopback();
+    }
+    let Some(host) = url.domain() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.');
+    if host == "localhost" || host.ends_with(".localhost") {
+        return false;
+    }
+    !host.contains('.')
+        || [".local", ".lan", ".home.arpa", ".internal"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+}
+
 async fn destination(url: &Url) -> ApiResult<Pinned> {
     let port = url.port_or_known_default().ok_or(ApiError::InvalidInput)?;
     let addrs = if let Some(ip) = literal(url) {
@@ -325,19 +400,19 @@ fn transport_error(err: reqwest::Error) -> ApiError {
     ApiError::NetworkError
 }
 
-fn prepare(state: &AppState, req: &Fetch) -> ApiResult<(Provider, Option<Secret>)> {
+fn prepare(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<(Provider, Option<Secret>)> {
     #[derive(Deserialize)]
     struct Model {
         model: String,
     }
-    let _lock = state.agent.lock()?;
+    state.agent.network.verify(epoch, &req.request_id)?;
     if !state.store.ai_settings()?.enabled {
         return Err(ApiError::AiDisabled);
     }
     if req.body.len() > REQUEST {
         return Err(ApiError::RequestTooLarge);
     }
-    let p = provider(state, &req.provider_id)?;
+    let p = confirmed(state, &req.provider_id, &req.revision)?;
     // 结构体反序列化拒绝重名 model，额外要求外层对象，不能用位置数组。
     if req.endpoint != p.input.endpoint
         || !req.body.trim_start().starts_with('{')
@@ -345,7 +420,18 @@ fn prepare(state: &AppState, req: &Fetch) -> ApiResult<(Provider, Option<Secret>
     {
         return Err(ApiError::EndpointDenied);
     }
-    let secret = state.agent.vault.get(&p.account()?)?;
+    let lease = state
+        .agent
+        .work
+        .reserve(format!("read:{}", req.request_id))?;
+    let s = state.clone();
+    let id = req.request_id.clone();
+    let (p, secret) = vault_work::run(lease, move || {
+        s.agent.network.verify(epoch, &id)?;
+        confirmed(&s, &p.id, &p.revision)?;
+        let secret = s.agent.vault.get(&p.account()?)?;
+        Ok((p, secret))
+    })?;
     if let Some(secret) = &secret {
         secret.validate()?;
     }
@@ -371,9 +457,11 @@ fn authentication(
 async fn connect(
     state: AppState,
     req: Fetch,
+    epoch: Epoch,
 ) -> ApiResult<(reqwest::Response, Started, Option<Secret>)> {
+    let s = state.clone();
     let (req, p, key) = blocking(move || {
-        let (p, key) = prepare(&state, &req)?;
+        let (p, key) = prepare(&s, &req, epoch)?;
         Ok((req, p, key))
     })
     .await?;
@@ -398,21 +486,35 @@ async fn connect(
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .http1_only();
-    let budget = if p.insecure || key.is_none() || literal(&url).is_some_and(local) {
+    let verify = || {
+        let s = state.clone();
+        let request_id = req.request_id.clone();
+        let id = p.id.clone();
+        let revision = p.revision.clone();
+        blocking(move || {
+            let _lock = s.agent.lock()?;
+            s.agent.network.verify(epoch, &request_id)?;
+            confirmed(&s, &id, &revision)?;
+            if !s.store.ai_settings()?.enabled {
+                return Err(ApiError::AiDisabled);
+            }
+            Ok(())
+        })
+    };
+    verify().await?;
+    let lan = needs_lan(&url);
+    #[cfg(target_os = "android")]
+    if lan {
+        blocking(credentials::android::request_lan).await?;
+        verify().await?;
+    }
+    let budget = if lan || p.insecure || key.is_none() || literal(&url).is_some_and(local) {
         // 校验全部候选地址，再把不可变副本交给本次连接器，绝不回退 DNS 或系统代理。
         let until = Instant::now() + CONNECT;
         let pinned = resolve_before(until, destination(&url)).await?;
         let left = until
             .checked_duration_since(Instant::now())
             .ok_or(ApiError::Timeout)?;
-        #[cfg(target_os = "android")]
-        if pinned
-            .0
-            .iter()
-            .any(|addr| !addr.ip().to_canonical().is_loopback())
-        {
-            blocking(credentials::android::request_lan).await?;
-        }
         builder = builder.no_proxy().dns_resolver(Arc::new(pinned));
         left
     } else {
@@ -433,6 +535,8 @@ async fn connect(
         let (name, header) = authentication(p.input.endpoint, value)?;
         send = send.header(name, header);
     }
+    verify().await?;
+    state.agent.network.verify(epoch, &req.request_id)?;
     let response = timeout(FIRST, send.send())
         .await
         .map_err(|_| ApiError::Timeout)?
@@ -618,17 +722,23 @@ mod limits {
     async fn connect_budget_and_two_slot_queue_are_bounded() {
         let net = Network::default();
         let id = new_id();
-        let (slot, tx) = net.register(&id).unwrap();
+        let (slot, tx) = net.register(&id, net.epoch().unwrap()).unwrap();
         assert_eq!(tx.capacity(), 8);
-        let _other = net.register(&new_id()).unwrap();
-        assert!(matches!(net.register(&new_id()), Err(ApiError::Busy)));
-        assert!(matches!(net.register(&id), Err(ApiError::Busy)));
+        let _other = net.register(&new_id(), net.epoch().unwrap()).unwrap();
+        assert!(matches!(
+            net.register(&new_id(), net.epoch().unwrap()),
+            Err(ApiError::Busy)
+        ));
+        assert!(matches!(
+            net.register(&id, net.epoch().unwrap()),
+            Err(ApiError::Busy)
+        ));
         let start = Instant::now();
         let result = resolve_before(start + CONNECT, std::future::pending()).await;
         assert!(matches!(result, Err(ApiError::Timeout)));
         assert_eq!(start.elapsed(), Duration::from_secs(15));
         net.cancel_all();
         assert_eq!(slot.stopped().await, ApiError::Cancelled);
-        assert!(net.register(&new_id()).is_ok());
+        assert!(net.register(&new_id(), net.epoch().unwrap()).is_ok());
     }
 }
