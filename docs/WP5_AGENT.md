@@ -29,7 +29,10 @@
 ## 3. 提供方配置与 Key
 
 - 配置存于 SQLite 独立表，不进入通用 `settings`，`settings_merge` 无法修改。
-- **Key 全程不进入 WebView**，录入也不例外：`ai_key_prompt` 弹出原生安全输入框，框内显示目标 host，输入后直接写入系统钥匙串。
+- **Key 只写不读**（首要用户 2026-12-24 确认，参考 Zed）：在设置页的密码框录入，旁边显示目标 host，由 `ai_key_set` 交给 Rust 写入系统钥匙串。界面此后只显示是否已保存，可以替换或删除，没有读回命令。
+- 密码框使用非受控输入，关闭自动填充、拼写检查和自动更正。提交时取值并立即清空，成功、失败或关闭页面都不保留。Key 不得进入 Zustand、localStorage、错误信息、日志或测试快照。
+- `ai_key_set` 须带上界面所示的 host，Rust 核对与当前配置一致后才写入，防止录入期间另一窗口改了地址。
+- 与 Zed 不同，不读取环境变量中的 Key，避免在用户不知情时使用。
 - 钥匙串条目绑定提供方编号和 origin。改动 scheme、host 或 port 即删除旧 Key，避免把 Key 发往新地址。
 - 桌面使用系统钥匙串（macOS Keychain、Windows Credential Manager、Linux Secret Service），iOS 使用 Keychain（仅本机、解锁后可用），Android 使用 Keystore 加密后存于应用私有目录并排除备份。
 - 钥匙串不可用时返回 `credential_unavailable`，不得回退到明文存储。
@@ -74,11 +77,11 @@
 
 契约文件（`app/ipc/agent.ts`、`app/ui/src/agent/types.ts`）只接受向后兼容的增量。破坏性改动先回报主代理。
 
-集成后另行安排独立安全评审，范围含 capabilities、`ai_fetch`、钥匙串、原生输入框和提示注入防护。评审通过前不发起 `phase-5 → v2` 的 PR。
+集成后另行安排独立安全评审，范围含 capabilities、`ai_fetch`、钥匙串、Key 录入和提示注入防护。评审通过前不发起 `phase-5 → v2` 的 PR。
 
 ## 8. 验收
 
-- Key 不出现在 WebView、SQLite、日志和错误中。未配置的端点、重定向和跨 origin 复用 Key 均被拒绝。
+- 已保存的 Key 无法从 WebView 读回，也不出现在 SQLite、日志和错误中。未配置的端点、重定向和跨 origin 复用 Key 均被拒绝。
 - 对抗性注入样本不会触发越权工具、范围外读取或伪造引用。
 - 每个预设在本地兼容模拟服务上完成一次带工具调用的问答。真实服务的冒烟需要首要用户提供测试 Key。
 - 在 iOS 与 Android 原生宿主上完成一次流式问答和一次取消。

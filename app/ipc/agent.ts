@@ -1,7 +1,7 @@
 /**
  * WP5.0 内置问答线格式。行为、上限与授权见 docs/WP5_AGENT.md。
  * 只在顶层应用文档中导入。任何 bridge 消息都不得映射到下列命令。
- * 契约不提供读取、回显或由前端传入 API Key 的途径。
+ * API Key 只能经 ai_key_set 写入，契约不提供读取或回显的途径。
  */
 import type { Locator } from "../bridge/protocol";
 import type { BookId, CommandError, CommandErrorCode, SessionId, Sitemap } from "./commands";
@@ -156,8 +156,10 @@ export interface AgentCommands {
   ai_provider_save: { args: { id?: ProviderId; provider: ProviderInput }; result: Provider };
   /** 同时删除 Key。删除当前项时 activeProvider 置空。 */
   ai_provider_remove: { args: { id: ProviderId }; result: AiConfig };
-  /** 弹出显示目标 host 的原生安全输入框，Key 直接写入系统钥匙串。取消返回 saved: false。 */
-  ai_key_prompt: { args: { id: ProviderId }; result: { saved: boolean } };
+  /** 只写。仅由用户在密码框提交时调用，写入系统钥匙串并覆盖旧值。
+   * host 为界面录入时显示的 Provider.host，与当前配置不符时返回 invalid_input，不写入。
+   * 去除首尾空白后须为 1–4096 个可见 ASCII 字符。 */
+  ai_key_set: { args: { id: ProviderId; host: string; key: string }; result: null };
   ai_key_clear: { args: { id: ProviderId }; result: null };
 
   /** 取得上游响应头后返回。同一窗口至多两个活动请求，超出返回 busy。 */
@@ -186,7 +188,7 @@ export interface AgentCommands {
 /** macOS 独立设置窗口只允许这些命令，其余全部拒绝。 */
 export const PREFERENCES_AGENT_COMMANDS = [
   "ai_config_get", "ai_config_set", "ai_provider_save", "ai_provider_remove",
-  "ai_key_prompt", "ai_key_clear", "conversations_clear",
+  "ai_key_set", "ai_key_clear", "conversations_clear",
 ] as const satisfies readonly (keyof AgentCommands)[];
 
 type Args<C extends keyof AgentCommands> = AgentCommands[C]["args"];

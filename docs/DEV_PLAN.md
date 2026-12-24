@@ -176,7 +176,7 @@ P5 AI（v2.x）── WP5.1 ~ WP5.5 → G5
 | WP | 内容 | 模型 / 强度 | 验收 |
 |---|---|---|---|
 | 5.1 | 基于 AI SDK 7 `ToolLoopAgent` 集成 agent：只读工具定义、系统提示词、引用协议（Locator）、不可信内容的标记、对抗性注入测试集；先做技术验证（spike），确认各 provider 的自定义 `fetch`、流式输出和移动端 WebView 都可行，不可行则切换到 rig | **Astra / high** | 评测问答集的引用准确率；注入样本不会触发越权行为 |
-| 5.2 | Rust 侧 `ai_fetch` 代理（Key 注入、端点白名单、流式转发、数据去向记录）+ 各平台钥匙串存储 + 提供方配置的存储 | Sol / high；**Astra / high 做安全评审** | API Key 不出现在 WebView、配置文件和日志中；未配置的端点一律被拒绝 |
+| 5.2 | Rust 侧 `ai_fetch` 代理（Key 注入、端点白名单、流式转发、数据去向记录）+ 各平台钥匙串存储 + 提供方配置的存储 | Sol / high；**Astra / high 做安全评审** | API Key 保存后无法从 WebView 读回，也不出现在配置文件和日志中；未配置的端点一律被拒绝 |
 | 5.3 | Agent 面板：对话、引用卡片与回跳闪烁、把当前页或选中文字加入上下文、会话范围 | **Opus / high** | 👤 首要用户验收 |
 | 5.4 | 混合检索：可选下载 embedding 模型、向量索引、RRF 融合，与 BM25 对比评测 | **Astra / xhigh** | 评测集提升显著时才默认开启 |
 | 5.5 | 提供方设置界面与预设（OpenAI、Anthropic、OpenRouter、DeepSeek 等）；对两类自定义接口逐个预设做兼容性冒烟测试（需要首要用户提供测试 Key，或在本地使用兼容的模拟服务） | Sol / medium（界面部分由 Opus 负责） | 每个预设都能完成一次带工具调用的问答 |

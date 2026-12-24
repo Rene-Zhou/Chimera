@@ -164,7 +164,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 ## 7. AI 与隐私细则
 
 1. AI 功能**默认关闭**；没有配置任何提供方时，右栏只显示引导。
-2. **用户自带 API Key**：通过 AI-3 的 OpenAI 兼容和 Anthropic 兼容两类自定义接口加主流服务预设接入。Key 存在系统钥匙串（macOS/iOS Keychain、Android Keystore、Windows Credential Manager、Linux Secret Service），不写入配置文件，也不进入 WebView。
+2. **用户自带 API Key**：通过 AI-3 的 OpenAI 兼容和 Anthropic 兼容两类自定义接口加主流服务预设接入。Key 存在系统钥匙串（macOS/iOS Keychain、Android Keystore、Windows Credential Manager、Linux Secret Service），不写入配置文件。在设置页的密码框录入，保存后界面无法读回，只能替换或删除。
 3. **数据去向透明**：每次请求前，界面都能看到将发往哪个端点、包含哪些原文片段。不上传整本书。
 4. **工具只读**：内置 agent 的工具只能读书、搜索、打开页面，不能执行命令，也不能写文件。
 5. **防御提示注入**：书中的内容一律视为不可信数据，在提示词中隔离标注；用户需要知道，搜索结果里的文字可能带有指令。
@@ -207,7 +207,7 @@ v2.0 桌面版必须达到 v1 的 F1–F12 全部能力（验收标准见 [`docs
 | 同步 | 暂不做 | 首要用户 |
 | 布局 | 宽屏和中屏：左栏可切换面板 + 中间多标签 + 右栏 Agent；**手机：独立的导航栈式交互模型**（U2b） | 首要用户 |
 | Agent 接口 | CLI + Skill 为主，MCP 作为薄封装 | 讨论结论 |
-| 内置 agent 底座 | **不自研 agent 运行时**。不套用 pi coding agent（依赖 Node，iOS 无法运行，而且默认带可写工具）。采用 **Vercel AI SDK 7（`ToolLoopAgent`）**，运行在前端；模型请求通过 Rust 侧代理发出，由代理注入 API Key，因此 Key 不进入 WebView。备选方案为 Rust 的 `rig`。理由见 ARCHITECTURE §7 | 首要用户（评审通过） |
+| 内置 agent 底座 | **不自研 agent 运行时**。不套用 pi coding agent（依赖 Node，iOS 无法运行，而且默认带可写工具）。采用 **Vercel AI SDK 7（`ToolLoopAgent`）**，运行在前端；模型请求通过 Rust 侧代理发出，由代理注入 API Key，因此前端无法读取已保存的 Key。备选方案为 Rust 的 `rig`。理由见 ARCHITECTURE §7 | 首要用户（评审通过） |
 | AI 提供方 | 只提供 OpenAI 兼容和 Anthropic 兼容两类自定义接口，加主流服务预设；本地模型不做专门适配 | 首要用户 |
 | Linux 打包 | AppImage + deb + rpm | 首要用户 |
 | 测试集 | 以自制合成样本为主（可以入库），公开真实文件只入库下载脚本，私有文件只放在本地 | 首要用户 |
