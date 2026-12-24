@@ -16,8 +16,7 @@ export async function openSettings(section: SettingsSection) {
   if (typeof window !== "undefined" && window.chimeraMacWindow === "main") {
     await flushSettings();
     try {
-      // WP5.5 契约增量：desktop_window 需要接受 "agent"。宿主尚不支持时拒绝，改在主窗口内打开。
-      await invokeCommand("desktop_window", { action: section as Exclude<SettingsSection, "agent"> });
+      await invokeCommand("desktop_window", { action: section });
       return;
     } catch {
       // 系统无法创建窗口时仍可在主窗口内修改设置。

@@ -120,7 +120,7 @@ pub(crate) fn action(window: &WebviewWindow, action: &str) -> ApiResult<()> {
             main.set_focus().map_err(fail)?;
             window.destroy().map_err(fail)
         }
-        "general" | "appearance" | "keys" if window.label() == MAIN => {
+        "general" | "appearance" | "agent" | "keys" if window.label() == MAIN => {
             if let Some(existing) = window.get_webview_window(PREFS) {
                 existing.unminimize().map_err(fail)?;
                 existing.show().map_err(fail)?;

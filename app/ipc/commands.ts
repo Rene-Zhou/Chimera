@@ -206,7 +206,7 @@ export interface ExternalConfirmation {
 
 export interface Commands {
   /** 仅桌面壳调用。窗口操作不接受 URL、脚本或目标窗口标识。 */
-  desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "keys" | "close" | "import" }; result: null };
+  desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "agent" | "keys" | "close" | "import" }; result: null };
   pick_book: { args: undefined; result: string | null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。
    * 按 ID 打开时传 expectedBook，位置失效回退默认页时也须保留。文件或 locator.book
