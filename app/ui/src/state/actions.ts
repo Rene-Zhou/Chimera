@@ -18,7 +18,7 @@ import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContai
 import { peekHistory } from "../reader/history";
 import { forgetPositionSession, waitForSessionPosition } from "../reader/positions";
 import { treeFrom, useBooks, type OpenSession } from "./books";
-import { cleanLocator, sessionCredentials } from "./credentials";
+import { savedLocator } from "./credentials";
 import { forgetTab } from "./limits";
 import { callHooks, hooksOpenLocator } from "./readerHooks";
 import { isPreviewTab, makeTab, tabById, useTabs, type Tab } from "./tabs";
@@ -445,7 +445,7 @@ export function recordPosition(tabId: string, locator: PageLocator) {
   const tab = tabById(tabId);
   if (!tab?.ready || tab.kind !== "page" || tab.path !== locator.path) return;
   // 位置会写入阅读记录、最近页面与书签。锚点、选择器与引文由书页上报，先去除会话凭证。
-  const full = cleanLocator({ ...locator, book: tab.bookId }, sessionCredentials(useBooks.getState().sessions));
+  const full = savedLocator({ ...locator, book: tab.bookId });
   if (!full) return;
   const key = JSON.stringify(full);
   if (lastRecorded.get(tabId) === key) return;

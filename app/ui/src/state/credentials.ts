@@ -53,3 +53,8 @@ export function cleanLocator(locator: Locator, credentials: readonly string[]): 
     ...(progress !== undefined && { progress }),
   };
 }
+
+/** 可以记录与保存的阅读位置，以当前全部有效会话的凭证清理。不可用时返回 null。 */
+export function savedLocator(locator: Locator): Locator | null {
+  return cleanLocator(locator, sessionCredentials(useBooks.getState().sessions));
+}
