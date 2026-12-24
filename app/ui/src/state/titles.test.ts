@@ -1,6 +1,7 @@
 /** 最近页面与书签保存书页上报的标题之前去除会话凭证。 */
 import { beforeEach, describe, expect, it } from "vitest";
 import { installIpc, type IpcMock } from "../test/ipc";
+import { recordPosition } from "./actions";
 import { addBookmark } from "./bookmarkActions";
 import { useBookmarks } from "./bookmarks";
 import { treeFrom, useBooks, type OpenSession } from "./books";
@@ -40,4 +41,15 @@ describe.each([["最近页面", recent], ["书签", bookmark]] as const)("%s的�
     toc();
     expect(await save(TOKEN)).toBe("目录标题");
   });
+});
+
+it("书页上报的位置进入状态前去除凭证，普通锚点与引文不变", () => {
+  const tab = page("标题");
+  useTabs.setState({ tabs: [tab], activeId: tab.id });
+  const position = () => useTabs.getState().tabs[0]?.position;
+  recordPosition(tab.id, { path: "/dir/a.htm", fragment: "s1", quote: { exact: "正文" }, progress: 0.5 });
+  expect(position()).toEqual({ book: A, path: "/dir/a.htm", fragment: "s1", quote: { exact: "正文" }, progress: 0.5 });
+  recordPosition(tab.id, { path: "/dir/a.htm", fragment: TOKEN, css: `#${TOKEN}`, quote: { exact: `正文 ${TOKEN}` }, progress: 0.6 });
+  expect(JSON.stringify(position())).not.toContain(TOKEN);
+  expect(position()).toMatchObject({ path: "/dir/a.htm", progress: 0.6 });
 });
