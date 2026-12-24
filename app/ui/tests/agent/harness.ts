@@ -3,6 +3,7 @@ import type { AgentRun, Answer, OutgoingRequest, StoredMessage } from "../../src
 import { attack, book, exact, path, target } from "./fixtures";
 
 export type Mode = "normal" | "decline" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
+  | "grantDenied" | "later" | "required" | "twice" | "refuse" | "stale" | "disabled" | "network_error" | "timeout" | "history"
   | "changed" | "closed" | "removed" | "revoked" | "revokedLater" | "fields";
 declare global {
   interface Window {
@@ -19,6 +20,9 @@ Reflect.deleteProperty(AbortSignal, "any");
 async function runAgent(provider: Provider, streams: string[], mode: Mode, attach: boolean, history: StoredMessage[]) {
   const { ask } = await import("../../src/agent/runtime");
   const starts: AiFetchStart[] = [];
+  const attempts: AiFetchStart[] = [];
+  const grants: string[][] = [];
+  const required: boolean[] = [];
   const calls: string[] = [];
   const checks: string[][] = [];
   const fields = {
@@ -39,7 +43,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
   let data = new Uint8Array();
   let polling = false;
   const title = "火炬";
-  const scope = mode === "revoked" || mode === "removed" || mode === "revokedLater"
+  const scope = history.length || mode === "revoked" || mode === "removed" || mode === "revokedLater"
     ? { type: "library" as const } : { type: "session" as const, session: "never-send-session" };
   const cancel = () => { run.cancel(); run.cancel(); };
   Object.assign(window, {
@@ -53,14 +57,16 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
         }
       }
       switch (command) {
+        case "agent_grant_open":
+          grants.push(request.books);
+          if (mode === "grantDenied") throw { code: "session_closed" };
+          return { grant: "current-grant", allowed: request.books.filter((id: string) => mode !== "history" || id !== book) };
         case "agent_scope_check":
           checks.push(request.books);
-          if (mode === "closed" && confirmed.length) throw { code: "session_closed" };
-          if ((mode === "revoked" && confirmed.length === 2) ||
-              (mode === "revokedLater" && starts.length === 3)) throw { code: "not_found" };
+          if (mode === "revokedLater" && starts.length === 3) throw { code: "not_found" };
           return null;
         case "agent_read":
-          if (random) return { book, path: request.path, title: fields.readTitle, text: exact + fields.pageText,
+          if (random) return { book, path: request.path === "/dynamic-path" ? fields.contextPath : path, title: fields.readTitle, text: exact + fields.pageText,
             section_path: [fields.readSection], offset: 0, next_offset: null };
           return { ...target, title, offset: 0, next_offset: null, text: mode === "long"
             ? "书".repeat(8000) : exact + attack };
@@ -98,8 +104,17 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
           ] } };
         case "search_cancel": return null;
         case "ai_fetch_start": {
-          starts.push(request);
+          attempts.push(request);
+          if (mode === "closed" && confirmed.length) throw { code: "session_closed" };
+          if (mode === "revoked" && confirmed.length === 2) throw { code: "not_found" };
+          if (mode === "disabled") throw { code: "ai_disabled" };
+          if (mode === "twice" || (mode === "later" && attempts.length === 2)
+              || (["required", "refuse", "stale"].includes(mode) && attempts.length === 1)) {
+            throw { code: "confirmation_required" };
+          }
           if (mode === "changed" && request.revision !== provider.revision) throw { code: "provider_changed" };
+          starts.push(request);
+          if (mode === "network_error" || mode === "timeout") throw { code: mode };
           if (mode === "early") cancel();
           const response = mode === "live" ? await window.live(request.body)
             : mode === "429" ? '{"error":{"message":"SECRET"}}' : streams[starts.length - 1];
@@ -127,22 +142,25 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
   window.open = () => { opened++; return null; };
   run = ask({
     provider, scope, locale: "zh-CN", history, question: "火炬照明范围有多大？请查书并给出逐字引用。",
-    context: random ? [{ kind: "selection", book, locator: { book, path: fields.contextPath, fragment: fields.contextFragment },
+    context: random ? [{ kind: "selection", book, locator: { book, path: "/dynamic-path", fragment: fields.contextFragment },
       title: fields.contextTitle, text: fields.selection }] : attach ? [{ kind: "selection", book, locator: target, title, text: attack },
-      { kind: "page", book, locator: target, title }] : [],
+      { kind: "page", book, locator: target, title: fields.contextTitle }] : [],
   }, {
     onUpdate: state => updates.push(state),
     ...legacy,
-    async confirm(request) {
+    async confirm(request, force) {
+      required.push(force);
       calls.push("confirm");
       confirmed.push(request);
       if (mode === "changed") provider.revision = "after-confirm";
-      if (mode === "pending") { cancel(); return new Promise<boolean>(() => {}); }
-      return mode !== "decline";
+      if (mode === "pending") { cancel(); return new Promise<never>(() => {}); }
+      if (mode === "later" && !force && starts.length === 1) return "not_required";
+      if (mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
+      return mode === "decline" || mode === "refuse" ? "declined" : "confirmed";
     },
   });
   const result = await run.done;
   await new Promise(resolve => setTimeout(resolve, 20));
-  return { result, starts, confirmed, calls, checks, fields, opened, updates, violations: window.violations };
+  return { result, attempts, starts, confirmed, required, grants, calls, checks, fields, opened, updates, violations: window.violations };
 }
 window.runAgent = runAgent;

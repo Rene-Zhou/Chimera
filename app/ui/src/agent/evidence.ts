@@ -4,10 +4,10 @@ import type { Citation, Grounding, OutgoingRequest, SentExcerpt, StoredMessage }
 /** 只在回答开头识别，避免引用或讨论标记本身时误判。 */
 export const NOT_FOUND = "[[CHIMERA_NOT_FOUND]]";
 
-function recentHistory(history: StoredMessage[]) {
-  const messages: { role: "user" | "assistant"; content: string }[] = [];
-  let chars = 0;
-  // 仅配对相邻问答。跳过无效轮次，遇到超出预算的完整轮次就停止，不拼接半轮。
+/** 从最近一轮开始配对。来源撤销后可能补入更早的问答，故先收集候选，再按预算裁剪。 */
+export function historyCandidates(history: StoredMessage[]) {
+  const turns = [];
+  const books = new Set<string>();
   for (let i = history.length - 1; i > 0; i--) {
     const assistant = history[i];
     const user = history[i - 1];
@@ -17,14 +17,37 @@ function recentHistory(history: StoredMessage[]) {
     const question = user.text.trim();
     const reply = assistant.answer.text.replace(/\[\^\d+\]/g, "").trim();
     if (!question || !reply) continue;
+    const sources = assistant.answer.sources;
+    const known = Array.isArray(sources) && sources.every(id => typeof id === "string");
+    if (known) for (const id of sources) books.add(id);
+    turns.push({ question, reply, sources: known ? [...sources] : undefined });
+  }
+  return { turns, books: [...books] };
+}
+
+function recentHistory(turns: ReturnType<typeof historyCandidates>["turns"], allowed: Set<string>) {
+  const messages: { role: "user" | "assistant"; content: string }[] = [];
+  const books = new Set<string>();
+  let chars = 0;
+  let omitted = 0;
+  for (const { question, reply, sources } of turns) {
+    if (!sources || !sources.every(book => allowed.has(book))) {
+      omitted++;
+      continue;
+    }
     // 每个码点至多占两个 UTF-16 单元，先排除明显放不下的大段文本。
     if (question.length + reply.length > 2 * (40_000 - chars)) break;
     const size = Array.from(question).length + Array.from(reply).length;
     if (chars + size > 40_000) break;
+    for (const book of sources) books.add(book);
     chars += size;
     messages.push({ role: "assistant", content: reply }, { role: "user", content: question });
   }
-  return { messages: messages.reverse(), chars };
+  return { messages: messages.reverse(), chars, omitted, books };
+}
+
+function excerptKey({ book, path, title, text }: SentExcerpt) {
+  return JSON.stringify([book, path, title, text]);
 }
 
 // 书中字符串只能通过 SentExcerpt 传入。额外元数据只允许页内偏移和目录深度。
@@ -42,8 +65,8 @@ export class Evidence {
   /** SDK 和每轮请求预览共用同一份裁剪后的正文。 */
   readonly history;
 
-  constructor(history: StoredMessage[] = []) {
-    this.history = recentHistory(history);
+  constructor(turns: ReturnType<typeof historyCandidates>["turns"], allowed: string[]) {
+    this.history = recentHistory(turns, new Set(allowed));
   }
 
   private wrap(value: unknown) {
@@ -86,19 +109,28 @@ export class Evidence {
   outgoing(body: string, { host, model }: Provider): OutgoingRequest {
     const request: OutgoingRequest = {
       host, model, excerpts: [], fresh: [], chars: 0,
-      history: { messages: this.history.messages.length, chars: this.history.chars },
+      history: {
+        messages: this.history.messages.length, chars: this.history.chars,
+        ...(this.history.omitted ? { omitted: this.history.omitted } : {}),
+      },
     };
+    const seen = new Set(this.sent);
     for (const { encoded, excerpts } of this.packets) {
       if (!body.includes(JSON.stringify(encoded).slice(1, -1))) throw Error();
       for (const excerpt of excerpts) {
-        const key = JSON.stringify([excerpt.book, excerpt.path, excerpt.title, excerpt.text]);
-        if (!this.sent.has(key)) request.fresh.push(request.excerpts.length);
-        this.sent.add(key);
+        const key = excerptKey(excerpt);
+        if (!seen.has(key)) request.fresh.push(request.excerpts.length);
+        seen.add(key);
         request.excerpts.push(excerpt);
         request.chars += Array.from(excerpt.text).length;
       }
     }
     return request;
+  }
+
+  /** 只有 start 成功后，后续请求才可免去这些片段的确认。 */
+  markSent(request: OutgoingRequest) {
+    for (const excerpt of request.excerpts) this.sent.add(excerptKey(excerpt));
   }
 }
 
