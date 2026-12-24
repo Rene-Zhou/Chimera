@@ -5,6 +5,7 @@ mod network;
 mod network_tests;
 #[cfg(test)]
 mod tests;
+mod tokens;
 mod tools;
 mod vault_work;
 
@@ -16,10 +17,12 @@ pub(crate) use network::*;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::{State, WebviewWindow};
+use tokens::reject_token;
 pub(crate) use tools::*;
 use url::Url;
 
 pub(crate) struct Agent {
+    membership: Mutex<std::sync::Weak<network::Membership>>,
     #[cfg(test)]
     before_body: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
@@ -37,6 +40,7 @@ impl Default for Agent {
 impl Agent {
     fn new(vault: Arc<dyn Vault>) -> Self {
         Self {
+            membership: Default::default(),
             #[cfg(test)]
             before_body: Default::default(),
             #[cfg(test)]
@@ -502,12 +506,9 @@ fn list(history: &crate::LocalHistory) -> ApiResult<HistoryList> {
     })
 }
 
-fn create(
-    history: &crate::LocalHistory,
-    epoch: &str,
-    title: &str,
-    scope: db::Scope,
-) -> ApiResult<db::Summary> {
+fn create(state: &AppState, epoch: &str, title: &str, scope: db::Scope) -> ApiResult<db::Summary> {
+    check_title(state, title)?;
+    let history = &state.history;
     let current = history.epoch.lock().map_err(|_| ApiError::Storage)?;
     if current.as_deref() != Some(epoch) {
         return Err(ApiError::HistoryCleared);
@@ -515,13 +516,6 @@ fn create(
     Ok(history
         .open()?
         .create_conversation(&new_id(), title, scope, now())?)
-}
-
-fn clear_history(history: &crate::LocalHistory) -> ApiResult<()> {
-    let mut epoch = history.epoch.lock().map_err(|_| ApiError::Storage)?;
-    history.open()?.clear_conversations()?;
-    *epoch = Some(new_id());
-    Ok(())
 }
 
 #[tauri::command]
@@ -536,11 +530,8 @@ pub(crate) async fn conversation_create(
     title: String,
     scope: db::Scope,
 ) -> ApiResult<db::Summary> {
-    if !db::valid_title(&title) {
-        return Err(ApiError::InvalidInput);
-    }
-    let history = state.history.clone();
-    blocking(move || create(&history, &epoch, &title, scope)).await
+    let state = state.inner().clone();
+    blocking(move || create(&state, &epoch, &title, scope)).await
 }
 #[tauri::command]
 pub(crate) async fn conversation_get(
@@ -587,18 +578,25 @@ pub(crate) async fn conversation_rename(
     id: String,
     title: String,
 ) -> ApiResult<()> {
-    if !db::valid_title(&title) {
+    let state = state.inner().clone();
+    blocking(move || rename(&state, &id, &title)).await
+}
+
+fn check_title(state: &AppState, title: &str) -> ApiResult<()> {
+    if !db::valid_title(title) {
         return Err(ApiError::InvalidInput);
     }
-    let history = state.history.clone();
-    blocking(move || {
-        history
-            .open()?
-            .rename_conversation(&id, &title, now())?
-            .then_some(())
-            .ok_or(ApiError::NotFound)
-    })
-    .await
+    reject_token(state, title)
+}
+
+fn rename(state: &AppState, id: &str, title: &str) -> ApiResult<()> {
+    check_title(state, title)?;
+    state
+        .history
+        .open()?
+        .rename_conversation(id, title, now())?
+        .then_some(())
+        .ok_or(ApiError::NotFound)
 }
 #[tauri::command]
 pub(crate) async fn conversation_remove(state: State<'_, AppState>, id: String) -> ApiResult<()> {
@@ -617,41 +615,8 @@ pub(crate) async fn conversations_clear(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> ApiResult<()> {
-    change(window.clone(), &state, |s| clear_history(&s.history)).await?;
+    change(window.clone(), &state, clear_history).await?;
     #[cfg(target_os = "macos")]
     crate::desktop::notify_history_cleared(&window);
-    Ok(())
-}
-
-// 凭证只含 ASCII。按原始文本扫描所有键和值，不能先转成 Value 丢掉重名字段。
-// 同时接受不透明的会话文本，不要求解析或重写 StoredMessage。
-fn reject_token(state: &AppState, text: &str) -> ApiResult<()> {
-    if state.sessions.query_has_token(text)? {
-        return Err(ApiError::InvalidInput);
-    }
-    if !text.contains("\\u00") {
-        return Ok(());
-    }
-    let mut decoded = String::with_capacity(text.len());
-    let mut tail = text;
-    while let Some((before, after)) = tail.split_once("\\u00") {
-        // 工具结果可能已经被序列化为嵌套的 JSON 字符串。
-        decoded.push_str(before.trim_end_matches('\\'));
-        if let Some(ascii) = after
-            .get(..2)
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
-            .filter(u8::is_ascii)
-        {
-            decoded.push(ascii as char);
-            tail = &after[2..];
-        } else {
-            decoded.push_str("\\u00");
-            tail = after;
-        }
-    }
-    decoded.push_str(tail);
-    if state.sessions.query_has_token(&decoded)? {
-        return Err(ApiError::InvalidInput);
-    }
     Ok(())
 }

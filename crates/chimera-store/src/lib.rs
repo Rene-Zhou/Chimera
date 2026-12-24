@@ -659,6 +659,17 @@ impl Store {
         v1_dir: &Path,
         hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
     ) -> Result<V1ImportReport> {
+        self.import_v1_with_revocations(revision, v1_dir, hash_book)
+            .map(|(report, _)| report)
+    }
+
+    /// 按捕获的版本导入，同时返回此事务中被隐藏或迁址的书，以便宿主撤销活动请求。
+    pub fn import_v1_with_revocations(
+        &self,
+        revision: LibraryRevision,
+        v1_dir: &Path,
+        hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
+    ) -> Result<(V1ImportReport, BTreeSet<BookId>)> {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }

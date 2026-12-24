@@ -54,13 +54,21 @@ fn input(url: &str, endpoint: Endpoint) -> ProviderInput {
         preset: None,
     }
 }
+fn current_grant(
+    state: &AppState,
+    scope: AgentScope,
+    books: Vec<chimera_locator::BookId>,
+) -> ApiResult<AgentGrant> {
+    open_grant(state, scope, books, &list(&state.history)?.epoch)
+}
+
 fn request(state: &AppState, provider: &Provider) -> Fetch {
     Fetch {
         request_id: uuid::Uuid::new_v4().to_string(),
         provider_id: provider.id.clone(),
         revision: provider.revision.clone(),
         endpoint: provider.input.endpoint,
-        grant: open_grant(state, AgentScope::Library, vec![])
+        grant: current_grant(state, AgentScope::Library, vec![])
             .unwrap()
             .grant,
         books: vec![],
@@ -983,7 +991,9 @@ async fn before_connection(during_resolution: bool) {
         check_scope(&state, &scope, ids).unwrap();
         let mut req = request(&state, &p);
         req.books = ids.to_vec();
-        req.grant = open_grant(&state, scope, req.books.clone()).unwrap().grant;
+        req.grant = current_grant(&state, scope, req.books.clone())
+            .unwrap()
+            .grant;
         let s = state.clone();
         let task = tokio::spawn(async move { start(&s, req).await });
         tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(2)))
@@ -1063,7 +1073,7 @@ async fn first_body_pull_after_connection_observes_revocation() {
         let mut req = request(&state, &p);
         req.books = vec![book.id.clone()];
         if action == "close" {
-            req.grant = open_grant(
+            req.grant = current_grant(
                 &state,
                 AgentScope::Session {
                     session: session.token.clone(),
@@ -1101,7 +1111,7 @@ async fn first_body_pull_after_connection_observes_revocation() {
             "reload" => state.reset_window(),
             "evict" => {
                 for _ in 0..8 {
-                    open_grant(&state, AgentScope::Library, vec![]).unwrap();
+                    current_grant(&state, AgentScope::Library, vec![]).unwrap();
                 }
             }
             _ => revoke(&state, action, &session),
@@ -1187,7 +1197,7 @@ async fn grants_bind_session_membership_and_registration_even_after_readdition()
     let other = crate::tests::sample("basic-utf8.chm");
     state.library.register(book.saved(false).unwrap()).unwrap();
     let session = state.sessions.open(book.clone(), 0, None).unwrap();
-    let scoped = open_grant(
+    let scoped = current_grant(
         &state,
         AgentScope::Session {
             session: session.token.clone(),
@@ -1196,7 +1206,7 @@ async fn grants_bind_session_membership_and_registration_even_after_readdition()
     )
     .unwrap();
     assert_eq!(scoped.allowed, std::slice::from_ref(&book.id));
-    let library = open_grant(
+    let library = current_grant(
         &state,
         AgentScope::Library,
         vec![book.id.clone(), other.id.clone()],
@@ -1394,7 +1404,7 @@ async fn only_last_eight_grants_survive_and_all_history_sources_must_match() {
     }
     let owner = state.sessions.open(first.clone(), 0, None).unwrap();
     let mut wrong = request(&state, &p);
-    wrong.grant = open_grant(
+    wrong.grant = current_grant(
         &state,
         AgentScope::Session {
             session: owner.token.clone(),
@@ -1413,7 +1423,7 @@ async fn only_last_eight_grants_survive_and_all_history_sources_must_match() {
     let mut history = request(&state, &p);
     history.books = vec![first.id.clone(), second.id.clone()];
     for _ in 0..6 {
-        open_grant(&state, AgentScope::Library, vec![]).unwrap();
+        current_grant(&state, AgentScope::Library, vec![]).unwrap();
     }
     state.library.remove(&second.id).unwrap();
     state
@@ -1441,3 +1451,5 @@ async fn only_last_eight_grants_survive_and_all_history_sources_must_match() {
         .unwrap();
     assert_eq!(task.await.unwrap().unwrap().status, 200);
 }
+
+mod revocation;

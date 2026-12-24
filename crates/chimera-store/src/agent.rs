@@ -133,17 +133,33 @@ impl Store {
             .map_err(database_error)?;
         db.pragma_update(None, "temp_store", "MEMORY")
             .map_err(database_error)?;
-        let tx = db.transaction().map_err(database_error)?;
-        tx.execute_batch(include_str!("migrations/history.sql"))
+        if version == 0
+            || !db
+                .table_exists(None, "history_cleanup")
+                .map_err(database_error)?
+        {
+            let tx = db.transaction().map_err(database_error)?;
+            tx.execute_batch(include_str!("migrations/history.sql"))
+                .map_err(database_error)?;
+            tx.pragma_update(None, "user_version", 1)
+                .map_err(database_error)?;
+            tx.commit().map_err(database_error)?;
+        }
+        let pending: bool = db
+            .query_row("SELECT EXISTS (SELECT 1 FROM history_cleanup)", [], |row| {
+                row.get(0)
+            })
             .map_err(database_error)?;
-        tx.pragma_update(None, "user_version", 1)
-            .map_err(database_error)?;
-        tx.commit().map_err(database_error)?;
-        Ok(Self {
+        let store = Self {
             connection: Some(std::sync::Mutex::new(db).into()),
             history_cleanup: Default::default(),
             read_only: false,
-        })
+        };
+        if pending {
+            // 打开只探测一行。残留页回收交给后台，避免阻塞启动。
+            store.sanitize_history(false);
+        }
+        Ok(store)
     }
 
     fn read_history<T: Default>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -477,39 +493,56 @@ impl Store {
     /// 连同消息删除一条会话，返回会话是否存在。
     pub fn remove_conversation(&self, id: &str) -> Result<bool> {
         let removed = self.write(|tx| {
-            tx.execute("DELETE FROM conversations WHERE id=?", [id])
-                .map(|n| n > 0)
-                .map_err(database_error)
+            let removed = tx
+                .execute("DELETE FROM conversations WHERE id=?", [id])
+                .map_err(database_error)?
+                > 0;
+            if removed {
+                schedule_cleanup(tx, false)?;
+            }
+            Ok(removed)
         })?;
         if removed {
-            self.sanitize_history(false);
+            self.sanitize_history(true);
         }
         Ok(removed)
     }
 
     /// 连同消息清空本机问答历史。
     pub fn clear_conversations(&self) -> Result<()> {
-        self.write(|tx| {
+        self.clear_conversations_guarded(|| Ok(|| {}))
+    }
+
+    /// 在删除已执行、即将提交时取得宿主的撤销锁，提交成功才执行返回的回调。
+    /// 回调可持有锁守卫。提交失败时直接释放，提交后维护不持有宿主锁。
+    pub fn clear_conversations_guarded<F: FnOnce()>(
+        &self,
+        before_commit: impl FnOnce() -> Result<F>,
+    ) -> Result<()> {
+        {
+            let mut connection = self.writer()?;
+            let tx = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(database_error)?;
             tx.execute("DELETE FROM conversations", [])
-                .map(|_| ())
-                .map_err(database_error)
-        })?;
+                .map_err(database_error)?;
+            schedule_cleanup(&tx, true)?;
+            let committed = before_commit()?;
+            tx.commit().map_err(database_error)?;
+            committed();
+        }
         self.sanitize_history(true);
         Ok(())
     }
 
-    // 删除已提交，维护失败不能把它报告为回滚。只在清空时重建空库，清掉旧版本
-    // 在空闲页中留下的数据。单条删除不对整个历史库做 VACUUM。
-    fn sanitize_history(&self, clear: bool) {
+    // 维护失败不能把已提交的删除报告为回滚。持久标记在清理完成前一直有效。
+    fn sanitize_history(&self, immediate: bool) {
         let Some(connection) = &self.connection else {
             return;
         };
         let Ok(db) = connection.lock() else { return };
         let cleanup = self.history_cleanup.clone();
-        if clear {
-            cleanup.vacuum.store(true, Ordering::Relaxed);
-        }
-        if cleanup.run(&db) || cleanup.retrying.swap(true, Ordering::Relaxed) {
+        if (immediate && run_cleanup(&db)) || cleanup.retrying.swap(true, Ordering::Relaxed) {
             return;
         }
         let weak = Arc::downgrade(connection);
@@ -524,7 +557,7 @@ impl Store {
                         return;
                     };
                     let Ok(db) = connection.lock() else { return };
-                    if cleanup.run(&db) {
+                    if run_cleanup(&db) {
                         cleanup.retrying.store(false, Ordering::Relaxed);
                         return;
                     }
@@ -540,20 +573,56 @@ impl Store {
     }
 }
 
-// 两个标志都在连接锁内读写。重试不持有数据库的强引用，也不能丢掉
-// 上一次清空尚未完成的 VACUUM。
 #[derive(Debug, Default)]
 pub(super) struct HistoryCleanup {
     retrying: AtomicBool,
-    vacuum: AtomicBool,
 }
-impl HistoryCleanup {
-    fn run(&self, db: &Connection) -> bool {
-        if self.vacuum.load(Ordering::Relaxed) && db.execute_batch("VACUUM").is_ok() {
-            self.vacuum.store(false, Ordering::Relaxed);
+
+fn schedule_cleanup(db: &Connection, clear: bool) -> Result<()> {
+    db.execute(
+        "INSERT INTO history_cleanup VALUES(1, randomblob(16), ?1)
+         ON CONFLICT(id) DO UPDATE SET ticket=excluded.ticket,
+             vacuum_needed=max(vacuum_needed, excluded.vacuum_needed)",
+        [clear],
+    )
+    .map_err(database_error)?;
+    Ok(())
+}
+
+fn run_cleanup(db: &Connection) -> bool {
+    let pending = db
+        .query_row(
+            "SELECT ticket, vacuum_needed FROM history_cleanup",
+            [],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional();
+    let Ok(pending) = pending else { return false };
+    let Some((ticket, vacuum)) = pending else {
+        return truncate(db);
+    };
+    if vacuum {
+        if db.execute_batch("VACUUM").is_err() {
+            return false;
         }
-        truncate(db) && !self.vacuum.load(Ordering::Relaxed)
+        // 忙读者只需重试检查点，避免反复重建整个库。
+        if !matches!(
+            db.execute(
+                "UPDATE history_cleanup SET vacuum_needed=0 WHERE ticket=?",
+                [&ticket]
+            ),
+            Ok(1)
+        ) {
+            return false;
+        }
     }
+    // 截断成功后才移除任务。最后一次截断仅清理标记自身产生的 WAL。
+    truncate(db)
+        && matches!(
+            db.execute("DELETE FROM history_cleanup WHERE ticket=?", [&ticket]),
+            Ok(1)
+        )
+        && truncate(db)
 }
 
 // TRUNCATE 被读事务挡住时，SQL 本身仍可能成功，必须检查结果的第一列。
@@ -571,4 +640,60 @@ fn truncate(db: &Connection) -> bool {
     });
     let _ = db.pragma_update(None, "busy_timeout", timeout);
     matches!(status, Ok(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_vacuum_is_resumed_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let wal = dir.path().join("history.sqlite-wal");
+        let marker = "SYNTHETIC-LEGACY-VACUUM";
+        let present = |file: &std::path::Path| {
+            std::fs::read(file)
+                .unwrap_or_default()
+                .windows(marker.len())
+                .any(|part| part == marker.as_bytes())
+        };
+        let store = Store::open_history(&path).unwrap();
+        store
+            .create_conversation("legacy", marker, Scope::Library, 1)
+            .unwrap();
+        store
+            .append_message("legacy", &marker.repeat(5000), 2)
+            .unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA secure_delete=OFF; PRAGMA foreign_keys=ON;
+            DELETE FROM conversations; PRAGMA wal_checkpoint(TRUNCATE)",
+            )
+            .unwrap();
+        assert!(present(&path));
+        store
+            .writer()
+            .unwrap()
+            .busy_timeout(Duration::ZERO)
+            .unwrap();
+        // 提交后立即占住写锁，确定性地令第一次 VACUUM 失败。
+        store
+            .clear_conversations_guarded(|| Ok(|| writer.execute_batch("BEGIN IMMEDIATE").unwrap()))
+            .unwrap();
+        assert!(store.history_cleanup.retrying.load(Ordering::Relaxed));
+        drop(store);
+        assert!(present(&path));
+        // 即使旧写者仍未离开，打开现有库也无需等待写锁或同步执行维护。
+        let reopened = Store::open_history(&path).unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+        drop(writer);
+        let until = std::time::Instant::now() + Duration::from_secs(4);
+        while present(&path) || present(&wal) {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reopened.conversations().unwrap().is_empty());
+    }
 }

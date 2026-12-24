@@ -23,8 +23,41 @@ const IDLE: Duration = Duration::from_secs(120);
 const TOTAL: Duration = Duration::from_secs(600);
 const UNPOLLED: Duration = Duration::from_secs(60);
 const REQUEST: usize = 2 * 1024 * 1024;
+// 每轮 12 步、每次检索至多 8 页，留出历史与附加上下文的余量。
+pub(super) const MAX_BOOKS: usize = 256;
 const RESPONSE: usize = 16 * 1024 * 1024;
 const CHUNK: usize = 32 * 1024;
+
+// 三个 IPC 入口都在反序列化时限长，不能先分配任意大的 BookId 向量再拒绝。
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(crate) struct SourceBooks(#[serde(deserialize_with = "read_books")] pub(super) Vec<BookId>);
+
+fn read_books<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<BookId>, D::Error> {
+    struct Books;
+    impl<'de> serde::de::Visitor<'de> for Books {
+        type Value = Vec<BookId>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "至多 {MAX_BOOKS} 个来源书编号")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut ids = Vec::new();
+            while let Some(id) = seq.next_element()? {
+                if ids.len() == MAX_BOOKS {
+                    return Err(serde::de::Error::invalid_length(ids.len() + 1, &self));
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+    }
+    input.deserialize_seq(Books)
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,6 +68,7 @@ pub(crate) struct Fetch {
     pub(super) endpoint: Endpoint,
     pub(super) body: String,
     pub(super) grant: String,
+    #[serde(deserialize_with = "read_books")]
     pub(super) books: Vec<BookId>,
     pub(super) confirmation: Confirmation,
 }
@@ -52,14 +86,38 @@ pub(crate) struct AgentGrant {
     pub(super) allowed: Vec<BookId>,
 }
 
+pub(super) struct Membership {
+    revision: chimera_store::LibraryRevision,
+    members: HashSet<BookId>,
+}
+
+// 仅签发时互斥，网络锁和会话锁均不参与读取快照。弱引用不延长最后一份授权的寿命。
+fn membership(state: &AppState) -> ApiResult<Arc<Membership>> {
+    let mut cache = state
+        .agent
+        .membership
+        .lock()
+        .map_err(|_| ApiError::Internal)?;
+    if let Some(snapshot) = cache.upgrade()
+        && snapshot.revision == state.store.library_revision()?
+    {
+        return Ok(snapshot);
+    }
+    let (revision, members) = state.store.library_membership()?;
+    let snapshot = Arc::new(Membership { revision, members });
+    *cache = Arc::downgrade(&snapshot);
+    Ok(snapshot)
+}
+
 struct Grant {
+    history: u64,
     generation: u64,
     revision: chimera_store::LibraryRevision,
     scope: Scope,
 }
 enum Scope {
     Session(Weak<Session>),
-    Library(HashSet<BookId>),
+    Library(Arc<Membership>),
 }
 
 impl Grant {
@@ -89,8 +147,8 @@ impl Grant {
             Scope::Library(_) => AgentScope::Library,
         };
         let mut allowed = tools::allowed_books(state, &scope, ids, Some(self.revision))?;
-        if let Scope::Library(members) = &self.scope {
-            allowed.retain(|id| members.contains(id));
+        if let Scope::Library(snapshot) = &self.scope {
+            allowed.retain(|id| snapshot.members.contains(id));
         }
         Ok(allowed)
     }
@@ -100,9 +158,19 @@ pub(super) fn open_grant(
     state: &AppState,
     scope: AgentScope,
     mut books: Vec<BookId>,
+    expected: &str,
 ) -> ApiResult<AgentGrant> {
+    if books.len() > MAX_BOOKS {
+        return Err(ApiError::InvalidInput);
+    }
     let network = &state.sessions.network;
-    let epoch = network.epoch()?;
+    let epoch = {
+        let current = state.history.epoch.lock().map_err(|_| ApiError::Storage)?;
+        if current.as_deref() != Some(expected) {
+            return Err(ApiError::HistoryCleared);
+        }
+        network.epoch()?
+    };
     let generation = state.sessions.generation()?;
     let (revision, scope) = match scope {
         AgentScope::Session { session } => (
@@ -110,11 +178,12 @@ pub(super) fn open_grant(
             Scope::Session(Arc::downgrade(&state.sessions.get(&session)?)),
         ),
         AgentScope::Library => {
-            let (revision, members) = state.store.library_membership()?;
-            (revision, Scope::Library(members))
+            let snapshot = membership(state)?;
+            (snapshot.revision, Scope::Library(snapshot))
         }
     };
     let grant = Arc::new(Grant {
+        history: epoch.history,
         generation,
         revision,
         scope,
@@ -127,9 +196,7 @@ pub(super) fn open_grant(
         .sessions
         .while_registered(generation, owner.as_deref(), || {
             let mut reg = network.0.lock().map_err(|_| ApiError::Internal)?;
-            if epoch != reg.epoch {
-                return Err(ApiError::Cancelled);
-            }
+            reg.check_epoch(epoch)?;
             if reg.grants.len() == 8 {
                 reg.grants.pop_front();
             }
@@ -145,10 +212,11 @@ pub(super) fn open_grant(
 pub(crate) async fn agent_grant_open(
     state: State<'_, AppState>,
     scope: AgentScope,
-    books: Vec<BookId>,
+    books: SourceBooks,
+    epoch: String,
 ) -> ApiResult<AgentGrant> {
     let state = state.inner().clone();
-    blocking(move || open_grant(&state, scope, books)).await
+    blocking(move || open_grant(&state, scope, books.0, &epoch)).await
 }
 
 #[derive(Serialize)]
@@ -168,6 +236,7 @@ pub(crate) struct Network(Arc<Mutex<Registry>>);
 
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Epoch {
+    history: u64,
     window: u64,
     enable: u64,
 }
@@ -177,6 +246,7 @@ struct Registry {
     epoch: Epoch,
     // 复核期间配置或登记发生变化，HTTP 正文必须重验，旧见证不再可用。
     policy: Arc<()>,
+    cleared_grants: HashSet<String>,
     grants: VecDeque<(String, Arc<Grant>)>,
     active: HashMap<String, Arc<Slot>>,
     // cancel 可能比 start 先被调度。过载时拒绝新请求，不能通过驱逐取消记录恢复发送。
@@ -233,11 +303,61 @@ fn check_sources(state: &AppState, req: &Fetch, grant: &Grant) -> ApiResult<()> 
     Ok(())
 }
 
+pub(super) fn clear_history(state: &AppState) -> ApiResult<()> {
+    let mut epoch = state.history.epoch.lock().map_err(|_| ApiError::Storage)?;
+    let next = new_id();
+    // 代次 → 历史库 → 请求表。只在 COMMIT 前拿请求表锁，绝不反向索取会话锁。
+    state.history.open()?.clear_conversations_guarded(|| {
+        let mut reg = state
+            .sessions
+            .network
+            .0
+            .lock()
+            .map_err(|_| chimera_store::StoreError::Database("请求表不可用".into()))?;
+        Ok(move || {
+            *epoch = Some(next);
+            reg.epoch.history = reg.epoch.history.wrapping_add(1);
+            // 只保留最近一次清空的授权编号，让已取得授权、尚未登记的调用也得到明确错误。
+            reg.cleared_grants = reg.grants.drain(..).map(|(id, _)| id).collect();
+            reg.stop_matching(|_| true, ApiError::HistoryCleared);
+        })
+    })?;
+    Ok(())
+}
+
 impl Registry {
+    fn stop_matching(&mut self, matches: impl Fn(&Slot) -> bool, reason: ApiError) {
+        let now = Instant::now();
+        self.errors.retain(|_, (until, _)| *until > now);
+        self.active.retain(|id, slot| {
+            if !matches(slot) {
+                return true;
+            }
+            slot.stop.send_replace(Some(reason));
+            if self.errors.len() < 256 {
+                self.errors.insert(id.clone(), (now + UNPOLLED, reason));
+            }
+            false
+        });
+    }
+
+    fn check_epoch(&self, epoch: Epoch) -> ApiResult<()> {
+        if epoch.history != self.epoch.history {
+            return Err(ApiError::HistoryCleared);
+        }
+        if epoch != self.epoch {
+            return Err(ApiError::Cancelled);
+        }
+        Ok(())
+    }
+
     fn grant(&self, id: &str) -> ApiResult<&Arc<Grant>> {
+        if self.cleared_grants.contains(id) {
+            return Err(ApiError::HistoryCleared);
+        }
         self.grants
             .iter()
-            .find(|(key, _)| key == id)
+            .find(|(key, grant)| key == id && grant.history == self.epoch.history)
             .map(|(_, grant)| grant)
             .ok_or(ApiError::NotFound)
     }
@@ -258,7 +378,8 @@ impl Network {
 
     fn verify(&self, epoch: Epoch, id: &str) -> ApiResult<()> {
         let reg = self.0.lock().map_err(|_| ApiError::Internal)?;
-        if reg.epoch != epoch || !reg.active.contains_key(id) {
+        reg.check_epoch(epoch)?;
+        if !reg.active.contains_key(id) {
             return Err(ApiError::Cancelled);
         }
         Ok(())
@@ -271,11 +392,12 @@ impl Network {
         books: &[BookId],
     ) -> ApiResult<(Arc<Slot>, mpsc::Sender<Vec<u8>>)> {
         check_id(id)?;
+        if books.len() > MAX_BOOKS {
+            return Err(ApiError::InvalidInput);
+        }
         let books = books.iter().cloned().collect();
         let mut reg = self.0.lock().map_err(|_| ApiError::Internal)?;
-        if reg.epoch != epoch {
-            return Err(ApiError::Cancelled);
-        }
+        reg.check_epoch(epoch)?;
         let now = Instant::now();
         reg.cancelled.retain(|_, until| *until > now);
         if reg.cancelled.contains_key(id) {
@@ -337,22 +459,17 @@ impl Network {
     }
 
     pub(crate) fn cancel_book(&self, book: &BookId) {
+        self.cancel_books([book]);
+    }
+
+    pub(crate) fn cancel_books<'a>(&self, books: impl IntoIterator<Item = &'a BookId>) {
+        let books: HashSet<_> = books.into_iter().collect();
         if let Ok(mut reg) = self.0.lock() {
             reg.policy = Arc::new(());
-            let reg = &mut *reg;
-            let now = Instant::now();
-            reg.errors.retain(|_, (until, _)| *until > now);
-            reg.active.retain(|id, slot| {
-                if !slot.books.contains(book) {
-                    return true;
-                }
-                slot.stop.send_replace(Some(ApiError::Cancelled));
-                if reg.errors.len() < 256 {
-                    reg.errors
-                        .insert(id.clone(), (now + UNPOLLED, ApiError::Cancelled));
-                }
-                false
-            });
+            reg.stop_matching(
+                |slot| slot.books.iter().any(|id| books.contains(id)),
+                ApiError::Cancelled,
+            );
         }
     }
     pub(super) fn enable_changed(&self) {
@@ -405,6 +522,10 @@ impl Network {
                 None=>Err(slot.stop.borrow().unwrap_or(ApiError::StreamError)),
             }
         };
+        // recv 可与撤销同时就绪。编码完成后再核对一次，丢弃已摘除请求的队列内容。
+        if let Some(reason) = *slot.stop.borrow() {
+            return Err(reason);
+        }
         if result.as_ref().is_ok_and(|chunk| !chunk.done) {
             slot.deadline.send_replace(Some(Instant::now() + UNPOLLED));
         } else {
@@ -771,11 +892,18 @@ async fn connect(
     verify().await?;
     let response = timeout(FIRST, send.send())
         .await
-        .map_err(|_| ApiError::Timeout)?;
-    if let Some(Err(reason)) = slot.delivery.get() {
-        return Err(*reason);
-    }
-    let response = response.map_err(transport_error)?;
+        .map_err(|_| ApiError::Timeout)
+        .and_then(|result| result.map_err(transport_error));
+    // 与 poll_frame 的 set(Ok) 争用同一个一次性结果。提前响应先封死交付，
+    // 即使丢弃 Response 后 hyper 仍在拉取，也不可能再取到一帧。
+    (*slot.delivery.get_or_init(|| {
+        Err(response
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or(ApiError::StreamError))
+    }))?;
+    let response = response?;
     if response.status().is_redirection() {
         return Err(ApiError::EndpointDenied);
     }
@@ -927,6 +1055,32 @@ mod limits {
         ] {
             assert!(!local(ip.parse().unwrap()))
         }
+    }
+
+    #[test]
+    fn library_grants_share_only_an_identical_revision() {
+        let state = super::super::super::tests::library_state();
+        let epoch = list(&state.history).unwrap().epoch;
+        let get = || {
+            let id = open_grant(&state, AgentScope::Library, vec![], &epoch)
+                .unwrap()
+                .grant;
+            let grant = state.sessions.network.grant(&id).unwrap();
+            let Scope::Library(snapshot) = &grant.scope else {
+                panic!()
+            };
+            snapshot.clone()
+        };
+        let first = get();
+        for _ in 1..8 {
+            assert!(Arc::ptr_eq(&first, &get()));
+        }
+        let book = crate::tests::sample("anchors.chm");
+        state.library.register(book.saved(false).unwrap()).unwrap();
+        let next = get();
+        assert!(!Arc::ptr_eq(&first, &next));
+        assert!(!first.members.contains(&book.id));
+        assert!(next.members.contains(&book.id));
     }
 
     #[test]

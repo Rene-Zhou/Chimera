@@ -964,13 +964,14 @@ async fn import_v1_from(
             return Err(ApiError::NotFound);
         }
         let reservations = std::cell::RefCell::new(Vec::new());
-        let report = store.import_v1_since(revision, &directory, &|path| {
-            let id = hash_book(path)?;
-            let usage = library.importing(&id).map_err(std::io::Error::other)?;
-            reservations.borrow_mut().push(usage);
-            Ok(id)
-        })?;
-        network.changed();
+        let (report, revoked) =
+            store.import_v1_with_revocations(revision, &directory, &|path| {
+                let id = hash_book(path)?;
+                let usage = library.importing(&id).map_err(std::io::Error::other)?;
+                reservations.borrow_mut().push(usage);
+                Ok(id)
+            })?;
+        network.cancel_books(&revoked);
         library.retry();
         Ok(report)
     })

@@ -147,7 +147,12 @@ fn retire(registry: &RwLock<Host>, matches: impl FnOnce(&Arc<Grant>) -> bool) {
         let Some(window) = backend.grant.window.upgrade() else {
             return;
         };
-        (window, backend.grant.clone(), host.view.take())
+        let grant = backend.grant.clone();
+        // 撤销与正文交付使用相同的锁序。不能等后台收尾才停止已在读取的响应。
+        window
+            .network
+            .cancel_books(host.sessions.records.values().map(|s| &s.book.id));
+        (window, grant, host.view.take())
     };
     tauri::async_runtime::spawn_blocking(move || {
         drop(view);

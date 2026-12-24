@@ -203,3 +203,32 @@ fn checkpoint_retries_when_a_reader_held_the_previous_snapshot() {
     }
     assert!(!contains_marker(&path, marker));
 }
+
+#[test]
+fn interrupted_cleanup_resumes_after_reopening_with_an_old_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let wal = dir.path().join("history.sqlite-wal");
+    let store = Store::open_history(&path).unwrap();
+    let marker = "SYNTHETIC-WAL-RESTART";
+    store
+        .create_conversation("c", marker, Scope::Library, 1)
+        .unwrap();
+    store.append_message("c", &marker.repeat(5000), 2).unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM messages;")
+        .unwrap();
+    store.clear_conversations().unwrap();
+    assert!(contains_marker(&wal, marker));
+    drop(store);
+    let reopened = Store::open_history(&path).unwrap();
+    reader.execute_batch("ROLLBACK").unwrap();
+    drop(reader);
+    assert!(reopened.conversations().unwrap().is_empty());
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while contains_marker(&path, marker) || contains_marker(&wal, marker) {
+        assert!(std::time::Instant::now() < until, "重开后仍有旧记录");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}

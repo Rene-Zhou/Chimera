@@ -470,7 +470,16 @@ impl Sessions {
 
     /// 查询中不得夹带任一活动内容会话的原始或百分号转义凭证。
     pub fn query_has_token(&self, query: &str) -> ApiResult<bool> {
-        let keys: Vec<_> = self
+        let keys = self.active_tokens()?;
+        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
+        Ok(keys
+            .iter()
+            .any(|key| query.contains(key) || decoded.contains(key)))
+    }
+
+    /// 只复制活动凭证，避免在会话锁内扫描大段文本。
+    pub(crate) fn active_tokens(&self) -> ApiResult<Vec<String>> {
+        Ok(self
             .registry
             .read()
             .map_err(|_| ApiError::Internal)?
@@ -478,11 +487,7 @@ impl Sessions {
             .records
             .keys()
             .cloned()
-            .collect();
-        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
-        Ok(keys
-            .iter()
-            .any(|key| query.contains(key) || decoded.contains(key)))
+            .collect())
     }
 
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
@@ -527,6 +532,7 @@ impl Sessions {
         let _revoke = self.revocation().ok()?;
         let mut host = self.registry.write().ok()?;
         let previous = host.sessions.generation;
+        self.network.cancel_all();
         #[cfg(any(
             test,
             feature = "mobile-reader-test-host",

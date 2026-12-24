@@ -56,6 +56,7 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
   expect(out.updates.at(-1)).toEqual(out.result);
   expect(out.calls[0]).toBe("agent_grant_open");
   expect(out.grants).toHaveLength(1);
+  expect(out.grantEpoch).toBe("epoch-at-click");
   expect(out.result.sources).toBeDefined();
   for (const attempt of out.attempts) {
     expect(attempt.grant).toBe("current-grant");
@@ -76,7 +77,7 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
     if (preset.endpoint === "responses") expect(body.store).toBe(false);
     expect(JSON.stringify(body.tools)).not.toContain('"scope"');
     const request = out.result.requests[i]!;
-    expect(start.confirmation).toBe(request.fresh.length ? "confirmed" : "none_new");
+    expect(start.confirmation).toBe(mode === "stream_error" ? "not_required" : request.fresh.length ? "confirmed" : "none_new");
     expect(request.chars).toBe(request.excerpts.reduce((sum, e) => sum + Array.from(e.text).length, 0));
     for (const e of request.excerpts) {
       expect(start.body).toContain(JSON.stringify(e.text.replaceAll("<", "\\u003c")).slice(1, -1));

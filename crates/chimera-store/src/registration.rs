@@ -15,7 +15,7 @@ use super::{
 };
 
 /// 在当前书库排队或读取文件之前取得的版本，只能用于同一数据库。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LibraryRevision(i64);
 
 /// 登记来源。只有主动添加和主动按路径打开能重新加入隐藏书或替换路径所有者。

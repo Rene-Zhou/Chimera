@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
@@ -202,7 +202,8 @@ impl Import {
         mut self,
         tx: &Transaction<'_>,
         revision: LibraryRevision,
-    ) -> Result<V1ImportReport> {
+    ) -> Result<(V1ImportReport, BTreeSet<BookId>)> {
+        let mut revoked = BTreeSet::new();
         // 对同一份事务快照逐路径检查外部冲突。本批先登记的书不能使后续项
         // “过期”，同一 ID 的另一份副本也不能跳过自己的路径检查。
         let mut accepted = Vec::new();
@@ -224,7 +225,7 @@ impl Import {
         }
         // 先判定整批的时效，再核对升级时离线的重复归属，最后按同一份结果规划迁移。
         for imported in &accepted {
-            Store::confirm_owner(tx, &imported.book)?;
+            revoked.extend(Store::confirm_owner(tx, &imported.book)?);
         }
         for (index, imported) in accepted.iter().enumerate() {
             let book = &imported.book;
@@ -269,8 +270,9 @@ impl Import {
             let mut saved = book.clone();
             if location != BookLocation::Unregistered {
                 saved.last_opened_at = None;
+                revoked.insert(saved.id.clone());
             }
-            Store::register_at(tx, &saved, &location, Update::Register)?;
+            revoked.extend(Store::register_at(tx, &saved, &location, Update::Register)?.replaced);
         }
         // 各旧路径的阅读数据和旁文件仍需合并，已有的 v2 阅读数据优先。
         for imported in accepted {
@@ -341,7 +343,7 @@ impl Import {
                 self.report.settings = true;
             }
         }
-        Ok(self.report)
+        Ok((self.report, revoked))
     }
 
     fn page(&mut self, book: &Book, path: &str) -> Option<String> {

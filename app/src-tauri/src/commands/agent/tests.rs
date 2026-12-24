@@ -116,6 +116,12 @@ fn wire_matches_typescript() {
     let _: AgentScope = serde_json::from_value(wire["search"]["scope"].clone()).unwrap();
     let _: Vec<chimera_locator::BookId> =
         serde_json::from_value(wire["check"]["books"].clone()).unwrap();
+    assert_eq!(
+        wire["grantOpen"],
+        json!({
+            "scope": wire["check"]["scope"], "books": wire["check"]["books"], "epoch": wire["list"]["epoch"]
+        })
+    );
     let mut locator =
         chimera_locator::Locator::page("00".repeat(32).parse().unwrap(), "/sample.htm");
     locator.quote = Some(chimera_locator::TextQuote {
@@ -354,19 +360,19 @@ fn clear_rotates_even_empty_history_and_invalidates_queued_creation() {
     let state = super::super::tests::library_state();
     let first = list(&state.history).unwrap();
     assert!(first.items.is_empty());
-    let chat = create(&state.history, &first.epoch, "test", db::Scope::Library).unwrap();
+    let chat = create(&state, &first.epoch, "test", db::Scope::Library).unwrap();
     let snapshot = list(&state.history).unwrap();
     assert_eq!(snapshot.epoch, first.epoch);
     assert_eq!(snapshot.items[0].id, chat.id);
-    clear_history(&state.history).unwrap();
+    clear_history(&state).unwrap();
     assert!(matches!(
-        create(&state.history, &first.epoch, "stale", db::Scope::Library),
+        create(&state, &first.epoch, "stale", db::Scope::Library),
         Err(ApiError::HistoryCleared)
     ));
     assert_eq!(append(&state, &chat.id, "{}"), Err(ApiError::NotFound));
     let next = list(&state.history).unwrap();
     assert!(next.items.is_empty());
     assert_ne!(next.epoch, first.epoch);
-    clear_history(&state.history).unwrap();
+    clear_history(&state).unwrap();
     assert_ne!(next.epoch, list(&state.history).unwrap().epoch);
 }

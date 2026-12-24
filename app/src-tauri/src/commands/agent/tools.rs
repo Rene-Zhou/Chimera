@@ -292,6 +292,9 @@ pub(super) fn allowed_books(
 }
 
 pub(super) fn check_scope(state: &AppState, scope: &AgentScope, ids: &[BookId]) -> ApiResult<()> {
+    if ids.len() > MAX_BOOKS {
+        return Err(ApiError::InvalidInput);
+    }
     let generation = state.sessions.generation()?;
     let allowed = allowed_books(state, scope, ids, None)?;
     if generation != state.sessions.generation()? {
@@ -340,8 +343,8 @@ pub(crate) async fn agent_search_status(
 pub(crate) async fn agent_scope_check(
     state: State<'_, AppState>,
     scope: AgentScope,
-    books: Vec<BookId>,
+    books: SourceBooks,
 ) -> ApiResult<()> {
     let state = state.inner().clone();
-    blocking(move || check_scope(&state, &scope, &books)).await
+    blocking(move || check_scope(&state, &scope, &books.0)).await
 }

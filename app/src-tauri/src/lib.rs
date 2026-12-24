@@ -270,7 +270,6 @@ impl AppState {
     }
 
     fn reset_window(&self) {
-        self.sessions.network.cancel_all();
         if let Some(generation) = self.sessions.clear() {
             self.jobs.cancel_window(generation);
             self.library.retry();
