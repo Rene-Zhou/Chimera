@@ -4,6 +4,7 @@
 //! **实现归属：WP1.5**（书库扩展在 WP3.1，会话在 WP5.x）。实现使用 rusqlite（bundled），
 //! 迁移脚本按版本号顺序执行且可重复执行。CLI 以只读方式打开（[`Store::open_read_only`]），避免与 App 冲突。
 
+pub mod agent;
 mod registration;
 mod v1;
 
@@ -33,6 +34,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (6, include_str!("migrations/006_bookmark_query.sql")),
     (7, include_str!("migrations/007_index_cleanup.sql")),
     (8, include_str!("migrations/008_library_changes.sql")),
+    (9, include_str!("migrations/009_agent.sql")),
 ];
 
 /// 书库中的一本书。
@@ -738,6 +740,11 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     // 008 尚未发布。为已试用过早期 008 的库补齐兼容旧连接的触发器，保留原有版本记录。
     if version == 8 {
         tx.execute_batch(include_str!("migrations/008_library_changes.sql"))
+            .map_err(database_error)?;
+    } else if version >= 9 {
+        // 008 的初始化同时安排启动时的路径复核。即使不再重建旧触发器，
+        // 也必须发现上次退出以后才可解析、指向同一文件的别名。
+        tx.execute("INSERT OR IGNORE INTO library_recheck VALUES (1)", [])
             .map_err(database_error)?;
     }
     tx.commit().map_err(database_error)?;

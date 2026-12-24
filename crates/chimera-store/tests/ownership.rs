@@ -332,7 +332,8 @@ fn early_v8_reopens_without_losing_revisions_and_late_old_writes_roll_back() {
     old.execute_batch(
         "DROP TRIGGER library_legacy_insert;
         DROP TRIGGER library_legacy_update;
-        DROP TABLE library_canonical;",
+        DROP TABLE library_canonical;
+        PRAGMA user_version = 8;",
     )
     .unwrap();
     old.execute("UPDATE books SET path=?1", [bytes(&alias)])

@@ -28,7 +28,16 @@ impl Preferences {
         label == PREFS
             && matches!(
                 command,
-                "settings_get" | "settings_merge" | "desktop_window"
+                "settings_get"
+                    | "settings_merge"
+                    | "desktop_window"
+                    | "ai_config_get"
+                    | "ai_config_set"
+                    | "ai_provider_save"
+                    | "ai_provider_remove"
+                    | "ai_key_set"
+                    | "ai_key_clear"
+                    | "conversations_clear"
             )
             && valid_key(headers, &self.secret)
     }
@@ -170,6 +179,25 @@ mod tests {
         assert!(!prefs.authorized(MAIN, "settings_get", &headers));
         assert!(!prefs.authorized(PREFS, "open_book", &headers));
         assert!(!prefs.authorized(PREFS, "import_v1", &headers));
+        let acl: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let allowed = acl["app"]["security"]["capabilities"][1]["permissions"]
+            .as_array()
+            .unwrap();
+        let main: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        for permission in main["permissions"].as_array().unwrap() {
+            let command = permission
+                .as_str()
+                .unwrap()
+                .trim_start_matches("allow-")
+                .replace('-', "_");
+            assert_eq!(
+                prefs.authorized(PREFS, &command, &headers),
+                allowed.contains(permission),
+                "{command}"
+            );
+        }
         assert!(!crate::ipc_authorized(MAIN, &headers, "main-key"));
         headers.insert(crate::IPC_HEADER, "main-key".parse().unwrap());
         assert!(!prefs.authorized(PREFS, "settings_merge", &headers));

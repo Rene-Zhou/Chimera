@@ -1,0 +1,144 @@
+{
+  "config": {
+    "schema_version": 1,
+    "enabled": true,
+    "confirmBeforeSend": false,
+    "activeProvider": "provider",
+    "providers": [
+      {
+        "id": "provider",
+        "name": "Demo",
+        "baseUrl": "https://example.org/v1",
+        "host": "example.org",
+        "endpoint": "messages",
+        "model": "sample",
+        "insecure": false,
+        "hasKey": true
+      }
+    ]
+  },
+  "patch": {
+    "activeProvider": null,
+    "confirmBeforeSend": true
+  },
+  "fetch": {
+    "requestId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "providerId": "provider",
+    "endpoint": "messages",
+    "body": "{\"model\":\"sample\"}"
+  },
+  "head": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "host": "example.org"
+  },
+  "chunk": {
+    "data": "5Lit",
+    "done": false
+  },
+  "read": {
+    "scope": {
+      "type": "session",
+      "session": "tab"
+    },
+    "book": "0000000000000000000000000000000000000000000000000000000000000000",
+    "path": "/sample.htm",
+    "fragment": "intro",
+    "offset": 1,
+    "maxChars": 2
+  },
+  "page": {
+    "schema_version": 1,
+    "book": "0000000000000000000000000000000000000000000000000000000000000000",
+    "path": "/sample.htm",
+    "title": "Sample",
+    "section_path": [
+      "Sample"
+    ],
+    "text": "中😀",
+    "offset": 1,
+    "total_chars": 3,
+    "next_offset": null
+  },
+  "cite": {
+    "scope": {
+      "type": "library"
+    },
+    "book": "0000000000000000000000000000000000000000000000000000000000000000",
+    "path": "/sample.htm",
+    "exact": "word",
+    "near": 5
+  },
+  "citation": {
+    "locator": {
+      "book": "0000000000000000000000000000000000000000000000000000000000000000",
+      "path": "/sample.htm",
+      "quote": {
+        "exact": "word"
+      },
+      "progress": 0.5
+    },
+    "title": "Sample",
+    "section_path": [
+      "Sample"
+    ]
+  },
+  "history": {
+    "summary": {
+      "id": "chat",
+      "title": "Sample",
+      "scope": {
+        "type": "book",
+        "book": "0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      "created_at": 10,
+      "updated_at": 11
+    },
+    "messages": [
+      {
+        "seq": 1,
+        "content": "{}"
+      }
+    ]
+  },
+  "errors": [
+    {
+      "code": "ai_disabled"
+    },
+    {
+      "code": "provider_not_configured"
+    },
+    {
+      "code": "endpoint_denied"
+    },
+    {
+      "code": "credential_missing"
+    },
+    {
+      "code": "credential_unavailable"
+    },
+    {
+      "code": "network_error"
+    },
+    {
+      "code": "tls_error"
+    },
+    {
+      "code": "timeout"
+    },
+    {
+      "code": "stream_error"
+    },
+    {
+      "code": "request_too_large"
+    },
+    {
+      "code": "response_too_large"
+    },
+    {
+      "code": "request_expired"
+    }
+  ]
+}

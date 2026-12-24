@@ -116,6 +116,34 @@ internal class ViewConfirmation(
 
 /** 单任务入口。仅在可信宿主完成绑定后转交返回操作。 */
 class MainActivity : TauriActivity() {
+    private var lanPermission: java.util.concurrent.CompletableFuture<Boolean>? = null
+    private val lan = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        lanPermission?.complete(it)
+        lanPermission = null
+    }
+
+    // 只在显式发送至局域网时由后台 JNI 调用，回环无需授权。
+    internal fun ensureLocalNetwork() {
+        val permission = "android.permission.ACCESS_LOCAL_NETWORK"
+        if (android.os.Build.VERSION.SDK_INT < 37 ||
+            checkSelfPermission(permission) == android.content.pm.PackageManager.PERMISSION_GRANTED) return
+        val result = java.util.concurrent.CompletableFuture<Boolean>()
+        runOnUiThread {
+            if (isFinishing || isDestroyed || lanPermission != null) {
+                result.complete(false)
+            } else {
+                lanPermission = result
+                try {
+                    lan.launch(permission)
+                } catch (_: Exception) {
+                    lanPermission = null
+                    result.complete(false)
+                }
+            }
+        }
+        check(result.get(60, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
     private val inbox: BookInbox by viewModels()
     private var onBack: (() -> Unit)? = null
     private var onSave: (() -> Unit)? = null

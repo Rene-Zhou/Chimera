@@ -94,6 +94,30 @@ enum ApiError {
     Io,
     #[error("应用内部错误")]
     Internal,
+    #[error("问答未启用")]
+    AiDisabled,
+    #[error("提供方未配置")]
+    ProviderNotConfigured,
+    #[error("目标未获授权")]
+    EndpointDenied,
+    #[error("缺少凭据")]
+    CredentialMissing,
+    #[error("凭据不可用")]
+    CredentialUnavailable,
+    #[error("网络错误")]
+    NetworkError,
+    #[error("TLS错误")]
+    TlsError,
+    #[error("请求超时")]
+    Timeout,
+    #[error("响应流错误")]
+    StreamError,
+    #[error("请求过大")]
+    RequestTooLarge,
+    #[error("响应过大")]
+    ResponseTooLarge,
+    #[error("请求已过期")]
+    RequestExpired,
 }
 
 impl From<std::io::Error> for ApiError {
@@ -121,6 +145,7 @@ impl From<chimera_store::StoreError> for ApiError {
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
+    agent: Arc<commands::Agent>,
     session_writes: Arc<session_writes::SessionWrites>,
     library: library::Library,
     warmup: Option<search::Warmup>,
@@ -176,6 +201,7 @@ impl AppState {
         Ok(Self {
             store,
             session_writes: Default::default(),
+            agent: Default::default(),
             warmup: smoke
                 .is_none()
                 .then(|| search::Warmup::new(library.clone()).ok())
@@ -192,6 +218,7 @@ impl AppState {
     }
 
     fn reset_window(&self) {
+        self.agent.reset();
         if let Some(generation) = self.sessions.clear() {
             self.jobs.cancel_window(generation);
             self.library.retry();
@@ -201,6 +228,8 @@ impl AppState {
 
     fn reset_main(manager: &impl Manager<tauri::Wry>) {
         let state = manager.state::<Self>();
+        #[cfg(chimera_mobile_reader)]
+        state.agent.reset();
         #[cfg(chimera_mobile_reader)]
         if let Some(reader) = manager.try_state::<reader_commands::Dispatch>()
             && reader.reset(&state)

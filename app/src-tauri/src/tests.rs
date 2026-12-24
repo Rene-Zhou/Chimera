@@ -69,7 +69,14 @@ fn application_capability_is_local_and_matches_all_commands() {
         json!([
             "allow-desktop-window",
             "allow-settings-get",
-            "allow-settings-merge"
+            "allow-settings-merge",
+            "allow-ai-config-get",
+            "allow-ai-config-set",
+            "allow-ai-provider-save",
+            "allow-ai-provider-remove",
+            "allow-ai-key-set",
+            "allow-ai-key-clear",
+            "allow-conversations-clear"
         ])
     );
     assert_eq!(capability["identifier"], "main");
@@ -85,7 +92,14 @@ fn application_capability_is_local_and_matches_all_commands() {
         json!(production_commands!(permissions))
     );
 
-    let contract = include_str!("../../ipc/commands.ts");
+    let contract = concat!(
+        include_str!("../../ipc/commands.ts"),
+        "\n",
+        include_str!("../../ipc/agent.ts")
+    )
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
     assert!(!contract.contains("smoke_setup"));
     assert!(!contract.contains("smoke_finish"));
     assert!(!contract.contains("smoke_snapshot"));
@@ -101,7 +115,7 @@ fn application_capability_is_local_and_matches_all_commands() {
             .unwrap()
             .trim_start_matches("allow-")
             .replace('-', "_");
-        assert!(contract.contains(&format!("  {name}: {{ args:")), "{name}");
+        assert!(contract.contains(&format!(" {name}: {{ args:")), "{name}");
     }
 }
 

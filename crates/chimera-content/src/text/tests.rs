@@ -117,3 +117,12 @@ fn excludes_browser_fallback_but_keeps_raw_visible_text() {
         assert_eq!(page.headings, ["AB"]);
     }
 }
+
+#[test]
+fn anchors_share_extraction_offsets_and_ignore_hidden_nodes() {
+    let html = "<p>甲😀</p><script id='a'>secret</script><a name='a'></a> 乙 <b id='a'>丙</b>";
+    let (page, position) = super::extract_text_at(html, Some("a"));
+    assert_eq!(page, super::extract_text(html));
+    assert_eq!(position, Some(3));
+    assert_eq!(super::extract_text_at(html, Some("missing")).1, None);
+}
