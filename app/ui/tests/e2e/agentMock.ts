@@ -3,7 +3,7 @@
  * 全部内容为合成文字。API Key 不进入 IPC 记录：只记下长度与提交时的配置版本。
  */
 import { expect, type Page } from "@playwright/test";
-import type { Answer, AskInput, Citation, OutgoingRequest, SentExcerpt, StoredMessage } from "../../src/agent/types";
+import type { Answer, AskHandlers, AskInput, Citation, OutgoingRequest, SentExcerpt, StoredMessage } from "../../src/agent/types";
 import type { AiConfig, ConversationMessage, ConversationSummary, Provider, ProviderInput } from "../../../ipc/agent";
 import { BOOKS } from "./harness";
 
@@ -35,15 +35,29 @@ function mockAgent(data: { config: AiConfig; pageSize: number; conversations: { 
   const save = () => {
     sessionStorage.setItem("mock-ai", JSON.stringify(config));
     sessionStorage.setItem("mock-conversations", JSON.stringify(conversations));
+    sessionStorage.setItem("mock-epoch", JSON.stringify(epoch));
   };
   let config = load("mock-ai", data.config);
   let conversations = load("mock-conversations", data.conversations);
+  let epoch = load("mock-epoch", 1);
   let seq = 0;
   const fail = (code: string): never => {
     throw { code };
   };
   const keys: { id: string; revision: string; length: number }[] = [];
   w.__keySets = keys;
+  const setKey = (id: unknown, keyStatus: Provider["keyStatus"]) => {
+    config = { ...config, providers: config.providers.map((p) => (p.id === id ? { ...p, hasKey: keyStatus === "present", keyStatus } : p)) };
+  };
+  // __keychainStuck：钥匙串不答复，写入与删除结果未定，直到测试调用 __settleKeys。
+  const change = (id: unknown, keyStatus: Provider["keyStatus"]) => {
+    setKey(id, w.__keychainStuck ? "pending" : keyStatus);
+    return w.__keychainStuck ? fail("credential_pending") : null;
+  };
+  w.__settleKeys = (keyStatus: Provider["keyStatus"]) => {
+    w.__keychainStuck = false;
+    for (const p of config.providers) if (p.keyStatus === "pending") setKey(p.id, keyStatus);
+  };
   const find = (id: unknown) => config.providers.find((p) => p.id === id) ?? fail("not_found");
   const conversation = (id: unknown) => conversations.find((c) => c.summary.id === id) ?? fail("not_found");
   const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
@@ -73,15 +87,12 @@ function mockAgent(data: { config: AiConfig; pageSize: number; conversations: { 
       const target = find(a.id);
       if (target.revision !== a.revision) return fail("provider_changed");
       keys.push({ id: target.id, revision: target.revision, length: (a.key as string).length });
-      config = { ...config, providers: config.providers.map((p) => (p.id === target.id ? { ...p, hasKey: true, keyStatus: "present" } : p)) };
-      return null;
+      return change(target.id, "present");
     },
-    ai_key_clear: (a) => {
-      config = { ...config, providers: config.providers.map((p) => (p.id === a.id ? { ...p, hasKey: false, keyStatus: "missing" } : p)) };
-      return null;
-    },
-    conversations_list: () => conversations.map((c) => c.summary).sort((a, b) => b.updated_at - a.updated_at),
+    ai_key_clear: (a) => change(a.id, "missing"),
+    conversations_list: () => ({ epoch: `e${epoch}`, items: conversations.map((c) => c.summary).sort((a, b) => b.updated_at - a.updated_at) }),
     conversation_create: (a) => {
+      if (a.epoch !== `e${epoch}`) return fail("history_cleared");
       seq += 1;
       const now = Math.floor(Date.now() / 1000);
       const summary = { id: `c-new-${seq}`, title: a.title, scope: a.scope, created_at: now, updated_at: now } as ConversationSummary;
@@ -107,6 +118,7 @@ function mockAgent(data: { config: AiConfig; pageSize: number; conversations: { 
     },
     conversations_clear: () => {
       conversations = [];
+      epoch += 1;
       return null;
     },
   };
@@ -135,11 +147,11 @@ export function ask(input, handlers) {
 interface FakeRun {
   input: AskInput;
   cancelled: boolean;
-  handlers: { confirm(r: OutgoingRequest): Promise<boolean> };
+  handlers: Pick<AskHandlers, "confirm">;
   update(answer: Answer): void;
   end(answer: Answer): void;
 }
-type Win = { __asks?: FakeRun[]; __confirmed?: boolean[]; __keySets?: { id: string; revision: string; length: number }[] };
+type Win = { __asks?: FakeRun[]; __confirmed?: string[]; __keySets?: { id: string; revision: string; length: number }[] };
 
 /** 在 setup 之前调用。 */
 export async function prepareAgent(page: Page, opts: AgentMockOptions = {}) {
@@ -163,11 +175,11 @@ export const update = (page: Page, answer: Partial<Answer>) =>
 export const finish = (page: Page, answer: Partial<Answer>) =>
   page.evaluate((a) => (window as unknown as Win).__asks!.at(-1)!.end(a), makeAnswer(answer));
 /** 发起一次发送前确认，结果依次记入 window.__confirmed。 */
-export const requestConfirm = (page: Page, request: OutgoingRequest) =>
-  page.evaluate((r) => {
+export const requestConfirm = (page: Page, request: OutgoingRequest, required = false) =>
+  page.evaluate(([r, required]) => {
     const w = window as unknown as Win;
-    void w.__asks!.at(-1)!.handlers.confirm(r).then((ok) => (w.__confirmed ??= []).push(ok));
-  }, request);
+    void w.__asks!.at(-1)!.handlers.confirm(r, required).then((result) => (w.__confirmed ??= []).push(result));
+  }, [request, required] as const);
 export const confirmed = (page: Page) => page.evaluate(() => (window as unknown as Win).__confirmed ?? []);
 export const makeAnswer = (patch: Partial<Answer> = {}): Answer => ({ text: "", steps: [], citations: [], requests: [], status: "complete", grounding: "uncited", ...patch });
 

@@ -332,6 +332,7 @@
   .phone .egress { font-size: 12px; }
   .phone .egress button { min-height: 32px; margin: -7px 0; padding: 0 6px; }
   .phone .egress-detail { font-size: 13px; border-radius: 14px; padding: 12px 14px; }
+  .phone .omitted, .phone .excerpts .fields { font-size: 12px; }
   .phone .excerpts summary { padding: 8px 0; }
   .phone .excerpts .x { font-size: 14px; }
   .phone .a-note { border-radius: 14px; padding: 12px 14px; font-size: 14px; }

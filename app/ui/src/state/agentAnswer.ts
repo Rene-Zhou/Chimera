@@ -18,7 +18,7 @@ const excerptKey = (e: SentExcerpt) => JSON.stringify([e.book, e.path, e.title, 
 
 /** Rust 在发出任何字节之前就会返回的错误：此时最后一个请求并没有离开本机。 */
 const NOT_SENT: ReadonlySet<AgentErrorCode> = new Set([
-  "ai_disabled", "provider_not_configured", "credential_missing", "credential_unavailable", "request_too_large", "busy", "invalid_input", "forbidden", "provider_changed",
+  "ai_disabled", "provider_not_configured", "credential_missing", "credential_unavailable", "request_too_large", "busy", "invalid_input", "forbidden", "provider_changed", "confirmation_required", "credential_pending",
 ]);
 
 export interface Egress {
@@ -34,14 +34,17 @@ export interface Egress {
 export interface SentHistory {
   messages: number;
   chars: number;
+  /** 因来源书已不在范围内而没有发送的轮数，为零时省略。此时 messages 可以为零。 */
+  omitted?: number;
 }
 
-/** 读取可选的 `OutgoingRequest.history`。没有重发历史或消息来自旧版本时返回 null。 */
+/** 读取可选的 `OutgoingRequest.history`。没有历史或消息来自旧版本时返回 null。 */
 export function historyOf(request: OutgoingRequest | Raw): SentHistory | null {
   const h = (request as Raw).history;
   if (!isObject(h)) return null;
   const messages = num(h.messages);
-  return messages > 0 ? { messages, chars: num(h.chars) } : null;
+  const omitted = num(h.omitted);
+  return messages > 0 || omitted > 0 ? { messages, chars: num(h.chars), ...(omitted > 0 && { omitted }) } : null;
 }
 
 /** 一条回答实际发送过的内容。没有发出请求时为 null。 */
@@ -129,6 +132,9 @@ function parseLocator(v: unknown): Locator | null {
 }
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
+/** 有一项认不出时，来源就不完整，按缺少来源处理，不能让这一轮进入历史。 */
+const parseSources = (v: unknown): string[] | null =>
+  Array.isArray(v) && v.every((x) => typeof x === "string" && /^[0-9a-f]{64}$/.test(x)) ? v : null;
 const STATUSES: readonly AnswerStatus[] = ["complete", "step_limit", "length", "cancelled", "declined", "error"];
 const GROUNDINGS: readonly Grounding[] = ["cited", "not_found", "uncited"];
 
@@ -161,6 +167,7 @@ export function parseMessage(content: string): StoredMessage | null {
     const locator = parseLocator(c.locator);
     return locator && Number.isInteger(c.number) ? { number: c.number as number, locator, title: str(c.title), section_path: strings(c.section_path) } : null;
   });
+  const sources = parseSources(a.sources);
   const suggested = citations.find((c) => c.number === a.suggested)?.number;
   return {
     v: 1,
@@ -178,6 +185,7 @@ export function parseMessage(content: string): StoredMessage | null {
       citations,
       ...(suggested !== undefined && { suggested }),
       requests,
+      ...(sources && { sources }),
       status: oneOf(a.status, STATUSES, "error"),
       grounding: oneOf(a.grounding, GROUNDINGS, "uncited"),
       ...(typeof a.error === "string" && { error: a.error as AgentErrorCode }),
@@ -219,6 +227,8 @@ const BY_CODE: Partial<Record<AgentErrorCode, [string, ErrorAction]>> = {
   endpoint_denied: ["endpointDenied", "settings"],
   credential_missing: ["keyMissing", "key"],
   credential_unavailable: ["keyUnavailable", "retry"],
+  credential_pending: ["keyPending", "retry"],
+  confirmation_required: ["confirmationRequired", "retry"],
   network_error: ["network", "retry"],
   tls_error: ["tls", "settings"],
   timeout: ["timeout", "retry"],

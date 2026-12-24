@@ -6,9 +6,9 @@
  */
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { KeyRound, TriangleAlert } from "lucide-react";
+import { KeyRound, LoaderCircle, TriangleAlert } from "lucide-react";
 import type { AgentErrorCode, Provider } from "../../../../ipc/agent";
-import { agentErrorCode, clearKey, isLocalHost, keyMissing, loadAiConfig, saveKey, validKey } from "../../state/aiConfig";
+import { agentErrorCode, clearKey, isExposed, isLocalHost, keyMissing, loadAiConfig, saveKey, validKey } from "../../state/aiConfig";
 import { openSettings } from "../../app/desktop";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
@@ -37,6 +37,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
   const live = useRef(true);
   const [busy, setBusy] = useState(false);
   const hint = useId();
+  const exposed = isExposed(provider);
 
   useEffect(() => {
     const el = input.current;
@@ -69,6 +70,8 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
       toast(t("agent.key.savedToast"));
       onSaved();
     } catch (err) {
+      // 结果未定，不能说成没有保存。状态已变为 pending，由外层说明。
+      if (agentErrorCode(err) === "credential_pending") return onSaved();
       onError(t(`agent.key.error.${SAVE_ERROR[agentErrorCode(err)] ?? "failed"}`));
       // 禁用解除之后再聚焦。
       setTimeout(() => input.current?.focus());
@@ -100,9 +103,9 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
       />
       <button className="btn primary" type="submit" disabled={busy}>{t("agent.key.save")}</button>
       {onCancel && <button className="btn" type="button" onClick={onCancel}>{t("common.cancel")}</button>}
-      <p className={provider.insecure ? "warn insecure" : "hint"} id={hint}>
-        {provider.insecure && <Icon icon={TriangleAlert} size="sm" />}
-        {t(provider.insecure ? "agent.key.sentToInsecure" : "agent.key.sentTo", { origin: provider.origin })}
+      <p className={exposed ? "warn insecure" : "hint"} id={hint}>
+        {exposed && <Icon icon={TriangleAlert} size="sm" />}
+        {t(exposed ? "agent.key.sentToInsecure" : "agent.key.sentTo", { origin: provider.origin })}
       </p>
       {error && <p className="err" role="alert">{error}</p>}
     </form>
@@ -120,7 +123,10 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
   const { keyStatus, revision } = provider;
   const present = keyStatus === "present";
   const unknown = keyStatus === "unavailable";
-  const form = editing || (keyStatus === "missing" && !optional);
+  // 上一次写入或删除可能仍会生效，得到答复之前不能再录入或删除。由 AgentSettings 定时重新读取。
+  const pending = keyStatus === "pending";
+  if (pending && editing) setEditing(false);
+  const form = !pending && (editing || (keyStatus === "missing" && !optional));
   // 录入期间配置变了（多半来自另一个窗口）：下面的 key 会换掉整个密码框，已输入的内容随之清空，这里说明原因。
   const [pinned, setPinned] = useState(revision);
   if (pinned !== revision) {
@@ -139,20 +145,20 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
     try {
       await clearKey(provider.id);
       setEditing(false);
-    } catch {
-      setError(t("agent.key.clearFailed"));
+    } catch (e) {
+      if (agentErrorCode(e) !== "credential_pending") setError(t("agent.key.clearFailed"));
     } finally {
       setBusy(false);
     }
   };
   return (
-    <div ref={root} className="key-status" data-testid="key-status">
-      <span className="s" data-state={present ? "ok" : unknown || !optional ? "missing" : "none"}>
-        <Icon icon={KeyRound} size="sm" />
-        {t(present ? "agent.key.saved" : unknown ? "agent.key.unknown" : optional ? "agent.key.optional" : "agent.key.none")}
+    <div ref={root} tabIndex={-1} className="key-status" data-testid="key-status">
+      <span className="s" data-state={present ? "ok" : pending ? "pending" : unknown || !optional ? "missing" : "none"} role={pending ? "status" : undefined}>
+        {pending ? <LoaderCircle className="i spin" aria-hidden="true" /> : <Icon icon={KeyRound} size="sm" />}
+        {t(present ? "agent.key.saved" : pending ? "agent.key.pending" : unknown ? "agent.key.unknown" : optional ? "agent.key.optional" : "agent.key.none")}
       </span>
       {unknown && !form && <button className="btn" disabled={busy} onClick={() => void recheck()}>{t("agent.key.recheck")}</button>}
-      {!unknown && !form && <button className="btn" onClick={() => setEditing(true)}>{t(present ? "agent.key.replace" : "agent.key.enter")}</button>}
+      {!unknown && !pending && !form && <button className="btn" onClick={() => setEditing(true)}>{t(present ? "agent.key.replace" : "agent.key.enter")}</button>}
       {present && !form && <ConfirmButton label={t("agent.key.clear")} confirm={t("agent.key.clearConfirm")} disabled={busy} onConfirm={() => void remove()} />}
       {error && !form && <p className="err" role="alert">{error}</p>}
       {/* 配置变化后换一个空的密码框，避免把为旧地址输入的 Key 发往新地址。 */}
@@ -166,7 +172,7 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
           onSaved={() => {
             setEditing(false);
             // 密码框随即消失，焦点留在这一项的操作上。
-            setTimeout(() => root.current?.querySelector("button")?.focus());
+            setTimeout(() => (root.current?.querySelector("button") ?? root.current)?.focus());
           }}
           onCancel={keyStatus !== "missing" || optional ? () => { setEditing(false); setError(null); } : undefined}
         />

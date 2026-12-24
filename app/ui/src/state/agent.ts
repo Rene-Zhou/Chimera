@@ -4,18 +4,22 @@
  * - 提问只能由界面上的用户操作触发，书页的 bridge 消息不得调用本模块的任何动作。
  * - 每次提问有独立的 {@link Run}：换对话后旧的一次立即取消，迟到的结果只写回它自己的会话，不影响当前界面。
  * - 消息按顺序追加到本机会话。重试只追加新的回答，读回时连续的回答取最后一条。
+ * - 清空历史后换新代次：此前开始的提问、创建、读取与写入全部作废，见 {@link historyCleared}。
  */
 import { create } from "zustand";
 import type { AgentRun, Answer, ContextItem, OutgoingRequest, StoredMessage } from "../agent/types";
-import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary } from "../../../ipc/agent";
+import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary, type HistoryEpoch } from "../../../ipc/agent";
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { agentErrorCode, activeProvider, loadAiConfig, useAiConfig } from "./aiConfig";
+import { agentErrorCode, activeProvider, confirmationNeeded, isExposed, loadAiConfig, refreshAiConfig, useAiConfig } from "./aiConfig";
 import { emptyAnswer, parseMessage, serializeMessage, withoutRequest } from "./agentAnswer";
 import { loadRuntime } from "./agentRuntime";
 import { openLibraryBook } from "./actions";
-import { useBooks, type OpenSession } from "./books";
+import { useBooks, type BookData, type OpenSession } from "./books";
+import { cleanLocator, sessionCredentials, withoutCredentials } from "./credentials";
 import { useLibrary } from "./library";
+import { documentQuery, fileName } from "../lib/paths";
+import { tocNodeFor } from "../reader/tocSync";
 import { openLocator } from "./openHit";
 import { activeTab, isPreviewTab, useTabs, type Tab } from "./tabs";
 import { notify } from "./ui";
@@ -31,10 +35,12 @@ export interface ChatMessage {
 
 export interface PendingConfirm {
   request: OutgoingRequest;
-  /** 提问时的服务以明文 http 发送。 */
+  /** 提问时的服务以明文 http 离开本机。 */
   insecure: boolean;
   answer(ok: boolean): void;
 }
+
+export type Confirmation = "confirmed" | "not_required" | "declined";
 
 interface AgentState {
   view: "chat" | "history";
@@ -187,18 +193,26 @@ export interface Contexts {
   selection: ContextItem | null;
 }
 
-/** 当前标签可以附加的上下文。不在提问范围内的书不附加，否则 Rust 会拒绝读取。 */
-export function availableContext(target: Target, tab: Tab | null, library: readonly { book: string }[]): Contexts {
+/**
+ * 当前标签可以附加的上下文。不在提问范围内的书不附加，否则 Rust 会拒绝读取。
+ * 标题取自目录，没有对应条目时用文件名。标签标题来自书页的 document.title，不能进入请求与存储。
+ */
+export function availableContext(target: Target, tab: Tab | null, library: readonly { book: string }[], books: { sessions: Readonly<Record<string, OpenSession>>; data: Readonly<Record<string, BookData>> }): Contexts {
   const none: Contexts = { page: null, selection: null };
   if (target.state !== "ready" || tab?.kind !== "page" || !tab.ready || !tab.path || tab.closing || isPreviewTab(tab)) return none;
   const inScope = target.stored.type === "book" ? target.stored.book === tab.bookId : library.some((b) => b.book === tab.bookId);
   if (!inScope) return none;
-  const base = { book: tab.bookId, title: tab.title };
-  const locator: Locator = { book: tab.bookId, path: tab.path };
-  const text = tab.selection?.text.trim();
+  const credentials = sessionCredentials(books.sessions);
+  const locator = cleanLocator({ book: tab.bookId, path: tab.path }, credentials);
+  if (!locator) return none;
+  const toc = books.data[tab.bookId]?.toc;
+  const model = toc?.status === "ready" ? toc.value : null;
+  const node = model ? tocNodeFor(model, tab.path, null, documentQuery(tab.docUrl)) : null;
+  const base = { book: tab.bookId, title: (node !== null && model?.nodes[node]?.title) || fileName(tab.path) };
+  const text = withoutCredentials(tab.selection?.text ?? "", credentials).trim();
   return {
     page: { ...base, kind: "page", locator },
-    selection: text ? { ...base, kind: "selection", locator: tab.selection?.locator ?? locator, text } : null,
+    selection: text ? { ...base, kind: "selection", locator: (tab.selection?.locator && cleanLocator(tab.selection.locator, credentials)) ?? locator, text } : null,
   };
 }
 
@@ -215,30 +229,75 @@ export function attachedContext(available: Contexts, s: Pick<AgentState, "dismis
 /** 一次对话的写入队列。 */
 interface Conversation {
   id: string | null;
+  /** 开始时的历史代次。与当前代次不同即已作废。 */
+  generation: number;
+  /** 创建会话用的 Rust 代次，提问开始时取得。 */
+  epoch: Promise<HistoryEpoch> | null;
   scope: ConversationScope;
   title: string;
   chain: Promise<void>;
-  /** 用户已删除或清空，不再写入。 */
+  /** 用户已删除，不再写入。 */
   dead: boolean;
   failed: boolean;
 }
 
 let current: Conversation | null = null;
 
+/** 本窗口所知的历史代次，每次清空后递增。 */
+let generation = 0;
+/** 最近读到的 Rust 代次。只会偏旧，用它创建会话时由 Rust 拒绝。 */
+let knownEpoch: HistoryEpoch | null = null;
+/** 本窗口正在清空。结果未定之前不写入。 */
+let clearing: Promise<void> | null = null;
+
+const alive = (c: Conversation) => !c.dead && c.generation === generation;
+
+function currentEpoch(): Promise<HistoryEpoch> {
+  if (knownEpoch !== null) return Promise.resolve(knownEpoch);
+  const mine = generation;
+  const read = invokeAgent("conversations_list").then(({ epoch }) => {
+    if (mine === generation) knownEpoch ??= epoch;
+    return epoch;
+  });
+  // 真正创建会话时才处理失败。
+  read.catch(() => {});
+  return read;
+}
+
+/** 历史已清空：取消进行中的问答，清空当前对话，此前开始的读取与写入全部作废。未发送的草稿保留。 */
+function historyCleared() {
+  generation += 1;
+  knownEpoch = null;
+  resetChat({ view: get().view });
+  listSeq += 1;
+  if (get().list.status !== "idle") set({ list: { status: "ready", items: [] } });
+}
+
+/** 独立设置窗口清空了历史（`chimera-history-cleared`），或后端指出代次已换。 */
+export function historyClearedElsewhere() {
+  historyCleared();
+  if (get().list.status !== "idle") void loadConversations();
+}
+
 function save(conversation: Conversation, message: StoredMessage) {
   conversation.chain = conversation.chain.then(async () => {
-    if (conversation.dead || conversation.failed) return;
+    await clearing?.catch(() => {});
+    if (!alive(conversation) || conversation.failed) return;
     try {
       if (conversation.id === null) {
-        const summary = await invokeAgent("conversation_create", { title: conversation.title, scope: conversation.scope });
+        const epoch = await (conversation.epoch ?? currentEpoch());
+        if (!alive(conversation)) return;
+        const summary = await invokeAgent("conversation_create", { epoch, title: conversation.title, scope: conversation.scope });
         conversation.id = summary.id;
-        // 创建途中被清空或删除：不留下空会话。
-        if (conversation.dead as boolean) return void (await invokeAgent("conversation_remove", { id: summary.id }));
+        // 创建途中被清空：Rust 已连同这个会话一起删除，或按代次拒绝了创建。
+        if (!alive(conversation)) return;
         if (current === conversation) set({ conversation: summary });
       }
       await invokeAgent("conversation_append", { id: conversation.id, content: serializeMessage(message) });
-    } catch {
-      if (conversation.dead) return;
+    } catch (e) {
+      if (!alive(conversation)) return;
+      // 清空先于事件到达。这不是写入失败。
+      if (agentErrorCode(e) === "history_cleared") return historyClearedElsewhere();
       conversation.failed = true;
       if (current === conversation) set({ unsaved: true });
     }
@@ -258,8 +317,12 @@ export async function loadConversations(): Promise<void> {
   const mine = listSeq;
   if (get().list.status !== "ready") set({ list: { status: "loading", items: get().list.items } });
   try {
-    const items = await invokeAgent("conversations_list");
-    if (mine === listSeq) set({ list: { status: "ready", items } });
+    const { epoch, items } = await invokeAgent("conversations_list");
+    if (mine !== listSeq) return;
+    // 没有收到事件时，从代次发现另一个窗口清空过。
+    if (knownEpoch !== null && knownEpoch !== epoch) historyCleared();
+    knownEpoch = epoch;
+    set({ list: { status: "ready", items } });
   } catch {
     if (mine === listSeq) set({ list: { status: "error", items: get().list.items } });
   }
@@ -328,7 +391,7 @@ export async function openConversation(id: string): Promise<void> {
       messages: collapseRetries(messages).map(chat),
       older: { before, status: "idle" },
     });
-    current = { id, scope: summary.scope, title: summary.title, chain: Promise.resolve(), dead: false, failed: false };
+    current = { id, generation, epoch: null, scope: summary.scope, title: summary.title, chain: Promise.resolve(), dead: false, failed: false };
   } catch (e) {
     if (mine !== openSeq) return;
     set({ opening: null });
@@ -360,10 +423,11 @@ export async function loadOlderMessages(beforeInsert?: () => void): Promise<void
 export async function renameConversation(id: string, title: string): Promise<boolean> {
   const clean = [...title.replace(/\s+/g, " ").trim()].slice(0, TITLE_MAX).join("");
   if (!clean) return false;
+  const mine = generation;
   try {
     await invokeAgent("conversation_rename", { id, title: clean });
   } catch {
-    notify(i18n.t("agent.history.renameFailed"));
+    if (mine === generation) notify(i18n.t("agent.history.renameFailed"));
     return false;
   }
   const s = get();
@@ -396,29 +460,13 @@ export async function removeConversation(id: string): Promise<boolean> {
 
 /** 清空全部会话。失败时拒绝。也供独立设置窗口使用。 */
 export async function clearConversations(): Promise<void> {
-  const doomed = current;
-  if (doomed) doomed.dead = true;
   detachRun();
+  const mine = invokeAgent("conversations_clear").then(historyCleared);
+  clearing = mine;
   try {
-    await invokeAgent("conversations_clear");
-  } catch (e) {
-    if (doomed) doomed.dead = false;
-    throw e;
-  }
-  if (current === doomed) resetChat({ view: get().view });
-  listSeq += 1;
-  set({ list: { status: "ready", items: [] } });
-}
-
-/** 另一个窗口可能清空了会话：当前对话已不存在时回到新对话。 */
-export async function syncConversations(): Promise<void> {
-  const id = get().conversation?.id;
-  if (!id && get().list.status === "idle") return;
-  await loadConversations();
-  const { status, items } = get().list;
-  if (status === "ready" && !items.length && id && get().conversation?.id === id) {
-    if (current) current.dead = true;
-    resetChat({ view: get().view });
+    await mine;
+  } finally {
+    if (clearing === mine) clearing = null;
   }
 }
 
@@ -468,10 +516,14 @@ function detachRun() {
   set({ running: null, confirm: null });
 }
 
-function askConfirm(r: Run, request: OutgoingRequest): Promise<boolean> {
-  if (run !== r || r.cancelled) return Promise.resolve(false);
-  // 以当前设置为准，回答途中开启也立即生效。
-  if (useAiConfig.getState().config?.confirmBeforeSend === false) return Promise.resolve(true);
+/** `required`：Rust 已因发送前确认拒绝过这次请求，本地配置一定过时，必须弹框。最终由 Rust 在发送时把关。 */
+function askConfirm(r: Run, request: OutgoingRequest, required: boolean): Promise<Confirmation> {
+  if (run !== r || r.cancelled) return Promise.resolve("declined");
+  if (required) void refreshAiConfig();
+  // 上次没有读到新配置，趁这次再试。
+  else if (useAiConfig.getState().error !== null) void loadAiConfig();
+  // 以当前设置为准，回答途中开启也立即生效。另一个窗口改过而尚未读到时也要确认。
+  if (!confirmationNeeded()) return Promise.resolve("not_required");
   return new Promise((resolve) => {
     r.held = request;
     show(r, r.last);
@@ -481,7 +533,7 @@ function askConfirm(r: Run, request: OutgoingRequest): Promise<boolean> {
       settled = true;
       if (ok) r.held = null;
       if (get().confirm?.request === request) set({ confirm: null });
-      resolve(ok);
+      resolve(ok ? "confirmed" : "declined");
       show(r, r.last);
     };
     set({ confirm: { request, insecure: r.insecure, answer } });
@@ -494,8 +546,8 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
   if (!provider || target.state !== "ready") return;
   const previous = get();
   const answer = chat({ v: 1, role: "assistant", answer: emptyAnswer });
-  const conversation = current ?? (current = { id: null, scope: target.stored, title: conversationTitle(question), chain: Promise.resolve(), dead: false, failed: false });
-  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, insecure: provider.insecure, held: null, last: emptyAnswer };
+  const conversation = current ?? (current = { id: null, generation, epoch: currentEpoch(), scope: target.stored, title: conversationTitle(question), chain: Promise.resolve(), dead: false, failed: false });
+  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, insecure: isExposed(provider), held: null, last: emptyAnswer };
   run = r;
   chatScroll.pinned = true;
   set({
@@ -524,7 +576,7 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
           },
           {
             onUpdate: (next) => show(r, next),
-            confirm: (request) => askConfirm(r, request),
+            confirm: (request, required) => askConfirm(r, request, required),
           },
         );
         final = await r.handle.done;
@@ -543,6 +595,10 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
     const now = get().messages;
     const earlier = now.slice(0, Math.max(0, now.findIndex((m) => m.id === previous.messages[0]?.id)));
     set({ messages: [...earlier, ...previous.messages], bound: previous.bound, running: null, unavailable: true, ...(!isRetry && !get().draft && { draft: question, dismissedSelection: previous.dismissedSelection }) });
+    return;
+  }
+  if (final.error === "history_cleared") {
+    if (alive(conversation)) historyClearedElsewhere();
     return;
   }
   // 配置在别处改过。先读到新的去向再由用户决定，不自动重发。
@@ -564,9 +620,11 @@ function ready(): boolean {
 /** 发送输入框中的问题。 */
 export async function sendQuestion(): Promise<void> {
   const s = get();
-  const question = s.draft.trim();
+  const books = useBooks.getState();
+  // 用户可能从书页复制了显示出来的地址。
+  const question = withoutCredentials(s.draft, sessionCredentials(books.sessions)).trim();
   if (!question || !ready()) return;
-  const context = attachedContext(availableContext(currentTarget(), activeTab(), useLibrary.getState().books), s);
+  const context = attachedContext(availableContext(currentTarget(), activeTab(), useLibrary.getState().books, books), s);
   await ask(question, context, s.messages, chat({ v: 1, role: "user", text: question, context }), false);
 }
 
@@ -599,6 +657,9 @@ export function resetAgent() {
   current = null;
   openSeq += 1;
   listSeq += 1;
+  generation += 1;
+  knownEpoch = null;
+  clearing = null;
   shell = wideShell;
   chatScroll.top = 0;
   chatScroll.pinned = true;

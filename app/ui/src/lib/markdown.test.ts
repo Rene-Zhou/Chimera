@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseInline, parseMarkdown, type Block, type Inline } from "./markdown";
+import { parseAnswer, parseInline, parseMarkdown, plainChunks, type Block, type Inline } from "./markdown";
 
 const text = (nodes: Inline[]): string => nodes.map((n) => (n.t === "cite" ? `[${n.number}]` : n.t === "text" || n.t === "code" ? n.text : text(n.children))).join("");
 
@@ -46,5 +46,26 @@ describe("受限 Markdown", () => {
     parseMarkdown("  - a\n".repeat(5000));
     expect(performance.now() - start).toBeLessThan(5000);
     expect(text(parseInline("[".repeat(50)))).toBe("[".repeat(50));
+  });
+
+  it("约 750 KB 的列表不抛错", () => {
+    const list = "- a\n" + "  - b\n".repeat(125_000);
+    expect(parseMarkdown(list)).toHaveLength(1);
+  });
+
+  it("超出渲染预算时返回 null，由界面按纯文本显示", () => {
+    expect(parseAnswer("- a\n" + "  - b\n".repeat(125_000))).toBeNull();
+    // 篇幅不长但节点很多。
+    expect(parseAnswer("`a`".repeat(20_000))).toBeNull();
+    expect(parseAnswer("| a | b |\n|---|---|\n" + "|\n".repeat(20_000))).toBeNull();
+    expect(parseAnswer("普通回答\n\n".repeat(500))).toHaveLength(500);
+  });
+
+  it("纯文本分块不丢内容，已分好的块在追加后不变", () => {
+    const src = "一行文字\n".repeat(10_000) + "x".repeat(50_000);
+    const chunks = plainChunks(src);
+    expect(chunks.length).toBeGreaterThan(2);
+    expect(chunks.join("")).toBe(src);
+    expect(plainChunks(src + "更多").slice(0, chunks.length - 1)).toEqual(chunks.slice(0, -1));
   });
 });

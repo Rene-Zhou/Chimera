@@ -4,9 +4,17 @@ import { useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { charCount, historyOf } from "../../state/agentAnswer";
 import { useAgent } from "../../state/agent";
-import { Excerpts } from "./Excerpts";
+import { Boundary } from "./Boundary";
+import { Excerpts, OmittedHistory } from "./Excerpts";
+import { destination } from "./parts";
 
+/** 清单无法显示时按不发送处理，不能让用户在看不到内容的情况下放行。 */
 export function ConfirmSend() {
+  const pending = useAgent((s) => s.confirm);
+  return <Boundary resetKey={pending} fallback={null} onError={() => pending?.answer(false)}><ConfirmDialog /></Boundary>;
+}
+
+function ConfirmDialog() {
   const { t } = useTranslation();
   const pending = useAgent((s) => s.confirm);
   const content = useRef<HTMLDivElement>(null);
@@ -37,7 +45,8 @@ export function ConfirmSend() {
             <h2>{t("agent.confirm.title")}</h2>
           </Dialog.Title>
           <div id="agent-confirm-d">
-            <p>{t("agent.confirm.body", { host: request.host, model: request.model, count: fresh.length, chars })}{history && t("agent.confirm.history", { count: history.messages, chars: history.chars })}</p>
+            <p>{t("agent.confirm.body", { host: destination(request.host, t), model: request.model, count: fresh.length, chars })}{history && history.messages > 0 && t("agent.confirm.history", { count: history.messages, chars: history.chars })}</p>
+            <OmittedHistory history={history} />
             {insecure && <p className="warn">{t("agent.confirm.insecure")}</p>}
             {earlier > 0 && <p>{t("agent.confirm.earlier", { count: earlier })}</p>}
           </div>

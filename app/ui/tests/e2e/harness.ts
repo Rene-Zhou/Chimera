@@ -374,6 +374,7 @@ function mockIpc(data: {
     // 问答领取自己发起的搜索结果。范围复核由 Rust 负责，这里只应答。
     agent_search_status: (a) => handlers.search_status!(a),
     agent_scope_check: () => null,
+    agent_grant_open: (a) => ({ grant: "grant-1", allowed: a.books }),
     search_cancel: () => null,
     // 与 Rust 一致：按 UTF-8 解码会话前缀之后的路径，精确匹配优先、再大小写不敏感，返回条目的规范路径与地址。
     resolve_page_target: (a) => {

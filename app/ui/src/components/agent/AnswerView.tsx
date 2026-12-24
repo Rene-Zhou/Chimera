@@ -7,11 +7,12 @@ import type { Answer, Citation, ToolStep } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
 import { egressOf, explainError, stepLabel } from "../../state/agentAnswer";
 import { newConversation, openCitation, retryAnswer } from "../../state/agent";
-import { activeProvider, useAiConfig } from "../../state/aiConfig";
+import { activeProvider, isExposed, useAiConfig } from "../../state/aiConfig";
 import { Icon } from "../Icon";
 import { useLibrary } from "../../state/library";
-import { Excerpts } from "./Excerpts";
+import { Excerpts, OmittedHistory } from "./Excerpts";
 import { Markdown } from "./Markdown";
+import { destination } from "./parts";
 
 const TOOL_ICON: Record<ToolStep["tool"], LucideIcon> = { search: Search, read: FileText, toc: ListTree, cite: Quote, open: ArrowUpRight };
 /** 回答结束后，步骤多于此数时折叠。 */
@@ -102,19 +103,20 @@ function EgressLine({ answer, running }: { answer: Answer; running: boolean }) {
   }, [open]);
   const egress = egressOf(answer);
   if (!egress) return null;
-  const host = egress.hosts.join("、");
+  const host = egress.hosts.map((h) => destination(h, t)).join("、");
   const count = egress.excerpts.length;
   return (
     <>
       <div className="egress" data-testid="agent-egress">
         <Icon icon={ShieldCheck} size="sm" />
-        <span>{count ? t("agent.egress.line", { host, count, chars: egress.chars }) : t("agent.egress.lineNone", { host })}{egress.history && t("agent.egress.history", { count: egress.history.messages, chars: egress.history.chars })}</span>
+        <span>{count ? t("agent.egress.line", { host, count, chars: egress.chars }) : t("agent.egress.lineNone", { host })}{egress.history && egress.history.messages > 0 && t("agent.egress.history", { count: egress.history.messages, chars: egress.history.chars })}</span>
         {!running && (
           <button aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
             {t(open ? "agent.egress.hide" : "agent.egress.show")}
           </button>
         )}
       </div>
+      <OmittedHistory history={egress.history} />
       {open && (
         <div ref={detail} className="egress-detail" id={id}>
           <p>{t("agent.egress.also", { count: egress.requests })}</p>
@@ -134,7 +136,7 @@ function Resend() {
   return (
     <>
       <p className="new-dest" data-testid="agent-new-dest">
-        {t(provider.insecure ? "agent.resend.insecure" : "agent.resend.dest", { origin: provider.origin, model: provider.model })}
+        {t(isExposed(provider) ? "agent.resend.insecure" : "agent.resend.dest", { origin: provider.origin, model: provider.model })}
       </p>
       <button className="btn" onClick={() => void retryAnswer()}>{t("agent.resend.send")}</button>
       <button className="btn ghost" onClick={() => void openSettings("agent")}>{t("agent.resend.check")}</button>

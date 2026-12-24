@@ -40,9 +40,30 @@ describe("数据去向", () => {
     const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
     expect(back?.role === "assistant" && egressOf(back.answer)?.history).toEqual(history);
   });
+
+  it("略去的旧对话轮数单独保留，没有重发历史时也保留", () => {
+    const a = answer({ requests: [req([ex("a")], [0], { history: { messages: 0, chars: 0, omitted: 2 } })] });
+    expect(egressOf(a)?.history).toEqual({ messages: 0, chars: 0, omitted: 2 });
+    const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
+    expect(back?.role === "assistant" && egressOf(back.answer)?.history?.omitted).toBe(2);
+  });
+
+  it("Rust 要求确认或钥匙串未答复时，最后一个请求没有发出", () => {
+    for (const error of ["confirmation_required", "credential_pending"] as const) expect(egressOf(answer({ status: "error", error, requests: [req([ex("x")])] }))).toBeNull();
+  });
 });
 
 describe("存储", () => {
+  it("来源书读回后保留，缺少或畸形时视为旧回答", () => {
+    const read = (sources: unknown) => {
+      const m = parseMessage(JSON.stringify({ v: 1, role: "assistant", answer: { ...emptyAnswer, sources } }));
+      return m?.role === "assistant" ? m.answer.sources : null;
+    };
+    expect(read([BOOK])).toEqual([BOOK]);
+    expect(read([])).toEqual([]);
+    for (const bad of [undefined, "x", [BOOK, "nope"], [1]]) expect(read(bad)).toBeUndefined();
+  });
+
   it("入库去重后，去向统计不变", () => {
     const a = answer({ text: "t", requests: [req([ex("one")]), req([ex("one"), ex("two")], [1])] });
     const content = serializeMessage({ v: 1, role: "assistant", answer: a });
@@ -95,6 +116,8 @@ describe("错误说明", () => {
     expect(explainError({ error: "network_error", httpStatus: 429 })).toMatchObject({ key: "http429", action: "retry" });
     expect(explainError({ error: "network_error", httpStatus: 503 })).toMatchObject({ key: "http5xx", status: 503 });
     expect(explainError({ error: "credential_missing" })).toMatchObject({ key: "keyMissing", action: "key" });
+    expect(explainError({ error: "confirmation_required" })).toMatchObject({ key: "confirmationRequired", action: "retry" });
+    expect(explainError({ error: "credential_pending" })).toMatchObject({ key: "keyPending", action: "retry" });
     expect(explainError({})).toMatchObject({ key: "unknown" });
   });
 });

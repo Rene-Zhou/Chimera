@@ -71,7 +71,7 @@ test.describe("问答栏", () => {
     await expect(page.getByTestId("agent-uncited")).toHaveCount(0);
     await expect(page.getByTestId("agent-egress")).toContainText("已发往 api.example.com，含原文 2 段（80 字）");
     await page.getByRole("button", { name: "查看", exact: true }).click();
-    await expect(page.locator(".egress-detail .excerpts li")).toHaveCount(2);
+    await expect(page.locator(".egress-detail .excerpts > li")).toHaveCount(2);
     await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "conversation_append").length).toBe(2);
     await expect(page.getByTestId("agent-live")).toContainText("回答完成，2 条引用");
   });
@@ -313,12 +313,12 @@ test.describe("发送前确认", () => {
     await page.keyboard.press("Enter");
     await expect(dialog).toBeVisible();
     await dialog.getByRole("button", { name: "发送", exact: true }).click();
-    await expect.poll(() => m.confirmed(page)).toEqual([true]);
+    await expect.poll(() => m.confirmed(page)).toEqual(["confirmed"]);
     await m.requestConfirm(page, m.request([first, m.excerpt()], [1]));
-    await expect(dialog.locator(".excerpts li")).toHaveCount(1);
+    await expect(dialog.locator(".excerpts > li")).toHaveCount(1);
     await expect(dialog).toContainText("之前已发送的 1 段");
     await page.keyboard.press("Escape");
-    await expect.poll(() => m.confirmed(page)).toEqual([true, false]);
+    await expect.poll(() => m.confirmed(page)).toEqual(["confirmed", "declined"]);
     await m.finish(page, { status: "declined", requests: [m.request([first])] });
     await expect(answer(page)).toContainText("你没有同意发送");
     await expect(page.getByTestId("agent-egress")).toContainText("1 段（44 字）");
@@ -332,6 +332,166 @@ test.describe("发送前确认", () => {
     await ask(page);
     await m.requestConfirm(page, m.request([m.excerpt()]));
     await expect(page.getByTestId("agent-confirm")).toContainText("明文 http");
+  });
+
+  test("回环地址注明本机，各处都不警告明文", async ({ page }) => {
+    const local = m.provider({ baseUrl: "http://127.0.0.1:11434/v1", keyStatus: "missing" });
+    await openPanel(page, { config: { ...config, providers: [local] } });
+    const dest = page.getByTestId("agent-dest");
+    await expect(dest).toHaveText("将发往 127.0.0.1:11434（本机）");
+    await expect(dest).not.toHaveAttribute("data-insecure");
+    await expect(page.getByTestId("network-status")).toHaveText("问答已启用，提问时发往 127.0.0.1:11434（本机）");
+    await ask(page);
+    await m.requestConfirm(page, { ...m.request([m.excerpt()]), host: local.host });
+    const dialog = page.getByTestId("agent-confirm");
+    await expect(dialog).toContainText("将发往 127.0.0.1:11434（本机）");
+    await expect(dialog).not.toContainText("明文");
+    await dialog.getByRole("button", { name: "不发送" }).click();
+    await page.keyboard.press(`${MOD}+,`);
+    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await provider(page).getByRole("button", { name: "录入 Key" }).click();
+    await expect(provider(page)).toContainText("Key 只会发往 http://127.0.0.1:11434");
+    await expect(provider(page)).not.toContainText("明文");
+    await provider(page).getByRole("button", { name: "编辑 Example AI" }).click();
+    await expect(page.getByTestId("settings")).not.toContainText("明文");
+    await page.getByRole("textbox", { name: "接口地址" }).fill("http://192.168.1.8:11434/v1");
+    await expect(page.getByTestId("settings")).toContainText("使用明文 http");
+  });
+});
+
+test.describe("安全复审", () => {
+  /** 主窗口与独立设置窗口并存。 */
+  const asMain = (page: Page) => page.addInitScript(() => Object.assign(window, { chimeraMacWindow: "main" }));
+  const emit = (page: Page, name: string) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), name);
+  const setGlobals = (page: Page, values: object) => page.evaluate((v) => void Object.assign(window, v), values);
+
+  test("别处开启发送前确认：读到新配置之前就弹框，Rust 要求时也弹框", async ({ page }) => {
+    await asMain(page);
+    await openPanel(page);
+    await ask(page);
+    await m.requestConfirm(page, m.request([m.excerpt()]));
+    await expect.poll(() => m.confirmed(page)).toEqual(["not_required"]);
+    const dialog = page.getByTestId("agent-confirm");
+    // 本地配置仍是关闭，Rust 已经拒绝过一次。
+    await m.requestConfirm(page, m.request([m.excerpt()]), true);
+    await dialog.getByRole("button", { name: "不发送" }).click();
+    await setGlobals(page, { __failures: { ai_config_get: "storage" } });
+    await emit(page, "chimera-preferences");
+    await m.requestConfirm(page, m.request([m.excerpt()]));
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("button", { name: "不发送" }).click();
+    await expect.poll(() => m.confirmed(page)).toEqual(["not_required", "declined", "declined"]);
+  });
+
+  test("设置窗口清空历史：取消回答，清空当前对话，不提示错误，之后可以继续提问", async ({ page }) => {
+    await asMain(page);
+    const h = await openPanel(page);
+    // 首次提问尚未取得会话编号。
+    await setGlobals(page, { __delays: { conversation_create: 400 } });
+    await ask(page);
+    await m.update(page, { text: "写到一半" });
+    await expect(answer(page)).toContainText("写到一半");
+    await page.evaluate(() => {
+      const w = window as unknown as { __agentHandlers: Record<string, (a: object) => unknown> };
+      w.__agentHandlers.conversations_clear!({});
+    });
+    await emit(page, "chimera-history-cleared");
+    await expect(page.getByTestId("agent-answer")).toHaveCount(0);
+    expect((await m.runs(page))[0]!.cancelled).toBe(true);
+    await expect(page.getByTestId("network-status")).toHaveText("问答已启用，提问时发往 api.example.com");
+    await page.waitForTimeout(600);
+    await expect(page.locator(".agent [role=alert], .agent .a-note")).toHaveCount(0);
+    expect((await h.ipc()).filter((c) => c.command === "conversation_append")).toEqual([]);
+    await ask(page, "新的问题", 2);
+    await m.finish(page, { text: "好" });
+    await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "conversation_append").length).toBe(2);
+    await page.getByRole("button", { name: "历史对话" }).click();
+    await expect(page.locator(".conv .t")).toHaveText(["新的问题"]);
+  });
+
+  test("附加内容的标题取自目录，不取书页上报的标题；凭证不进入选区", async ({ page }) => {
+    const h = await openPanel(page);
+    await openToc(page, "Tests", "Evil page");
+    await expect(page.getByRole("tab", { name: "EVIL-OK" })).toBeVisible();
+    await expect(page.locator(".ctx-chip")).toContainText("Evil page");
+    await openToc(page, null, "Many shutters");
+    await expect(h.frame().locator("h1")).toHaveText("Many shutters");
+    const token = [...h.active.keys()][0]!;
+    await h.frame().locator("h1").evaluate((e, token) => {
+      document.title = token;
+      e.textContent = `前 ${token} 后`;
+    }, token);
+    await h.frame().locator("h1").selectText();
+    await expect(page.locator(".ctx-chip")).toHaveCount(2);
+    await ask(page);
+    const { input } = (await m.runs(page))[0]!;
+    expect(input.context).toMatchObject([{ kind: "page", title: "Many shutters" }, { kind: "selection", title: "Many shutters" }]);
+    expect(input.context[1]!.text).toMatch(/^前\s+后$/);
+    expect(JSON.stringify(input)).not.toContain(token);
+  });
+
+  test("约 750 KB 的列表降级为纯文本，单条出错只影响这一条，阅读界面照常", async ({ page }) => {
+    const h = await openPanel(page);
+    await ask(page);
+    await m.finish(page, { text: "- 首项\n" + "  - b\n".repeat(125_000) });
+    await expect(answer(page).locator(".plain").first()).toContainText("- 首项");
+    await expect(answer(page).locator("li")).toHaveCount(0);
+    await ask(page, "再问", 2);
+    // 其他版本保存的畸形引用。
+    await m.finish(page, { text: "坏的一条[^1]", citations: [{ number: 1, title: "x" } as never], grounding: "cited" });
+    await expect(page.getByTestId("agent-broken")).toContainText("坏的一条");
+    await expect(page.getByTestId("agent-answer")).toHaveCount(1);
+    await openToc(page, null, "Signal Station");
+    await expect(h.frame().locator("h1")).toHaveText("Signal Station");
+    await ask(page, "第三问", 3);
+    await m.finish(page, m.citedAnswer);
+    await expect(answer(page).locator(".card")).toHaveCount(2);
+  });
+
+  test("确认清单与已发内容可展开查看全部字段，说明略去的旧对话", async ({ page }) => {
+    await openPanel(page, { config: m.enabledConfig({ confirmBeforeSend: true }) });
+    await ask(page);
+    const request = { ...m.request([m.excerpt()]), history: { messages: 2, chars: 30, omitted: 3 } };
+    await m.requestConfirm(page, request);
+    const dialog = page.getByTestId("agent-confirm");
+    await expect(dialog.locator(".excerpts > li > details > summary")).toContainText("Signal StationMany shutters");
+    await expect(dialog.getByTestId("agent-omitted")).toHaveText("有 3 轮旧对话因书已移出，没有发送。");
+    await expect(dialog.getByText(m.SIGNAL)).toBeHidden();
+    await dialog.getByText("书籍标识、路径与标题").click();
+    await expect(dialog.locator(".fields dd")).toHaveText([m.SIGNAL, "/many.htm", "Many shutters"]);
+    await expect(dialog.locator(".x")).toHaveText(m.excerpt().text);
+    await dialog.getByRole("button", { name: "发送", exact: true }).click();
+    await m.finish(page, { text: "好", requests: [request] });
+    await expect(answer(page).getByTestId("agent-omitted")).toBeVisible();
+    await page.getByRole("button", { name: "查看", exact: true }).click();
+    await answer(page).locator(".excerpts > li > details > summary").click();
+    await expect(answer(page).locator(".fields dd")).toHaveText([m.SIGNAL, "/many.htm", "Many shutters"]);
+  });
+
+  test("钥匙串尚未答复：不说没有保存，不能再次录入，定时重新读取，关闭设置后停止", async ({ page }) => {
+    await m.prepareAgent(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) });
+    const h = await setup(page);
+    const reads = async () => (await h.ipc()).filter((c) => c.command === "ai_config_get").length;
+    await page.keyboard.press(`${MOD}+,`);
+    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await setGlobals(page, { __keychainStuck: true });
+    await password(page).fill("sk-test-" + "1".repeat(24));
+    await password(page).press("Enter");
+    await expect(provider(page)).toContainText("系统钥匙串尚未答复，结果未定");
+    await expect(provider(page)).not.toContainText("没有保存");
+    await expect(password(page)).toHaveCount(0);
+    await expect(page.getByTestId("key-status").getByRole("button")).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("settings")).toHaveCount(0);
+    const closed = await reads();
+    await page.waitForTimeout(2500);
+    expect(await reads()).toBe(closed);
+    await page.keyboard.press(`${MOD}+,`);
+    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await expect(provider(page)).toContainText("结果未定");
+    await page.evaluate(() => (window as unknown as { __settleKeys(s: string): void }).__settleKeys("present"));
+    await expect(provider(page)).toContainText("Key 已保存");
+    await expect(provider(page).getByRole("button", { name: "替换" })).toBeVisible();
   });
 });
 
@@ -361,7 +521,7 @@ test.describe("历史对话", () => {
     await m.finish(page, { text: "好" });
     await openHistory(page);
     await list.getByRole("button", { name: "删除 黄铜快门" }).click();
-    await list.getByRole("button", { name: "确认删除" }).click();
+    await list.getByRole("button", { name: "从 Chimera 中删除" }).click();
     await expect(list.locator(".conv")).toHaveCount(2);
     await openHistory(page);
     await expect(page.getByTestId("agent-answer")).toHaveCount(0);
@@ -608,8 +768,8 @@ test.describe("设置 › 问答与隐私", () => {
   test("清空历史对话", async ({ page }) => {
     await openAgentSettings(page, { conversations: [m.conversation("c1", "旧", [m.asked("q")])] }, false);
     await page.getByRole("button", { name: "全部删除", exact: true }).click();
-    await page.getByRole("button", { name: "确认全部删除" }).click();
-    await expect(page.getByText("已删除全部对话")).toBeVisible();
+    await page.getByRole("button", { name: "确认从 Chimera 中全部删除" }).click();
+    await expect(page.getByText("已从 Chimera 中删除全部对话")).toBeVisible();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "问答栏" }).click();
     await page.getByRole("button", { name: "历史对话" }).click();
