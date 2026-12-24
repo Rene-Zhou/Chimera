@@ -69,3 +69,17 @@ chmcmd --no-html-scan reader-css.hhp
 卸载时先隐藏、停止新请求并限时收取位置，关闭端口，`unmount(binding)` 撤销当前加载，再销毁视图。切书重新挂载，逻辑会话不再使用时 `close(&opened)`。窗口重载调用 `clear()` 撤销所有会话。退出或重建服务时调用 `shutdown()`，在后台 join 完成后再启动替代宿主。按合成书枚举重新打开并复核 BookId，只用新前缀和已核对的位置、原始查询恢复。内容 URL、响应头、凭证、端口和握手值不写入日志或持久化。
 
 桌面 Rust 检查只覆盖库链接和两种平台的资源策略。私有 C/JNI 适配层、设备离线策略、消息信道、实际任务竞态和进程重建仍待原生工作包验证。
+
+## 完整应用的书页网络验收
+
+在仓库根目录按 [DEV_ENV](../../docs/DEV_ENV.md) 准备工具链与依赖。每端用单独的模拟器，安装会替换同标识的调试包。验收构建启用 `reader-network-smoke`，使用完整 UI、内存书库、真实问答设置命令、真实书页协议和原生视图。它只登记 [network.chm](fixtures/network/network.chm) 这一份合成书，不经系统选书器。修改样本后在该目录运行 `chmcmd network.hhp` 一并提交产物。
+
+| 平台 | 构建 | 验收输出 |
+| --- | --- | --- |
+| Android | `bash tools/mobile-reader-host/network.sh build-android` | `bash tools/mobile-reader-host/network.sh android "$SERIAL"` |
+| iOS | `bash tools/mobile-reader-host/network.sh build-ios` | `bash tools/mobile-reader-host/network.sh ios "$UDID"` |
+| 桌面 | `pnpm build` | `cargo run -p chimera-app --features reader-network-smoke`，再用 `python3 tools/mobile-reader-host/check-network.py desktop` 检查本次标准输出 |
+
+移动端在构建与验收之间安装刚生成的完整 APK 或模拟器归档内的 Chimera.app。使用 T3 的 device_list、device_open 和返回的绑定命令执行 `open io.github.rene.chimera.debug`。等待本次界面从 off 进入 on 并显示完整结论后再读取报告。任何启动失败、崩溃或超时都算失败，不能沿用前一次日志。验收后恢复普通包。独立 reader、chm、runtime 宿主没有网络权限，不能替代本项。
+
+每轮监听设备 127.0.0.1 的两个随机端口，先分别用原生 TCP 与 UDP 验证收包和来源，再打开合成书。每轮约 7 秒。两轮分别关闭、开启问答，不添加提供方或密钥。测试通过要求两次问答状态复核成功、脚本完成且两轮收包均为零。旧页面兼容对照覆盖内联处理器、eval 和 document.write。输出的 checks 顺序为正文、同步空框架、嵌套、document.open/write、弹窗、Worker、同书子页、srcdoc、blob、data、javascript。closed 表示接口不可用，denied 表示操作被拒绝，silent 仅表示观察期内没有回执。TCP 为接受的连接数，UDP 为数据报数。本测试不统计 DNS、未完成连接或其他端口的包。

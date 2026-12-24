@@ -208,4 +208,4 @@ bash tools/mobile-android/reader/check-apk.sh ordinary
 )
 ```
 
-普通调试包为 `io.github.rene.chimera.debug`。DEX 必须含 AndroidPort、ReadingFlow 和 ReaderLayer，`assets/reader/` 仅含与源码逐字节一致的三个父页文件。拒绝验收入口、测试宿主 JNI、CHM 样本、网络权限与 VIEW 关联。
+普通调试包为 `io.github.rene.chimera.debug`。DEX 必须含 AndroidPort、ReadingFlow 和 ReaderLayer，`assets/reader/` 仅含与源码逐字节一致的三个父页文件。拒绝验收入口、测试宿主 JNI、CHM 样本与 VIEW 关联。普通包和[回环验收包](../../mobile-reader-host/README.md)只允许 INTERNET、ACCESS_LOCAL_NETWORK 和应用自己的签名级动态接收器权限。reader、chm、runtime 三种独立验收宿主只保留签名权限。所有模式检查禁止备份、禁止明文、AgentKeys 的 JNI 构造器与方法签名。只有 network 模式可在 Rust 库中包含回环探针。
