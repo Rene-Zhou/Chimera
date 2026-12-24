@@ -8,6 +8,10 @@ import { read, search, sse, type Turn } from "../agent/fixtures";
 import { setup, openToc, MOD, type Harness, type SetupOptions } from "./harness";
 import * as m from "./agentMock";
 
+// worker 级选项与其他文件不同，Playwright 会为本文件另起浏览器进程，不与阅读器用例累积 WebKit 上下文
+// （累积过多时 page.goto 会卡住，见 playwright.config.ts）。
+test.use({ launchOptions: { timeout: 60_000 } });
+
 const box = (page: Page) => page.getByRole("textbox", { name: "提问" });
 const sendButton = (page: Page) => page.getByRole("button", { name: "发送", exact: true });
 const answer = (page: Page) => page.getByTestId("agent-answer").last();
