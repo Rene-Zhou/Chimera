@@ -18,9 +18,14 @@ export function historyCandidates(history: StoredMessage[]) {
     const reply = assistant.answer.text.replace(/\[\^\d+\]/g, "").trim();
     if (!question || !reply) continue;
     const sources = assistant.answer.sources;
-    const known = Array.isArray(sources) && sources.every(id => typeof id === "string");
-    if (known) for (const id of sources) books.add(id);
-    turns.push({ question, reply, sources: known ? [...sources] : undefined });
+    const declared = Array.isArray(sources) && sources.every(id => typeof id === "string")
+      ? new Set(sources) : undefined;
+    // 即使 sources 的类型正确，也不能凭缺项的清单把原文带入另一轮。
+    const known = declared && user.context.every(item => declared.has(item.book) && declared.has(item.locator.book))
+      && assistant.answer.citations.every(cite => declared.has(cite.locator.book))
+      && assistant.answer.requests.every(request => request.excerpts.every(item => declared.has(item.book)));
+    if (known) for (const id of declared) books.add(id);
+    turns.push({ question, reply, sources: known ? [...declared] : undefined });
   }
   return { turns, books: [...books] };
 }

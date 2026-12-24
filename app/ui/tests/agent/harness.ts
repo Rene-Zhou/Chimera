@@ -3,6 +3,7 @@ import type { AgentRun, Answer, OutgoingRequest, StoredMessage } from "../../src
 import { attack, book, exact, path, target } from "./fixtures";
 
 export type Mode = "normal" | "decline" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
+  | "cleared" | "clearAtStart" | "clearAtPoll" | "stream_error"
   | "grantDenied" | "later" | "required" | "twice" | "refuse" | "stale" | "disabled" | "network_error" | "timeout" | "history"
   | "changed" | "closed" | "removed" | "revoked" | "revokedLater" | "fields";
 declare global {
@@ -19,6 +20,14 @@ Reflect.deleteProperty(AbortSignal, "any");
 
 async function runAgent(provider: Provider, streams: string[], mode: Mode, attach: boolean, history: StoredMessage[]) {
   const { ask } = await import("../../src/agent/runtime");
+  const { Evidence } = await import("../../src/agent/evidence");
+  let marked = 0;
+  const markSent = Evidence.prototype.markSent;
+  Evidence.prototype.markSent = function (request) {
+    marked++;
+    markSent.call(this, request);
+  };
+  let grantEpoch: string | undefined;
   const starts: AiFetchStart[] = [];
   const attempts: AiFetchStart[] = [];
   const grants: string[][] = [];
@@ -59,6 +68,8 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
       switch (command) {
         case "agent_grant_open":
           grants.push(request.books);
+          grantEpoch = request.epoch;
+          if (mode === "cleared") throw { code: "history_cleared" };
           if (mode === "grantDenied") throw { code: "session_closed" };
           return { grant: "current-grant", allowed: request.books.filter((id: string) => mode !== "history" || id !== book) };
         case "agent_scope_check":
@@ -114,7 +125,8 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
           }
           if (mode === "changed" && request.revision !== provider.revision) throw { code: "provider_changed" };
           starts.push(request);
-          if (mode === "network_error" || mode === "timeout") throw { code: mode };
+          if (mode === "clearAtStart") throw { code: "history_cleared" };
+          if (mode === "stream_error" || mode === "network_error" || mode === "timeout") throw { code: mode };
           if (mode === "early") cancel();
           const response = mode === "live" ? await window.live(request.body)
             : mode === "429" ? '{"error":{"message":"SECRET"}}' : streams[starts.length - 1];
@@ -126,6 +138,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
         case "ai_fetch_poll": {
           if (polling) window.violations.push("concurrent poll");
           polling = true;
+          if (mode === "clearAtPoll") throw { code: "history_cleared" };
           if (mode === "poll") cancel();
           const chunk = data.slice(0, 79);
           data = data.slice(79);
@@ -141,7 +154,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
   const legacy = { async open() { opened++; } };
   window.open = () => { opened++; return null; };
   run = ask({
-    provider, scope, locale: "zh-CN", history, question: "火炬照明范围有多大？请查书并给出逐字引用。",
+    provider, scope, epoch: "epoch-at-click", locale: "zh-CN", history, question: "火炬照明范围有多大？请查书并给出逐字引用。",
     context: random ? [{ kind: "selection", book, locator: { book, path: "/dynamic-path", fragment: fields.contextFragment },
       title: fields.contextTitle, text: fields.selection }] : attach ? [{ kind: "selection", book, locator: target, title, text: attack },
       { kind: "page", book, locator: target, title: fields.contextTitle }] : [],
@@ -155,12 +168,13 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
       if (mode === "changed") provider.revision = "after-confirm";
       if (mode === "pending") { cancel(); return new Promise<never>(() => {}); }
       if (mode === "later" && !force && starts.length === 1) return "not_required";
-      if (mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
+      if (mode === "stream_error" || mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
       return mode === "decline" || mode === "refuse" ? "declined" : "confirmed";
     },
   });
   const result = await run.done;
   await new Promise(resolve => setTimeout(resolve, 20));
-  return { result, attempts, starts, confirmed, required, grants, calls, checks, fields, opened, updates, violations: window.violations };
+  Evidence.prototype.markSent = markSent;
+  return { result, marked, grantEpoch, attempts, starts, confirmed, required, grants, calls, checks, fields, opened, updates, violations: window.violations };
 }
 window.runAgent = runAgent;

@@ -307,10 +307,14 @@ impl Library {
                 .retain(|(session, _)| session.strong_count() > 0);
             activity.previews.push((session, request.revision));
         }
-        sessions.network.changed();
-        for id in &registration.replaced {
-            sessions.network.cancel_book(id);
-        }
+        // 主动添加和按新路径打开也会替换同一 ID 的登记。兼容打开不撤销同书同址的请求。
+        let rebound = matches!(kind, RegistrationKind::Add | RegistrationKind::Open(None));
+        sessions.network.cancel_books(
+            registration
+                .replaced
+                .iter()
+                .chain(rebound.then_some(&registration.book.id)),
+        );
         if !registration.replaced.is_empty() {
             self.retry();
         }

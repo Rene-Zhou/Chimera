@@ -21,6 +21,8 @@ pub(super) struct CheckedBody {
     slot: Arc<Slot>,
     checking: Option<tokio::task::JoinHandle<ApiResult<Verified>>>,
     bytes: Option<Bytes>,
+    retries: u8,
+    stopped: Pin<Box<dyn Future<Output = ApiError> + Send + Sync>>,
 }
 
 impl CheckedBody {
@@ -30,7 +32,12 @@ impl CheckedBody {
             state,
             request,
             epoch,
+            stopped: Box::pin({
+                let worker = slot.clone();
+                async move { worker.stopped().await }
+            }),
             slot,
+            retries: 0,
             checking: None,
             bytes,
         }
@@ -67,6 +74,10 @@ impl CheckedBody {
     }
 
     fn deliver(&mut self, cx: &mut Context<'_>) -> Poll<ApiResult<Frame<Bytes>>> {
+        // 请求被终止时唤醒 hyper，不等待后台文件哈希结束。
+        if let Poll::Ready(reason) = self.stopped.as_mut().poll(cx) {
+            return Poll::Ready(Err(reason));
+        }
         loop {
             if self.checking.is_none() {
                 self.checking = Some(self.verify());
@@ -82,11 +93,11 @@ impl CheckedBody {
                 proof.owner.as_deref(),
                 || {
                     let reg = sessions.network.0.lock().map_err(|_| ApiError::Internal)?;
-                    if reg.epoch != self.epoch
-                        || !reg
-                            .active
-                            .get(&self.request.request_id)
-                            .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
+                    reg.check_epoch(self.epoch)?;
+                    if !reg
+                        .active
+                        .get(&self.request.request_id)
+                        .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
                     {
                         return Err(ApiError::Cancelled);
                     }
@@ -100,13 +111,18 @@ impl CheckedBody {
                     self.slot
                         .delivery
                         .set(Ok(()))
-                        .map_err(|_| ApiError::Internal)?;
+                        .map_err(|_| ApiError::StreamError)?;
                     Ok(Some(frame))
                 },
             )?;
             if let Some(frame) = frame {
                 return Poll::Ready(Ok(frame));
             }
+            // 容忍一次登记和紧随的配置更新。再有变化就拒绝，限制整批重哈希成本。
+            if self.retries == 2 {
+                return Poll::Ready(Err(ApiError::Busy));
+            }
+            self.retries += 1;
         }
     }
 }

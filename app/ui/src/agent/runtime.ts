@@ -43,7 +43,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       return;
     }
     const candidates = historyCandidates(input.history);
-    const { grant, allowed } = await invokeAgent("agent_grant_open", { scope, books: candidates.books }).catch(fail);
+    const { grant, allowed } = await invokeAgent("agent_grant_open", { scope, books: candidates.books, epoch: input.epoch }).catch(fail);
     signal.throwIfAborted();
     const evidence = new Evidence(candidates.turns, allowed);
     historyBooks = evidence.history.books;

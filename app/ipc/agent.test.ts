@@ -17,6 +17,7 @@ export const agentWire = {
   patch: { activeProvider: null, confirmBeforeSend: true },
   search: { scope, job: "search" },
   check: { scope, books: [book] },
+  grantOpen: { scope, books: [book], epoch: "generation" },
   grant: { grant: "round", allowed: [book] },
   list: { epoch: "generation", items: [summary] },
   create: { epoch: "generation", title, scope: summary.scope },
@@ -39,6 +40,7 @@ export const agentWire = {
   patch: AgentCommands["ai_config_set"]["args"]["patch"];
   search: AgentCommands["agent_search_status"]["args"];
   check: AgentCommands["agent_scope_check"]["args"];
+  grantOpen: AgentCommands["agent_grant_open"]["args"];
   grant: AgentCommands["agent_grant_open"]["result"];
   list: AgentCommands["conversations_list"]["result"];
   create: AgentCommands["conversation_create"]["args"];

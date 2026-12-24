@@ -662,6 +662,7 @@ dependencies = [
  "http-body",
  "keyring",
  "libc",
+ "memchr",
  "percent-encoding",
  "reqwest",
  "rustls",
