@@ -1150,7 +1150,7 @@ mod tests {
         let library = Library::new(Arc::new(store), sessions.clone(), cache.path().to_owned());
         let generation = sessions.generation().unwrap();
         let jobs = Arc::new(Jobs::default());
-        let search = |limit| {
+        let search = |limit, timeout: Duration| {
             let id = jobs
                 .start(
                     SearchInput {
@@ -1164,7 +1164,7 @@ mod tests {
                     generation,
                 )
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + timeout;
             loop {
                 match jobs.status(&id, generation).unwrap() {
                     Status::Finished { result } => break result,
@@ -1185,8 +1185,9 @@ mod tests {
             }
         };
 
-        let all = search(2);
-        let capped = search(1);
+        // 冷启动要串行发布两本书，慢盘上逐文件同步可能跨过 10 秒。复用缓存仍用原上限。
+        let all = search(2, Duration::from_secs(20));
+        let capped = search(1, Duration::from_secs(10));
         for report in [&all, &capped] {
             assert!(report.unavailable_books.is_empty());
             assert_eq!(report.groups.len(), 2);

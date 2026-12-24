@@ -6,10 +6,13 @@ use std::sync::Arc;
 
 use chimera_locator::BookId;
 use serde::{Deserialize, Serialize};
+use tantivy::directory::RamDirectory;
+use tantivy::schema::document::{ReferenceValueLeaf, Value};
 use tantivy::schema::{
     Facet, Field, IndexRecordOption, STORED, STRING, Schema, TextFieldIndexing, TextOptions,
 };
-use tantivy::{Index, ReloadPolicy, TantivyDocument};
+use tantivy::tokenizer::TokenizerManager;
+use tantivy::{Directory, Index, IndexBuilder, ReloadPolicy, TantivyDocument};
 use tempfile::{NamedTempFile, TempDir};
 
 mod cleanup;
@@ -615,8 +618,8 @@ impl CacheMiss {
         total: usize,
         progress: Progress<'_>,
     ) -> Result<BookIndex, IndexError> {
-        let budget = writer_budget(total, cfg!(any(target_os = "android", target_os = "ios")));
-        create_with_cleanup(&self, pages, total, progress, budget, |path| {
+        let plan = writer_plan(total, cfg!(any(target_os = "android", target_os = "ios")));
+        create_with_cleanup(&self, pages, total, progress, plan, |path| {
             if let Some(files) = GenerationFiles::inspect(&self.dir, path, &self.book, None)
                 .map_err(std::io::Error::other)?
             {
@@ -653,13 +656,134 @@ pub(super) fn create(
     state.create(pages, total, progress)
 }
 
+const TINY_MAX_DOCS: usize = 3;
+const TINY_DOC_BYTES: usize = 16 * 1024;
+
+struct WriterPlan {
+    // 单段暂存超出限制时也使用这个流式写入预算。
+    streaming: (usize, usize),
+    try_single_segment: bool,
+}
+
 // Tantivy 的堆预算由写线程共享。桌面至少每线程两页才并行，避免小书多写一套分段文件。
-fn writer_budget(total: usize, mobile: bool) -> (usize, usize) {
-    if mobile {
-        (1, 24_000_000)
-    } else {
-        ((total / 2).clamp(1, 2), 64_000_000)
+fn writer_plan(total: usize, mobile: bool) -> WriterPlan {
+    WriterPlan {
+        streaming: if mobile {
+            (1, 24_000_000)
+        } else {
+            ((total / 2).clamp(1, 2), 64_000_000)
+        },
+        try_single_segment: !mobile && (1..=TINY_MAX_DOCS).contains(&total),
     }
+}
+
+// 单段写入器不会按堆预算自动切段。限制实际文档数和归一后的全部字段，
+// 包括重复字段的开销，不能只信任进度用的总页数。
+fn tiny_document(doc: &TantivyDocument) -> bool {
+    use ReferenceValueLeaf::{Bool, Bytes, Facet, Str};
+
+    doc.field_values()
+        .try_fold(TINY_DOC_BYTES, |remaining, (_, value)| {
+            let bytes = match value.as_leaf()? {
+                Str(s) | Facet(s) => s.len(),
+                Bytes(b) => b.len(),
+                Bool(_) => 1,
+                _ => return None,
+            };
+            remaining.checked_sub(16)?.checked_sub(bytes)
+        })
+        .is_some()
+}
+
+fn write_tiny_index(
+    dir: &Path,
+    builder: IndexBuilder,
+    documents: Vec<TantivyDocument>,
+) -> Result<(), IndexError> {
+    // 每次都是全新、独占的空目录，单段无需写线程、合并池或垃圾回收。
+    // 在内存中完成 Tantivy 反复原子替换的清单，避免每建一个文件都刷盘。
+    let ram = RamDirectory::create();
+    // 这里的预算只用于选择初始词表大小，实际输入上限由 tiny_document 保证。
+    let mut writer = builder
+        .single_segment_index_writer(ram.clone(), 1_000_000)
+        .map_err(corrupt)?;
+    for document in documents {
+        writer.add_document(document).map_err(corrupt)?;
+    }
+    let index = writer.finalize().map_err(corrupt)?;
+    // 从底层目录复制原始字节（含校验尾），只写最终文件。发布前仍由 sync_tree
+    // 逐个同步，成功后才能写 COMPLETE 和切换 CURRENT。
+    let mut paths = index.directory().list_managed_files();
+    paths.insert(".managed.json".into());
+    for path in paths {
+        let file = ram.open_read(&path).map_err(corrupt)?;
+        File::create_new(dir.join(path))?.write_all(&file.read_bytes()?)?;
+    }
+    Ok(())
+}
+
+fn write_index(
+    dir: &Path,
+    book: &BookId,
+    pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
+    total: usize,
+    progress: Progress<'_>,
+    plan: WriterPlan,
+) -> Result<(), IndexError> {
+    let (schema, fields) = schema();
+    let tokenizers = TokenizerManager::default();
+    tokenizers.register("words", Analyzer::Words);
+    tokenizers.register("singles", Analyzer::Singles);
+    tokenizers.register("both", Analyzer::Both);
+    // 逐页校验高频词时直接访问映射的文档块，避免反复解压。
+    let mut settings = tantivy::IndexSettings {
+        docstore_compression: tantivy::store::Compressor::None,
+        ..Default::default()
+    };
+    let builder = Index::builder().schema(schema).tokenizers(tokenizers);
+    let mut documents = pages
+        .into_iter()
+        .map(|page| fields.document(book, page?))
+        .enumerate()
+        .fuse();
+    let mut buffered = Vec::new();
+    if plan.try_single_segment {
+        // 仍逐页上报并拉取到迭代器结束，最后一页之后可能还有源文件复核错误。
+        let mut fits = true;
+        for (i, document) in &mut documents {
+            let document = document?;
+            fits = i < TINY_MAX_DOCS && document.as_ref().is_none_or(tiny_document);
+            buffered.extend(document);
+            progress(i + 1, total);
+            if !fits {
+                break;
+            }
+        }
+        if fits && !buffered.is_empty() {
+            settings.docstore_compress_dedicated_thread = false;
+            return write_tiny_index(dir, builder.settings(settings), buffered);
+        }
+    }
+
+    let (workers, heap_bytes) = plan.streaming;
+    let index = builder
+        .settings(settings)
+        .create_in_dir(dir)
+        .map_err(corrupt)?;
+    let mut writer = index
+        .writer_with_num_threads(workers, heap_bytes)
+        .map_err(corrupt)?;
+    for document in buffered {
+        writer.add_document(document).map_err(corrupt)?;
+    }
+    for (i, document) in documents {
+        if let Some(document) = document? {
+            writer.add_document(document).map_err(corrupt)?;
+        }
+        progress(i + 1, total);
+    }
+    writer.commit().map_err(corrupt)?;
+    writer.wait_merging_threads().map_err(corrupt)
 }
 
 fn create_with_cleanup(
@@ -667,7 +791,7 @@ fn create_with_cleanup(
     pages: impl IntoIterator<Item = Result<PageInput, PageSourceError>>,
     total: usize,
     progress: Progress<'_>,
-    (workers, heap_bytes): (usize, usize),
+    plan: WriterPlan,
     remove: impl Fn(&Path) -> std::io::Result<()>,
 ) -> Result<BookIndex, IndexError> {
     let dir = state.dir.path.as_path();
@@ -688,36 +812,7 @@ fn create_with_cleanup(
         lock.unlock()?;
     }
     let tmp = TempDir::with_prefix_in(".chimera-", parent)?;
-    let (schema, fields) = schema();
-    {
-        // 逐页校验高频词时直接访问映射的文档块，避免反复解压。
-        let settings = tantivy::IndexSettings {
-            docstore_compression: tantivy::store::Compressor::None,
-            ..Default::default()
-        };
-        let index = Index::builder()
-            .schema(schema)
-            .settings(settings)
-            .create_in_dir(tmp.path())
-            .map_err(corrupt)?;
-        index.tokenizers().register("words", Analyzer::Words);
-        index.tokenizers().register("singles", Analyzer::Singles);
-        index.tokenizers().register("both", Analyzer::Both);
-        let mut writer = index
-            .writer_with_num_threads(workers, heap_bytes)
-            .map_err(corrupt)?;
-        for (i, page) in pages.into_iter().enumerate() {
-            let page = page?;
-            // Locator 的 path 不允许含 `#`（与 fragment 区分）。CHM 中极少数字面带 `#` 的文件名
-            // 暂时无法表示为 Locator，跳过该页而不是让整本书的索引失败。
-            if let Some(document) = fields.document(&book, page)? {
-                writer.add_document(document).map_err(corrupt)?;
-            }
-            progress(i + 1, total);
-        }
-        writer.commit().map_err(corrupt)?;
-        writer.wait_merging_threads().map_err(corrupt)?;
-    }
+    write_index(tmp.path(), &book, pages, total, progress, plan)?;
     // 各平台均不能用 rename 覆盖非空目录。以 CURRENT 的原子替换作为唯一发布点，
     // 读者持共享锁直到取得完整快照。新一代在发布前的任何错误都由 TempDir 回收。
     lock.lock()?;
@@ -801,9 +896,21 @@ mod tests {
 
     #[test]
     fn writer_budgets_bound_threads_and_heap() {
-        for (total, workers) in [(0, 1), (1, 1), (3, 1), (4, 2), (7028, 2), (usize::MAX, 2)] {
-            assert_eq!(writer_budget(total, false), (workers, 64_000_000));
-            assert_eq!(writer_budget(total, true), (1, 24_000_000));
+        for (total, workers) in [
+            (0, 1),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (7028, 2),
+            (usize::MAX, 2),
+        ] {
+            let desktop = writer_plan(total, false);
+            assert_eq!(desktop.streaming, (workers, 64_000_000));
+            assert_eq!(desktop.try_single_segment, (1..=3).contains(&total));
+            let mobile = writer_plan(total, true);
+            assert_eq!(mobile.streaming, (1, 24_000_000));
+            assert!(!mobile.try_single_segment);
         }
     }
 
@@ -820,7 +927,15 @@ mod tests {
             scope: crate::Scope::Book,
             limit: 10,
         };
-        for budget in [(1, 24_000_000), (1, 32_000_000), (2, 64_000_000)] {
+        for plan in [
+            writer_plan(3, true),
+            writer_plan(3, false),
+            WriterPlan {
+                streaming: (1, 32_000_000),
+                try_single_segment: false,
+            },
+            writer_plan(4, false),
+        ] {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("index");
             let state = CacheMiss::begin(&dir, BookId::from_content(b"basic-utf8")).unwrap();
@@ -832,7 +947,7 @@ mod tests {
                     ..Default::default()
                 })
             });
-            create_with_cleanup(&state, pages, 3, &|_, _| {}, budget, |_| Ok(())).unwrap();
+            create_with_cleanup(&state, pages, 3, &|_, _| {}, plan, |_| Ok(())).unwrap();
             drop(state);
             let index = BookIndex::open(&dir).unwrap().unwrap();
             assert_eq!(index.searcher.num_docs(), 3);
@@ -843,20 +958,96 @@ mod tests {
     }
 
     #[test]
-    fn tiny_book_publishes_one_segment_for_both_pages() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("index");
-        let pages = ["/index.htm", "/chapter.htm"].map(|path| {
-            Ok(PageInput {
-                path: path.into(),
-                text: "port".into(),
-                ..Default::default()
-            })
-        });
-        BookIndex::create(&dir, BookId::from_content(b"port"), pages, 2, &|_, _| {}).unwrap();
-        let index = BookIndex::open(&dir).unwrap().unwrap();
-        assert_eq!(index.searcher.num_docs(), 2);
-        assert_eq!(index.searcher.segment_readers().len(), 1);
+    fn tiny_book_stages_one_segment_and_matches_streaming_search() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/chm-src/cross-book-a");
+        let expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.join("expected.json")).unwrap()).unwrap();
+        let case = &expected["search"][0];
+        let query = crate::SearchQuery {
+            text: case["q"].as_str().unwrap().into(),
+            mode: crate::MatchMode::ExactPhrase,
+            scope: crate::Scope::Book,
+            limit: 2,
+        };
+        let book = BookId::from_content(b"cross-book-a");
+        let build = |mobile| {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir_in(tmp.path()).unwrap();
+            let pages = ["index.htm", "chapter.htm"].map(|file| {
+                Ok(PageInput {
+                    path: format!("/{file}"),
+                    text: fs::read_to_string(fixture.join(file)).unwrap(),
+                    ..Default::default()
+                })
+            });
+            let progress = |_, _| {
+                // 桌面小书在读完并复核来源之前不应在临时目录反复落盘。
+                assert_eq!(dir.path().join("meta.json").exists(), mobile);
+            };
+            write_index(
+                dir.path(),
+                &book,
+                pages,
+                2,
+                &progress,
+                writer_plan(2, mobile),
+            )
+            .unwrap();
+            let index = load(dir.path(), book.clone(), &use_index(tmp.path()).unwrap()).unwrap();
+            assert_eq!(index.searcher.num_docs(), 2);
+            assert_eq!(index.searcher.segment_readers().len(), 1);
+            index.search(&query).unwrap()
+        };
+        let small = build(false);
+        assert_eq!(small.total_pages, 2);
+        for path in case["expect_paths"].as_array().unwrap() {
+            assert!(small.hits.iter().any(|hit| hit.path == *path));
+        }
+        assert_eq!(small, build(true));
+    }
+
+    #[test]
+    fn tiny_book_fallback_preserves_buffered_pages_and_unexpected_tail() {
+        let book = BookId::from_content(b"port");
+        for oversized in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir_in(tmp.path()).unwrap();
+            let pages = (0..5).map(|i| {
+                // 第二页过大或出现第四页时，应在读取下一页前转入流式写入。
+                assert_eq!(
+                    dir.path().join("meta.json").exists(),
+                    i >= if oversized { 2 } else { 4 }
+                );
+                let mut page = PageInput {
+                    path: format!("/{i}.htm"),
+                    text: "port".into(),
+                    ..Default::default()
+                };
+                if oversized && i == 1 {
+                    page.headings.push("x".repeat(TINY_DOC_BYTES));
+                }
+                Ok(page)
+            });
+            let progress = std::sync::Mutex::new(Vec::new());
+            write_index(
+                dir.path(),
+                &book,
+                pages,
+                2,
+                &|done, total| {
+                    progress.lock().unwrap().push((done, total));
+                },
+                writer_plan(2, false),
+            )
+            .unwrap();
+            assert_eq!(
+                progress.into_inner().unwrap(),
+                [(1, 2), (2, 2), (3, 2), (4, 2), (5, 2)]
+            );
+            let index = load(dir.path(), book.clone(), &use_index(tmp.path()).unwrap()).unwrap();
+            assert_eq!(index.searcher.num_docs(), 5);
+        }
     }
 
     #[test]
@@ -886,7 +1077,7 @@ mod tests {
                 })],
                 1,
                 &|_, _| {},
-                writer_budget(1, false),
+                writer_plan(1, false),
                 |path| {
                     if fail_cleanup {
                         Err(ErrorKind::PermissionDenied.into())

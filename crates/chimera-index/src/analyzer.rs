@@ -116,6 +116,13 @@ fn fold_with(
             });
         }
     };
+    // 纯 ASCII 不含简繁词条，复用大小写和空白处理，免去首次加载转换表。
+    if text.is_ascii() {
+        for (i, byte) in text.bytes().enumerate() {
+            push(char::from(byte), i..i + 1);
+        }
+        return;
+    }
     // 假名浊点和半浊点是有语义的组合符。在通用的重音折叠之前按 NFC
     // 合成，并让合成后的字覆盖原文中的两个码点。
     let mut kana: Option<(char, Range<usize>)> = None;
@@ -349,5 +356,20 @@ impl TokenStream for Stream<'_> {
     }
     fn token_mut(&mut self) -> &mut Token {
         &mut self.token
+    }
+}
+
+#[test]
+fn ascii_needs_no_hans_rules_and_keeps_original_spans() {
+    assert!(
+        zhconv::get_builtin_tables(Variant::ZhHans)
+            .iter()
+            .flat_map(|&table| zhconv::tables::expand_table(table))
+            .all(|(from, _)| !from.is_ascii())
+    );
+    for by_char in [false, true] {
+        let mut output = Vec::new();
+        fold("  A \r\nB\t", by_char, |ch, range| output.push((ch, range)));
+        assert_eq!(output, [('a', 2..3), (' ', 3..6), ('b', 6..7)]);
     }
 }
