@@ -180,7 +180,7 @@ fn migration_upgrades_existing_schema_and_rolls_back_on_failure() {
     let version: u32 = sql
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -313,7 +313,7 @@ fn v3_upgrades_directly_and_v5_failure_rolls_back_the_whole_migration() {
     )
     .unwrap();
     let store = Store::open(&db).unwrap();
-    assert_eq!((version(), recents()), (8, 0));
+    assert_eq!((version(), recents()), (9, 0));
     let bookmarks = store.bookmarks(&saved.id).unwrap();
     assert_eq!(bookmarks.len(), 1);
     assert_eq!(bookmarks[0].title, "旧书签");
@@ -376,7 +376,7 @@ fn v2_read_only_and_upgrade_preserve_books_and_hide_removed_recents() {
     drop(reader);
 
     let writer = Store::open(&db).unwrap();
-    assert_eq!(version(), 8);
+    assert_eq!(version(), 9);
     assert_eq!(writer.books().unwrap(), expected);
     writer.remove_from_library(&opened.id).unwrap();
     assert_eq!(writer.books().unwrap(), [retained.clone(), unread]);
@@ -1240,7 +1240,7 @@ fn v7_read_only_and_upgrade_keep_visible_hidden_and_pending_states() {
     ));
     assert_eq!(version(), 7);
     let store = Store::open(&db).unwrap();
-    assert_eq!(version(), 8);
+    assert_eq!(version(), 9);
     check(&store);
     let start = store.library_revision().unwrap();
     let writer = Store::open(&db).unwrap();

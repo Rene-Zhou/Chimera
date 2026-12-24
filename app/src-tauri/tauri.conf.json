@@ -27,7 +27,12 @@
         "platforms": ["macOS"],
         "local": true,
         "webviews": ["preferences"],
-        "permissions": ["allow-desktop-window", "allow-settings-get", "allow-settings-merge"]
+        "permissions": [
+          "allow-desktop-window", "allow-settings-get", "allow-settings-merge",
+          "allow-ai-config-get", "allow-ai-config-set",
+          "allow-ai-provider-save", "allow-ai-provider-remove",
+          "allow-ai-key-set", "allow-ai-key-clear", "allow-conversations-clear"
+        ]
       }],
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; frame-src chm: http://chm.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     }

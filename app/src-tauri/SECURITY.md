@@ -25,7 +25,7 @@
 
 ## IPC 与 Tauri 内置命令
 
-主窗口 capability 限于本地 `main` WebView，逐条列出应用命令。macOS 另设本地 `preferences` 窗口，使用独立授权值，只接受应用文档和三个命令（窗口操作、偏好读写）。Rust 过滤偏好键，设置窗口不能访问会话、书库、书页或直接执行导入。导入请求回到主窗口后仍需用户确认。因为注册的协议可能被视为 Local，应用在 Rust `invoke_handler` 中额外检查主窗口标签和随机 IPC 授权值。该值由初始化脚本封装在可信应用文档的函数中。协议层不使用该值，测试覆盖书页、保留资源、错误和拒绝响应体。调用文件相关命令需要主界面的用户操作。生产 capability、命令表和 TypeScript 契约均无冒烟命令。
+主窗口 capability 限于本地 `main` WebView，逐条列出应用命令。macOS 另设本地 `preferences` 窗口，使用独立授权值，只接受应用文档、窗口操作、偏好读写和下列七条问答管理命令。Rust 过滤偏好键，设置窗口不能读取问答历史、阅读会话、书库、书页或直接执行导入。导入请求回到主窗口后仍需用户确认。因为注册的协议可能被视为 Local，应用在 Rust `invoke_handler` 中额外检查主窗口标签和随机 IPC 授权值。该值由初始化脚本封装在可信应用文档的函数中。协议层不使用该值，测试覆盖书页、保留资源、错误和拒绝响应体。调用文件相关命令需要主界面的用户操作。生产 capability、命令表和 TypeScript 契约均无冒烟命令。
 
 Tauri 开发模式且编译启用 `debug_assertions` 时，主窗口导航和 IPC 初始化额外允许根配置 `build.devUrl` 的精确 origin `http://localhost:5173`，文档路径仍限于 `/` 与 `/index.html`。Tauri 将该开发地址识别为本地应用地址，应用继续检查主窗口和 IPC 授权值。开发模式下书页的 `frame-ancestors` 也允许这个 origin。正式构建与内嵌资源冒烟运行使用各平台的应用 origin。
 
@@ -40,6 +40,30 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 | `plugin:dialog\|*`、`plugin:opener\|*`、`plugin:deep-link\|*`、`plugin:window-state\|*` | Rust 侧可调用已登记的插件。前端均无 capability。冒烟验证 dialog 与 opener 被拒绝。单实例通知走系统事件，无前端命令权限。 |
 
 应用禁止使用 `tauri::ipc::Channel` 和 `tauri::ipc::JavaScriptChannelId`。检索用轮询。若将来引入 Channel，必须先确保 frame 级隔离，再做安全评审。
+
+## WP5.2 内置问答
+
+### 窗口与存储
+
+问答默认关闭。仅本地 `main` 顶层应用文档获全部 19 条命令，沿用上面的随机授权值校验。macOS 本地 `preferences` 另外获 `ai_config_get`、`ai_config_set`、`ai_provider_save`、`ai_provider_remove`、`ai_key_set`、`ai_key_clear`、`conversations_clear`。Tauri capability 和 Rust 分派器都执行此限制。两个窗口通过无载荷的 `chimera-preferences` 通知对方重新读取配置。正文 iframe、独立原生阅读视图、阅读桥和内容协议均无新入口。
+
+迁移 009 独立保存提供方、问答设置、会话、消息。通用设置合并不能改动问答配置。会话正文可能含书中原文，只存本机，移出书库不会删除它。历史标识不授予阅读权限。`agent_toc`、`agent_read` 和 `agent_cite` 在读取前和返回前复核会话或可见书库与内容标识。引文只按空白折叠后逐字匹配，Locator 取正文中的原文及相邻上下文。
+
+### 密钥
+
+设置页密码框只在提交时经 `ai_key_set` 传递密钥，没有读取命令。Rust 在与配置写入共用的锁内匹配录入时显示的 host 和当前 host，去除首尾空白后只接受 1–4096 个可见 ASCII 字符。钥匙串账号由提供方 UUID 和规范化 origin 摘要组成。切换 scheme、host 或端口以及删除提供方时，先删除原凭据。锁释放后不跨地址使用取出的密钥。配置只返回 `hasKey`。不读取环境变量中的密钥，不将其写入 SQLite、配置、日志或错误。原生存储失败返回 `credential_unavailable`。
+
+- macOS 与 iOS 通过 Security.framework 存取通用密码，iOS 使用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`。
+- Windows 使用 Credential Manager。长密钥的备用尾段先写，再切换首段中的编号，避免失败时拼接两版密钥。Linux 使用带加密会话的 Secret Service。
+- Android 私有 JNI 调用 Keystore 生成不可导出的 AES 密钥。以账号作附加认证数据，AES-GCM 的随机 IV 和密文写入 `noBackupFilesDir` 的原子文件，应用仍关闭备份。JNI 异常只返回固定错误码。
+
+### 网络与生命周期
+
+只有启用问答后的 `ai_fetch_start` 会解析主机或联网。保存配置时只做本地语法和字面 IP 校验。请求只传编号、端点和 JSON，Rust 检查端点与唯一的 model，追加固定路径，构造请求头并标记鉴权头为敏感。无重试、不跟随重定向。仅返回状态码、实际 host、允许的响应头及分块字节。若上游在允许的响应头或跨块正文中逐字回显密钥，则中断请求。此检查无法约束已获得密钥的服务端变换或另行使用密钥，用户应只配置可信提供方。
+
+明文 HTTP 和未提供密钥的 HTTPS 仅支持回环、IPv4 私网和 IPv6 ULA。先将 IPv4 映射地址还原，拒绝含任一非本地候选的解析结果。每次请求单独创建客户端，连接器只能使用本次校验后的地址，禁用系统代理和二次解析。带密钥的公网 HTTPS 可以遵循系统代理配置。五端共用 reqwest、rustls、ring 与随包 WebPKI 根证书，避免依赖目标设备上的 OpenSSL 或 Android 平台证书校验器的 Java 初始化。不自动信任系统新增的私有根证书。Android 声明网络权限，API 37 上仅在发送至非回环局域网时申请本地网络授权。iOS 提供本地网络用途说明。书页原生 WebView 的网络禁令保持不变。
+
+每窗口至多 2 个活动请求，每请求只允许一个未完成的长轮询。请求体 2 MiB、响应 16 MiB、块 32 KiB、待读队列 8 块。连接 15 秒，首个响应头和流空闲各 120 秒，总时限 10 分钟。返回响应头后 60 秒无轮询则释放，等待中的轮询计为有人读取。取消信号独立于数据队列，先于 start 到达的取消编号保留 10 分钟。主窗口重载、销毁、停用问答都会撤销活动请求。应用不创建 Tauri Channel。
 
 ## WP4.1a 移动端书页隔离（已实现并通过独立安全复审）
 

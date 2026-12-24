@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { PREFERENCES_AGENT_COMMANDS, invokeAgent } from "./agent.ts";
+import { agentWire } from "./agent.test.ts";
+
+const load = path => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8"));
+test("agent Rust wire samples satisfy the typed contract", () => {
+  assert.deepEqual(agentWire, load("./agent-samples.json"));
+});
+
+test("only the seven preferences commands are shared, with no key reader", () => {
+  const main = load("../src-tauri/capabilities/main.json");
+  const prefs = load("../src-tauri/tauri.conf.json").app.security.capabilities[1];
+  const commands = cap => cap.permissions.filter(s => /^allow-(ai|agent|conversations?)-/.test(s))
+    .map(s => s.slice(6).replaceAll("-", "_"));
+  assert.deepEqual(commands(prefs), PREFERENCES_AGENT_COMMANDS);
+  assert.equal(commands(prefs).length, 7);
+  assert.equal(commands(main).length, 19);
+  assert.deepEqual(commands(main).filter(s => s.startsWith("ai_key_")), ["ai_key_set", "ai_key_clear"]);
+  assert.deepEqual(main.webviews, ["main"]);
+  assert.deepEqual(prefs.webviews, ["preferences"]);
+});
+
+test("only error codes reach the caller", async () => {
+  try {
+    for (const {code} of agentWire.errors) {
+      globalThis.window = { chimeraInvoke: () => Promise.reject({code, detail: "internal text"}) };
+      await assert.rejects(invokeAgent("ai_config_get"), {code});
+    }
+    globalThis.window = { chimeraInvoke: () => Promise.reject("invalid args `key` for command `ai_key_set`: ignored") };
+    await assert.rejects(invokeAgent("ai_key_set", {id:"demo",host:"example.org",key:""}), {code:"invalid_input"});
+  } finally {
+    delete globalThis.window;
+  }
+});

@@ -31,7 +31,26 @@ macro_rules! production_commands {
             open_external_link,
             resolve_open_book,
             resolve_page_target,
-            take_open_requests
+            take_open_requests,
+            ai_config_get,
+            ai_config_set,
+            ai_provider_save,
+            ai_provider_remove,
+            ai_key_set,
+            ai_key_clear,
+            ai_fetch_start,
+            ai_fetch_poll,
+            ai_fetch_cancel,
+            agent_toc,
+            agent_read,
+            agent_cite,
+            conversations_list,
+            conversation_create,
+            conversation_get,
+            conversation_append,
+            conversation_rename,
+            conversation_remove,
+            conversations_clear
             $(, $extra)*
         )
     };

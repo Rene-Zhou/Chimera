@@ -1,5 +1,8 @@
 //! 所有应用 IPC 经过 lib.rs 的主界面校验，再到达这里。
 
+mod agent;
+pub(crate) use agent::*;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -1373,7 +1376,7 @@ mod tests {
         add_requested_file(state, path, request)
     }
 
-    fn library_state() -> AppState {
+    pub(super) fn library_state() -> AppState {
         state_at(Path::new(":memory:"), PathBuf::new())
     }
 
@@ -1384,6 +1387,7 @@ mod tests {
             library: crate::library::Library::new(store.clone(), sessions.clone(), cache),
             store,
             session_writes: Default::default(),
+            agent: Default::default(),
             warmup: None,
             v1_dir: None,
             sessions,
