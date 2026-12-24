@@ -16,7 +16,7 @@
 
 ---
 
-> **v2 桌面版待验收**。Rust 核心、CLI/MCP 和 Tauri 桌面阅读器已实现，尚未发布 beta。第 3 阶段将在 `v3` 分支完善书库与检索。见[开发计划](docs/DEV_PLAN.md)和[桌面发布条件](docs/RELEASE_V2.md)。下文介绍已发布的 v1（macOS）。
+> **v2 开发中（已合入第 1–4 阶段）**。Rust 核心、CLI/MCP、桌面阅读器、书库与跨书检索及 iOS/Android 移动端支持均已合入 `v2` 分支，即将进入第 5 阶段（内置 AI 问答与混合检索），尚未正式发布 beta。见[开发计划](docs/DEV_PLAN.md)和[桌面发布条件](docs/RELEASE_V2.md)。下文介绍已发布的 v1（macOS）。
 
 ## 功能亮点 / Features
 
