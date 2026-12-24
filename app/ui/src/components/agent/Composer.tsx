@@ -1,0 +1,177 @@
+/** 输入区（DESIGN §4.13）：上下文胶囊、输入框、范围、“将发往 host”与发送或停止。 */
+import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent } from "react";
+import { useTranslation } from "react-i18next";
+import { ArrowUp, FileText, Plus, Square, TextSelect, TriangleAlert, X } from "lucide-react";
+import type { ContextItem } from "../../agent/types";
+import type { Provider } from "../../../../ipc/agent";
+import { attachedContext, availableContext, openConversationBook, pageKey, QUESTION_MAX, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent } from "../../state/agent";
+import { useBooks } from "../../state/books";
+import { useLibrary } from "../../state/library";
+import { useTabs } from "../../state/tabs";
+import { toast } from "../../state/ui";
+import { Icon } from "../Icon";
+import { KeyBanner } from "./KeyStatus";
+import { useAgentBookTitle } from "./parts";
+
+/** 当前提问范围，随标签、书库和会话变化。 */
+export function useTarget() {
+  const bound = useAgent((s) => s.bound);
+  const scope = useAgent((s) => s.scope);
+  const tabs = useTabs((s) => s.tabs);
+  const activeId = useTabs((s) => s.activeId);
+  const sessions = useBooks((s) => s.sessions);
+  const library = useLibrary((s) => s.books);
+  return useMemo(() => resolveTarget({ bound, scope, tabs, activeId, sessions, library }), [bound, scope, tabs, activeId, sessions, library]);
+}
+
+function Chip({ item, onRemove }: { item: ContextItem; onRemove: () => void }) {
+  const { t } = useTranslation();
+  const selection = item.kind === "selection";
+  const text = selection ? item.text!.replace(/\s+/g, " ") : item.title || item.locator.path;
+  return (
+    <span className="ctx-chip" title={text}>
+      <Icon icon={selection ? TextSelect : FileText} size="sm" />
+      <span className="k">{t(selection ? "agent.context.selection" : "agent.context.page")}</span>
+      <span className="t">{text}</span>
+      <button className="ibtn" aria-label={t(selection ? "agent.context.removeSelection" : "agent.context.removePage")} onClick={onRemove}>
+        <Icon icon={X} size="sm" />
+      </button>
+    </span>
+  );
+}
+
+const FOCUS_MS = 1000;
+
+/** 软键盘没有 Shift+Enter，触屏上 Enter 换行，由按钮发送。 */
+const touchInput = () => typeof matchMedia === "function" && matchMedia("(hover: none) and (pointer: coarse)").matches;
+
+export function Composer({ provider }: { provider: Provider }) {
+  const { t } = useTranslation();
+  const draft = useAgent((s) => s.draft);
+  const running = useAgent((s) => s.running);
+  const scope = useAgent((s) => s.scope);
+  const bound = useAgent((s) => s.bound);
+  const focusAt = useAgent((s) => s.focusAt);
+  const dismissedPage = useAgent((s) => s.dismissedPage);
+  const dismissedSelection = useAgent((s) => s.dismissedSelection);
+  const target = useTarget();
+  const tab = useTabs((s) => s.tabs.find((x) => x.id === s.activeId) ?? null);
+  const library = useLibrary((s) => s.books);
+  const area = useRef<HTMLTextAreaElement>(null);
+  const available = availableContext(target, tab, library);
+  const attached = attachedContext(available, { dismissedPage, dismissedSelection });
+  const boundBook = bound?.type === "book" ? bound.book : null;
+  const boundTitle = useAgentBookTitle(boundBook);
+
+  useEffect(() => {
+    if (Date.now() - focusAt > FOCUS_MS) return;
+    useAgent.setState({ focusAt: 0 });
+    // 触屏上不主动弹出软键盘。
+    if (!touchInput()) area.current?.focus({ preventScroll: true });
+  }, [focusAt]);
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${el.scrollHeight}px`;
+  }, [draft]);
+
+  const send = () => {
+    if (!running) void sendQuestion();
+  };
+  const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // 输入法组字时的 Enter 是选词。WebKit 在 compositionend 之后才发出这次按键，以 keyCode 229 识别。
+    if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey) return;
+    if (touchInput() && !e.metaKey && !e.ctrlKey) return;
+    e.preventDefault();
+    send();
+  };
+
+  if (target.state === "missing" || target.state === "closed") {
+    const title = boundTitle || t("agent.book.unknown");
+    return (
+      <div className="composer" data-testid="agent-composer">
+        <div className="a-note" data-tone="warning" data-testid="agent-book-state">
+          <Icon icon={TriangleAlert} size="sm" />
+          <div>
+            <p>{t(target.state === "missing" ? "agent.book.missing" : "agent.book.closed", { title })}</p>
+            {target.state === "closed" && (
+              <div className="acts">
+                <button className="btn" onClick={() => void openConversationBook(target.book)}>{t("agent.book.open")}</button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const choose = (next: "book" | "library") => {
+    if (next === effective) return;
+    if (bound) toast(t("agent.scope.switched"));
+    setAgentScope(next);
+  };
+  const effective = target.state === "ready" ? target.stored.type : scope;
+  const empty = !draft.trim();
+  return (
+    <div className="composer" data-testid="agent-composer">
+      <KeyBanner provider={provider} />
+      {boundBook && tab && tab.bookId !== boundBook && <p className="hint">{t("agent.book.other", { title: boundTitle })}</p>}
+      {(attached.length > 0 || available.page) && (
+        <div className="ctx-chips" role="group" aria-label={t("agent.context.label")}>
+          {attached.map((item) => (
+            <Chip
+              key={item.kind}
+              item={item}
+              onRemove={() => {
+                useAgent.setState(item.kind === "page" ? { dismissedPage: pageKey(item) } : { dismissedSelection: item.text! });
+                area.current?.focus({ preventScroll: true });
+              }}
+            />
+          ))}
+          {available.page && !attached.some((c) => c.kind === "page") && (
+            <button className="ctx-chip add" onClick={() => useAgent.setState({ dismissedPage: null })}>
+              <Icon icon={Plus} size="sm" />
+              {t("agent.context.addPage")}
+            </button>
+          )}
+        </div>
+      )}
+      <div className="cbox">
+        <textarea
+          ref={area}
+          rows={2}
+          value={draft}
+          maxLength={QUESTION_MAX}
+          disabled={target.state === "none"}
+          placeholder={t(target.state === "none" ? "agent.input.noBook" : effective === "library" ? "agent.input.library" : "agent.input.book")}
+          aria-label={t("agent.input.label")}
+          onChange={(e) => useAgent.setState({ draft: e.target.value })}
+          onKeyDown={onKeyDown}
+        />
+        {running ? (
+          <button className="send stop" aria-label={t("agent.stop")} disabled={running.stopping} onClick={stopAnswer}>
+            <Icon icon={Square} size="sm" />
+          </button>
+        ) : (
+          <button className="send" aria-label={t("agent.send")} disabled={empty || target.state !== "ready"} onClick={send}>
+            <Icon icon={ArrowUp} />
+          </button>
+        )}
+      </div>
+      <div className="cbar">
+        <div className="scope" role="group" aria-label={t("agent.scope.label")}>
+          {(["book", "library"] as const).map((v) => (
+            <button key={v} aria-pressed={effective === v} disabled={v === "book" && !tab && effective !== "book"} title={bound && v !== effective ? t("agent.scope.hint") : undefined} onClick={() => choose(v)}>
+              {t(`agent.scope.${v}`)}
+            </button>
+          ))}
+        </div>
+        <span className="dest" data-testid="agent-dest" data-insecure={provider.insecure || undefined} title={`${provider.name} · ${provider.model}`}>
+          {provider.insecure && <Icon icon={TriangleAlert} size="sm" />}
+          <span>{t(provider.insecure ? "agent.dest.insecure" : "agent.dest.host", { host: provider.host })}</span>
+        </span>
+      </div>
+    </div>
+  );
+}

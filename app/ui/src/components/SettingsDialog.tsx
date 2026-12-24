@@ -3,7 +3,7 @@ import { dragTitle, finishPreferences } from "../app/desktop";
 import * as Dialog from "@radix-ui/react-dialog";
 import { useTranslation } from "react-i18next";
 import type { LucideIcon } from "lucide-react";
-import { ALargeSmall, ChevronLeft, Keyboard, Settings, X } from "lucide-react";
+import { ALargeSmall, ChevronLeft, Keyboard, MessageCircleQuestionMark, Settings, X } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import type { ContentFont, ContentWidth, UiTheme } from "../design";
 import { formatShortcut, isDesktopMac } from "../lib/platform";
@@ -14,6 +14,7 @@ import { notify } from "../state/ui";
 import { SHORTCUTS } from "../state/shortcuts";
 import { useUi, type SettingsSection } from "../state/ui";
 import { PageSwatches, SchemeCards } from "./Appearance";
+import { AgentSettings } from "./agent/AgentSettings";
 import { Icon } from "./Icon";
 import { SchemeEditor } from "./SchemeEditor";
 import { openV1Import } from "../reader/v1Import";
@@ -21,6 +22,7 @@ import { openV1Import } from "../reader/v1Import";
 const NAV: [SettingsSection, LucideIcon][] = [
   ["general", Settings],
   ["appearance", ALargeSmall],
+  ["agent", MessageCircleQuestionMark],
   ["keys", Keyboard],
 ];
 
@@ -92,6 +94,7 @@ export function SettingsDialog() {
           <div className="dbody" key={section} onMouseDown={(e) => { if ((e.target as Element).closest("h3")) dragTitle(e); }}>
             {section === "general" && <General />}
             {section === "appearance" && (draft ? <EditorPage /> : <AppearancePage />)}
+            {section === "agent" && <AgentSettings />}
             {section === "keys" && <KeysPage />}
           </div>
         </Dialog.Content>

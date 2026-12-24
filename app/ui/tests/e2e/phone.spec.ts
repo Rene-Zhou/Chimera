@@ -1559,7 +1559,7 @@ test.describe("手机横屏（宽 ≥ 600、高 < 480）", () => {
     const h = await setup(page, { shell: "phone" });
     await expect(page.getByTestId("phone-shell")).toBeVisible();
     await expect(page.getByTestId("app")).toHaveCount(0);
-    await expect(toolbar(page).getByRole("button")).toHaveCount(4);
+    await expect(toolbar(page).getByRole("button")).toHaveCount(5);
     await page.getByTestId("phone-endnav").getByRole("button", { name: "下一篇：Beacon" }).click();
     await shown(h, "Beacon");
     const box = await toolbar(page).boundingBox();

@@ -1,6 +1,6 @@
 /**
  * 阅读页（DESIGN §5.3）：沉浸式全屏；顶栏是“‹ 上一层”、页面标题与章节路径、当前页书签开关、最近页面数字按钮；
- * 底部工具栏是目录、搜索、书签、更多（问答在第 5 阶段加入）；书页滚到底时显示“上一篇 · 目录 · 下一篇”卡片。
+ * 底部工具栏是目录、搜索、书签、问答、更多；从问答点引用进来时显示“返回对话”胶囊；书页滚到底时显示“上一篇 · 目录 · 下一篇”卡片。
  *
  * 书页本身在 PhoneShell 的阅读容器中（与外壳导航分离）；这里只放压在书页上的外壳元素，并登记它们的矩形。
  * 沉浸模式：书页向下滚动隐藏界面、向上滚动或回到页首显示；隐藏时底部留一行页面标题，点按恢复界面。
@@ -8,7 +8,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ALargeSmall, Bookmark, ChevronLeft, ChevronRight, ListTree, Search } from "lucide-react";
+import { ALargeSmall, Bookmark, ChevronLeft, ChevronRight, ListTree, MessageCircleQuestionMark, Search } from "lucide-react";
 import { Icon } from "../components/Icon";
 import { useOverlayRect } from "../components/ReadingSurface";
 import { documentQuery } from "../lib/paths";
@@ -25,7 +25,7 @@ import { useBooks } from "../state/books";
 import { useReaderSignal } from "../state/readerHooks";
 import { useSearch } from "../state/search";
 import { tabById, useTabs, type Tab } from "../state/tabs";
-import { canReaderBack, canReaderForward, openSheet, previousContext, push, setChrome, usePhoneNav, type StackEntry } from "./nav";
+import { canReaderBack, canReaderForward, chatOriginCurrent, openChat, openSheet, previousContext, push, returnToChat, setChrome, usePhoneNav, type StackEntry } from "./nav";
 import { currentNode, pageTitle, tocScreenForReading } from "./flows";
 import { PHONE_SWIPE_THRESHOLD, usePhoneSwipe } from "./gestures";
 import { BackButton, useBelow, useRecentItems, useScreenLabel } from "./parts";
@@ -218,11 +218,16 @@ export function ReaderScreen({ entry }: { entry: StackEntry }) {
           <Icon icon={Bookmark} />
           <span>{t("phone.reader.bookmarks")}</span>
         </button>
+        <button onClick={openChat}>
+          <Icon icon={MessageCircleQuestionMark} />
+          <span>{t("agent.title")}</span>
+        </button>
         <button onClick={() => openSheet({ kind: "reading" })}>
           <Icon icon={ALargeSmall} />
           <span>{t("phone.reader.more")}</span>
         </button>
       </nav>
+      <ChatReturn top={top} atEnd={Boolean(scroll?.atEnd)} />
       <SwipeHint below={below} findOpen={findOpen} />
     </div>
   );
@@ -329,7 +334,22 @@ function EndNav({ tab, show, top }: { tab: Tab; show: boolean; top: boolean }) {
   );
 }
 
-/** 横滑提示胶囊（“上一页：…”“返回搜索”或“关闭查找”），超过阈值时高亮。 */
+/** 从问答点引用进来后的“返回对话”。打开别的页面后消失（nav.ts watchChatOrigin）。 */
+function ChatReturn({ top, atEnd }: { top: boolean; atEnd: boolean }) {
+  const { t } = useTranslation();
+  const show = usePhoneNav((s) => s.fromChat !== null);
+  const ref = useRef<HTMLButtonElement>(null);
+  useOverlayRect(ref, "phone.reader.chat", top && show);
+  if (!show) return null;
+  return (
+    <button ref={ref} className="ph-chatback" data-at-end={atEnd} onClick={returnToChat}>
+      <Icon icon={ChevronLeft} />
+      {t("agent.back")}
+    </button>
+  );
+}
+
+/** 横滑提示胶囊（“上一页：…”“返回搜索”“返回对话”或“关闭查找”），超过阈值时高亮。 */
 function SwipeHint({ below, findOpen }: { below: ReturnType<typeof useBelow>; findOpen: boolean }) {
   const { t } = useTranslation();
   const { dx, active } = usePhoneSwipe();
@@ -343,6 +363,8 @@ function SwipeHint({ below, findOpen }: { below: ReturnType<typeof useBelow>; fi
     if (dx < 0) {
       if (findOpen) {
         label = t("find.close");
+      } else if (chatOriginCurrent()) {
+        label = t("agent.back");
       } else if (canReaderBack() && h) {
         const e = h.entries[h.index - 1];
         label = e ? t("phone.reader.swipeBack", { title: pageTitle(tab.bookId, e.path, e.query, e.fragment) }) : null;

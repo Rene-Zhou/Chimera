@@ -16,14 +16,15 @@ import { currentFragment } from "../reader/tocSync";
 import { documentQuery } from "../lib/paths";
 import { adoptOpened, closeSession, isActiveTab, openBookFile, openDefaultPage, openLibraryBook, openPage } from "../state/actions";
 import { tocModel } from "../state/books";
-import { leftVisible, showLeft, useLayout } from "../state/layout";
+import type { AgentShell } from "../state/agent";
+import { closeOverlayPanel, leftVisible, rightVisible, showLeft, showRight, useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
 import { useRecent, type RecentItem } from "../state/recent";
 import { useSearch } from "../state/search";
 import { activeTab, tabById, useTabs, type Tab } from "../state/tabs";
 import { notify } from "../state/ui";
 import i18n from "../i18n";
-import { beginReading, captureOrigin, enterReader, push, readerIndex, resetStack, topScreen, usePhoneNav, type NavOrigin, type Screen } from "./nav";
+import { beginReading, captureOrigin, enterReader, markFromChat, navUp, openChat, push, readerIndex, resetStack, topScreen, usePhoneNav, type NavOrigin, type Screen } from "./nav";
 
 /** 一本书在手机上的阅读上下文：前台标签属于这本书时用它，否则取最近激活过的这本书的标签。 */
 export function tabForBook(book: string): Tab | null {
@@ -108,14 +109,15 @@ export async function relocateBook(book: string, entryId?: number): Promise<void
   if (ok && origin.valid()) await bookContext(book, origin.valid);
 }
 
-/** 搜本书和关键词使用目标书的当前会话，避免重定位正在提交时沿用旧标签。 */
-export async function openBookSection(book: string, kind: "search" | "index", entryId: number) {
+/** 搜本书、关键词和问答使用目标书的当前会话，避免重定位正在提交时沿用旧标签。 */
+export async function openBookSection(book: string, kind: "search" | "index" | "agent", entryId: number) {
   const origin = captureOrigin(entryId);
   const tab = await bookContext(book, origin.valid);
   if (!tab || !origin.valid()) return;
   if (!isActiveTab(tab.id)) useTabs.getState().activate(tab.id, { contextOnly: true });
   if (kind === "search") useSearch.getState().set({ scope: "book", subtree: null });
-  push({ kind, book });
+  if (kind === "agent") openChat();
+  else push({ kind, book });
 }
 
 /** 书籍主页的“继续阅读”：书页标签直接进入阅读页；书籍首页标签打开上次的位置或默认页。 */
@@ -210,6 +212,24 @@ export function readLocator(locator: Locator, opts: { highlight: boolean; query?
     },
   );
 }
+
+// ───────────── 问答 ─────────────
+
+/** 点引用：问答页关闭，阅读页跳到该处并闪烁，之后可以返回对话。 */
+export async function readCitation(locator: Locator): Promise<void> {
+  if (await readLocator(locator, { highlight: true })) markFromChat();
+}
+
+/** 手机外壳的问答接入。 */
+export const phoneAgentShell: AgentShell = {
+  // 手机没有“在新标签中打开”，一律进入阅读页。
+  openCitation: (locator) => readCitation(locator),
+  async openBook(book) {
+    const origin = captureOrigin();
+    const tab = await bookContext(book, origin.valid);
+    if (tab && origin.valid() && !isActiveTab(tab.id)) useTabs.getState().activate(tab.id, { contextOnly: true });
+  },
+};
 
 /** 最近页面中点一项：仍打开的标签切换为当前阅读上下文；记录按保存的位置打开，都算一步。 */
 export function openRecent(item: RecentItem, entryId?: number): Promise<boolean> {
@@ -306,19 +326,31 @@ function historyIndexSnapshot(tab: Tab | null): number | null {
   return h && h.session === tab.session ? Math.max(h.index, 0) : 0;
 }
 
-/** 由宽屏状态建立手机导航栈：激活标签成为阅读页当前页（整段阅读历史保留），左栏正在搜索时盖上搜索页。 */
+/** 本次进入手机外壳时宽屏的问答栏开着。 */
+let chatFromWide = false;
+
+/** 由宽屏状态建立手机导航栈：激活标签成为阅读页当前页（整段阅读历史保留），左栏正在搜索时盖上搜索页，问答栏开着时盖上问答页。 */
 export function stackFromWide(): Screen[] {
   const tab = activeTab();
-  if (!tab) return [{ kind: "library" }];
+  if (!tab) return rightVisible(useLayout.getState()) ? [{ kind: "library" }, { kind: "agent" }] : [{ kind: "library" }];
   const screens: Screen[] = [{ kind: "library" }, { kind: "book", book: tab.bookId }];
   if (tab.kind === "page") screens.push({ kind: "reader" });
   const layout = useLayout.getState();
   if (leftVisible(layout) && layout.leftView === "search" && useSearch.getState().query.trim()) screens.push({ kind: "search", book: tab.bookId });
+  if (rightVisible(layout)) screens.push({ kind: "agent" });
   return screens;
 }
 
-/** 进入手机外壳。原来的栈仍对应同一处阅读（含页面与历史位置未变）时保留，否则按宽屏状态重建。 */
+/** 进入手机外壳。原来的栈仍对应同一处阅读（含页面与历史位置未变）时保留，否则按宽屏状态重建。问答的开合以宽屏为准。 */
 export function enterPhone() {
+  chatFromWide = rightVisible(useLayout.getState());
+  restorePhoneStack();
+  const chat = topScreen(usePhoneNav.getState().stack).kind === "agent";
+  if (chatFromWide && !chat) openChat();
+  else if (!chatFromWide && chat) navUp();
+}
+
+function restorePhoneStack() {
   const { activeId, tabs } = useTabs.getState();
   const active = tabs.find((t) => t.id === activeId) ?? null;
   const nav = usePhoneNav.getState();
@@ -372,11 +404,18 @@ export function leavePhone() {
   const top = topScreen(usePhoneNav.getState().stack);
   const view = top.kind === "search" ? "search" : top.kind === "toc" ? "toc" : top.kind === "index" ? "index" : top.kind === "bookmarks" ? "bookmarks" : null;
   if (view && (view === "search" || activeTab())) showLeft(view);
+  if (top.kind === "agent") showRight();
+  else if (chatFromWide && rightVisible(useLayout.getState())) {
+    // 在手机上已经离开问答，展开后不再弹出。
+    if (useLayout.getState().overlay === "right") closeOverlayPanel();
+    else useLayout.getState().patch({ rightOpen: false });
+  }
 }
 
 /** 测试用：清空外壳切换快照。 */
 export function resetPhoneFlows() {
   lastPhone = null;
+  chatFromWide = false;
 }
 
 /** 系统打开请求在手机上打开了书：栈为“书库 › 书籍主页 › 阅读页”。 */

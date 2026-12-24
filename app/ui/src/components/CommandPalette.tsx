@@ -6,7 +6,8 @@ import { useMemo, useRef, useState } from "react";
 import { Command } from "cmdk";
 import { useTranslation } from "react-i18next";
 import type { LucideIcon } from "lucide-react";
-import { BookOpen, Bookmark, FileText, FolderOpen, LibraryBig, Monitor, PanelLeft, PanelRight, Plus, Scan, Search, Settings, Sun, TextSearch } from "lucide-react";
+import { BookOpen, Bookmark, FileText, FolderOpen, LibraryBig, MessageCircleQuestionMark, Monitor, PanelLeft, PanelRight, Plus, Scan, Search, Settings, SquarePen, Sun, TextSearch } from "lucide-react";
+import { openSettings } from "../app/desktop";
 import { presetSchemeIds } from "../design";
 import { formatShortcut } from "../lib/platform";
 import { ancestors } from "../lib/sitemap";
@@ -90,6 +91,8 @@ export function CommandPalette() {
       { id: "cmd:focus", icon: Scan, title: t("palette.cmd.focus"), keys: key("focus.toggle"), run: () => runShortcut("focus.toggle") },
       { id: "cmd:sidebar", icon: PanelLeft, title: t("palette.cmd.sidebar"), keys: key("sidebar.toggle"), run: () => runShortcut("sidebar.toggle") },
       { id: "cmd:agent", icon: PanelRight, title: t("palette.cmd.agent"), keys: key("agent.toggle"), run: () => runShortcut("agent.toggle") },
+      { id: "cmd:agent-new", icon: SquarePen, title: t("palette.cmd.agentNew"), keys: key("agent.new"), run: () => runShortcut("agent.new") },
+      { id: "cmd:agent-settings", icon: MessageCircleQuestionMark, title: t("palette.cmd.agentSettings"), run: () => void openSettings("agent") },
       { id: "cmd:bookmark", icon: Bookmark, title: t("palette.cmd.bookmark"), keys: key("bookmark.toggle"), run: () => runShortcut("bookmark.toggle") },
       { id: "cmd:find", icon: TextSearch, title: t("palette.cmd.find"), keys: key("find.open"), run: () => runShortcut("find.open") },
       { id: "cmd:search", icon: Search, title: t("palette.cmd.search"), keys: key("view.search"), run: () => runShortcut("view.search") },

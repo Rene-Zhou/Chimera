@@ -300,6 +300,8 @@ function mockIpc(data: {
     return { schema_version: 1, groups, unavailable_books: [] };
   };
   const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
+    // 问答默认停用。需要问答的测试先用 agentMock.ts 登记完整的替身。
+    ...(!w.__agentHandlers && { ai_config_get: () => ({ schema_version: 1, enabled: false, activeProvider: null, confirmBeforeSend: false, providers: [] }) }),
     settings_get: () => settings,
     settings_merge: (a) => {
       Object.assign(settings, a.patch);
@@ -369,6 +371,9 @@ function mockIpc(data: {
       for (const group of result.groups) group.hits = group.hits.slice(0, j.limit);
       return { state: "finished", result };
     },
+    // 问答领取自己发起的搜索结果。范围复核由 Rust 负责，这里只应答。
+    agent_search_status: (a) => handlers.search_status!(a),
+    agent_scope_check: () => null,
     search_cancel: () => null,
     // 与 Rust 一致：按 UTF-8 解码会话前缀之后的路径，精确匹配优先、再大小写不敏感，返回条目的规范路径与地址。
     resolve_page_target: (a) => {
@@ -485,8 +490,9 @@ function mockIpc(data: {
     if (command.startsWith("reader_") && typeof w.__nativeInvoke === "function") {
       return w.__nativeInvoke(command, structuredClone(args.request));
     }
-    if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
-    const h = handlers[command];
+    // API Key 不进入记录，测试失败的输出中也不会出现。
+    if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args: command === "ai_key_set" ? { ...args, key: "[redacted]" } : args });
+    const h = handlers[command] ?? (w.__agentHandlers as typeof handlers | undefined)?.[command];
     if (!h) throw { code: "internal" };
     if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
     if (command === "library_add" && w.__holdRegistration) await w.__holdRegistration;
