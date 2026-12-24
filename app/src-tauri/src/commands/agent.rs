@@ -224,11 +224,11 @@ pub(crate) fn retry_credentials(state: &AppState) {
 
 fn config(state: &AppState) -> ApiResult<Config> {
     retry_credentials(state);
-    let mut result = {
+    let result = {
         let _lock = state.agent.lock()?;
         snapshot(state)?
     };
-    vault_work::refresh(&state.agent, &mut result.providers);
+    vault_work::refresh(&state.agent, &result.providers);
     // 查询期间可能发生配置变更，不返回已经失效的设置和地址。
     let _lock = state.agent.lock()?;
     snapshot(state)
@@ -292,19 +292,19 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
     let old = id.as_deref().map(|id| provider(state, id)).transpose()?;
     let account = p.account()?;
     if let Some(old) = old.as_ref().filter(|old| old.origin != p.origin) {
-        let revision = old.revision.clone();
         let previous = old.account()?;
         let vault = state.agent.vault.clone();
-        let s = state.clone();
-        let work = s.agent.work.clone();
-        return vault_work::run(lease, move || {
+        let work = state.agent.work.clone();
+        // 系统调用超时后仍可能结束，只有按时收到清理确认的调用方才能提交配置。
+        vault_work::run(lease.clone(), move || {
             vault.clear(&previous)?;
             work.remember(previous, KeyStatus::Missing);
-            let _lock = s.agent.lock()?;
-            confirmed(&s, &p.id, &revision)?;
-            p.status(KeyStatus::Missing);
-            commit_provider(&s, p, account)
-        });
+            Ok(())
+        })?;
+        let _lock = state.agent.lock()?;
+        confirmed(state, &p.id, &old.revision)?;
+        p.status(KeyStatus::Missing);
+        return commit_provider(state, p, account);
     }
     let _lock = state.agent.lock()?;
     if let Some(old) = old {

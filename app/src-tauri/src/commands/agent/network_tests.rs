@@ -720,3 +720,213 @@ fn review_android_lan_permission_precedes_local_dns_even_for_keyed_https() {
                 .unwrap()
     );
 }
+
+// 用通道交错两个窗口的动作，不接触用户的真实条目。
+struct Waiting {
+    entered: std::sync::mpsc::Sender<()>,
+    resume: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+impl Waiting {
+    fn wait(&self) {
+        self.entered.send(()).unwrap();
+        self.resume
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+    }
+}
+impl Vault for Waiting {
+    fn get(&self, _: &str) -> ApiResult<Option<Secret>> {
+        self.wait();
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &Secret) -> ApiResult<()> {
+        Ok(())
+    }
+    fn present(&self, _: &str) -> ApiResult<bool> {
+        self.wait();
+        Ok(false)
+    }
+    fn clear(&self, _: &str) -> ApiResult<()> {
+        self.wait();
+        Ok(())
+    }
+}
+fn waiting_vault(
+    state: &mut AppState,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+    let (entered, rx) = std::sync::mpsc::channel();
+    let (tx, resume) = std::sync::mpsc::channel();
+    state.agent = Arc::new(Agent::new(Arc::new(Waiting {
+        entered,
+        resume: Mutex::new(resume),
+    })));
+    (rx, tx)
+}
+
+#[test]
+fn delayed_status_cannot_undo_new_key_or_hold_up_disable() {
+    let (mut state, p) = setup("https://example.test", Endpoint::Chat, None);
+    let (entered, resume) = waiting_vault(&mut state);
+    let s = state.clone();
+    let status = std::thread::spawn(move || config(&s).unwrap());
+    entered.recv_timeout(Duration::from_secs(2)).unwrap();
+    let changed = configure(
+        &state,
+        Patch {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!changed.settings.enabled);
+    store_key(&state, &p.id, &p.revision, Secret::new("sample".into())).unwrap();
+    resume.send(()).unwrap();
+    let latest = status.join().unwrap();
+    assert!(!latest.settings.enabled);
+    assert_eq!(latest.providers[0].key_status, KeyStatus::Present);
+}
+
+#[test]
+fn timed_out_origin_cleanup_cannot_commit_in_the_background() {
+    let (mut state, p) = setup("https://example.test", Endpoint::Chat, None);
+    let (entered, resume) = waiting_vault(&mut state);
+    let result = save(
+        &state,
+        Some(p.id.clone()),
+        input("https://new.test", Endpoint::Chat),
+    );
+    assert!(matches!(result, Err(ApiError::CredentialUnavailable)));
+    entered.try_recv().unwrap();
+    resume.send(()).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while state.agent.work.reserve(p.id.clone()).is_err() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert_eq!(provider(&state, &p.id).unwrap().revision, p.revision);
+}
+
+#[tokio::test]
+async fn changing_revision_while_reading_key_stops_before_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (mut state, p) = setup(&url, Endpoint::Chat, None);
+    let (entered, resume) = waiting_vault(&mut state);
+    let req = request(&p);
+    let s = state.clone();
+    let task = tokio::spawn(async move { start(&s, req).await });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(2)))
+        .await
+        .unwrap()
+        .unwrap();
+    save(
+        &state,
+        Some(p.id),
+        input(&format!("{url}/new"), Endpoint::Chat),
+    )
+    .unwrap();
+    resume.send(()).unwrap();
+    tokio::select! {
+        _=listener.accept()=>panic!("读取密钥期间目标已经变化"),
+        result=task=>assert!(matches!(result.unwrap(),Err(ApiError::ProviderChanged))),
+    }
+}
+
+#[test]
+fn cleanup_persists_across_restart_and_never_reuses_retired_account() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("store.sqlite");
+    let (mut state, _) = setup("https://example.test", Endpoint::Chat, None);
+    state.store = Arc::new(chimera_store::Store::open(&db).unwrap());
+    let p = save(&state, None, input("https://example.test", Endpoint::Chat)).unwrap();
+    let account = p.account().unwrap();
+    let vault = state.agent.vault.clone();
+    store_key(&state, &p.id, &p.revision, Secret::new("synthetic".into())).unwrap();
+    struct Offline;
+    impl Vault for Offline {
+        fn clear(&self, _: &str) -> ApiResult<()> {
+            Err(ApiError::CredentialUnavailable)
+        }
+        fn get(&self, _: &str) -> ApiResult<Option<Secret>> {
+            unreachable!()
+        }
+        fn set(&self, _: &str, _: &Secret) -> ApiResult<()> {
+            unreachable!()
+        }
+    }
+    state.agent = Arc::new(Agent::new(Arc::new(Offline)));
+    assert!(remove(&state, &p.id).unwrap().providers.is_empty());
+    drop(state);
+    let mut state = super::super::tests::library_state();
+    state.store = Arc::new(chimera_store::Store::open(&db).unwrap());
+    state.agent = Arc::new(Agent::new(vault.clone()));
+    assert!(vault.present(&account).unwrap());
+    assert_eq!(
+        state.store.pending_credentials().unwrap(),
+        std::slice::from_ref(&account)
+    );
+    let replacement = save(&state, None, input("https://example.test", Endpoint::Chat)).unwrap();
+    assert_ne!(replacement.account().unwrap(), account);
+    retry_credentials(&state);
+    let until = std::time::Instant::now() + Duration::from_secs(2);
+    while !state.store.pending_credentials().unwrap().is_empty() {
+        assert!(std::time::Instant::now() < until);
+        std::thread::yield_now();
+    }
+    assert!(!vault.present(&account).unwrap());
+}
+
+#[test]
+fn mixed_key_status_is_per_entry_and_never_loads_plaintext() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Mixed {
+        present: String,
+        missing: String,
+        reads: AtomicUsize,
+    }
+    impl Vault for Mixed {
+        fn present(&self, id: &str) -> ApiResult<bool> {
+            if id == self.present {
+                Ok(true)
+            } else if id == self.missing {
+                Ok(false)
+            } else {
+                Err(ApiError::CredentialUnavailable)
+            }
+        }
+        fn get(&self, _: &str) -> ApiResult<Option<Secret>> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Err(ApiError::CredentialUnavailable)
+        }
+        fn set(&self, _: &str, _: &Secret) -> ApiResult<()> {
+            unreachable!()
+        }
+        fn clear(&self, _: &str) -> ApiResult<()> {
+            unreachable!()
+        }
+    }
+    let (mut state, a) = setup("https://example.test", Endpoint::Chat, None);
+    let b = save(&state, None, input("https://example.test", Endpoint::Chat)).unwrap();
+    save(&state, None, input("https://example.test", Endpoint::Chat)).unwrap();
+    let vault = Arc::new(Mixed {
+        present: a.account().unwrap(),
+        missing: b.account().unwrap(),
+        reads: AtomicUsize::new(0),
+    });
+    state.agent = Arc::new(Agent::new(vault.clone()));
+    let cfg = config(&state).unwrap();
+    assert_eq!(
+        cfg.providers
+            .iter()
+            .map(|p| (p.key_status, p.has_key))
+            .collect::<Vec<_>>(),
+        [
+            (KeyStatus::Present, true),
+            (KeyStatus::Missing, false),
+            (KeyStatus::Unavailable, false)
+        ]
+    );
+    assert_eq!(vault.reads.load(Ordering::Relaxed), 0);
+}

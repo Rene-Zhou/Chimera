@@ -15,11 +15,12 @@ const LIMIT: Duration = Duration::from_millis(500);
 #[derive(Default)]
 pub(super) struct Work {
     active: Mutex<HashSet<String>>,
-    cache: Mutex<HashMap<String, KeyStatus>>,
+    cache: Mutex<HashMap<String, Arc<KeyStatus>>>,
 }
 
-pub(super) struct Lease(Arc<Work>, String);
-impl Drop for Lease {
+pub(super) type Lease = Arc<Reservation>;
+pub(super) struct Reservation(Arc<Work>, String);
+impl Drop for Reservation {
     fn drop(&mut self) {
         if let Ok(mut active) = self.0.active.lock() {
             active.remove(&self.1);
@@ -33,21 +34,34 @@ impl Work {
         if active.len() >= 64 || !active.insert(name.clone()) {
             return Err(ApiError::Busy);
         }
-        Ok(Lease(self.clone(), name))
+        Ok(Arc::new(Reservation(self.clone(), name)))
+    }
+    fn observed(&self, account: &str) -> Option<Arc<KeyStatus>> {
+        self.cache.lock().ok().and_then(|m| m.get(account).cloned())
     }
     pub(super) fn cached(&self, account: &str) -> KeyStatus {
-        self.cache
-            .lock()
-            .ok()
-            .and_then(|m| m.get(account).copied())
-            .unwrap_or(KeyStatus::Unavailable)
+        self.observed(account)
+            .map_or(KeyStatus::Unavailable, |v| *v)
+    }
+    fn publish(&self, account: String, observed: Option<Arc<KeyStatus>>, status: KeyStatus) {
+        if let Ok(mut cache) = self.cache.lock() {
+            // 查询开始后发生过写入或清除时，旧结果不能替换更新的状态。
+            let current = match (observed.as_ref(), cache.get(&account)) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            };
+            if current {
+                cache.insert(account, Arc::new(status));
+            }
+        }
     }
     pub(super) fn remember(&self, account: String, status: KeyStatus) {
         if let Ok(mut cache) = self.cache.lock() {
             if cache.len() >= 100 && !cache.contains_key(&account) {
                 cache.clear()
             }
-            cache.insert(account, status);
+            cache.insert(account, Arc::new(status));
         }
     }
 }
@@ -78,7 +92,7 @@ pub(super) fn run<T: Send + 'static>(
 }
 
 // 每次刷新共用同一等待预算。写配置和停用时直接用上次的状态，绝不触发系统查询。
-pub(super) fn refresh(agent: &Agent, providers: &mut [Provider]) {
+pub(super) fn refresh(agent: &Agent, providers: &[Provider]) {
     let deadline = Instant::now() + LIMIT;
     let mut waiting = Vec::new();
     for p in providers {
@@ -88,18 +102,18 @@ pub(super) fn refresh(agent: &Agent, providers: &mut [Provider]) {
         };
         let vault = agent.vault.clone();
         let name = account.clone();
+        let observed = agent.work.observed(&account);
         if let Ok(rx) = spawn(lease, move || vault.present(&name)) {
-            waiting.push((p, account, rx));
+            waiting.push((observed, account, rx));
         }
     }
-    for (p, account, rx) in waiting {
+    for (observed, account, rx) in waiting {
         let status = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(Ok(true)) => KeyStatus::Present,
             Ok(Ok(false)) => KeyStatus::Missing,
             _ => KeyStatus::Unavailable,
         };
-        p.status(status);
-        agent.work.remember(account, status);
+        agent.work.publish(account, observed, status);
     }
 }
 
