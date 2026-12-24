@@ -45,7 +45,9 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
     return route.abort();
   });
   await page.goto("https://app.invalid/");
-  const provider = { ...preset, host: new URL(preset.baseUrl).host, insecure: false, hasKey: true };
+  const url = new URL(preset.baseUrl);
+  const provider = { ...preset, host: url.host, origin: url.origin, revision: "initial",
+    insecure: false, hasKey: true, keyStatus: "present" as const };
   const streams = turns.map((turn, i) => sse(provider.endpoint, i, turn));
   const out = await page.evaluate(({ provider, streams, mode, attach, history }) =>
     window.runAgent(provider, streams, mode, attach, history), { provider, streams, mode, attach, history });
@@ -54,7 +56,8 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
   expect(out.updates.at(-1)).toEqual(out.result);
   expect(out.starts).toHaveLength(out.result.requests.length);
   for (const [i, start] of out.starts.entries()) {
-    expect(Object.keys(start).sort()).toEqual(["body", "endpoint", "providerId", "requestId"]);
+    expect(Object.keys(start).sort()).toEqual(["body", "endpoint", "providerId", "requestId", "revision"]);
+    expect(start.revision).toBe(provider.revision);
     expect(start.body).not.toMatch(/never-send-session|CHIMERA_PLACEHOLDER|<system>/);
     const body = JSON.parse(start.body);
     expect(body.model).toBe(provider.model);

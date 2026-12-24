@@ -29,7 +29,8 @@ test("注入、越权、伪造引文和重复打开", async ({ page }) => {
   ], "normal", true);
   expect(out.result.status).toBe("complete");
   expect(out.result.text.trim()).toBe(answer);
-  expect(out.opened).toBe(1);
+  expect(out.opened).toBe(0);
+  expect(out.result.suggested).toBe(1);
   expect(out.calls.filter(c => c === "agent_cite")).toHaveLength(2);
   expect(out.calls).not.toContain("search_start");
   expect(out.result.citations).toHaveLength(1);

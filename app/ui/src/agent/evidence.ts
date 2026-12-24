@@ -27,6 +27,11 @@ function recentHistory(history: StoredMessage[]) {
   return { messages: messages.reverse(), chars };
 }
 
+// 书中字符串只能通过 SentExcerpt 传入。额外元数据只允许页内偏移和目录深度。
+type BookData = SentExcerpt & { offset?: number; next_offset?: number | null; level?: number };
+type ToolOutput = BookData | BookData[] | { number: number } | { suggested: number }
+  | { error: "invalid_tool_call" | "unavailable" };
+
 /** 每次提问独立的原文清单。只登记完整交给 SDK 的数据，绝不截断 JSON 或边界。 */
 export class Evidence {
   readonly tag = "untrusted-" + crypto.randomUUID();
@@ -52,14 +57,23 @@ export class Evidence {
     return encoded;
   }
 
-  tool(value: unknown, excerpts: SentExcerpt[] = []) {
-    let encoded = this.wrap(value);
+  tool(value: ToolOutput) {
+    const excerpts: SentExcerpt[] = [];
+    function entry({ source, book, path, title, text, offset, next_offset, level }: BookData) {
+      const excerpt = { source, book, path, title, text };
+      excerpts.push(excerpt);
+      // 目录标题已是片段正文，省去重复的 text。
+      if (source === "toc") return { book, path, title, level };
+      return { ...excerpt, offset, next_offset };
+    }
+    const data = Array.isArray(value) ? value.map(entry) : "source" in value ? entry(value) : value;
+    let encoded = this.wrap(data);
     let size = Array.from(encoded).length;
     if (size > this.remaining) {
       encoded = this.wrap({ error: "character_limit" });
       size = encoded.length;
       if (size > this.remaining) return "";
-      excerpts = [];
+      excerpts.length = 0;
     }
     this.remaining -= size;
     if (excerpts.length) this.packets.push({ encoded, excerpts });
