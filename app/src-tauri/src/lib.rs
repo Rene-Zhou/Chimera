@@ -98,6 +98,8 @@ enum ApiError {
     AiDisabled,
     #[error("提供方未配置")]
     ProviderNotConfigured,
+    #[error("提供方已变更")]
+    ProviderChanged,
     #[error("目标未获授权")]
     EndpointDenied,
     #[error("缺少凭据")]
@@ -142,10 +144,37 @@ impl From<chimera_store::StoreError> for ApiError {
     }
 }
 
+// Android 取得 noBackupFilesDir 要经过视图线程，首次使用时才在阻塞线程打开。
+#[derive(Default)]
+struct LocalHistory {
+    root: Option<PathBuf>,
+    store: std::sync::Mutex<Option<Arc<Store>>>,
+}
+
+impl LocalHistory {
+    fn open(&self) -> ApiResult<Arc<Store>> {
+        let mut slot = self.store.lock().map_err(|_| ApiError::Storage)?;
+        if let Some(store) = slot.as_ref() {
+            return Ok(store.clone());
+        }
+        let path = match &self.root {
+            None => PathBuf::from(":memory:"),
+            Some(root) => {
+                let dir = commands::history_directory(root)?;
+                dir.join("history.sqlite")
+            }
+        };
+        let store = Arc::new(Store::open_history(&path)?);
+        *slot = Some(store.clone());
+        Ok(store)
+    }
+}
+
 #[derive(Clone)]
 struct AppState {
     store: Arc<Store>,
     agent: Arc<commands::Agent>,
+    history: Arc<LocalHistory>,
     session_writes: Arc<session_writes::SessionWrites>,
     library: library::Library,
     warmup: Option<search::Warmup>,
@@ -166,7 +195,7 @@ impl AppState {
         smoke: Option<Arc<Smoke>>,
     ) -> anyhow::Result<Self> {
         let path = app.path();
-        let db_path = if smoke.is_some() {
+        let db_path = if smoke.is_some() || cfg!(feature = "reader-network-smoke") {
             None
         } else {
             let state_dir = match env_path("CHIMERA_STATE_DIR") {
@@ -202,6 +231,17 @@ impl AppState {
             store,
             session_writes: Default::default(),
             agent: Default::default(),
+            history: Arc::new(LocalHistory {
+                root: if smoke.is_some() {
+                    None
+                } else {
+                    Some(match env_path("CHIMERA_STATE_DIR") {
+                        Some(dir) => dir,
+                        None => path.app_local_data_dir()?,
+                    })
+                },
+                ..Default::default()
+            }),
             warmup: smoke
                 .is_none()
                 .then(|| search::Warmup::new(library.clone()).ok())
@@ -391,7 +431,8 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let script = desktop::identify(script, MAIN);
 
     macro_rules! handler {
-        ($($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
+        // ai_fetch_start 在上游授权完成后同步固定代次，不交给异步命令宏。
+        (ai_fetch_start,$($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
     }
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = app_commands!(handler);
     let builder = tauri::Builder::default();
@@ -474,6 +515,10 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 request.resolver.reject(ApiError::Forbidden);
                 return true;
             }
+            if request.message.command() == "ai_fetch_start" {
+                commands::ai_fetch_start(request);
+                return true;
+            }
             #[cfg(chimera_mobile_reader)]
             let Some(request) = reader_commands::handle(request) else {
                 return true;
@@ -493,6 +538,12 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                     .args(std::env::args_os().skip(1), &std::env::current_dir()?);
                 #[cfg(chimera_mobile_reader)]
                 app.manage(reader_commands::Dispatch::new(sessions.clone())?);
+                if smoke.is_none() {
+                    let cleanup = state.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        commands::retry_credentials(&cleanup)
+                    });
+                }
                 app.manage(state);
                 let config = app
                     .config()
@@ -506,6 +557,22 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 let builder = WebviewWindowBuilder::from_config(app, config)?;
                 #[cfg(target_os = "macos")]
                 let builder = desktop::overlay(builder);
+                // 保留 Wry 默认参数。开发服务器仍使用原来的本机连接。
+                #[cfg(windows)]
+                let builder = if dev_origin.is_none() {
+                    builder.additional_browser_args(concat!(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection ",
+                        "--autoplay-policy=no-user-gesture-required --dns-prefetch-disable ",
+                        "--proxy-server=http://127.0.0.1:0 --proxy-bypass-list=<-loopback> ",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
+                        "--host-resolver-rules=\"MAP * ~NOTFOUND\""
+                    ))
+                } else {
+                    builder
+                };
+                #[cfg(desktop)]
+                let builder =
+                    builder.initialization_script_for_all_frames(protocol::OFFLINE_SCRIPT);
                 let window = builder
                     .initialization_script(&script)
                     .on_navigation(move |url| {
@@ -530,8 +597,17 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                         {
                             reader_commands::connect(webview.clone());
                         }
+                        #[cfg(feature = "reader-network-smoke")]
+                        if payload.event() == PageLoadEvent::Finished
+                            && webview.label() == MAIN
+                            && is_shell_url(payload.url(), None)
+                        {
+                            smoke::network::start(webview.clone());
+                        }
                     })
                     .build()?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                window.with_webview(protocol::offline::install)?;
                 #[cfg(all(feature = "smoke", target_os = "linux"))]
                 if smoke.is_some() {
                     use webkit2gtk::{SecurityManagerExt, WebContextExt, WebViewExt};

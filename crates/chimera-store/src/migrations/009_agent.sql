@@ -1,11 +1,12 @@
 -- 密钥及其任何片段都不入库。提供方删除时由外键取消选中。
 CREATE TABLE IF NOT EXISTS ai_providers (
     id TEXT PRIMARY KEY NOT NULL,
+    revision TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))),
     name TEXT NOT NULL,
     endpoint TEXT NOT NULL CHECK(endpoint IN ('chat','responses','messages')),
     base_url TEXT NOT NULL,
     model TEXT NOT NULL,
-    preset TEXT
+    preset TEXT CHECK(length(CAST(preset AS BLOB)) <= 64)
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS ai_settings (
@@ -16,18 +17,7 @@ CREATE TABLE IF NOT EXISTS ai_settings (
 ) STRICT;
 INSERT OR IGNORE INTO ai_settings(singleton) VALUES(1);
 
--- 书籍移出、文件替换均不影响历史记录。
-CREATE TABLE IF NOT EXISTS conversations (
-    id TEXT PRIMARY KEY NOT NULL,
-    title TEXT NOT NULL,
-    scope TEXT NOT NULL,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-) STRICT;
-CREATE INDEX IF NOT EXISTS conversation_time ON conversations(updated_at DESC);
-CREATE TABLE IF NOT EXISTS messages (
-    conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    seq INTEGER NOT NULL CHECK(seq BETWEEN 1 AND 500),
-    content TEXT NOT NULL CHECK(length(CAST(content AS BLOB)) <= 1048576),
-    PRIMARY KEY(conversation,seq)
+-- 删除先撤销配置。同一事务登记待删除的账号，不保存凭据。
+CREATE TABLE IF NOT EXISTS ai_pending_cleanup (
+    account TEXT PRIMARY KEY NOT NULL
 ) STRICT;

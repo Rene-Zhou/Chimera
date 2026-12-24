@@ -37,3 +37,6 @@ grep -E '^Ran [1-9][0-9]* tests? ' "$out/check.log"
 for check in generated_script default_has_no_associations distribution_only unsigned_debug_archives; do
   grep -E "^test_${check} .*\.\.\. ok$" "$out/check.log"
 done
+bash tools/mobile-reader-host/network.sh build-ios
+python3 tools/mobile-ci/check-ios-network.py ordinary "$out/aarch64-sim.xcarchive" "$out/aarch64.xcarchive"
+python3 tools/mobile-ci/check-ios-network.py network app/src-tauri/gen/apple/build/chimera-app_iOS.xcarchive

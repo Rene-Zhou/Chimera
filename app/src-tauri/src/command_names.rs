@@ -2,6 +2,7 @@
 macro_rules! production_commands {
     ($callback:ident $(, $extra:ident)*) => {
         $callback!(
+            ai_fetch_start,
             desktop_window,
             pick_book,
             open_book,
@@ -38,9 +39,10 @@ macro_rules! production_commands {
             ai_provider_remove,
             ai_key_set,
             ai_key_clear,
-            ai_fetch_start,
             ai_fetch_poll,
             ai_fetch_cancel,
+            agent_search_status,
+            agent_scope_check,
             agent_toc,
             agent_read,
             agent_cite,

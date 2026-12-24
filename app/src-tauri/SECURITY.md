@@ -14,14 +14,26 @@
 
 ## 平台与导航
 
-| 平台 | Wry 0.58.2 的初始化脚本 | 导航拦截 |
+| 平台 | 主窗口 IPC 初始化（Wry 0.58.2） | 导航拦截 |
 | --- | --- | --- |
 | macOS WKWebView | 使用 `WKUserScript` 的 main-frame-only 参数。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WK navigation delegate 将顶层和子框架以 URL 传给同一回调，Tauri 没有目标 frame 字段。回调允许主界面文档与格式正确的内容地址，拒绝其他地址。依靠 iframe sandbox 阻止正文发起顶层导航，并以主界面 CSP 限定 iframe 来源。 |
 | Linux WebKitGTK | 使用 `UserContentInjectedFrames::TopFrame`。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WebKitGTK navigation-action 回调也只传 URL。采用与 macOS 相同的过滤、CSP 和 sandbox。 |
 | Windows WebView2 | Wry 对初始化脚本调用 `AddScriptToExecuteOnDocumentCreated`，子框架也会执行。脚本在 `window === window.top` 和精确主界面地址两项检查后才安装 IPC 函数。WebView2 注册脚本，无 HTML 响应注入。 | Wry 回调绑定顶层 `NavigationStarting`，仅允许主界面文档。子框架的离线限制由主界面和书页 CSP、iframe sandbox 与内容改写共同执行。 |
-| Android / iOS | 移动端内容协议在第 4 阶段的隔离方案通过安全评审前返回 501，打开书页返回 `content_unavailable`。Android 缺少 `DOCUMENT_START_SCRIPT` 时，Wry 的 HTML 回退会在自定义协议响应中内嵌初始化脚本。Tauri 2.13.0 也会将注册的 `chm` 协议分类为 Local。 | 移动端只允许主界面文档导航。 |
+| Android / iOS | 主窗口内容协议永久返回 501。移动书页使用独立原生阅读视图，无 Tauri 初始化脚本、IPC 或插件。 | 移动主窗口只允许主界面文档导航。阅读视图另行限制父页与当前正文。 |
 
-三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。 Windows 的 Chromium 会拒绝有不透明祖先的嵌套框架通过 `frame-ancestors` 校验。Windows 书页响应保留 `sandbox allow-scripts`，同书嵌入由父页按会话限定的 `frame-src` 和协议层会话校验控制。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
+### 书页网络限制（WP5 H1）
+
+所有平台在文档开始时对所有阅读框架注册[固定脚本](../bridge/offline.js)，将标准、WebKit 和 Mozilla 前缀的 PeerConnection 构造器设为不可写、不可配置的 undefined。脚本只使用 Web 平台对象，不含凭证、标识、消息通道和宿主回调。桌面通过 Tauri 的全帧初始化注册，原有 IPC 初始化单独保留。书页的 CSP 仍允许内联和 eval，增加 `worker-src 'none'`。内容服务在 HTML 分词时处理预连接、DNS 预取、预加载、推测规则、ping 和相关 meta，协议层拒绝传入的 Link 与 DNS 预取覆盖头，并强制 `X-DNS-Prefetch-Control: off`。
+
+- **macOS、Linux** 在主窗口的 WebKit 内容控制器上安装只针对子框架的 HTTP(S)、WS(S)、FTP 拦截规则。编译异步进行，协议工作线程等待最多 5 秒，尚未安装则返回 503。Linux 同时关闭 WebRTC 和 DNS 预取设置。
+- **Windows** 的内嵌资源构建设置 WebView2 代理、禁用 DNS 预取、限制主机解析及非代理 WebRTC UDP。开发服务器模式保留原连接方式。命令行参数能否生效取决于运行时，须执行真实 WebView2 回环验收。
+- **Android、Windows** 的 HTTP 映射书页要求 Trusted Types，只允许 default 策略。在完成构造器限制的子框架里才注册透传策略，保留旧页的动态脚本、事件和 HTML 写入。策略不承担净化职责。实测 Android 在单独使用文档开始脚本时，初始空框架中的 javascript: 仍可见 WebRTC。加入该 CSP 后，此用例不再回报脚本执行。没有策略的文档可能拒绝旧式写入。
+- **iOS** 沿用独立非持久 WKWebView 与内容规则，在首次加载前将脚本装进所有框架的页面世界。固定父页的专用处理器只在原隔离世界、主帧和匹配的视图上处理消息。
+- **Android** 独立阅读视图要求 `DOCUMENT_START_SCRIPT`、`PROXY_OVERRIDE` 及全来源的文档开始脚本。预检等待 ProxyController 将进程内 WebView 代理指向 `127.0.0.1:0`，删除隐式绕行，不设直连回退。Rust 问答客户端不使用这个 WebView 设置。缺少能力或注册失败会拒绝挂载。没有新建代理服务。
+
+[完整应用验收](../../docs/WP4_READER.md#书页回环计量)只对固定目标端口计量。它不证明没有 DNS 查询、发往本机代理地址的连接尝试或其他未监测流量。书页与联网代理仍在同一应用权限范围内。主界面的独立联网能力也不在书页测量范围内。
+
+桌面三平台均拒绝新窗口。书页 CSP 限制连接、对象加载与表单提交。Windows 的 Chromium 会拒绝有不透明祖先的嵌套框架通过 `frame-ancestors` 校验。Windows 书页响应保留 `sandbox allow-scripts`，同书嵌入由父页按会话限定的 `frame-src` 和协议层会话校验控制。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
 
 ## IPC 与 Tauri 内置命令
 
@@ -45,25 +57,37 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 ### 窗口与存储
 
-问答默认关闭。仅本地 `main` 顶层应用文档获全部 19 条命令，沿用上面的随机授权值校验。macOS 本地 `preferences` 另外获 `ai_config_get`、`ai_config_set`、`ai_provider_save`、`ai_provider_remove`、`ai_key_set`、`ai_key_clear`、`conversations_clear`。Tauri capability 和 Rust 分派器都执行此限制。两个窗口通过无载荷的 `chimera-preferences` 通知对方重新读取配置。正文 iframe、独立原生阅读视图、阅读桥和内容协议均无新入口。
+问答默认关闭。本地 `main` 顶层文档可调用全部 21 条命令。macOS 本地 `preferences` 仅增加 `ai_config_get`、`ai_config_set`、`ai_provider_save`、`ai_provider_remove`、`ai_key_set`、`ai_key_clear`、`conversations_clear`。Tauri capability 与 Rust 分派器分别执行限制，窗口使用各自的随机授权值。配置写入成功后以无载荷的 `chimera-preferences` 通知另一窗口。正文 iframe、原生阅读视图及阅读桥都没有问答入口。
 
-迁移 009 独立保存提供方、问答设置、会话、消息。通用设置合并不能改动问答配置。会话正文可能含书中原文，只存本机，移出书库不会删除它。历史标识不授予阅读权限。`agent_toc`、`agent_read` 和 `agent_cite` 在读取前和返回前复核会话或可见书库与内容标识。引文只按空白折叠后逐字匹配，Locator 取正文中的原文及相邻上下文。
+书库数据库的迁移 009 保存提供方、问答设置和待清理的凭据账号，通用设置合并不能修改这些表。至多 50 个提供方，预设标识至多 64 个 ASCII 字符。会话和消息单独存入 `app_local_data_dir` 下的 `agent-history/history.sqlite`。Windows 使用本地数据目录。iOS 在打开 SQLite 前将整个目录标为排除备份，失败则拒绝打开。Android 使用系统的 `noBackupFilesDir` 子目录。两端均覆盖 WAL、SHM 和临时日志。会话标题限 1–200 个 Unicode 字符，消息限单条 1 MiB、每会话 500 条且正文合计 32 MiB。读取从最新消息往前，每页至多 4 MiB，按序号升序返回，`next_before` 为下一页的排他上界。
 
-### 密钥
+### 凭据与版本
 
-设置页密码框只在提交时经 `ai_key_set` 传递密钥，没有读取命令。Rust 在与配置写入共用的锁内匹配录入时显示的 host 和当前 host，去除首尾空白后只接受 1–4096 个可见 ASCII 字符。钥匙串账号由提供方 UUID 和规范化 origin 摘要组成。切换 scheme、host 或端口以及删除提供方时，先删除原凭据。锁释放后不跨地址使用取出的密钥。配置只返回 `hasKey`。不读取环境变量中的密钥，不将其写入 SQLite、配置、日志或错误。原生存储失败返回 `credential_unavailable`。
+设置页密码框只经 `ai_key_set` 写入，提交时带开始录入时的 `revision`。Rust 去除首尾空白后仅接受 1–4096 个可见 ASCII 字符。每次规范化 baseUrl、端点类型或模型改变时，在写事务内生成新的 128 位随机版本。恢复原值也换新版本。仅改显示名称或预设标记不改变版本。录入时可显示含协议和有效非默认端口的 `origin`。配置只返回状态 `keyStatus` 和等价的 `hasKey`，不提供密钥读回命令。不读取环境变量中的密钥，不将其写入 SQLite、配置、日志或错误。
 
-- macOS 与 iOS 通过 Security.framework 存取通用密码，iOS 使用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`。
-- Windows 使用 Credential Manager。长密钥的备用尾段先写，再切换首段中的编号，避免失败时拼接两版密钥。Linux 使用带加密会话的 Secret Service。
-- Android 私有 JNI 调用 Keystore 生成不可导出的 AES 密钥。以账号作附加认证数据，AES-GCM 的随机 IV 和密文写入 `noBackupFilesDir` 的原子文件，应用仍关闭备份。JNI 异常只返回固定错误码。
+凭据账号由提供方 UUID 和规范化 origin 摘要组成。校验版本和写入在同一提供方的独占操作内完成，跨 origin 改址先清理旧凭据，清理失败或超时不提交新地址。删除提供方时在同一事务内撤销选中状态、删除配置并登记待清理账号。后台清理成功才移除记录，重启和读取配置时重试。重新创建提供方使用新 UUID，不会重用旧账号。
+
+系统调用使用独立、有界的阻塞工作线程，最多等待 5 秒，超时返回 `credential_unavailable` 或将单个状态标为 `unavailable`。操作系统调用未返回前保留该项占用。配置更新只需要最近的状态快照，停用和取消不等待凭据查询。迟到的状态不得覆盖此后写入的新状态。
+
+- macOS 与 iOS 通过 Security.framework 存取通用密码。状态查询关闭交互且只请求属性，iOS 使用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`。
+- Windows 用 `CredWriteW` 写入 `CRED_PERSIST_LOCAL_MACHINE` 通用凭据。先写备用尾段，再切换首段编号，适配长密钥。存在性查询使用 `CredReadW`，系统返回的整条记录可能包含凭据缓冲区，应用仅判断是否成功并立即释放，不访问或复制凭据内容。
+- Linux 通过加密会话访问 Secret Service，状态查询只取条目属性。Android 用 Keystore 生成不可导出的 AES 密钥，以账号作附加认证数据，随机 IV 和 AES-GCM 密文存入 `noBackupFilesDir` 的原子文件，状态只检查文件和别名。
+
+### 只读工具与发送前复核
+
+历史记录不授予阅读权限。普通 `search_status` 继续返回启动时的快照。问答使用 `agent_search_status`，按任务的原始范围和窗口代次领取。单书搜索核对原会话和内容身份。书库搜索在启动前记下登记版本，领取时重新打开候选书核验内容哈希，并检查书库可见性和登记变更。已移出、移出再加入、来源被替换的命中都不交付。整个结果至多 8 页，不返回不可用书目清单。
+
+`agent_toc`、`agent_read` 和 `agent_cite` 在读取前和返回前核对授权。引文按折叠空白后逐字匹配，Locator 使用原文和相邻上下文。每次向模型发送前，运行时须用 `agent_scope_check` 复核已收集原文的所有书。任一书失效即拒绝整批。用户移出书籍不会删除会话历史。
 
 ### 网络与生命周期
 
-只有启用问答后的 `ai_fetch_start` 会解析主机或联网。保存配置时只做本地语法和字面 IP 校验。请求只传编号、端点和 JSON，Rust 检查端点与唯一的 model，追加固定路径，构造请求头并标记鉴权头为敏感。无重试、不跟随重定向。仅返回状态码、实际 host、允许的响应头及分块字节。若上游在允许的响应头或跨块正文中逐字回显密钥，则中断请求。此检查无法约束已获得密钥的服务端变换或另行使用密钥，用户应只配置可信提供方。
+只有启用后的 `ai_fetch_start` 可以发起模型请求。同步 IPC 入口在调度前固定窗口代次与启用代次。登记和实际发送前再次核对，重载、销毁、停用都会撤销活动请求并使未登记的旧请求失效。请求须包含用户确认时的提供方版本，读取凭据、联网和发送前均复核，变化返回 `provider_changed`。Rust 校验固定端点与唯一的 model，自行构造 URL 和请求头，将鉴权头标记为敏感。无重试、无重定向。仅返回状态码、host、允许的响应头和分块字节，发现响应头或跨块正文逐字回显密钥则中断。
 
-明文 HTTP 和未提供密钥的 HTTPS 仅支持回环、IPv4 私网和 IPv6 ULA。先将 IPv4 映射地址还原，拒绝含任一非本地候选的解析结果。每次请求单独创建客户端，连接器只能使用本次校验后的地址，禁用系统代理和二次解析。带密钥的公网 HTTPS 可以遵循系统代理配置。五端共用 reqwest、rustls、ring 与随包 WebPKI 根证书，避免依赖目标设备上的 OpenSSL 或 Android 平台证书校验器的 Java 初始化。不自动信任系统新增的私有根证书。Android 声明网络权限，API 37 上仅在发送至非回环局域网时申请本地网络授权。iOS 提供本地网络用途说明。书页原生 WebView 的网络禁令保持不变。
+明文 HTTP、无密钥 HTTPS 和明确指定的本地服务只连接回环、IPv4 私网或 IPv6 ULA。还原 IPv4 映射地址，拒绝含任一非本地候选的解析结果，连接器仅能使用本次校验后的地址，禁用代理和二次解析。带密钥的公网 HTTPS 可以遵循系统代理。五端使用 reqwest、rustls、ring 与 webpki-roots 1.0.10，避免依赖目标设备上的 OpenSSL 或 Android 证书校验器的 Java 初始化，不自动信任系统新增的私有根证书。
 
-每窗口至多 2 个活动请求，每请求只允许一个未完成的长轮询。请求体 2 MiB、响应 16 MiB、块 32 KiB、待读队列 8 块。连接 15 秒，首个响应头和流空闲各 120 秒，总时限 10 分钟。返回响应头后 60 秒无轮询则释放，等待中的轮询计为有人读取。取消信号独立于数据队列，先于 start 到达的取消编号保留 10 分钟。主窗口重载、销毁、停用问答都会撤销活动请求。应用不创建 Tauri Channel。
+Android API 37 在解析明确的局域网目标前申请本地网络权限，包括带密钥的 HTTPS。识别非回环私网 IP、单标签名称以及 `.local`、`.lan`、`.home.arpa`、`.internal` 后缀，排除 localhost 和回环地址。普通公网域名不触发预授权。仅靠域名无法预判自定义公网域名是否由内网 DNS 解析为私网地址。iOS 提供本地网络用途说明。
+
+每窗口至多 2 个活动请求，每请求只允许一个未完成的长轮询。请求体 2 MiB、响应 16 MiB、块 32 KiB、待读队列 8 块。连接 15 秒，首个响应头和流空闲各 120 秒，总时限 10 分钟。返回响应头后 60 秒无轮询则释放，等待中的轮询计为有人读取。取消信号独立于数据队列，先于 start 到达的取消编号保留 10 分钟。应用不创建 Tauri Channel。
 
 ## WP4.1a 移动端书页隔离（已实现并通过独立安全复审）
 
@@ -94,7 +118,7 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 **Android API 29+**
 
-1. 新建 `android.webkit.WebView` 和专属 client，启用脚本供 bridge 使用。[WebSettings](https://developer.android.com/reference/android/webkit/WebSettings) 关闭文件和 content 访问、DOM 存储、网络加载与缓存复用，禁止混合内容、下载、外部 Intent、新窗口和权限授予。保留系统安全设置，不改全局 Cookie、Service Worker、缓存或其他视图。不得加入 `addJavascriptInterface`、Wry 初始化脚本或 HTML 回退。
+1. 新建 `android.webkit.WebView` 和专属 client，启用脚本供 bridge 使用。[WebSettings](https://developer.android.com/reference/android/webkit/WebSettings) 关闭文件和 content 访问、DOM 存储、网络加载与缓存复用，禁止混合内容、下载、外部 Intent、新窗口和权限授予。保留系统安全设置，不改全局 Cookie、Service Worker 或缓存。WebView 进程级代理配置见上文。不得加入 `addJavascriptInterface`、Wry 初始化脚本或 HTML 回退。
 2. [shouldInterceptRequest](https://developer.android.com/reference/android/webkit/WebViewClient#shouldInterceptRequest%28android.webkit.WebView,%20android.webkit.WebResourceRequest%29) 仅在初始主帧请求提供包内 `http://reader.localhost/index.html`。子资源沿用 `http://chm.localhost/<BookId>/<会话凭证>/…`，在本视图内精确匹配后按 `chm://localhost` 语义解析。两者均为进程内虚拟地址，不做 DNS、套接字、重定向或网络兜底。其他交给回调的请求返回本地拒绝响应，不能返回 `null`。顶层导航还由 `shouldOverrideUrlLoading` 和宿主发起加载前的校验限制。该回调和资源拦截各自覆盖有限，仍需沙箱、CSP 与 `blockNetworkLoads=true`。若某版本在此配置下不能加载虚拟地址，保持关闭。
 3. 初始顶层加载成功、尚未创建 iframe 时，用 [createWebMessageChannel 和 postWebMessage](https://developer.android.com/reference/android/webkit/WebView#postWebMessage%28android.webkit.WebMessage,%20android.net.Uri%29) 把一个端口仅交给精确的 `http://reader.localhost`。顶层只接受这一次初始化，关闭窗口消息监听后才挂载 iframe。原生端口与书页端口分离，均随视图失效。重建 Activity 时重新创建，不恢复 WebView 历史。
 4. 资源回调在非 UI 线程限时等待 Rust 处理，返回 [WebResourceResponse](https://developer.android.com/reference/android/webkit/WebResourceResponse)，分开设置 MIME、字符集、状态码、固定非空原因短语、响应头和只读流。超时取消并返回空 503。流关闭、视图销毁或失去绑定时释放原生句柄，后续读取终止。禁止 UI 线程同步等待队列或调用 JavaScript 等待响应。

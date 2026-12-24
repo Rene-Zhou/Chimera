@@ -109,6 +109,7 @@ impl Host {
     }
     fn attach(&mut self, s: &Session) -> ReaderId {
         let rx = self.mount(0, mount(s)).unwrap();
+        assert_eq!(self.last()["offline"], crate::protocol::OFFLINE_SCRIPT);
         let init = self.posted();
         assert_eq!(
             init,

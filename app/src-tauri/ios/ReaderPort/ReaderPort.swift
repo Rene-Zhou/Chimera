@@ -37,7 +37,7 @@ struct ReaderShell: Sendable {
 
 struct ReaderControl: Decodable {
     let kind: String
-    let text, prefix, url, result: String?
+    let text, prefix, url, result, offline: String?
     let seq: UInt64?
     let layout: PortLayout?
 }
@@ -174,6 +174,10 @@ class ReaderPort {
         }
         guard let web = adapter.makeView(rules: rules, script: shell.script, frame: host.bounds),
               !web.configuration.websiteDataStore.isPersistent else { return false }
+        guard let offline = control.offline, !offline.isEmpty else { return false }
+        // 与承载专用消息处理器的隔离世界分开，在首次加载前注册。
+        web.configuration.userContentController.addUserScript(WKUserScript(
+            source: offline, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         let container = ReaderContainer(frame: host.bounds)
         self.container = container
         container.hide(web)

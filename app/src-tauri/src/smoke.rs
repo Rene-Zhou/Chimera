@@ -1,5 +1,8 @@
 //! 冒烟记录使用固定阶段与判定，正文、地址、请求参数和凭证均不进入日志。
 
+#[cfg(feature = "reader-network-smoke")]
+pub(crate) mod network;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};

@@ -701,6 +701,8 @@ fn read_resource(
     if path == "_chimera/bridge.js" {
         return Ok(bridge(smoke));
     }
+    #[cfg(feature = "reader-network-smoke")]
+    crate::smoke::network::observe(path, request.uri().query());
     let (range, invalid) = request_range(request);
     let range = if invalid {
         Some(ByteRange::Suffix(0))
@@ -749,6 +751,11 @@ fn respond(
     build_response(content, policy, cors, head)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod offline;
+
+pub(crate) const OFFLINE_SCRIPT: &str = include_str!("../../bridge/offline.js");
+
 fn content_policy(base: &str, ancestors: &[String]) -> String {
     let policy = csp(ancestors).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
@@ -759,6 +766,7 @@ fn content_policy(base: &str, ancestors: &[String]) -> String {
             .filter(|directive| !directive.starts_with("frame-ancestors "))
             .collect::<Vec<_>>()
             .join("; ")
+            + "; require-trusted-types-for 'script'; trusted-types default"
     } else {
         policy
     };
@@ -784,6 +792,8 @@ fn build_response(
     }
     for (name, value) in content.headers {
         if !name.eq_ignore_ascii_case("content-security-policy")
+            && !name.eq_ignore_ascii_case("link")
+            && !name.eq_ignore_ascii_case("x-dns-prefetch-control")
             && !name.eq_ignore_ascii_case("x-content-type-options")
         {
             response = response.header(name, value);
@@ -883,6 +893,12 @@ impl WorkerQueue {
                         else {
                             break;
                         };
+                        // 未安装引擎规则时不能给 WebView 交付任何书页。
+                        #[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+                        if !offline::ready() {
+                            (job.responder)(empty(StatusCode::SERVICE_UNAVAILABLE));
+                            continue;
+                        }
                         // 先释放队列锁，再读取正文。
                         let prepared =
                             sessions.prepare(&job.webview, &job.request, smoke.is_some());
@@ -951,6 +967,25 @@ mod tests {
             .uri(format!("{}{path}", session.base))
             .body(Vec::new())
             .unwrap()
+    }
+
+    #[test]
+    fn book_responses_ignore_network_hints_and_restrict_chromium_script_sinks() {
+        let base = "http://chm.localhost/book/session/";
+        let policy = content_policy(base, &[]);
+        assert!(policy.contains("worker-src 'none'"));
+        assert!(policy.contains("require-trusted-types-for 'script'; trusted-types default"));
+        assert!(!content_policy("chm://localhost/book/session/", &[]).contains("trusted-types"));
+        let mut content = bridge(false);
+        content.headers.extend([
+            ("LiNK".into(), "</test>; rel=preconnect".into()),
+            ("X-DNS-Prefetch-Control".into(), "on".into()),
+        ]);
+        let response = build_response(content, policy, false, false);
+        assert!(!response.headers().contains_key("link"));
+        let dns = response.headers().get_all("x-dns-prefetch-control");
+        assert_eq!(dns.iter().count(), 1);
+        assert_eq!(dns.iter().next().unwrap(), "off");
     }
 
     #[test]

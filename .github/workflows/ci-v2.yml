@@ -246,3 +246,18 @@ jobs:
           python3 tools/desktop-walkthrough/phase3.py | tee "$log"
           grep -Eq '^PASS 1/2([[:space:]]|$)' "$log"
           grep -Eq '^PASS 2/2([[:space:]]|$)' "$log"
+      - name: 桌面书页回环计量（问答关闭与开启）
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          unset CHIMERA_SMOKE
+          pnpm --filter @chimera/ui exec vite build
+          cargo build -p chimera-app --features reader-network-smoke
+          log="$RUNNER_TEMP/chimera-network.log"
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            xvfb-run --auto-servernum ./target/debug/chimera-app | tee "$log"
+          else
+            ./target/debug/chimera-app | tee "$log"
+          fi
+          python3 tools/mobile-reader-host/check-network.py desktop < "$log"

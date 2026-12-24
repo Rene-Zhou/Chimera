@@ -9,7 +9,7 @@ fn old_readers_see_empty_ai_without_upgrading() {
     let path = dir.path().join("db");
     drop(Store::open(&path).unwrap());
     let sql = Connection::open(&path).unwrap();
-    sql.execute_batch("DROP TABLE messages; DROP TABLE conversations; DROP TABLE ai_settings; DROP TABLE ai_providers; PRAGMA user_version=8;").unwrap();
+    sql.execute_batch("DROP TABLE ai_pending_cleanup; DROP TABLE ai_settings; DROP TABLE ai_providers; PRAGMA user_version=8;").unwrap();
     let old = Store::open_read_only(&path).unwrap();
     assert_eq!(old.ai_settings().unwrap(), Settings::default());
     assert!(old.ai_providers().unwrap().is_empty());
@@ -34,7 +34,7 @@ fn old_readers_see_empty_ai_without_upgrading() {
 
 #[test]
 fn history_orders_limits_and_cascades() {
-    let store = Store::open(Path::new(":memory:")).unwrap();
+    let store = Store::open_history(Path::new(":memory:")).unwrap();
     for i in 0..201 {
         store
             .create_conversation(&i.to_string(), "title", Scope::Library, i)
@@ -80,4 +80,55 @@ fn history_orders_limits_and_cascades() {
     );
     store.clear_conversations().unwrap();
     assert!(store.conversations().unwrap().is_empty());
+}
+
+#[test]
+fn review_main_store_does_not_contain_conversation_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library.sqlite");
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('conversations','messages')",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}
+#[test]
+fn review_history_size_and_page_bounds() {
+    let store = Store::open_history(Path::new(":memory:")).unwrap();
+    let body = "中".repeat(349525) + "x";
+    store
+        .create_conversation("one", "title", Scope::Library, 0)
+        .unwrap();
+    for seq in 1..=32 {
+        assert_eq!(
+            store.append_message("one", &body, seq).unwrap(),
+            Append::Saved(seq)
+        );
+    }
+    assert_eq!(store.append_message("one", "x", 33).unwrap(), Append::Full);
+    let recent = store.conversation("one").unwrap().unwrap();
+    assert_eq!(recent.messages.len(), 4);
+    assert_eq!(recent.messages[0].seq, 29);
+    let mut before = recent.next_before;
+    for n in (1..=25).rev().step_by(4) {
+        let page = store.conversation_page("one", before).unwrap().unwrap();
+        assert_eq!(before, Some(n + 4));
+        assert_eq!(
+            page.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            (n..n + 4).collect::<Vec<_>>()
+        );
+        before = page.next_before;
+    }
+    assert_eq!(before, None);
+    assert!(
+        store
+            .rename_conversation("one", &"字".repeat(201), 1)
+            .is_err()
+    );
 }

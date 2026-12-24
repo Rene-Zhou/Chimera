@@ -2,7 +2,7 @@
 
 [CI 工作流](../../.github/workflows/ci-v2.yml)沿用原有触发条件。移动构建矩阵的两项各用一台 GitHub 托管 runner，各自串行执行。脚本从仓库根目录运行，依赖 Actions 环境。它们会准备工具链，勿在日常开发机上直接执行。手工构建请按 [Android](../mobile-android/README.md) 和 [iOS](../mobile-ios/README.md) 说明操作。
 
-两端沿用仓库的 Rust 工具链、Node 24、根目录指定的 pnpm 和冻结的依赖锁。外层与原生工程内层都调用 Tauri CLI 2.13.0。CLI 的构建钩子生成 bridge 和正式 UI 资源，保留调试标识。只检验普通调试构建，不运行设备、启动开发服务器、上传产物或使用发布凭据。
+两端沿用仓库的 Rust 工具链、Node 24、根目录指定的 pnpm 和冻结的依赖锁。外层与原生工程内层都调用 Tauri CLI 2.13.0。CLI 的构建钩子生成 bridge 和正式 UI 资源，保留调试标识。先验收普通调试包，再编译完整的回环验收包。移动 CI 不启动设备、开发服务器，不上传产物或使用发布凭据。设备上的两轮流量计量和验收命令见[移动阅读宿主](../mobile-reader-host/README.md)。
 
 [标准 runner 资源](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)有限。Cargo 限两个并发任务，关闭增量编译和开发配置的调试信息。各自复用当前任务的构建目录，不跨任务缓存原生工程、归档或测试报告。移动端只需仓库内容读权限。
 
@@ -12,7 +12,7 @@
 
 - [android.sh](android.sh) 选用预装 JDK 21 和 `apkanalyzer`，补装 Rust 的 `aarch64-linux-android`。镜像默认 NDK 与工程要求不同，固定选择 28.2.13676358。
 - 仅在组件缺失时调用 [sdkmanager](https://developer.android.com/tools/sdkmanager) 安装指定包，关闭标准输入并复核文件。若镜像缺少已接受的许可或 SDK 目录不可写，任务失败。先向编排者报告缺失项，不自动接受许可或提权。
-- 用 Gradle Wrapper 9.9.2 和 AGP 9.5.2 构建 ARM64 APK。检查 UI、bridge、[普通包清单、DEX 与资源](../mobile-android/reader/check-apk.sh)和 ARM64 库。随后执行 `:app:testArm64DebugUnitTest`，从本次 Gradle XML 中统计通过数。无需模拟器。
+- 用 Gradle Wrapper 9.9.2 和 AGP 9.5.2 构建 ARM64 APK。检查 UI、bridge、[普通包清单、DEX 与资源](../mobile-android/reader/check-apk.sh)和 ARM64 库。随后执行 `:app:testArm64DebugUnitTest`，从本次 Gradle XML 中统计通过数。同时检查普通调试清单和显式分发清单，后者只允许主活动通过 content 接收 CHM。另用同一套 APK 检查器验证 network 变体。权限及 JNI 检查与真实回环验收分开计数。
 
 Android 任务用 `actions/cache` 跨运行复用 `~/.gradle/caches/modules-2/` 下的公共依赖文件和解析元数据。缓存按 runner 系统、架构和 Gradle Wrapper 配置隔离。Gradle 脚本、工程属性或 `Cargo.lock` 变化时，可回退到同一前缀的缓存，缺少的依赖仍从原仓库下载。首次冷启动或缺少目标 JAR 时仍可能因限流失败。仅任务成功后保存新缓存，每次都重新构建并校验 APK 和 JVM 测试。
 

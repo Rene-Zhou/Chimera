@@ -1,7 +1,7 @@
 #!/bin/bash
 # 在仓库根目录检查 Tauri 刚输出的 debug APK，不读取或修改设备。
 set -euo pipefail
-mode=${1:?reader, chm, runtime or ordinary}
+mode=${1:?reader, chm, runtime, network or ordinary}
 apk=app/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 base=io.github.rene.chimera.debug
 id=$(apkanalyzer manifest application-id "$apk")
@@ -10,11 +10,11 @@ classes=$(apkanalyzer dex packages --defined-only "$apk" | awk '$1 == "C" {print
 entries=$(unzip -Z1 "$apk")
 echo "applicationId=$id"
 grep -Fqx "$base.MainActivity" <<< "$classes"
-grep -Fq 'android:usesCleartextTraffic="false"' <<< "$manifest"
-if grep -Eq 'android.permission.INTERNET|android.intent.action.VIEW' <<< "$manifest"; then
-    echo '发现网络权限或文件打开入口' >&2
-    exit 1
-fi
+python3 tools/mobile-android/reader/check-manifest.py "$mode" <<< "$manifest"
+grep -Fqx "$base.AgentKeys" <<< "$classes"
+keys=$(apkanalyzer dex code --class "$base.AgentKeys" "$apk")
+grep -Fqx '.method public constructor <init>(Lio/github/rene/chimera/debug/MainActivity;)V' <<< "$keys"
+grep -Fqx '.method public final perform(ILjava/lang/String;[B)[B' <<< "$keys"
 
 # 直接检查实际 APK 的 ARM64 库，防止误用上一种构建遗留的库。
 python3 - "$apk" "$mode" <<'PYTHON'
@@ -41,9 +41,14 @@ with zipfile.ZipFile(sys.argv[1]) as apk, tempfile.TemporaryDirectory() as tmp:
     new = 'Java_io_github_rene_chimera_debug_readerport_RuntimeFixture_register'
     if (old in exports) != chm or (new in exports) != (mode == 'runtime'):
         sys.exit('Rust 验收 JNI 导出与验收模式不符')
-    if mode == 'ordinary' and any('ChmNative' in name or 'RuntimeFixture' in name for name in exports):
+    if mode in ('ordinary', 'network') and any('ChmNative' in name or 'RuntimeFixture' in name for name in exports):
         sys.exit('普通 APK 混入测试宿主 JNI 导出')
     with path.open('rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as lib:
+        network = Path('tools/mobile-reader-host/fixtures/network/network.chm').read_bytes()
+        if not network.startswith(b'ITSF') or (lib.find(network) >= 0) != (mode == 'network'):
+            sys.exit('回环样本与验收模式不符')
+        if (lib.find(b'CHIMERA_NETWORK') >= 0) != (mode == 'network'):
+            sys.exit('回环测试入口与验收模式不符')
         for name, blob in samples.items():
             if (lib.find(blob) >= 0) != chm:
                 sys.exit('Rust 内嵌样本与验收模式不符 ' + name)
@@ -56,7 +61,7 @@ with zipfile.ZipFile(sys.argv[1]) as apk, tempfile.TemporaryDirectory() as tmp:
             if apk.read('assets/reader/' + name) != samples[name]:
                 sys.exit('CHM 与 A 层产物不符')
     count = sum(name.startswith('assets/reader/') for name in apk.namelist())
-    if count != {'ordinary': 3, 'reader': 6, 'chm': 5, 'runtime': 3}[mode]:
+    if count != {'ordinary': 3, 'network': 3, 'reader': 6, 'chm': 5, 'runtime': 3}[mode]:
         sys.exit('阅读 assets 数量与验收模式不符')
     for name in ['index.android.html', 'reader.js', 'reader.css']:
         if apk.read('assets/reader/' + name) != (Path('app/mobile-reader/www') / name).read_bytes():
@@ -99,7 +104,7 @@ case "$mode" in
             echo 'CHM 包检查通过，父页、Rust 内嵌 bridge 与两份固定 CHM 一致，无合成响应类和资源'
         fi
         ;;
-    ordinary)
+    ordinary|network)
         [[ $id == "$base" ]]
         for name in mobileport.AndroidPort mobileport.ReadingFlow composition.ReaderLayer; do
             grep -Fqx "$base.$name" <<< "$classes"
@@ -110,7 +115,7 @@ case "$mode" in
             echo '普通 APK 混入验收入口、类或资源' >&2
             exit 1
         fi
-        echo '普通 APK 检查通过，DEX 含原生阅读端口、宿主与布局，父页三文件一致，无验收入口或样本'
+        echo "$mode APK 检查通过，DEX 含 AgentKeys、原生阅读端口、宿主与布局，父页三文件一致"
         ;;
     *) exit 2 ;;
 esac

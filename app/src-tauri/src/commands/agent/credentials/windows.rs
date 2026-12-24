@@ -66,7 +66,13 @@ impl<V: Vault> Vault for Split<V> {
 }
 
 #[cfg(windows)]
+use native::CredentialManager;
+
+#[cfg(windows)]
 impl Vault for System {
+    fn present(&self, account: &str) -> ApiResult<bool> {
+        CredentialManager.present(account)
+    }
     fn get(&self, account: &str) -> ApiResult<Option<Secret>> {
         Split(CredentialManager).get(account)
     }
@@ -88,4 +94,98 @@ fn long_keys_roundtrip_replace_and_clear() {
     }
     vault.clear("demo").unwrap();
     assert!(vault.get("demo").unwrap().is_none());
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod native {
+    use super::*;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_NOT_FOUND, GetLastError},
+        Security::Credentials::{
+            CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
+            CredReadW, CredWriteW,
+        },
+    };
+
+    pub(super) struct CredentialManager;
+    fn target(account: &str) -> Vec<u16> {
+        format!("{account}.io.github.rene.chimera.agent")
+            .encode_utf16()
+            .chain([0])
+            .collect()
+    }
+
+    struct Record(*mut CREDENTIALW);
+    impl Drop for Record {
+        fn drop(&mut self) {
+            // SAFETY: 仅接管 CredReadW 成功返回的单块缓冲区。
+            unsafe { CredFree(self.0.cast()) }
+        }
+    }
+    fn lookup(account: &str) -> ApiResult<Option<Record>> {
+        let mut record = std::ptr::null_mut();
+        // SAFETY: 名称为零终止 UTF-16，输出指针在本次调用期间有效。
+        if unsafe { CredReadW(target(account).as_ptr(), CRED_TYPE_GENERIC, 0, &mut record) } == 0 {
+            // SAFETY: 立即读取同线程上的失败状态。
+            return if unsafe { GetLastError() } == ERROR_NOT_FOUND {
+                Ok(None)
+            } else {
+                Err(UNAVAILABLE)
+            };
+        }
+        if record.is_null() {
+            return Err(UNAVAILABLE);
+        }
+        Ok(Some(Record(record)))
+    }
+    impl Vault for CredentialManager {
+        fn present(&self, account: &str) -> ApiResult<bool> {
+            // Windows 通用凭据没有独立的存在性查询。只看返回状态，不访问 CredentialBlob。
+            Ok(lookup(account)?.is_some())
+        }
+        fn get(&self, account: &str) -> ApiResult<Option<Secret>> {
+            let Some(record) = lookup(account)? else {
+                return Ok(None);
+            };
+            // SAFETY: record 仍持有由系统填充的结构及其数据，切片不越过记录生存期。
+            let data = unsafe { &*record.0 };
+            let len = data.CredentialBlobSize as usize;
+            if len == 0 || len > PART + 1 || data.CredentialBlob.is_null() {
+                return Err(UNAVAILABLE);
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(data.CredentialBlob, len) };
+            Ok(Some(Secret::new(
+                std::str::from_utf8(bytes).map_err(|_| UNAVAILABLE)?.into(),
+            )))
+        }
+        fn set(&self, account: &str, value: &Secret) -> ApiResult<()> {
+            let mut name = target(account);
+            let mut bytes = Zeroizing::new(value.as_str().as_bytes().to_vec());
+            let item = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: name.as_mut_ptr(),
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                CredentialBlobSize: bytes.len() as u32,
+                CredentialBlob: bytes.as_mut_ptr(),
+                ..Default::default()
+            };
+            // SAFETY: 名称和凭据缓冲区都存活至同步写入返回。
+            if unsafe { CredWriteW(&item, 0) } == 0 {
+                Err(UNAVAILABLE)
+            } else {
+                Ok(())
+            }
+        }
+        fn clear(&self, account: &str) -> ApiResult<()> {
+            // SAFETY: 同步借用零终止的名称，失败时立即读取错误码。
+            if unsafe { CredDeleteW(target(account).as_ptr(), CRED_TYPE_GENERIC, 0) } != 0
+                || unsafe { GetLastError() } == ERROR_NOT_FOUND
+            {
+                Ok(())
+            } else {
+                Err(UNAVAILABLE)
+            }
+        }
+    }
 }

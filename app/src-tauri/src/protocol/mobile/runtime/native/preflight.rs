@@ -50,6 +50,7 @@ impl<P: Port> Runtime<Native<P>> {
             binding,
             Control::Init {
                 prefix: &prefix,
+                offline: crate::protocol::OFFLINE_SCRIPT,
                 text,
                 source: Source {
                     binding,

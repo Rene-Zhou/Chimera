@@ -77,6 +77,8 @@ pub struct Conversation {
     pub summary: Summary,
     /// 按序号升序排列。
     pub messages: Vec<Message>,
+    /// 传入下一次分页读取的排他上界，已读到首条时为空。
+    pub next_before: Option<i64>,
 }
 
 /// 追加消息的业务结果。
@@ -101,7 +103,52 @@ fn summary(row: &Row<'_>) -> Result<Summary> {
     })
 }
 
+/// 会话标题按 Unicode 标量计，拒绝空白和 NUL。
+pub fn valid_title(title: &str) -> bool {
+    !title.trim().is_empty() && !title.contains('\0') && title.chars().count() <= 200
+}
+
 impl Store {
+    /// 仅在已排除备份的本地目录打开问答历史数据库，不创建书库表。
+    pub fn open_history(path: &std::path::Path) -> Result<Self> {
+        let mut db = Connection::open(path).map_err(database_error)?;
+        let version: u32 = db
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .map_err(database_error)?;
+        if version > 1 {
+            return Err(StoreError::Database("不支持的历史库版本".into()));
+        }
+        db.pragma_update(None, "foreign_keys", true)
+            .map_err(database_error)?;
+        db.pragma_update(None, "journal_mode", "WAL")
+            .map_err(database_error)?;
+        db.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(database_error)?;
+        let tx = db.transaction().map_err(database_error)?;
+        tx.execute_batch(include_str!("migrations/history.sql"))
+            .map_err(database_error)?;
+        tx.pragma_update(None, "user_version", 1)
+            .map_err(database_error)?;
+        tx.commit().map_err(database_error)?;
+        Ok(Self {
+            connection: Some(std::sync::Mutex::new(db)),
+            read_only: false,
+        })
+    }
+
+    fn read_history<T: Default>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.read(|db| {
+            if !db
+                .table_exists(None, "conversations")
+                .map_err(database_error)?
+            {
+                return Ok(T::default());
+            }
+            let tx = db.unchecked_transaction().map_err(database_error)?;
+            query(&tx)
+        })
+    }
+
     fn read_agent<T: Default>(&self, query: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.read(|db| {
             if check_supported_version(db)? < 9 {
@@ -146,23 +193,35 @@ impl Store {
 
     /// 按创建顺序读取提供方。
     pub fn ai_providers(&self) -> Result<Vec<Provider>> {
+        Ok(self
+            .ai_provider_snapshots()?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+
+    /// 返回提供方和同一快照中的不可复用版本号。
+    pub fn ai_provider_snapshots(&self) -> Result<Vec<(Provider, String)>> {
         self.read_agent(|db| {
             let mut statement = db
                 .prepare(
-                    "SELECT id,name,endpoint,base_url,model,preset
+                    "SELECT id,name,endpoint,base_url,model,preset,revision
                  FROM ai_providers ORDER BY rowid",
                 )
                 .map_err(database_error)?;
             statement
                 .query_map([], |r| {
-                    Ok(Provider {
-                        id: r.get(0)?,
-                        name: r.get(1)?,
-                        endpoint: r.get(2)?,
-                        base_url: r.get(3)?,
-                        model: r.get(4)?,
-                        preset: r.get(5)?,
-                    })
+                    Ok((
+                        Provider {
+                            id: r.get(0)?,
+                            name: r.get(1)?,
+                            endpoint: r.get(2)?,
+                            base_url: r.get(3)?,
+                            model: r.get(4)?,
+                            preset: r.get(5)?,
+                        },
+                        r.get(6)?,
+                    ))
                 })
                 .map_err(database_error)?
                 .collect::<rusqlite::Result<_>>()
@@ -172,16 +231,40 @@ impl Store {
 
     /// 新建或替换提供方。调用方先处理旧地址的凭据。
     pub fn save_ai_provider(&self, p: &Provider) -> Result<()> {
+        self.save_ai_provider_revision(p).map(drop)
+    }
+
+    /// 原子限制提供方数目，目标改变时重新生成版本，返回提交后的版本。
+    pub fn save_ai_provider_revision(&self, p: &Provider) -> Result<String> {
+        if p.preset
+            .as_ref()
+            .is_some_and(|v| v.len() > 64 || !v.is_ascii())
+        {
+            return Err(StoreError::Format("预设无效".into()));
+        }
         self.write(|tx| {
-            tx.execute(
+            if tx
+                .query_row(
+                    "SELECT count(*)>=50 FROM ai_providers WHERE id<>?",
+                    [&p.id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(database_error)?
+            {
+                return Err(StoreError::Format("提供方已满".into()));
+            }
+            tx.query_row(
                 "INSERT INTO ai_providers(id,name,endpoint,base_url,model,preset)
                  VALUES (?1,?2,?3,?4,?5,?6)
                  ON CONFLICT(id) DO UPDATE SET name=?2,endpoint=?3,
-                 base_url=?4,model=?5,preset=?6",
+                 base_url=?4,model=?5,preset=?6,
+                 revision=CASE WHEN endpoint<>?3 OR base_url<>?4 OR model<>?5
+                               THEN lower(hex(randomblob(16))) ELSE revision END
+                 RETURNING revision",
                 params![p.id, p.name, p.endpoint, p.base_url, p.model, p.preset],
+                |row| row.get(0),
             )
-            .map_err(database_error)?;
-            Ok(())
+            .map_err(database_error)
         })
     }
 
@@ -194,9 +277,45 @@ impl Store {
         })
     }
 
+    /// 删除配置并登记待清理账号，进程中断也可重试。
+    pub fn retire_ai_provider(&self, id: &str, account: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM ai_providers WHERE id=?", [id])
+                .map_err(database_error)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO ai_pending_cleanup(account) VALUES(?)",
+                [account],
+            )
+            .map_err(database_error)?;
+            Ok(())
+        })
+    }
+
+    /// 返回仍需清理的凭据账号。
+    pub fn pending_credentials(&self) -> Result<Vec<String>> {
+        self.read_agent(|db| {
+            let mut stmt = db
+                .prepare("SELECT account FROM ai_pending_cleanup ORDER BY rowid")
+                .map_err(database_error)?;
+            stmt.query_map([], |r| r.get(0))
+                .map_err(database_error)?
+                .collect::<rusqlite::Result<_>>()
+                .map_err(database_error)
+        })
+    }
+
+    /// 只有在系统凭据已删除或确认不存在后才移除记录。
+    pub fn finish_credential_cleanup(&self, account: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM ai_pending_cleanup WHERE account=?", [account])
+                .map(drop)
+                .map_err(database_error)
+        })
+    }
+
     /// 返回最近更新的至多 200 个会话。
     pub fn conversations(&self) -> Result<Vec<Summary>> {
-        self.read_agent(|db| {
+        self.read_history(|db| {
             let mut statement = db
                 .prepare(
                     "SELECT id,title,scope,created_at,updated_at FROM conversations
@@ -220,6 +339,9 @@ impl Store {
         scope: Scope,
         now: i64,
     ) -> Result<Summary> {
+        if !valid_title(title) {
+            return Err(StoreError::Format("会话标题无效".into()));
+        }
         let encoded =
             serde_json::to_string(&scope).map_err(|_| StoreError::Format("会话范围无效".into()))?;
         self.write(|tx| {
@@ -241,7 +363,12 @@ impl Store {
 
     /// 在同一快照内读取摘要和消息。
     pub fn conversation(&self, id: &str) -> Result<Option<Conversation>> {
-        self.read_agent(|db| {
+        self.conversation_page(id, None)
+    }
+
+    /// 从最新一条或 before 前一条向前分页，至多读取 4 MiB，页内升序。
+    pub fn conversation_page(&self, id: &str, before: Option<i64>) -> Result<Option<Conversation>> {
+        self.read_history(|db| {
             let mut statement = db
                 .prepare(
                     "SELECT id,title,scope,created_at,updated_at FROM conversations WHERE id=?",
@@ -252,20 +379,37 @@ impl Store {
                 return Ok(None);
             };
             let summary = summary(row)?;
-            let mut statement = db
-                .prepare("SELECT seq,content FROM messages WHERE conversation=? ORDER BY seq")
+            let mut statement=db.prepare(
+                "SELECT seq,content FROM messages WHERE conversation=? AND seq<? ORDER BY seq DESC"
+            ).map_err(database_error)?;
+            let mut rows = statement
+                .query(params![id, before.unwrap_or(501)])
                 .map_err(database_error)?;
-            let messages = statement
-                .query_map([id], |r| {
-                    Ok(Message {
-                        seq: r.get(0)?,
-                        content: r.get(1)?,
-                    })
-                })
-                .map_err(database_error)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(database_error)?;
-            Ok(Some(Conversation { summary, messages }))
+            let mut messages = Vec::<Message>::new();
+            let mut remaining = 4 * 1024 * 1024;
+            let mut next_before = None;
+            while let Some(row) = rows.next().map_err(database_error)? {
+                let content = row
+                    .get_ref(1)
+                    .map_err(database_error)?
+                    .as_str()
+                    .map_err(|_| StoreError::Format("消息格式无效".into()))?;
+                if content.len() > remaining {
+                    next_before = messages.last().map(|m| m.seq);
+                    break;
+                }
+                remaining -= content.len();
+                messages.push(Message {
+                    seq: row.get(0).map_err(database_error)?,
+                    content: content.into(),
+                });
+            }
+            messages.reverse();
+            Ok(Some(Conversation {
+                summary,
+                messages,
+                next_before,
+            }))
         })
     }
 
@@ -277,17 +421,18 @@ impl Store {
             }
             let next = tx
                 .query_row(
-                    "SELECT 1+coalesce((SELECT max(seq) FROM messages WHERE conversation=?1),0)
+                    "SELECT 1+coalesce((SELECT max(seq) FROM messages WHERE conversation=?1),0),
+                        content_bytes
                  FROM conversations WHERE id=?1",
                     [id],
-                    |r| r.get::<_, i64>(0),
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
                 )
                 .optional()
                 .map_err(database_error)?;
-            let Some(next) = next else {
+            let Some((next, used)) = next else {
                 return Ok(Append::Missing);
             };
-            if next > 500 {
+            if next > 500 || used > 32 * 1024 * 1024 - content.len() as i64 {
                 return Ok(Append::Full);
             }
             tx.execute(
@@ -296,8 +441,8 @@ impl Store {
             )
             .map_err(database_error)?;
             tx.execute(
-                "UPDATE conversations SET updated_at=? WHERE id=?",
-                params![now, id],
+                "UPDATE conversations SET updated_at=?,content_bytes=? WHERE id=?",
+                params![now, used + content.len() as i64, id],
             )
             .map_err(database_error)?;
             Ok(Append::Saved(next))
@@ -306,6 +451,9 @@ impl Store {
 
     /// 改名，返回会话是否存在。
     pub fn rename_conversation(&self, id: &str, title: &str, now: i64) -> Result<bool> {
+        if !valid_title(title) {
+            return Err(StoreError::Format("会话标题无效".into()));
+        }
         self.write(|tx| {
             tx.execute(
                 "UPDATE conversations SET title=?,updated_at=? WHERE id=?",

@@ -1,4 +1,5 @@
 #import <Foundation/Foundation.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 #import <Security/Security.h>
 #import <TargetConditionals.h>
 
@@ -30,6 +31,17 @@ int32_t chimera_ai_key(int32_t op, const char *account, const uint8_t *input, si
             }
             return status == errSecSuccess ? 0 : -2;
         }
+        if (op == 4) {
+            query[(__bridge id)kSecReturnAttributes] = @YES;
+            LAContext *context = [LAContext new];
+            context.interactionNotAllowed = YES;
+            query[(__bridge id)kSecUseAuthenticationContext] = context;
+            CFTypeRef metadata = NULL;
+            OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &metadata);
+            if (metadata) CFRelease(metadata);
+            if (status == errSecItemNotFound) return -1;
+            return status == errSecSuccess ? 0 : -2;
+        }
         query[(__bridge id)kSecReturnData] = @YES;
         CFTypeRef result = NULL;
         OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
@@ -41,3 +53,13 @@ int32_t chimera_ai_key(int32_t op, const char *account, const uint8_t *input, si
         return (int32_t)data.length;
     }
 }
+
+#if TARGET_OS_IOS
+// 目录先排除备份，再创建数据库、WAL 和共享内存文件。
+int32_t chimera_exclude_history(const char *path) {
+    @autoreleasepool {
+        NSURL *url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path] isDirectory:YES];
+        return [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil] ? 1 : 0;
+    }
+}
+#endif

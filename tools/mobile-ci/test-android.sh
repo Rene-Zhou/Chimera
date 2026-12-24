@@ -4,12 +4,15 @@ set -euo pipefail
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 mkdir -p "$root/tools/mobile-ci"
-cp "$(dirname "$0")"/{android.sh,check-tests.py,maven-throttled.py} "$root/tools/mobile-ci/"
+cp "$(dirname "$0")"/{android.sh,check-tests.py,maven-throttled.py,test-manifest.py} "$root/tools/mobile-ci/"
 cp "$(dirname "$0")"/fixtures/{build,test}.txt "$root/"
+mkdir -p "$root/tools/mobile-android/reader"
+cp "$(dirname "$0")"/../mobile-android/reader/check-manifest.py "$root/tools/mobile-android/reader/"
 cd "$root"
 export JAVA_HOME_21_X64="$root/java" ANDROID_HOME="$root/sdk" TRACE="$root/trace"
 bin=$JAVA_HOME_21_X64/bin
 android=app/src-tauri/gen/android
+python3 tools/mobile-ci/test-manifest.py "$android/app/build/intermediates/merged_manifest"
 reports=$android/app/build/test-results/testArm64DebugUnitTest
 mkdir -p "$bin" "$reports" tools/mobile-android/reader app/ui/dist app/bridge/dist/_chimera
 for file in sdk/platforms/android-{36,37.0}/android.jar sdk/build-tools/{36,37}.0.0/aapt2 \
@@ -17,7 +20,7 @@ for file in sdk/platforms/android-{36,37.0}/android.jar sdk/build-tools/{36,37}.
   mkdir -p "$(dirname "$file")"
   echo 'Pkg.Revision = 28.2.13676358' > "$file"
 done
-for suite in AndroidBookFilesTest AndroidFileHostTest ReaderLayerTest; do
+for suite in AndroidBookFilesTest AndroidFileHostTest ReaderLayerTest ReaderMemoryTest; do
   echo "<testsuite name='$suite'><testcase name='ok'/></testsuite>" > "$reports/TEST-$suite.xml"
 done
 for cmd in java apkanalyzer rustup; do
@@ -29,7 +32,13 @@ echo license >> "$TRACE"
 echo "License not accepted" >&2
 exit 1
 EOF
-echo '[[ $* == ordinary ]] && echo apk >> "$TRACE"' > tools/mobile-android/reader/check-apk.sh
+cat > tools/mobile-android/reader/check-apk.sh <<'EOF'
+case "$1" in
+  ordinary) echo apk >> "$TRACE" ;;
+  network) echo probe-apk >> "$TRACE"; [[ $STEP != probe-apk ]] || exit 42 ;;
+  *) exit 1 ;;
+esac
+EOF
 cat > "$bin/unzip" <<'EOF'
 #!/bin/bash
 echo lib/arm64-v8a/libchimera_app_lib.so
@@ -42,6 +51,11 @@ cat > "$bin/pnpm" <<'EOF'
 #!/bin/bash
 set -eu
 if [[ ${0##*/} == pnpm ]]; then
+  if [[ $* == 'dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk --features reader-network-smoke' ]]; then
+    echo probe >> "$TRACE"
+    [[ $STEP != probe ]] || exit 42
+    exit 0
+  fi
   [[ $* == 'dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk' ]]
   step=build
   url=org/jetbrains/kotlin/kotlin-bom/2.4.21/kotlin-bom-2.4.21.pom
@@ -122,13 +136,15 @@ check() {
   fi
   count=$((count + 1))
 }
-check build real-recover 0 'build sleep 30 build apk test distribution'
+check build real-recover 0 'build sleep 30 build apk test distribution probe probe-apk'
 grep -Fq 'kotlin-gradle-plugins-bom-2.4.21.pom' log
-grep -Fq 'JVM 通过 3 项' log
-check test real-recover 0 'build apk test sleep 30 test distribution'
+grep -Fq 'JVM 通过 4 项' log
+check test real-recover 0 'build apk test sleep 30 test distribution probe probe-apk'
 grep -Fq 'nativeruntime-dist-compat-1.0.18.jar' log
-grep -Fq 'JVM 通过 3 项' log
+grep -Fq 'JVM 通过 4 项' log
 check distribution compile 42 'build apk test distribution'
+check probe compile 42 'build apk test distribution probe'
+check probe-apk compile 42 'build apk test distribution probe probe-apk'
 check build real-persistent 11 'build sleep 30 build sleep 60 build'
 check test real-persistent 11 'build apk test sleep 30 test sleep 60 test'
 echo '实际日志重放：首次限流后成功 2/2，持续限流后返回 11 共 2/2'
@@ -161,13 +177,13 @@ awk '/Received status/ && !seen++ { sub(/429 from server: Too Many Requests/, "4
 mv mixed.txt build.txt
 check build real-reject 9 build
 
-check build recover 0 'build sleep 30 build apk test distribution'
+check build recover 0 'build sleep 30 build apk test distribution probe probe-apk'
 grep -Fq 'kotlin-bom-2.4.21.pom' log
 grep -Fq 'attempt 2' log
-grep -Fq 'JVM 通过 3 项' log
-check test recover 0 'build apk test sleep 30 test distribution'
+grep -Fq 'JVM 通过 4 项' log
+check test recover 0 'build apk test sleep 30 test distribution probe probe-apk'
 grep -Fq 'nativeruntime-dist-compat-1.0.18.jar' log
-grep -Fq 'JVM 通过 3 项' log
+grep -Fq 'JVM 通过 4 项' log
 check test persistent 11 'build apk test sleep 30 test sleep 60 test'
 check test changed 42 'build apk test sleep 30 test'
 check test assertion 42 'build apk test'
