@@ -230,7 +230,7 @@ test.describe("问答栏", () => {
       const w = window as unknown as { __agentHandlers: Record<string, (a: object) => unknown> };
       w.__agentHandlers.ai_provider_save!({ id: "p1", provider: { name: "Example AI", endpoint: "chat", baseUrl: "http://10.0.0.2:8080/v1", model: "example-2" } });
     });
-    await m.finish(page, { status: "error", error: "provider_changed", requests: [m.request([m.excerpt()])] });
+    await m.finish(page, { status: "error", error: "provider_changed" });
     await expect(answer(page).getByRole("alert")).toContainText("地址、接口或模型已被修改，这次回答已终止");
     await expect(page.getByTestId("agent-new-dest")).toHaveText("新的去向：http://10.0.0.2:8080（example-2），以明文发送");
     await expect(page.getByTestId("agent-dest")).toHaveText("将以明文发往 10.0.0.2:8080");
@@ -293,7 +293,8 @@ test.describe("问答栏", () => {
     await openToc(page, "Tests", "Evil page");
     await expect(page.getByRole("tab", { name: "EVIL-OK" })).toBeVisible();
     const commands = (await h.ipc()).map((c) => c.command);
-    expect(commands.filter((c) => /^(ai_(?!config_get)|agent_|conversation)/.test(c))).toEqual([]);
+    // 只有主窗口自己预取的一次历史代次。
+    expect(commands.filter((c) => /^(ai_(?!config_get)|agent_|conversation)/.test(c))).toEqual(["conversations_list"]);
     expect(await m.runs(page)).toEqual([]);
   });
 });
@@ -407,6 +408,49 @@ test.describe("安全复审", () => {
     await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "conversation_append").length).toBe(2);
     await page.getByRole("button", { name: "历史对话" }).click();
     await expect(page.locator(".conv .t")).toHaveText(["新的问题"]);
+  });
+
+  test("读不到历史代次时说明原因，不能发送，重新读取后恢复", async ({ page }) => {
+    await page.addInitScript(() => Object.assign(window, { __failures: { conversations_list: "storage" } }));
+    await openPanel(page);
+    const note = page.getByTestId("agent-epoch-failed");
+    await expect(note).toContainText("暂时不能提问");
+    await box(page).fill("留着");
+    await expect(sendButton(page)).toBeDisabled();
+    await box(page).press("Enter");
+    await expect(box(page)).toHaveValue("留着");
+    expect(await m.runs(page)).toEqual([]);
+    await setGlobals(page, { __failures: {} });
+    await note.getByRole("button", { name: "重新读取" }).click();
+    await expect(note).toHaveCount(0);
+    await expect(box(page)).toBeFocused();
+    await box(page).press("Enter");
+    await m.waitForRun(page);
+    expect((await m.runs(page))[0]!.input.epoch).toBe("e1");
+  });
+
+  test("回答被拒绝保存：只说明这一轮，后续照常保存，重新打开后说明只留下提问", async ({ page }) => {
+    const h = await openPanel(page);
+    await page.evaluate(() => {
+      const { __agentHandlers: handlers } = window as unknown as { __agentHandlers: Record<string, (a: { content: string }) => unknown> };
+      const append = handlers.conversation_append!;
+      handlers.conversation_append = (a) => {
+        if (a.content.includes("不能保存")) throw { code: "invalid_input" };
+        return append(a);
+      };
+    });
+    await ask(page);
+    await m.finish(page, { text: "不能保存" });
+    await expect(page.getByTestId("agent-unsaved-round")).toHaveText("这一轮没有保存到本机，关闭后无法找回。");
+    await ask(page, "再问", 2);
+    await m.finish(page, { text: "好" });
+    await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "conversation_append").length).toBe(5);
+    await expect(page.getByTestId("agent-unsaved-round")).toHaveCount(1);
+    await page.getByRole("button", { name: "新对话" }).click();
+    await page.getByRole("button", { name: "历史对话" }).click();
+    await page.locator(".conv .o").click();
+    await expect(page.getByTestId("agent-answer").first()).toContainText("这条回答当时没有保存到本机");
+    await expect(answer(page)).toContainText("好");
   });
 
   test("附加内容的标题取自目录，不取书页上报的标题；凭证不进入选区", async ({ page }) => {

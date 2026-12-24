@@ -261,6 +261,8 @@ export const en = {
     noAnswer: "This question didn’t get an answer.",
     unreadable: "This message was saved by another version and can’t be shown.",
     unsaved: "This chat wasn’t saved on this device. It will be lost when you close it.",
+    unsavedRound: "This exchange wasn’t saved on this device. It will be lost when you close it.",
+    epochFailed: "Can’t read the chats on this device, so you can’t ask questions right now.",
     broken: { message: "This message can’t be displayed properly. Here is its plain text.", panel: "Something went wrong in Ask. Reading isn’t affected.", retry: "Show again" },
     unavailable: "Ask can’t run on this system, and nothing was sent. Reading still works. Try again after a system update.",
     uncited: "This answer doesn’t quote the book. Check it yourself.",
@@ -383,6 +385,7 @@ export const en = {
       http5xx: "The service had an error ({{status}}). Try again later.",
       http4xx: "The service rejected the request ({{status}}). Check the API type and model name.",
       unknown: "The answer didn’t finish. Try again.",
+      notSaved: "This answer wasn’t saved on this device. Only the question was kept.",
     },
     history: {
       title: "Chat history",

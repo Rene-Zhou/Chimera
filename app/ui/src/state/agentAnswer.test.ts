@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Answer, OutgoingRequest, SentExcerpt } from "../agent/types";
 import i18n from "../i18n";
-import { charCount, egressOf, emptyAnswer, errorKeys, explainError, historyOf, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel, withoutRequest } from "./agentAnswer";
+import { charCount, egressOf, emptyAnswer, errorKeys, explainError, historyOf, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel } from "./agentAnswer";
 
 const BOOK = "a".repeat(64);
 const ex = (text: string, patch: Partial<SentExcerpt> = {}): SentExcerpt => ({ book: BOOK, path: "/a.htm", title: "A", text, source: "read", ...patch });
@@ -15,19 +15,14 @@ describe("数据去向", () => {
     expect(charCount("📚")).toBe(1);
   });
 
-  it("没有请求，或 Rust 在发出前就拒绝时，不声称已发送", () => {
+  it("已发记录由运行时判定，不按错误码增删", () => {
     expect(egressOf(emptyAnswer)).toBeNull();
-    expect(egressOf(answer({ status: "error", error: "credential_missing", requests: [req([ex("x")])] }))).toBeNull();
-    expect(egressOf(answer({ status: "error", error: "network_error", httpStatus: 401, requests: [req([ex("x")])] }))?.chars).toBe(1);
-    expect(egressOf(answer({ status: "error", error: "provider_changed", requests: [req([]), req([ex("x")])] }))).toMatchObject({ requests: 1, chars: 0 });
-    // 结果不确定时按已发送说明。
-    expect(egressOf(answer({ status: "error", error: "timeout", requests: [req([ex("x")])] }))?.chars).toBe(1);
-  });
-
-  it("等待确认或被拒绝的请求从快照末尾去掉", () => {
-    const first = req([ex("a")]), held = req([ex("a"), ex("b")], [1]);
-    expect(withoutRequest(answer({ requests: [first, held] }), structuredClone(held)).requests).toEqual([first]);
-    expect(withoutRequest(answer({ requests: [first] }), held).requests).toEqual([first]);
+    for (const error of ["provider_changed", "confirmation_required", "credential_pending", "invalid_input", "timeout"] as const) {
+      const a = answer({ status: "error", error, requests: [req([ex("一"), ex("二")])] });
+      expect(egressOf(a)).toMatchObject({ requests: 1, chars: 2 });
+      const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
+      expect(back?.role === "assistant" && egressOf(back.answer)).toEqual(egressOf(a));
+    }
   });
 
   it("可选的 history 字段：缺少、为零或畸形时忽略，多次请求不累加，存取后保留", () => {
@@ -46,10 +41,6 @@ describe("数据去向", () => {
     expect(egressOf(a)?.history).toEqual({ messages: 0, chars: 0, omitted: 2 });
     const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
     expect(back?.role === "assistant" && egressOf(back.answer)?.history?.omitted).toBe(2);
-  });
-
-  it("Rust 要求确认或钥匙串未答复时，最后一个请求没有发出", () => {
-    for (const error of ["confirmation_required", "credential_pending"] as const) expect(egressOf(answer({ status: "error", error, requests: [req([ex("x")])] }))).toBeNull();
   });
 });
 

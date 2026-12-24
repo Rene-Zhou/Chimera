@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowUp, FileText, Plus, Square, TextSelect, TriangleAlert, X } from "lucide-react";
 import type { ContextItem } from "../../agent/types";
 import type { Provider } from "../../../../ipc/agent";
-import { attachedContext, availableContext, openConversationBook, pageKey, QUESTION_MAX, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent } from "../../state/agent";
+import { attachedContext, availableContext, openConversationBook, pageKey, prepareEpoch, QUESTION_MAX, requestAgentFocus, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent } from "../../state/agent";
 import { isExposed } from "../../state/aiConfig";
 import { useBooks } from "../../state/books";
 import { useLibrary } from "../../state/library";
@@ -52,6 +52,8 @@ export function Composer({ provider }: { provider: Provider }) {
   const running = useAgent((s) => s.running);
   const scope = useAgent((s) => s.scope);
   const bound = useAgent((s) => s.bound);
+  const epochReady = useAgent((s) => s.epoch !== null);
+  const epochFailed = useAgent((s) => s.epochFailed);
   const focusAt = useAgent((s) => s.focusAt);
   const dismissedPage = useAgent((s) => s.dismissedPage);
   const dismissedSelection = useAgent((s) => s.dismissedSelection);
@@ -120,6 +122,17 @@ export function Composer({ provider }: { provider: Provider }) {
   return (
     <div className="composer" data-testid="agent-composer">
       <KeyBanner provider={provider} />
+      {epochFailed && (
+        <div className="a-note" data-tone="danger" role="alert" data-testid="agent-epoch-failed">
+          <Icon icon={TriangleAlert} size="sm" />
+          <div>
+            <p>{t("agent.epochFailed")}</p>
+            <div className="acts">
+              <button className="btn" onClick={() => void prepareEpoch().then(() => { if (useAgent.getState().epoch !== null) requestAgentFocus(); })}>{t("agent.reload")}</button>
+            </div>
+          </div>
+        </div>
+      )}
       {boundBook && tab && tab.bookId !== boundBook && <p className="hint">{t("agent.book.other", { title: boundTitle })}</p>}
       {(attached.length > 0 || available.page) && (
         <div className="ctx-chips" role="group" aria-label={t("agent.context.label")}>
@@ -158,7 +171,7 @@ export function Composer({ provider }: { provider: Provider }) {
             <Icon icon={Square} size="sm" />
           </button>
         ) : (
-          <button className="send" aria-label={t("agent.send")} disabled={empty || target.state !== "ready"} onClick={send}>
+          <button className="send" aria-label={t("agent.send")} disabled={empty || !epochReady || target.state !== "ready"} onClick={send}>
             <Icon icon={ArrowUp} />
           </button>
         )}
