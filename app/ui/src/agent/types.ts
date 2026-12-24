@@ -2,7 +2,7 @@
  * WP5.0 问答运行时与界面之间的契约（docs/WP5_AGENT.md §5）。
  * 界面只依赖本文件，经 `await import("../agent/runtime")` 按需加载实现，AI SDK 不进入首屏包。
  */
-import type { AgentCitation, AgentErrorCode, AgentScope, Provider } from "../../../ipc/agent";
+import type { AgentCitation, AgentErrorCode, AgentScope, HistoryEpoch, Provider } from "../../../ipc/agent";
 import type { BookId } from "../../../ipc/commands";
 import type { Locator } from "../../../bridge/protocol";
 
@@ -64,6 +64,7 @@ export interface Answer {
   text: string;
   steps: ToolStep[];
   citations: Citation[];
+  /** 只含已发送或可能已发送的请求，由运行时唯一判定，界面不再增删。 */
   requests: OutgoingRequest[];
   /** 本回答依据的全部书，含所带历史的来源。作为后续历史时须一并授权。缺少此字段的旧回答不进入历史。 */
   sources?: BookId[];
@@ -83,6 +84,8 @@ export type StoredMessage =
 export interface AskInput {
   provider: Provider;
   scope: AgentScope;
+  /** 用户点击发送时已经持有的历史代次，不得在提问之后再查询。 */
+  epoch: HistoryEpoch;
   /** 界面语言，回答默认跟随提问语言。 */
   locale: string;
   history: StoredMessage[];

@@ -197,7 +197,8 @@ export interface AgentCommands {
   ai_key_set: { args: { id: ProviderId; revision: string; key: string }; result: null };
   ai_key_clear: { args: { id: ProviderId }; result: null };
 
-  /** 取得上游响应头后返回。同一窗口至多两个活动请求，超出返回 busy。 */
+  /** 正文确认已交付网络层，且取得上游响应头后才返回成功。上游提前响应而正文未交付时返回 stream_error。
+   * 同一窗口至多两个活动请求，超出返回 busy。 */
   ai_fetch_start: { args: { request: AiFetchStart }; result: AiFetchStarted };
   /** 长轮询。每个请求至多一个未完成的 poll。done 或出错后请求即释放。 */
   ai_fetch_poll: { args: { requestId: AiRequestId }; result: AiFetchChunk };
@@ -208,8 +209,9 @@ export interface AgentCommands {
    * 问答不得使用 search_status，后者保留启动时的快照。 */
   agent_search_status: { args: { scope: AgentScope; job: SearchJobId }; result: SearchStatus };
   /** 签发本轮授权，绑定会话对象或此刻的书库登记版本。移出后重新加入的书不属于旧授权。
-   * books 为历史回答的来源。同一窗口保留最近 8 个授权，更早的失效。 */
-  agent_grant_open: { args: { scope: AgentScope; books: BookId[] }; result: AgentGrant };
+   * books 为历史回答的来源。同一窗口保留最近 8 个授权，更早的失效。
+   * epoch 为提问开始时已知的历史代次，不符返回 history_cleared。清空历史使全部授权失效并取消活动请求。 */
+  agent_grant_open: { args: { scope: AgentScope; books: BookId[]; epoch: HistoryEpoch }; result: AgentGrant };
   /** 全部书仍在范围内才成功，否则返回 not_found 或 session_closed。
    * 只用于在弹出确认框前尽早失败，不能代替 ai_fetch_start 的复核。 */
   agent_scope_check: { args: { scope: AgentScope; books: BookId[] }; result: null };
