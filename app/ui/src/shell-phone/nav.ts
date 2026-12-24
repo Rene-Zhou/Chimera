@@ -13,7 +13,8 @@ import { create } from "zustand";
 import { goHistory } from "../reader";
 import { closeFind, matchesFindSource, useFind } from "../reader/find";
 import { peekHistory } from "../reader/history";
-import { notifyReaderChanged } from "../state/readerHooks";
+import { setAgentView, useAgent } from "../state/agent";
+import { notifyReaderChanged, useReaderSignal } from "../state/readerHooks";
 import { useRecent } from "../state/recent";
 import { currentShell } from "../state/shell";
 import { activeTab, tabById, useTabs } from "../state/tabs";
@@ -29,7 +30,9 @@ export type Screen =
   | { kind: "bookmarks"; book: string }
   | { kind: "reader" }
   /** 模态整页：最近页面。 */
-  | { kind: "recent" };
+  | { kind: "recent" }
+  /** 模态整页：问答。对话内容在 state/agent.ts，与宽屏问答栏共用。 */
+  | { kind: "agent" };
 
 export type ScreenKind = Screen["kind"];
 
@@ -68,9 +71,18 @@ export interface PhoneNavState {
   visited: VisitedContext[];
   /** 阅读页界面（顶栏、底部工具栏）显示中；false 为沉浸模式。 */
   chrome: boolean;
+  /** 从问答点引用进入阅读页时的落点。仍停在这里时，返回先回到对话。 */
+  fromChat: ChatOrigin | null;
 }
 
-export const MODAL_SCREENS: ReadonlySet<ScreenKind> = new Set(["recent"]);
+/** 引用落点：标签、会话与当时的历史位置。 */
+export interface ChatOrigin {
+  tabId: string;
+  session: string;
+  index: number;
+}
+
+export const MODAL_SCREENS: ReadonlySet<ScreenKind> = new Set(["recent", "agent"]);
 
 let ids = 0;
 let openSeq = 0;
@@ -87,6 +99,7 @@ export const usePhoneNav = create<PhoneNavState>(() => ({
   trail: [],
   visited: [],
   chrome: true,
+  fromChat: null,
 }));
 
 function addVisited(list: readonly VisitedContext[], item: VisitedContext): VisitedContext[] {
@@ -142,23 +155,26 @@ export function topScreen(stack: readonly StackEntry[]): Screen {
   return stack[stack.length - 1]!.screen;
 }
 
-export type BackDecision = "sheet" | "find" | "history" | "trail" | "pop" | "exit";
+export type BackDecision = "sheet" | "find" | "chat" | "history" | "trail" | "pop" | "exit";
 
 /**
  * 系统返回与正文右滑的统一决策（DESIGN §5.3 返回规则表）：
  * 底部弹出层最优先；盖在阅读页之上的整页先退回阅读页（不绕过顶层去关底下的页内查找）；
- * 阅读页在栈顶时先关页内查找，再退阅读历史、回到上一阅读上下文，最后回上一层；书库首页交给系统。
+ * 阅读页在栈顶时先关页内查找；刚从问答点引用进来的先回到对话；再退阅读历史、回到上一阅读上下文，最后回上一层；
+ * 书库首页交给系统。
  */
 export function backDecision(
   s: Pick<PhoneNavState, "stack" | "sheet" | "trail">,
   canHistoryBack: boolean,
   canTrailBack: boolean,
   findOpen = false,
+  chatBack = false,
 ): BackDecision {
   if (s.sheet) return "sheet";
   const top = topScreen(s.stack);
   if (top.kind === "reader") {
     if (findOpen) return "find";
+    if (chatBack) return "chat";
     if (canHistoryBack) return "history";
     if (canTrailBack) return "trail";
   }
@@ -202,7 +218,7 @@ function withStack(stack: StackEntry[]): Partial<PhoneNavState> {
     stack,
     epoch: s.epoch + 1,
     sheet: null,
-    ...(hasReader ? {} : { trail: [], visited: [] }),
+    ...(hasReader ? {} : { trail: [], visited: [], fromChat: null }),
   };
 }
 
@@ -265,7 +281,7 @@ export function resetStack(screens: Screen[], trail: ReaderContext[] = []) {
   const s = usePhoneNav.getState();
   openSeq += 1;
   const visited = trail.map(({ tabId, session }) => ({ tabId, session }));
-  set({ stack: screens.map(entry), epoch: s.epoch + 1, sheet: null, trail, visited, chrome: true });
+  set({ stack: screens.map(entry), epoch: s.epoch + 1, sheet: null, trail, visited, chrome: true, fromChat: null });
 }
 
 export function openSheet(sheet: Sheet | null) {
@@ -332,12 +348,15 @@ export function phoneBack(): boolean {
   const tab = activeTab();
   const find = useFind.getState();
   const findOpen = Boolean(find.open && matchesFindSource(find.source, tab));
-  switch (backDecision(s, canReaderBack(), prev !== null, findOpen)) {
+  switch (backDecision(s, canReaderBack(), prev !== null, findOpen, chatOriginCurrent())) {
     case "sheet":
       openSheet(null);
       return true;
     case "find":
       closeFind();
+      return true;
+    case "chat":
+      returnToChat();
       return true;
     case "history":
       return tab ? goHistory(tab.id, -1) : false;
@@ -345,10 +364,61 @@ export function phoneBack(): boolean {
       backToContext(prev!);
       return true;
     case "pop":
+      // 问答的历史列表先回到对话。
+      if (topScreen(s.stack).kind === "agent" && useAgent.getState().view === "history") {
+        setAgentView("chat");
+        return true;
+      }
       return navUp();
     case "exit":
       return false;
   }
+}
+
+// ───────────── 从问答进入阅读页 ─────────────
+
+/** 阅读页仍停在引用落点上。 */
+export function chatOriginCurrent(): boolean {
+  const { fromChat } = usePhoneNav.getState();
+  const tab = activeTab();
+  return Boolean(fromChat && tab && tab.id === fromChat.tabId && tab.session === fromChat.session && historyIndexOf(tab.id, tab.session) === fromChat.index);
+}
+
+/** 引用已在阅读页打开：移除下面的问答页，记下落点，由“返回对话”回去。 */
+export function markFromChat() {
+  const s = usePhoneNav.getState();
+  const tab = activeTab();
+  if (!tab || topScreen(s.stack).kind !== "reader") return;
+  set({
+    ...withStack(s.stack.filter((e) => e.screen.kind !== "agent")),
+    fromChat: { tabId: tab.id, session: tab.session, index: historyIndexOf(tab.id, tab.session) },
+  });
+}
+
+/** 回到对话。引用跳转留下的阅读历史保留。 */
+export function returnToChat() {
+  set({ fromChat: null });
+  push({ kind: "agent" });
+}
+
+/** 打开问答整页。已在最上层时不重复打开。 */
+export function openChat() {
+  if (topScreen(usePhoneNav.getState().stack).kind === "agent") return;
+  set({ fromChat: null });
+  push({ kind: "agent" });
+}
+
+/** 用户又打开了别的页面：落点作废，返回恢复平常的规则。返回注销函数。 */
+export function watchChatOrigin(): () => void {
+  const check = () => {
+    if (usePhoneNav.getState().fromChat && !chatOriginCurrent()) set({ fromChat: null });
+  };
+  const offTabs = useTabs.subscribe(check);
+  const offReader = useReaderSignal.subscribe(check);
+  return () => {
+    offTabs();
+    offReader();
+  };
 }
 
 /** 正文左滑：阅读历史前进。 */
@@ -447,5 +517,5 @@ export function resetPhoneNav() {
   ids = 0;
   openSeq = 0;
   restoringContext = false;
-  usePhoneNav.setState({ stack: [entry({ kind: "library" })], epoch: 0, sheet: null, trail: [], visited: [], chrome: true });
+  usePhoneNav.setState({ stack: [entry({ kind: "library" })], epoch: 0, sheet: null, trail: [], visited: [], chrome: true, fromChat: null });
 }

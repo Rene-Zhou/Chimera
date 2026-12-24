@@ -16,18 +16,20 @@ import { nativeReader, useCanCover } from "../reader/surface";
 import { setSwipeOverride } from "../reader/swipe";
 import { setThemeLayout, usePageVars } from "../reader/theme";
 import { onExternalOpen } from "../state/actions";
+import { newConversation, setAgentShell } from "../state/agent";
 import { setCrossBookHandler } from "../state/contentHost";
 import { setShortcutRouter, type ShellAction } from "../state/shortcuts";
 import { useSearch } from "../state/search";
 import { activeTab } from "../state/tabs";
 import { useUi } from "../state/ui";
+import { AgentScreen } from "./AgentScreen";
 import { BookmarksScreen } from "./BookmarksScreen";
 import { BookScreen } from "./BookScreen";
-import { capturePhoneCrossBookGuard, enterPhone, handlePhoneCrossBook, leavePhone, showExternallyOpened, tocScreenForReading } from "./flows";
+import { capturePhoneCrossBookGuard, enterPhone, handlePhoneCrossBook, leavePhone, phoneAgentShell, showExternallyOpened, tocScreenForReading } from "./flows";
 import { phoneSwipe } from "./gestures";
 import { IndexScreen } from "./IndexScreen";
 import { LibraryScreen } from "./LibraryScreen";
-import { MODAL_SCREENS, phoneBack, phoneForward, popTo, push, topScreen, usePhoneNav, watchReaderContext, type StackEntry } from "./nav";
+import { MODAL_SCREENS, navUp, openChat, phoneBack, phoneForward, popTo, push, topScreen, usePhoneNav, watchChatOrigin, watchReaderContext, type StackEntry } from "./nav";
 import { ReaderScreen } from "./ReaderScreen";
 import { RecentScreen } from "./RecentScreen";
 import { SearchScreen } from "./SearchScreen";
@@ -140,8 +142,15 @@ function routeShortcut(action: ShellAction): boolean {
     case "view.library":
       popTo(0);
       return true;
-    case "sidebar.toggle":
     case "agent.toggle":
+      if (topScreen(usePhoneNav.getState().stack).kind === "agent") navUp();
+      else openChat();
+      return true;
+    case "agent.new":
+      openChat();
+      newConversation();
+      return true;
+    case "sidebar.toggle":
     case "focus.toggle":
     case "tab.new":
     case "tab.close":
@@ -163,12 +172,15 @@ export function PhoneShell() {
     return () => leavePhone();
   }, []);
   useEffect(() => watchReaderContext(), []);
+  useEffect(() => watchChatOrigin(), []);
   useEffect(() => {
+    setAgentShell(phoneAgentShell);
     setSwipeOverride(phoneSwipe);
     setShortcutRouter(routeShortcut);
     setCrossBookHandler(handlePhoneCrossBook, capturePhoneCrossBookGuard);
     onExternalOpen(showExternallyOpened);
     return () => {
+      setAgentShell(null);
       setSwipeOverride(null);
       setShortcutRouter(null);
       setCrossBookHandler(null);
@@ -241,7 +253,7 @@ function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; 
       tabIndex={-1}
       aria-modal={MODAL_SCREENS.has(s.kind) && live ? true : undefined}
       role={MODAL_SCREENS.has(s.kind) ? "dialog" : undefined}
-      aria-labelledby={s.kind === "recent" ? "ph-recent-title" : undefined}
+      aria-labelledby={s.kind === "recent" ? "ph-recent-title" : s.kind === "agent" ? "ph-agent-title" : undefined}
       data-testid={`phone-${s.kind}`}
       style={{ zIndex: z, visibility: waiting ? "hidden" : undefined }}
     >
@@ -253,6 +265,7 @@ function ScreenHost({ entry, pos, z, occluded }: { entry: StackEntry; pos: Pos; 
       {s.kind === "bookmarks" && <BookmarksScreen entry={entry} book={s.book} />}
       {s.kind === "reader" && <ReaderScreen entry={entry} />}
       {s.kind === "recent" && <RecentScreen entry={entry} />}
+      {s.kind === "agent" && <AgentScreen />}
     </section>
   );
 }

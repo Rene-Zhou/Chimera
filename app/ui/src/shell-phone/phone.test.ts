@@ -182,6 +182,10 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, false)).toBe("history");
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, true, false)).toBe("trail");
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, false, false)).toBe("pop");
+    // 刚从问答点引用进来：页内查找之后、阅读历史之前，先回到对话
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, true, true)).toBe("find");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, false, true)).toBe("chat");
+    expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true, false, true)).toBe("pop");
     // 盖在阅读页上的整页直接回上一层，不绕过顶层关底下的页内查找
     expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true, true)).toBe("pop");
     // 书库首页交给系统

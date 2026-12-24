@@ -7,6 +7,7 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { CommandPalette } from "../components/CommandPalette";
 import { KlinkDialog } from "../components/KlinkDialog";
+import { ConfirmSend } from "../components/agent/ConfirmSend";
 import { SettingsDialog } from "../components/SettingsDialog";
 import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
@@ -16,6 +17,8 @@ import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from 
 import { installReader, startReader } from "../reader";
 import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
+import { syncConversations, useAgent, watchAgentConfig } from "../state/agent";
+import { loadAiConfig, refreshAiConfig } from "../state/aiConfig";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
 import { effectiveScheme, flushSettings, refreshPreferences, useSettings } from "../state/settings";
@@ -44,6 +47,8 @@ function useBootstrap() {
       notify(t("errors.noBackend"), "info");
       return;
     }
+    // 问答配置独立读取。失败时只影响问答，不影响阅读。
+    void loadAiConfig();
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
@@ -147,11 +152,13 @@ function useGlobalOccluders() {
   const klink = useUi((s) => s.klink !== null);
   const overlay = useLayout((s) => s.overlay);
   const v1 = useV1Import((s) => s.open);
+  const confirm = useAgent((s) => s.confirm !== null);
   const shell = useShell((s) => s.shell);
   useOccluder("app.settings", settings ? "dialog" : null);
   useOccluder("app.palette", palette ? "palette" : null);
   useOccluder("app.klink", klink ? "dialog" : null);
   useOccluder("app.v1import", v1 ? "dialog" : null);
+  useOccluder("app.agentConfirm", confirm ? "dialog" : null);
   useOccluder("wide.overlay", shell === "wide" && overlay ? "panel" : null);
 }
 
@@ -164,6 +171,7 @@ function ReaderApp() {
   useGlobalOccluders();
   const shell = useShellSelection();
   useEffect(installNativeReader, []);
+  useEffect(() => watchAgentConfig(), []);
   const canCover = useCanCover();
   // 阅读区域可见时由阅读容器在正文位置提示，这里只在书库、主页等界面保留入口。
   const surfaceVisible = useReadingSurface((s) => s.visible);
@@ -189,6 +197,7 @@ function ReaderApp() {
         <SettingsDialog />
         <KlinkDialog />
         <V1ImportDialog />
+        <ConfirmSend />
       </>}
       <Toast />
     </>
@@ -199,7 +208,7 @@ function PreferencesApp() {
   const loaded = useSettings((s) => s.loaded);
   useEffect(() => {
     const choose = (section: unknown) => {
-      if (section === "general" || section === "appearance" || section === "keys") {
+      if (section === "general" || section === "appearance" || section === "agent" || section === "keys") {
         if (section !== "appearance" && useSettings.getState().draft) cancelDraft();
         useUi.getState().set({ settings: section });
       }
@@ -234,10 +243,16 @@ export function App() {
   const preferences = window.chimeraMacWindow === "preferences";
   useEffect(() => {
     if (!window.chimeraMacWindow) return;
-    window.addEventListener("chimera-preferences", refreshPreferences);
+    // 另一个窗口改了设置、问答配置或清空了会话。
+    const changed = () => {
+      void refreshPreferences();
+      void refreshAiConfig();
+      if (!preferences) void syncConversations();
+    };
+    window.addEventListener("chimera-preferences", changed);
     if (!preferences) window.addEventListener("chimera-import", openV1Import);
     return () => {
-      window.removeEventListener("chimera-preferences", refreshPreferences);
+      window.removeEventListener("chimera-preferences", changed);
       window.removeEventListener("chimera-import", openV1Import);
     };
   }, [preferences]);

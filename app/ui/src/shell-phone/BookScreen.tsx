@@ -1,10 +1,10 @@
 /**
  * 书籍主页（DESIGN §5.3）：书脊色页头（封面、书名、目录项数、关键词数）、“搜本书”大输入框、“继续阅读”主按钮、
- * 关键词与书签入口、整页一级目录（层层进入，不用抽屉）。
+ * 关键词、书签与问答入口、整页一级目录（层层进入，不用抽屉）。
  */
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { BookA, BookOpen, Bookmark, ChevronRight, Ellipsis, Search } from "lucide-react";
+import { BookA, BookOpen, Bookmark, ChevronRight, Ellipsis, MessageCircleQuestionMark, Search } from "lucide-react";
 import type { Locator } from "../../../bridge/protocol";
 import { Cover } from "../components/Cover";
 import { Icon } from "../components/Icon";
@@ -129,6 +129,10 @@ export function BookScreen({ entry, book }: { entry: StackEntry; book: string })
                 {t("phone.book.bookmarks")}
                 {marks && <small>{marks.length}</small>}
               </span>
+            </button>
+            <button className="ph-tile" disabled={!tab} onClick={() => void openBookSection(book, "agent", entry.id)}>
+              <Icon icon={MessageCircleQuestionMark} />
+              <span className="t">{t("agent.title")}</span>
             </button>
           </div>
           <div className="ph-sect">

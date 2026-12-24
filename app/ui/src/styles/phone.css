@@ -170,7 +170,7 @@
   .ph-cta:disabled { background: var(--ch-bg-active); color: var(--ch-fg-subtle); }
   .ph-cta .k { font-weight: 600; font-size: 16px; white-space: nowrap; }
   .ph-cta .w { flex: 1; min-width: 0; font-size: 14px; opacity: .85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .ph-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 12px 16px 0; }
+  .ph-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 12px 16px 0; }
   .ph-tile { display: grid; gap: 6px; padding: 12px; border-radius: 14px; background: var(--ch-bg-surface); text-align: left; color: var(--ch-fg); min-height: 64px; }
   .ph-tile:active { background: var(--ch-bg-hover); }
   .ph-tile .i { color: var(--ch-accent); }
@@ -312,6 +312,67 @@
   .ph-notice[data-tone="danger"] { background: var(--ch-danger-soft); }
   .ph-notice[data-tone="info"] { background: var(--ch-bg-elevated); }
   .ph-notice .t { flex: 1; min-width: 0; }
+
+  /* ── 问答（内容结构见 app.css） ───────────────────────────────── */
+  .ph-modal-top .r { display: flex; align-items: center; }
+  .phone .agent-scroll { padding: 0 calc(16px + var(--ph-safe-right)) 16px calc(16px + var(--ph-safe-left)); -webkit-overflow-scrolling: touch; }
+  .phone .msg-u { margin: 14px 0 14px 40px; padding: 10px 14px; border: 0; border-radius: 18px 18px 6px 18px; background: var(--ch-accent); color: var(--ch-fg-on-accent); font-size: 16px; line-height: 1.55; }
+  .phone .msg-u .c { font-size: 13px; color: inherit; opacity: .85; }
+  .phone .step, .phone .steps-more { font-size: 13px; }
+  .phone .step .i { width: 14px; height: 14px; }
+  .phone .steps-more summary { min-height: 32px; }
+  .phone .answer { font-size: 16px; }
+  .phone .answer table { font-size: 15px; }
+  .phone .cite-n { position: relative; min-width: 22px; height: 22px; padding: 0 5px; margin: 0 2px; border-radius: 5px; font-size: 12px; }
+  /* 触摸范围大于可见的小方块。 */
+  .phone .answer .cite-n::after { content: ""; position: absolute; inset: -9px -8px; }
+  .phone .card { padding: 12px 14px; border-radius: 14px; }
+  .phone .card .h { font-size: 13px; }
+  .phone .card .q { font-size: 15px; }
+  .phone .egress { font-size: 12px; }
+  .phone .egress button { min-height: 32px; padding: 0 6px; }
+  .phone .egress-detail { font-size: 13px; border-radius: 14px; padding: 12px 14px; }
+  .phone .excerpts summary { padding: 8px 0; }
+  .phone .excerpts .x { font-size: 14px; }
+  .phone .a-note { border-radius: 14px; padding: 12px 14px; font-size: 14px; }
+  .phone .agent .btn { height: 40px; padding: 0 16px; border-radius: 12px; font-size: 15px; }
+  .phone .agent .acts.quiet .btn { height: 36px; font-size: 14px; margin-left: -16px; }
+  .phone .agent .hint { font-size: 13px; }
+  .phone .to-end { width: 40px; height: 40px; }
+  .phone .composer { padding: 8px calc(12px + var(--ph-safe-right)) calc(var(--ph-safe-bottom) + 10px) calc(12px + var(--ph-safe-left)); }
+  .phone .ctx-chip { height: 32px; padding: 0 2px 0 10px; border-radius: 16px; font-size: 13px; }
+  .phone .ctx-chip .ibtn { width: 32px; height: 32px; }
+  .phone .ctx-chip.add { padding-right: 12px; }
+  .phone .cbox { padding: 6px 6px 6px 14px; border-radius: 22px; }
+  .phone .cbox textarea { font-size: 16px; line-height: 24px; min-height: 36px; max-height: 144px; padding: 6px 0; }
+  .phone .send { width: 36px; height: 36px; }
+  .phone .cbar { font-size: 13px; }
+  .phone .cbar .scope button { height: 34px; padding: 0 12px; border-radius: 17px; }
+  .phone .conv { min-height: 56px; }
+  .phone .conv .o { padding: 10px 6px; }
+  .phone .conv .t { font-size: 16px; }
+  .phone .conv .p { font-size: 13px; }
+  .phone .conv .ibtn { width: 44px; height: 44px; }
+  .phone .conv .txt { height: 40px; font-size: 16px; }
+  .phone .agent-empty h3 { font-size: 18px; }
+  .phone .agent-empty :is(p, li) { font-size: 15px; }
+
+  .ph-chatback {
+    position: absolute; z-index: 7; left: 50%; bottom: calc(var(--ph-safe-bottom) + var(--ph-bar-h) + 14px); transform: translateX(-50%);
+    height: 44px; padding: 0 18px 0 10px; border-radius: 22px; display: flex; align-items: center; gap: 4px; white-space: nowrap;
+    background: var(--ch-accent); color: var(--ch-fg-on-accent); font-size: 15px; font-weight: 600; box-shadow: var(--ch-shadow-popover);
+    transition: bottom var(--ch-dur-base) var(--ch-ease-standard);
+  }
+  .ph-reader[data-chrome="false"] .ph-chatback { bottom: calc(var(--ph-safe-bottom) + 40px); }
+  .ph-chatback[data-at-end="true"], .ph-reader[data-chrome="false"] .ph-chatback[data-at-end="true"] { bottom: calc(var(--ph-safe-bottom) + var(--ph-bar-h) + var(--ph-endnav-h) + 10px); }
+  .phone[data-native] .ph-chatback { transition: none; }
+
+  /* 设置中的问答页与发送确认：触摸尺寸。 */
+  :root[data-shell="phone"] .dbody :is(.btn, .key-form .txt, .provider-form .txt), :root[data-shell="phone"] .send-confirm .btn { height: 44px; font-size: 16px; }
+  :root[data-shell="phone"] .dbody :is(.key-status, .provider) .btn { font-size: 15px; }
+  :root[data-shell="phone"] .choices button { min-height: 48px; }
+  :root[data-shell="phone"] .provider .ibtn { width: 44px; height: 44px; }
+  :root[data-shell="phone"] .provider .pick { min-height: 44px; }
 
   /* ── 最近页面 ─────────────────────────────────────────────────── */
   .ph-modal-top { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; height: calc(var(--ph-safe-top) + 52px); padding: var(--ph-safe-top) calc(4px + var(--ph-safe-right)) 0 calc(16px + var(--ph-safe-left)); }

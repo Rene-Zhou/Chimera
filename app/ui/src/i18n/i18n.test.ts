@@ -30,12 +30,13 @@ describe("i18n", () => {
 describe("i18n 动态键", () => {
   it("拼接生成的键都存在", async () => {
     const { SHORTCUTS } = await import("../state/shortcuts");
+    const { errorKeys } = await import("../state/agentAnswer");
     const { presetSchemeIds, readingSchemeIds } = await import("../design");
     const zh = new Set(keys(zhCN).map(strip));
     const enKeys = new Set(keys(en).map(strip));
     const dynamic = [
       ...SHORTCUTS.map((s) => `actions.${s.action}`),
-      ...["general", "appearance", "keys"].map((s) => `settings.nav.${s}`),
+      ...["general", "appearance", "agent", "keys"].map((s) => `settings.nav.${s}`),
       ...["system", "light", "dark"].map((s) => `theme.${s}`),
       ...["toc", "search", "index", "bookmarks", "library"].map((s) => `views.${s}`),
       ...presetSchemeIds.map((id) => `schemes.${id}.name`),
@@ -43,6 +44,15 @@ describe("i18n 动态键", () => {
       ...["background", "text", "accent", "link"].map((s) => `editor.seed.${s}`),
       ...["text", "muted", "accent", "link", "onAccent"].map((s) => `editor.check.${s}`),
       ...["book", "chapter", "library"].map((s) => `search.scope.${s}`),
+      ...errorKeys.map((k) => `agent.error.${k}`),
+      ...["step_limit", "length", "cancelled", "declined"].map((s) => `agent.status.${s}`),
+      ...["search", "read", "toc", "cite", "open"].map((s) => `agent.step.${s}`),
+      ...["context", "search", "read", "toc"].map((s) => `agent.source.${s}`),
+      ...["chat", "responses", "messages"].map((s) => `agent.endpoint.${s}`),
+      ...["name", "baseUrl", "model"].map((s) => `agent.form.${s}`),
+      ...["book", "library"].map((s) => `agent.scope.${s}`),
+      ...["disabled", "unconfigured"].map((s) => `agent.setup.${s}`),
+      ...["hostChanged", "gone", "unavailable", "failed"].map((s) => `agent.key.error.${s}`),
       "klink.title",
       "klink.titleAlink",
     ];

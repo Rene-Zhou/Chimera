@@ -9,6 +9,7 @@ import { dismissPopup } from "../reader/surface";
 import { goHistory } from "../reader";
 import { closeFind, useFind } from "../reader/find";
 import { closeV1Import, useV1Import } from "../reader/v1Import";
+import { useAgent } from "../state/agent";
 import { closeOverlayPanel, setFocus, useLayout } from "../state/layout";
 import { hooksCanGo } from "../state/readerHooks";
 import { cancelDraft } from "../state/schemeDraft";
@@ -19,6 +20,12 @@ import { useUi } from "../state/ui";
 import { phoneBack } from "../shell-phone/nav";
 
 export function systemBack(): boolean {
+  // 返回等于拒绝发送。
+  const confirm = useAgent.getState().confirm;
+  if (confirm) {
+    confirm.answer(false);
+    return true;
+  }
   const ui = useUi.getState();
   if (ui.palette) {
     ui.set({ palette: false });

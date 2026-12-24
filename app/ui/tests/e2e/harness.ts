@@ -300,6 +300,8 @@ function mockIpc(data: {
     return { schema_version: 1, groups, unavailable_books: [] };
   };
   const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
+    // 问答默认停用。需要问答的测试先用 agentMock.ts 登记完整的替身。
+    ...(!w.__agentHandlers && { ai_config_get: () => ({ schema_version: 1, enabled: false, activeProvider: null, confirmBeforeSend: false, providers: [] }) }),
     settings_get: () => settings,
     settings_merge: (a) => {
       Object.assign(settings, a.patch);
@@ -485,8 +487,9 @@ function mockIpc(data: {
     if (command.startsWith("reader_") && typeof w.__nativeInvoke === "function") {
       return w.__nativeInvoke(command, structuredClone(args.request));
     }
-    if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args });
-    const h = handlers[command];
+    // API Key 不进入记录，测试失败的输出中也不会出现。
+    if (command !== "take_open_requests" && command !== "search_status") log.push({ command, args: command === "ai_key_set" ? { ...args, key: "[redacted]" } : args });
+    const h = handlers[command] ?? (w.__agentHandlers as typeof handlers | undefined)?.[command];
     if (!h) throw { code: "internal" };
     if (command === "open_book" && w.__holdOpen) await w.__holdOpen;
     if (command === "library_add" && w.__holdRegistration) await w.__holdRegistration;

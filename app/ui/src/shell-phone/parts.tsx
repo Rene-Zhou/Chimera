@@ -60,6 +60,8 @@ export function useScreenLabel(screen: Screen | undefined): string {
       return pageTitle || t("phone.nav.reading");
     case "recent":
       return t("phone.recent.title");
+    case "agent":
+      return t("agent.title");
   }
 }
 
