@@ -1,0 +1,85 @@
+# WP5 内置问答共享契约
+
+> 配套：[PRD §6.8、§7](PRD.md) · [架构 §7](ARCHITECTURE.md) · [设计 §4.13](DESIGN.md) · [开发计划](DEV_PLAN.md)
+> 线格式以 [`app/ipc/agent.ts`](../app/ipc/agent.ts) 为准，运行时与界面的接口以 [`app/ui/src/agent/types.ts`](../app/ui/src/agent/types.ts) 为准。本文规定两者无法表达的行为。
+
+## 1. 技术验证结论（2026-12-24）
+
+采用 Vercel AI SDK 7，不切换到 `rig`。Chat Completions、Responses、Messages 三类接口的自定义 `fetch`、流式工具循环和取消在 Playwright Chromium 与 WebKit 上全部通过（48/48）。最低版本的 iOS 与 Android 原生宿主尚未验证，列入 WP5.2 联调。
+
+| 项 | 决定 |
+|---|---|
+| 依赖 | `ai@7.1.20`、`@ai-sdk/openai@4.0.144`、`@ai-sdk/anthropic@4.0.128`、`zod@4.6.7`，锁定精确版本。只有兼容服务确有需要时才加 `@ai-sdk/openai-compatible` |
+| 体积 | JS 增加约 904 KB（gzip 219 KB），必须动态导入，不进入首屏包 |
+| 兼容 | 加载 SDK 前补齐 `AbortSignal.any`（iOS 17.0–17.3 缺少）。缺少流或解码能力时，问答显示为不可用，不影响阅读 |
+| CSP | 主界面禁止 `eval`。技术验证未覆盖此项，WP5.1 须在正式 CSP 下验证，并为 zod 关闭 JIT |
+| 传输 | 前端轮询，不使用 Tauri Channel（见[桌面安全设计](../app/src-tauri/SECURITY.md)） |
+| 重试 | SDK 设 `maxRetries: 0`，Rust 也不重放，避免重复计费 |
+
+## 2. 请求代理 `ai_fetch_*`
+
+1. 前端只传提供方编号、端点枚举和请求体。URL、请求头和鉴权都由 Rust 从已保存的配置生成，前端提供的头全部丢弃。
+2. 端点路径固定：`chat` → `/chat/completions`，`responses` → `/responses`，`messages` → `/messages`。
+3. `chat` 与 `responses` 使用 `Authorization: Bearer`，`messages` 使用 `x-api-key` 和 `anthropic-version: 2023-06-01`。
+4. 仅允许 `https`。明文 `http` 仅限回环与私有网段，须检查实际连接的地址，避免域名解析绕过。不跟随重定向。
+5. 上限：请求体 2 MiB，响应 16 MiB，单块 32 KiB，待读队列有界。连接 15 秒，首字节 120 秒，流空闲 120 秒，总时长 10 分钟。60 秒无人轮询即释放。
+6. 主界面重载、窗口关闭或 AI 被停用时，取消全部活动请求。取消可以先于对应的 start 到达。
+7. 日志与错误不得含 Key、请求体、响应体或完整 URL。
+
+## 3. 提供方配置与 Key
+
+- 配置存于 SQLite 独立表，不进入通用 `settings`，`settings_merge` 无法修改。
+- **Key 全程不进入 WebView**，录入也不例外：`ai_key_prompt` 弹出原生安全输入框，框内显示目标 host，输入后直接写入系统钥匙串。
+- 钥匙串条目绑定提供方编号和 origin。改动 scheme、host 或 port 即删除旧 Key，避免把 Key 发往新地址。
+- 桌面使用系统钥匙串（macOS Keychain、Windows Credential Manager、Linux Secret Service），iOS 使用 Keychain（仅本机、解锁后可用），Android 使用 Keystore 加密后存于应用私有目录并排除备份。
+- 钥匙串不可用时返回 `credential_unavailable`，不得回退到明文存储。
+- 没有 Key 的回环或私有网段服务允许发送且不带鉴权头，其他服务返回 `credential_missing`。
+- macOS 独立设置窗口只获得 `PREFERENCES_AGENT_COMMANDS` 所列命令。
+
+## 4. 只读工具
+
+| 工具 | 后端 | 说明 |
+|---|---|---|
+| `search` | 现有 `search_start` / `search_status` | 范围与会话一致，至多返回 8 页 |
+| `read` | `agent_read` | 单次至多 8000 字符 |
+| `toc` | `agent_toc` | 前端按深度和关键词裁剪后再交给模型 |
+| `cite` | `agent_cite` | 逐字核验引文并生成 Locator |
+| `open` | 界面回调 | 仅限范围内已核验的页面，每个回答至多一次 |
+
+- 范围由界面固定，模型参数中没有范围字段。Rust 每次重新检查书是否在范围内。
+- 单个回答至多 12 步，工具返回合计至多 60000 字符。
+- 工具返回和用户附加的上下文统一包进不可信数据标记。标记带每次提问随机生成的标识，数据内的 `<` 须转义，书中文字无法伪造边界。
+- 没有写文件、执行命令、访问网络或读取设置的工具。
+
+## 5. 引用与回答
+
+1. 模型先 `read`，再以逐字引文调用 `cite`，成功后得到编号，在正文写 `[^n]`。
+2. 运行时只保留本次已签发的编号，其余标记移除。界面只为 `citations` 中的条目生成卡片。
+3. 找不到依据时，模型必须声明“书中未找到”，运行时据此标为 `not_found`。既无引用又无声明的回答标为 `uncited`，界面显示警示。
+4. 回答按受限 Markdown 渲染为文本节点：不支持 HTML 和图片，链接只显示文字。
+5. 每次 HTTP 请求前都生成 `OutgoingRequest`，工具循环的后续轮次也包含在内。开启“发送前显示原文片段”时，凡有新片段就先征得同意。
+
+## 6. 会话存储
+
+迁移 009 新增提供方、问答设置、会话与消息四张表。会话正文含书中原文，只存本机。移出书库不删除会话，回跳时书已不在则提示。用户可以删除单个会话或全部清空。
+
+## 7. 工作包与独占范围
+
+| WP | 执行者 | 独占范围 |
+|---|---|---|
+| 5.2 后端 | GPT 6.3 Astra / xhigh | `crates/`、`app/src-tauri/`、`app/ipc/`（线格式样本与测试）、`Cargo.lock` |
+| 5.1 运行时 | GPT 6.3 Astra / high | `app/ui/src/agent/`、`app/ui/package.json`、`pnpm-lock.yaml`、`app/ui/tests/agent/`、`app/ui/vite.config.ts`、`app/ui/playwright.config.ts`、`tools/agent-eval/` |
+| 5.3 与 5.5 界面 | Claude Opus 5.6 / high | `app/ui/src/` 其余部分、`app/ui/tests/e2e/`、`docs/DESIGN.md` §4.13 与 §4.15 |
+| 5.5 预设与兼容冒烟 | 预设表随 5.1，冒烟在集成后 | `app/ui/src/agent/presets.ts` |
+
+契约文件（`app/ipc/agent.ts`、`app/ui/src/agent/types.ts`）只接受向后兼容的增量。破坏性改动先回报主代理。
+
+集成后另行安排独立安全评审，范围含 capabilities、`ai_fetch`、钥匙串、原生输入框和提示注入防护。评审通过前不发起 `phase-5 → v2` 的 PR。
+
+## 8. 验收
+
+- Key 不出现在 WebView、SQLite、日志和错误中。未配置的端点、重定向和跨 origin 复用 Key 均被拒绝。
+- 对抗性注入样本不会触发越权工具、范围外读取或伪造引用。
+- 每个预设在本地兼容模拟服务上完成一次带工具调用的问答。真实服务的冒烟需要首要用户提供测试 Key。
+- 在 iOS 与 Android 原生宿主上完成一次流式问答和一次取消。
+- 👤 首要用户验收问答面板。

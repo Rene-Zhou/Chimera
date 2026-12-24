@@ -1,0 +1,223 @@
+/**
+ * WP5.0 内置问答线格式。行为、上限与授权见 docs/WP5_AGENT.md。
+ * 只在顶层应用文档中导入。任何 bridge 消息都不得映射到下列命令。
+ * 契约不提供读取、回显或由前端传入 API Key 的途径。
+ */
+import type { Locator } from "../bridge/protocol";
+import type { BookId, CommandError, CommandErrorCode, SessionId, Sitemap } from "./commands";
+
+/** 前端生成的 UUID v4，小写带连字符。取消可以先于 start 返回。 */
+export type AiRequestId = string;
+/** 由 Rust 生成。 */
+export type ProviderId = string;
+export type ConversationId = string;
+
+export type AiEndpoint = "chat" | "responses" | "messages";
+
+const agentErrorCodes = [
+  "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
+  "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
+  "request_too_large", "response_too_large", "request_expired",
+] as const;
+export type AgentErrorCode = CommandErrorCode | typeof agentErrorCodes[number];
+export interface AgentCommandError { code: AgentErrorCode }
+
+export interface ProviderInput {
+  /** 1–80 个 Unicode 字符。 */
+  name: string;
+  /** chat / responses 属于 OpenAI 兼容接口，messages 属于 Anthropic 兼容接口。 */
+  endpoint: AiEndpoint;
+  /** 含版本前缀，如 https://api.openai.com/v1。Rust 追加固定的端点路径。
+   * 拒绝用户信息、查询串与锚点。http 仅限回环和私有网段地址。 */
+  baseUrl: string;
+  /** 1–200 个 Unicode 字符。 */
+  model: string;
+  /** 来自预设时的标识，仅用于界面显示。 */
+  preset?: string;
+}
+
+export interface Provider extends ProviderInput {
+  id: ProviderId;
+  /** Rust 规范化后的 host[:port]，界面显示数据去向时使用。 */
+  host: string;
+  /** 以明文 http 发送。界面须提示。 */
+  insecure: boolean;
+  /** 只表示是否已保存，不含 Key 的任何片段。 */
+  hasKey: boolean;
+}
+
+export interface AiConfig {
+  schema_version: 1;
+  /** 默认 false。为 false 时 ai_fetch_start 一律返回 ai_disabled。 */
+  enabled: boolean;
+  activeProvider: ProviderId | null;
+  /** 默认 false。 */
+  confirmBeforeSend: boolean;
+  providers: Provider[];
+}
+
+export interface AiFetchStart {
+  requestId: AiRequestId;
+  providerId: ProviderId;
+  /** 须与已保存配置一致，否则 endpoint_denied。 */
+  endpoint: AiEndpoint;
+  /** JSON 对象文本。model 须与已保存配置一致，UTF-8 至多 2 MiB。 */
+  body: string;
+}
+
+export interface AiFetchStarted {
+  /** 上游的 4xx / 5xx 也正常返回，由 SDK 处理。重定向不跟随，返回 endpoint_denied。 */
+  status: number;
+  /** 仅 content-type、retry-after 与 request-id 类响应头，名称为小写。 */
+  headers: Record<string, string>;
+  /** 本次实际发送的目标。 */
+  host: string;
+}
+
+export interface AiFetchChunk {
+  /** 原始响应字节的标准 Base64，解码后至多 32 KiB。done 时仍可能带有数据。 */
+  data: string;
+  done: boolean;
+}
+
+/** Rust 在每次读取时复核。session 只含当前标签的书，library 只含可见书库。 */
+export type AgentScope =
+  | { type: "session"; session: SessionId }
+  | { type: "library" };
+
+export interface AgentReadInput {
+  scope: AgentScope;
+  book: BookId;
+  /** 规范内部路径，不含锚点。 */
+  path: string;
+  /** 从该锚点对应的正文开始。找不到锚点时返回 not_found。 */
+  fragment?: string;
+  /** Unicode 字符偏移，默认 0。与 fragment 同时给出时相对于锚点。 */
+  offset?: number;
+  /** 1–8000，默认 4000。 */
+  maxChars?: number;
+}
+
+export interface AgentPage {
+  schema_version: 1;
+  book: BookId;
+  path: string;
+  title: string;
+  section_path: string[];
+  /** 纯文本，不可信数据。 */
+  text: string;
+  /** 本段在整页正文中的 Unicode 字符起点。 */
+  offset: number;
+  total_chars: number;
+  /** 传给下次 offset（不带 fragment）的值，读完为 null。 */
+  next_offset: number | null;
+}
+
+export interface AgentCiteInput {
+  scope: AgentScope;
+  book: BookId;
+  path: string;
+  /** 逐字引文，1–500 个 Unicode 字符。只容忍空白差异。 */
+  exact: string;
+  /** 引文多次出现时，取距此整页字符偏移最近的一处。 */
+  near?: number;
+}
+
+export interface AgentCitation {
+  locator: Locator;
+  title: string;
+  section_path: string[];
+}
+
+export type ConversationScope = { type: "book"; book: BookId } | { type: "library" };
+
+export interface ConversationSummary {
+  id: ConversationId;
+  title: string;
+  scope: ConversationScope;
+  created_at: number;
+  updated_at: number;
+}
+
+/** content 为 app/ui/src/agent/types.ts 的 StoredMessage JSON 文本，Rust 不解释其内容。 */
+export interface ConversationMessage {
+  seq: number;
+  content: string;
+}
+
+export interface AgentCommands {
+  ai_config_get: { args: undefined; result: AiConfig };
+  /** 至少一个字段。启用时不检查 Key，发送时再检查。 */
+  ai_config_set: {
+    args: { patch: { enabled?: boolean; activeProvider?: ProviderId | null; confirmBeforeSend?: boolean } };
+    result: AiConfig;
+  };
+  /** 省略 id 为新建。更改 baseUrl 的 scheme、host 或 port 时，先删除已存 Key，再保存新配置。 */
+  ai_provider_save: { args: { id?: ProviderId; provider: ProviderInput }; result: Provider };
+  /** 同时删除 Key。删除当前项时 activeProvider 置空。 */
+  ai_provider_remove: { args: { id: ProviderId }; result: AiConfig };
+  /** 弹出显示目标 host 的原生安全输入框，Key 直接写入系统钥匙串。取消返回 saved: false。 */
+  ai_key_prompt: { args: { id: ProviderId }; result: { saved: boolean } };
+  ai_key_clear: { args: { id: ProviderId }; result: null };
+
+  /** 取得上游响应头后返回。同一窗口至多两个活动请求，超出返回 busy。 */
+  ai_fetch_start: { args: { request: AiFetchStart }; result: AiFetchStarted };
+  /** 长轮询。每个请求至多一个未完成的 poll。done 或出错后请求即释放。 */
+  ai_fetch_poll: { args: { requestId: AiRequestId }; result: AiFetchChunk };
+  /** 幂等，未知编号也成功。唤醒等待中的 start / poll，二者返回 cancelled。 */
+  ai_fetch_cancel: { args: { requestId: AiRequestId }; result: null };
+
+  agent_toc: { args: { scope: AgentScope; book: BookId }; result: Sitemap };
+  agent_read: { args: { request: AgentReadInput }; result: AgentPage };
+  /** 引文不在该页时返回 not_found。 */
+  agent_cite: { args: { request: AgentCiteInput }; result: AgentCitation };
+
+  /** 按 updated_at 倒序，至多 200 条。 */
+  conversations_list: { args: undefined; result: ConversationSummary[] };
+  conversation_create: { args: { title: string; scope: ConversationScope }; result: ConversationSummary };
+  conversation_get: { args: { id: ConversationId }; result: { summary: ConversationSummary; messages: ConversationMessage[] } };
+  /** 返回新的 seq。单条至多 1 MiB，每个会话至多 500 条。 */
+  conversation_append: { args: { id: ConversationId; content: string }; result: number };
+  conversation_rename: { args: { id: ConversationId; title: string }; result: null };
+  conversation_remove: { args: { id: ConversationId }; result: null };
+  conversations_clear: { args: undefined; result: null };
+}
+
+/** macOS 独立设置窗口只允许这些命令，其余全部拒绝。 */
+export const PREFERENCES_AGENT_COMMANDS = [
+  "ai_config_get", "ai_config_set", "ai_provider_save", "ai_provider_remove",
+  "ai_key_prompt", "ai_key_clear", "conversations_clear",
+] as const satisfies readonly (keyof AgentCommands)[];
+
+type Args<C extends keyof AgentCommands> = AgentCommands[C]["args"];
+type AgentInvoke = <C extends keyof AgentCommands>(command: C, args?: Args<C>) => Promise<AgentCommands[C]["result"]>;
+
+function normalizeAgentError(error: unknown): AgentCommandError {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    const code = [...commonErrorCodes, ...agentErrorCodes].find(code => code === error.code);
+    if (code) return { code };
+  }
+  const message = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  if (/^invalid args `[^`]+` for command `[^`]+`:/i.test(message)) return { code: "invalid_input" };
+  if (/not allowed|explicitly denied|denied by ACL/i.test(message)) return { code: "forbidden" };
+  return { code: "internal" };
+}
+
+const commonErrorCodes = [
+  "invalid_input", "not_found", "ambiguous", "session_closed", "content_unavailable",
+  "cancelled", "forbidden", "book", "storage", "search", "busy", "io", "internal",
+] as const satisfies readonly CommandError["code"][];
+
+/** 业务与传输错误统一以 AgentCommandError 拒绝 Promise。 */
+export async function invokeAgent<C extends keyof AgentCommands>(
+  command: C,
+  ...args: undefined extends Args<C> ? [args?: Args<C>] : [args: Args<C>]
+): Promise<AgentCommands[C]["result"]> {
+  const invoke = window.chimeraInvoke as AgentInvoke | undefined;
+  if (!invoke) throw { code: "forbidden" } satisfies AgentCommandError;
+  try {
+    return await invoke(command, args[0]);
+  } catch (error) {
+    throw normalizeAgentError(error);
+  }
+}

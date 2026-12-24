@@ -185,10 +185,10 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
     - 工具循环、流式输出、重试等能力成熟，并且有面向聊天界面的状态管理，适合直接做 Agent 面板；
     - 运行在 WebView 中，因此桌面和移动端都能用，不依赖 Node。
     - rig 仍处于 0.x 版本，一年内从 0.36 升到 0.47，API 拆分变动频繁，更适合作为备选。
-  - **Key 不进入 WebView**：各 provider 都配置自定义 `fetch`（**需验证 AI SDK 7 的各 provider 是否都支持**），由它调用 Tauri command `ai_fetch`。Rust 侧的代理负责：①从钥匙串取出 Key 并注入请求头；②只允许请求用户已配置的提供方端点（白名单）；③把流式响应通过 Tauri Channel 转发回前端；④记录数据去向，供界面展示（PRD §7）。前端只持有 provider ID 和一个占位 Key。
-  - **工具**：`search`、`read`、`toc`、`open` 都是对 Tauri commands 的薄封装，全部只读；工具返回的书中内容统一包裹在明确的"不可信数据"标记中。
+  - **Key 不进入 WebView**：各 provider 都配置自定义 `fetch`（WP5.1 技术验证已确认三类接口可行），由它调用 Tauri commands `ai_fetch_start`、`ai_fetch_poll`、`ai_fetch_cancel`。Rust 侧的代理负责：①从钥匙串取出 Key 并注入请求头；②只允许请求用户已配置的提供方端点；③由前端轮询取回流式响应（应用禁用 Tauri Channel）。前端只持有 provider ID 和一个占位 Key，Key 由原生输入框录入。契约见 [WP5_AGENT.md](WP5_AGENT.md)。
+  - **工具**：`search`、`read`、`toc`、`cite`、`open` 都是对 Tauri commands 或界面操作的薄封装，全部只读；工具返回的书中内容统一包裹在明确的"不可信数据"标记中。
   - **提供方配置**：只有两类，`openai-compatible`（base URL、Key、模型，可选 Chat Completions 或 Responses 接口）和 `anthropic-compatible`（base URL、Key、模型）；预设只是预填好的这两类配置（PRD AI-3）。
-  - **Key 存储**：桌面用 keyring crate；移动端用 Keychain、Keystore 插件。
+  - **Key 存储**：桌面用系统钥匙串，移动端用 Keychain 与 Keystore，不可用时报错，不回退到明文。
   - **CLI 不内置 agent**：外部 agent 通过 CLI、Skill 或 MCP 使用 Chimera 即可。
 
 ## 8. 平台要点
