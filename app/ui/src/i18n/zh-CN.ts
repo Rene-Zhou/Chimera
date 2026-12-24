@@ -252,6 +252,8 @@ export const zhCN = {
     noAnswer: "这次提问没有得到回答。",
     unreadable: "这条消息由其他版本保存，无法显示。",
     unsaved: "这次对话没有写入本机，关闭后无法找回。",
+    unsavedRound: "这一轮没有保存到本机，关闭后无法找回。",
+    epochFailed: "无法读取本机的对话记录，暂时不能提问。",
     broken: { message: "这条消息无法正常显示，以下是原文。", panel: "问答界面出错，阅读不受影响。", retry: "重新显示" },
     unavailable: "问答组件无法在当前系统上运行，没有发出任何内容。阅读不受影响，更新系统后可再试。",
     uncited: "这条回答没有引用书中原文，请自行核对。",
@@ -364,6 +366,7 @@ export const zhCN = {
       http5xx: "服务暂时出错（{{status}}），请稍后重试。",
       http4xx: "服务拒绝了请求（{{status}}）。请检查接口类型和模型名称。",
       unknown: "回答没有完成，请重试。",
+      notSaved: "这条回答当时没有保存到本机，只留下了提问。",
     },
     history: {
       title: "历史对话",

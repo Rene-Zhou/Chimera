@@ -17,6 +17,7 @@ import { sectionPath } from "../lib/sitemap";
 import { surfaceShowing, useReadingSurface } from "../reader/surface";
 import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
+import { savedTitle } from "./credentials";
 import { flushSettings, useSettings, type SavedRecentPage } from "./settings";
 import { currentShell } from "./shell";
 import { isPreviewTab, readingTabId, useTabs, type Tab } from "./tabs";
@@ -150,7 +151,7 @@ export function pageOfTab(tab: Tab, at: number): RecentPage | null {
   const section = model && node !== null ? sectionPath(model, node).slice(0, -1) : [];
   const pos = tab.position;
   const locator = pos && pos.book === tab.bookId && pos.path === tab.path ? pos : null;
-  return { book: tab.bookId, path: tab.path, query, title: tab.title, section, locator, at };
+  return { book: tab.bookId, path: tab.path, query, title: savedTitle(tab), section, locator, at };
 }
 
 /** 仍打开的标签承载的页面（按最近激活排序用；跳过手机主页后台预加载、尚未真正阅读的标签）。 */

@@ -231,6 +231,7 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
     return (
       <Boundary key={m.id} resetKey={m.message} fallback={<BrokenMessage message={m.message} />}>
         {m.message.role === "user" ? <UserMessage message={m.message} /> : <AnswerView answer={m.message.answer} running={running?.answerId === m.id} last={i === messages.length - 1} />}
+        {m.unsaved && <p className="a-note" data-tone="warning" data-testid="agent-unsaved-round"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unsavedRound")}</span></p>}
       </Boundary>
     );
   });

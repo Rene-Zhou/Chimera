@@ -3,10 +3,10 @@ import type { AiConfig, ConversationSummary } from "../../../ipc/agent";
 import type { AgentRuntime, Answer, AskHandlers, AskInput, OutgoingRequest, StoredMessage } from "../agent/types";
 import { installIpc, type IpcMock } from "../test/ipc";
 import {
-  attachedContext, availableContext, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, removeConversation, resetAgent, resolveTarget, retryAnswer,
+  attachedContext, availableContext, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, prepareEpoch, removeConversation, renameConversation, resetAgent, resolveTarget, retryAnswer,
   sendQuestion, setAgentScope, stopAnswer, useAgent, watchAgentConfig, type Target,
 } from "./agent";
-import { emptyAnswer } from "./agentAnswer";
+import { egressOf, emptyAnswer, explainError, parseMessage } from "./agentAnswer";
 import { setRuntimeLoader } from "./agentRuntime";
 import { refreshAiConfig, resetAiConfig, useAiConfig } from "./aiConfig";
 import { treeFrom, useBooks, type OpenSession } from "./books";
@@ -27,6 +27,7 @@ const flush = () => vi.waitFor(() => new Promise<void>((r) => setTimeout(r, 0)))
 interface Fake { input: AskInput; handlers: AskHandlers; cancelled: boolean; end(a: Partial<Answer>): void }
 let asks: Fake[];
 let ipc: IpcMock;
+let unwatch: () => void;
 let stored: Record<string, StoredMessage[]>;
 /** 模拟 Rust 的历史代次：清空后换新值，旧值不能再创建会话。 */
 let epoch: string;
@@ -55,7 +56,7 @@ async function send(text = "问题") {
   await flush();
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   resetAgent();
   resetAiConfig();
   asks = [];
@@ -84,8 +85,11 @@ beforeEach(() => {
     conversations_clear: () => { clearStored(); return null; },
     conversations_list: () => ({ epoch, items: [] }),
   });
+  unwatch = watchAgentConfig();
+  await flush();
 });
 afterEach(() => {
+  unwatch();
   resetAgent();
   setRuntimeLoader(null);
 });
@@ -198,18 +202,26 @@ describe("发送前确认", () => {
     expect(await pending).toBe("confirmed");
   });
 
-  it("拒绝的请求不计入去向，也不写入已发送记录", async () => {
+  it("首轮已发、次轮等待确认或被拒：已发记录由运行时判定，显示与读回一致", async () => {
     useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
     await send();
-    const pending = confirm();
-    asks[0]!.handlers.onUpdate({ ...emptyAnswer, requests: [request] });
-    expect(lastAnswer()?.requests).toEqual([]);
+    const pending = confirm(true);
+    // 待确认的请求与已发出的内容完全相同，也不能扣掉已发的一条。
+    asks[0]!.handlers.onUpdate({ ...emptyAnswer, requests: [structuredClone(request)] });
+    expect(lastAnswer()?.requests).toEqual([request]);
     state().confirm!.answer(false);
     expect(await pending).toBe("declined");
-    asks[0]!.end({ status: "declined", requests: [request] });
+    asks[0]!.end({ status: "declined", requests: [structuredClone(request)] });
     await flush();
-    expect(lastAnswer()).toMatchObject({ status: "declined", requests: [] });
-    expect(stored.c1!.at(-1)).toMatchObject({ answer: { requests: [] } });
+    expect(lastAnswer()).toMatchObject({ status: "declined", requests: [request] });
+    void retryAnswer();
+    await flush();
+    asks[1]!.end({ status: "error", error: "provider_changed", requests: [structuredClone(request)] });
+    await flush();
+    const saved = stored.c1!.at(-1)!;
+    for (const m of [state().messages.at(-1)!.message, parseMessage(JSON.stringify(saved))]) {
+      expect(m?.role === "assistant" && egressOf(m.answer)).toMatchObject({ requests: 1, chars: 2 });
+    }
   });
 
   it("等待确认时停止算作停止，不说成拒绝", async () => {
@@ -425,6 +437,155 @@ describe("对话切换", () => {
     void retryAnswer();
     await flush();
     expect(asks[1]!.input.provider.revision).toBe("r2");
+  });
+});
+
+describe("历史代次", () => {
+  const release = () => {
+    const waiting: (() => void)[] = [];
+    ipc.handlers.conversations_list = () => new Promise((resolve) => waiting.push(() => resolve({ epoch, items: [] })));
+    return () => waiting.splice(0).forEach((r) => r());
+  };
+
+  it("尚未取得代次时不能发送，草稿保留，取得后可以发送", async () => {
+    const reply = release();
+    historyClearedElsewhere();
+    await send("旧问题");
+    expect(asks).toHaveLength(0);
+    expect(state()).toMatchObject({ draft: "旧问题", messages: [], epoch: null, epochFailed: false });
+    // 另一窗口清空，排队的查询取得新代次，清空通知最后到达。
+    clearStored();
+    reply();
+    await flush();
+    historyClearedElsewhere();
+    reply();
+    await flush();
+    expect(stored).toEqual({});
+    await send("新问题");
+    expect(asks[0]!.input).toMatchObject({ question: "新问题", epoch });
+  });
+
+  it("点击发送 → 另一窗口清空 → 排队的查询返回新代次 → 通知最后到达：旧问题没有写入", async () => {
+    const reply = release();
+    let load!: (r: AgentRuntime) => void;
+    setRuntimeLoader(() => new Promise((r) => { load = r; }));
+    void loadConversations();
+    await send("旧问题");
+    clearStored();
+    load(runtime);
+    await flush();
+    reply();
+    await flush();
+    historyClearedElsewhere();
+    reply();
+    await flush();
+    for (const a of asks) expect(a).toMatchObject({ cancelled: true, input: { epoch: "e1" } });
+    const created = ipc.calls.filter((c) => c.command === "conversation_create");
+    expect(created.map((c) => (c.args as { epoch: string }).epoch)).toEqual(["e1"]);
+    expect(stored).toEqual({});
+    expect(state()).toMatchObject({ messages: [], running: null, unsaved: false, epoch });
+  });
+
+  it("重试也在点击时固定代次，运行时返回 history_cleared 时不提示错误并重新预取", async () => {
+    await send();
+    asks[0]!.end({ text: "答" });
+    await flush();
+    clearStored();
+    void retryAnswer();
+    await flush();
+    expect(asks[1]!.input.epoch).toBe("e1");
+    asks[1]!.end({ status: "error", error: "history_cleared" });
+    await flush();
+    expect(state()).toMatchObject({ messages: [], running: null, unsaved: false, epoch });
+    expect(stored).toEqual({});
+  });
+
+  it("读取失败时说明，重试后恢复；停用时不读取", async () => {
+    ipc.handlers.conversations_list = () => { throw { code: "storage" }; };
+    historyClearedElsewhere();
+    await flush();
+    expect(state()).toMatchObject({ epoch: null, epochFailed: true });
+    ipc.handlers.conversations_list = () => ({ epoch, items: [] });
+    await prepareEpoch();
+    expect(state()).toMatchObject({ epoch, epochFailed: false });
+    useAiConfig.setState({ config: { ...config, enabled: false } });
+    ipc.calls.length = 0;
+    historyClearedElsewhere();
+    await flush();
+    expect(ipc.calls).toEqual([]);
+    useAiConfig.setState({ config });
+    await flush();
+    expect(state().epoch).toBe(epoch);
+  });
+});
+
+describe("无法保存的一轮", () => {
+  const refuse = (command: string, bad: (json: string) => boolean) => {
+    const real = ipc.handlers[command]!;
+    ipc.handlers[command] = (a) => {
+      if (bad(JSON.stringify(a))) throw { code: "invalid_input" };
+      return real(a);
+    };
+  };
+  const roles = () => stored.c1?.map((m) => m.role);
+  const flags = () => state().messages.map((m) => m.unsaved ?? false);
+  async function round(question: string, text: string) {
+    await send(question);
+    asks.at(-1)!.end({ text });
+    await flush();
+  }
+
+  it("回答被拒：留下占位使问答成对，后续照常保存，读回后说明没有保存", async () => {
+    refuse("conversation_append", (json) => json.includes("坏"));
+    await round("一", "坏");
+    expect(state().unsaved).toBe(false);
+    expect(flags()).toEqual([false, true]);
+    await round("二", "好");
+    expect(flags()).toEqual([false, true, false, false]);
+    expect(roles()).toEqual(["user", "assistant", "user", "assistant"]);
+    const back = parseMessage(JSON.stringify(stored.c1![1]));
+    expect(back?.role === "assistant" && explainError(back.answer)).toEqual({ key: "notSaved", action: "retry" });
+    expect(JSON.stringify(stored)).not.toContain("坏");
+  });
+
+  it("问题被拒：回答也不保存，重试仍不留半轮，下一轮照常保存", async () => {
+    refuse("conversation_append", (json) => json.includes("坏"));
+    await round("坏", "一答");
+    void retryAnswer();
+    await flush();
+    asks[1]!.end({ text: "再答" });
+    await flush();
+    expect(roles()).toEqual([]);
+    expect(flags()).toEqual([false, true]);
+    await round("二", "二答");
+    expect(roles()).toEqual(["user", "assistant"]);
+  });
+
+  it("重试的回答被拒时保留先前已保存的回答", async () => {
+    refuse("conversation_append", (json) => json.includes("坏"));
+    await round("一", "好");
+    void retryAnswer();
+    await flush();
+    asks[1]!.end({ text: "坏" });
+    await flush();
+    expect(stored.c1).toMatchObject([{ role: "user" }, { answer: { text: "好" } }]);
+    expect(flags()).toEqual([false, true]);
+  });
+
+  it("创建被拒：下一轮以自己的标题创建会话", async () => {
+    refuse("conversation_create", (json) => json.includes("坏"));
+    await round("坏", "一答");
+    expect(stored).toEqual({});
+    await round("二", "二答");
+    expect(state()).toMatchObject({ unsaved: false, conversation: { title: "二" } });
+    expect(roles()).toEqual(["user", "assistant"]);
+  });
+
+  it("重命名前去除凭证，只含凭证时不改名", async () => {
+    ipc.handlers.conversation_rename = () => null;
+    expect(await renameConversation("c1", `新名 ${CREDENTIAL}`)).toBe(true);
+    expect(await renameConversation("c1", CREDENTIAL)).toBe(false);
+    expect(ipc.calls.filter((c) => c.command === "conversation_rename").map((c) => c.args)).toEqual([{ id: "c1", title: "新名" }]);
   });
 });
 

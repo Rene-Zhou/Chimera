@@ -5,6 +5,12 @@ import type { Locator } from "../../../bridge/protocol";
 
 export const emptyAnswer: Answer = { text: "", steps: [], citations: [], requests: [], status: "complete", grounding: "uncited" };
 
+/** 读回的回答可能只是占位：内容被拒绝保存，只留下提问。 */
+type SavedAnswer = Answer & { notSaved?: true };
+
+/** 代替无法保存的回答写入，使问答仍然成对。状态为失败，不会作为历史重发。 */
+export const unsavedAnswer: SavedAnswer = { ...emptyAnswer, status: "error", notSaved: true };
+
 /** Unicode 字符数。 */
 export function charCount(text: string): number {
   let n = 0;
@@ -15,11 +21,6 @@ export function charCount(text: string): number {
 // ───────────── 数据去向 ─────────────
 
 const excerptKey = (e: SentExcerpt) => JSON.stringify([e.book, e.path, e.title, e.text]);
-
-/** Rust 在发出任何字节之前就会返回的错误：此时最后一个请求并没有离开本机。 */
-const NOT_SENT: ReadonlySet<AgentErrorCode> = new Set([
-  "ai_disabled", "provider_not_configured", "credential_missing", "credential_unavailable", "request_too_large", "busy", "invalid_input", "forbidden", "provider_changed", "confirmation_required", "credential_pending",
-]);
 
 export interface Egress {
   hosts: string[];
@@ -47,10 +48,9 @@ export function historyOf(request: OutgoingRequest | Raw): SentHistory | null {
   return messages > 0 || omitted > 0 ? { messages, chars: num(h.chars), ...(omitted > 0 && { omitted }) } : null;
 }
 
-/** 一条回答实际发送过的内容。没有发出请求时为 null。 */
+/** 一条回答实际发送过的内容。没有发出请求时为 null。`requests` 由运行时唯一判定，这里不按状态或错误码增删。 */
 export function egressOf(answer: Answer): Egress | null {
-  const refused = answer.status === "error" && answer.httpStatus === undefined && answer.error !== undefined && NOT_SENT.has(answer.error);
-  const requests = refused ? answer.requests.slice(0, -1) : answer.requests;
+  const { requests } = answer;
   if (!requests.length) return null;
   const excerpts = new Map<string, SentExcerpt>();
   for (const r of requests) for (const e of r.excerpts) if (!excerpts.has(excerptKey(e))) excerpts.set(excerptKey(e), e);
@@ -66,13 +66,6 @@ export function egressOf(answer: Answer): Egress | null {
       return h && (!most || h.chars > most.chars) ? h : most;
     }, null),
   };
-}
-
-/** 等待确认或已被拒绝的请求不算已发送：从快照末尾去掉它。 */
-export function withoutRequest(answer: Answer, request: OutgoingRequest | null): Answer {
-  const last = answer.requests.at(-1);
-  if (!request || !last || (last !== request && JSON.stringify(last) !== JSON.stringify(request))) return answer;
-  return { ...answer, requests: answer.requests.slice(0, -1) };
 }
 
 // ───────────── 存储 ─────────────
@@ -190,6 +183,7 @@ export function parseMessage(content: string): StoredMessage | null {
       grounding: oneOf(a.grounding, GROUNDINGS, "uncited"),
       ...(typeof a.error === "string" && { error: a.error as AgentErrorCode }),
       ...(typeof a.httpStatus === "number" && { httpStatus: a.httpStatus }),
+      ...(a.notSaved === true && { notSaved: true }),
     },
   };
 }
@@ -248,7 +242,8 @@ const BY_CODE: Partial<Record<AgentErrorCode, [string, ErrorAction]>> = {
 };
 
 /** 每种失败都说明原因和下一步。上游给出 HTTP 状态码时以它为准。 */
-export function explainError(answer: Pick<Answer, "error" | "httpStatus">): ErrorView {
+export function explainError(answer: Pick<SavedAnswer, "error" | "httpStatus" | "notSaved">): ErrorView {
+  if (answer.notSaved) return { key: "notSaved", action: "retry" };
   const status = answer.httpStatus;
   if (status !== undefined && status >= 400) {
     const known: [string, ErrorAction] =
@@ -267,7 +262,7 @@ export function explainError(answer: Pick<Answer, "error" | "httpStatus">): Erro
 }
 
 /** 供测试核对每个键都有文案。 */
-export const errorKeys: readonly string[] = [...new Set([...Object.values(BY_CODE).map(([key]) => key), "http401", "http402", "http403", "http404", "http429", "http5xx", "http4xx", "unknown"])];
+export const errorKeys: readonly string[] = [...new Set([...Object.values(BY_CODE).map(([key]) => key), "http401", "http402", "http403", "http404", "http429", "http5xx", "http4xx", "unknown", "notSaved"])];
 
 // ───────────── 读屏播报 ─────────────
 
