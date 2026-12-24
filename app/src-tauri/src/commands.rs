@@ -958,6 +958,7 @@ async fn import_v1_from(
     let store = state.store.clone();
     let revision = store.library_revision()?;
     let library = state.library.clone();
+    let network = state.sessions.network.clone();
     blocking(move || {
         if !directory.is_dir() {
             return Err(ApiError::NotFound);
@@ -969,6 +970,7 @@ async fn import_v1_from(
             reservations.borrow_mut().push(usage);
             Ok(id)
         })?;
+        network.changed();
         library.retry();
         Ok(report)
     })

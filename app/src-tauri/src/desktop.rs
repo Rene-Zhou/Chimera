@@ -94,6 +94,21 @@ pub(crate) fn merge_preferences(
     Ok(store.merge_settings(&patch)?)
 }
 
+pub(crate) fn notify_history_cleared(window: &WebviewWindow) {
+    let other = if window.label() == MAIN { PREFS } else { MAIN };
+    if let Some(peer) = window.get_webview_window(other) {
+        let _ = peer.eval("window.dispatchEvent(new Event('chimera-history-cleared'))");
+    }
+}
+
+pub(crate) fn notify_credentials(app: &tauri::AppHandle) {
+    for label in [MAIN, PREFS] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.eval("window.dispatchEvent(new Event('chimera-preferences'))");
+        }
+    }
+}
+
 pub(crate) fn notify_change(window: &WebviewWindow) {
     let other = if window.label() == MAIN { PREFS } else { MAIN };
     if let Some(peer) = window.get_webview_window(other) {
@@ -177,6 +192,7 @@ mod tests {
         headers.insert(crate::IPC_HEADER, prefs.secret.parse().unwrap());
         assert!(prefs.authorized(PREFS, "settings_get", &headers));
         assert!(!prefs.authorized(MAIN, "settings_get", &headers));
+        assert!(!prefs.authorized(PREFS, "agent_grant_open", &headers));
         assert!(!prefs.authorized(PREFS, "open_book", &headers));
         assert!(!prefs.authorized(PREFS, "import_v1", &headers));
         let acl: serde_json::Value =

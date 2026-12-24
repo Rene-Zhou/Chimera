@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chimera_locator::{BookId, Locator};
@@ -138,7 +138,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// 每个写方法在持锁期间完成一个事务。
 #[derive(Debug)]
 pub struct Store {
-    connection: Option<Mutex<Connection>>,
+    connection: Option<Arc<Mutex<Connection>>>,
+    history_cleanup: Arc<agent::HistoryCleanup>,
     read_only: bool,
 }
 
@@ -164,7 +165,8 @@ impl Store {
         }
         migrate(&mut connection)?;
         let store = Self {
-            connection: Some(Mutex::new(connection)),
+            connection: Some(Mutex::new(connection).into()),
+            history_cleanup: Default::default(),
             read_only: false,
         };
         store.read_library(|_| Ok(()))?;
@@ -185,7 +187,7 @@ impl Store {
                     connection
                         .pragma_update(None, "foreign_keys", true)
                         .map_err(database_error)?;
-                    Some(Mutex::new(connection))
+                    Some(Mutex::new(connection).into())
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -193,6 +195,7 @@ impl Store {
         };
         Ok(Self {
             connection,
+            history_cleanup: Default::default(),
             read_only: true,
         })
     }

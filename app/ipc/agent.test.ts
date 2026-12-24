@@ -17,7 +17,10 @@ export const agentWire = {
   patch: { activeProvider: null, confirmBeforeSend: true },
   search: { scope, job: "search" },
   check: { scope, books: [book] },
-  fetch: { requestId, providerId: id, revision:provider.revision, endpoint: "messages", body: '{"model":"sample"}' },
+  grant: { grant: "round", allowed: [book] },
+  list: { epoch: "generation", items: [summary] },
+  create: { epoch: "generation", title, scope: summary.scope },
+  fetch: { grant: "round", books: [book], confirmation: "not_required", requestId, providerId: id, revision:provider.revision, endpoint: "messages", body: '{"model":"sample"}' },
   head: { status: 200, headers: { "content-type": "text/event-stream" }, host: provider.host },
   chunk: { data: "5Lit", done: false },
   read: { scope, book, path, fragment: "intro", offset: 1, maxChars: 2 },
@@ -29,12 +32,16 @@ export const agentWire = {
     "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
     "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
     "request_too_large", "response_too_large", "request_expired", "provider_changed",
+    "confirmation_required", "credential_pending", "history_cleared",
   ] as const).map(code => ({code})),
 } satisfies {
   config: AgentCommands["ai_config_get"]["result"];
   patch: AgentCommands["ai_config_set"]["args"]["patch"];
   search: AgentCommands["agent_search_status"]["args"];
   check: AgentCommands["agent_scope_check"]["args"];
+  grant: AgentCommands["agent_grant_open"]["result"];
+  list: AgentCommands["conversations_list"]["result"];
+  create: AgentCommands["conversation_create"]["args"];
   fetch: AgentCommands["ai_fetch_start"]["args"]["request"];
   head: AgentCommands["ai_fetch_start"]["result"];
   chunk: AgentCommands["ai_fetch_poll"]["result"];

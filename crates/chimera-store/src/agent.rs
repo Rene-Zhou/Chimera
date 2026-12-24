@@ -4,6 +4,13 @@ use super::{
 };
 use rusqlite::{OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 /// 独立于通用设置的问答选项。
 #[derive(Default, PartialEq, Debug, Serialize)]
@@ -118,6 +125,8 @@ impl Store {
         if version > 1 {
             return Err(StoreError::Database("不支持的历史库版本".into()));
         }
+        db.pragma_update(None, "secure_delete", true)
+            .map_err(database_error)?;
         db.pragma_update(None, "foreign_keys", true)
             .map_err(database_error)?;
         db.pragma_update(None, "journal_mode", "WAL")
@@ -131,7 +140,8 @@ impl Store {
             .map_err(database_error)?;
         tx.commit().map_err(database_error)?;
         Ok(Self {
-            connection: Some(std::sync::Mutex::new(db)),
+            connection: Some(std::sync::Mutex::new(db).into()),
+            history_cleanup: Default::default(),
             read_only: false,
         })
     }
@@ -466,11 +476,15 @@ impl Store {
 
     /// 连同消息删除一条会话，返回会话是否存在。
     pub fn remove_conversation(&self, id: &str) -> Result<bool> {
-        self.write(|tx| {
+        let removed = self.write(|tx| {
             tx.execute("DELETE FROM conversations WHERE id=?", [id])
                 .map(|n| n > 0)
                 .map_err(database_error)
-        })
+        })?;
+        if removed {
+            self.sanitize_history(false);
+        }
+        Ok(removed)
     }
 
     /// 连同消息清空本机问答历史。
@@ -479,6 +493,82 @@ impl Store {
             tx.execute("DELETE FROM conversations", [])
                 .map(|_| ())
                 .map_err(database_error)
-        })
+        })?;
+        self.sanitize_history(true);
+        Ok(())
     }
+
+    // 删除已提交，维护失败不能把它报告为回滚。只在清空时重建空库，清掉旧版本
+    // 在空闲页中留下的数据。单条删除不对整个历史库做 VACUUM。
+    fn sanitize_history(&self, clear: bool) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        let Ok(db) = connection.lock() else { return };
+        let cleanup = self.history_cleanup.clone();
+        if clear {
+            cleanup.vacuum.store(true, Ordering::Relaxed);
+        }
+        if cleanup.run(&db) || cleanup.retrying.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let weak = Arc::downgrade(connection);
+        // 每个历史库至多一个重试线程。检查与复位均在连接锁内，避免漏掉并发删除。
+        if std::thread::Builder::new()
+            .name("chimera-history-checkpoint".into())
+            .spawn(move || {
+                let mut delay = Duration::from_millis(100);
+                loop {
+                    std::thread::sleep(delay);
+                    let Some(connection) = weak.upgrade() else {
+                        return;
+                    };
+                    let Ok(db) = connection.lock() else { return };
+                    if cleanup.run(&db) {
+                        cleanup.retrying.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                }
+            })
+            .is_err()
+        {
+            self.history_cleanup
+                .retrying
+                .store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+// 两个标志都在连接锁内读写。重试不持有数据库的强引用，也不能丢掉
+// 上一次清空尚未完成的 VACUUM。
+#[derive(Debug, Default)]
+pub(super) struct HistoryCleanup {
+    retrying: AtomicBool,
+    vacuum: AtomicBool,
+}
+impl HistoryCleanup {
+    fn run(&self, db: &Connection) -> bool {
+        if self.vacuum.load(Ordering::Relaxed) && db.execute_batch("VACUUM").is_ok() {
+            self.vacuum.store(false, Ordering::Relaxed);
+        }
+        truncate(db) && !self.vacuum.load(Ordering::Relaxed)
+    }
+}
+
+// TRUNCATE 被读事务挡住时，SQL 本身仍可能成功，必须检查结果的第一列。
+// 不让检查点占用默认的 5 秒锁等待预算。
+fn truncate(db: &Connection) -> bool {
+    let Ok(timeout) = db.pragma_query_value(None, "busy_timeout", |row| row.get::<_, i64>(0))
+    else {
+        return false;
+    };
+    if db.busy_timeout(Duration::ZERO).is_err() {
+        return false;
+    }
+    let status = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    let _ = db.pragma_update(None, "busy_timeout", timeout);
+    matches!(status, Ok(0))
 }

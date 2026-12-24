@@ -57,9 +57,11 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 ### 窗口与存储
 
-问答默认关闭。本地 `main` 顶层文档可调用全部 21 条命令。macOS 本地 `preferences` 仅增加 `ai_config_get`、`ai_config_set`、`ai_provider_save`、`ai_provider_remove`、`ai_key_set`、`ai_key_clear`、`conversations_clear`。Tauri capability 与 Rust 分派器分别执行限制，窗口使用各自的随机授权值。配置写入成功后以无载荷的 `chimera-preferences` 通知另一窗口。正文 iframe、原生阅读视图及阅读桥都没有问答入口。
+问答默认关闭。本地 `main` 顶层文档可调用全部 22 条命令。macOS 本地 `preferences` 仅增加 `ai_config_get`、`ai_config_set`、`ai_provider_save`、`ai_provider_remove`、`ai_key_set`、`ai_key_clear`、`conversations_clear`。Tauri capability 与 Rust 分派器分别执行限制，窗口使用各自的随机授权值。配置写入成功后以无载荷的 `chimera-preferences` 通知另一窗口。清空会话成功后还向另一窗口发送独立的 `chimera-history-cleared`，供主窗口取消问答并丢弃旧结果。正文 iframe、原生阅读视图及阅读桥都没有问答入口。
 
 书库数据库的迁移 009 保存提供方、问答设置和待清理的凭据账号，通用设置合并不能修改这些表。至多 50 个提供方，预设标识至多 64 个 ASCII 字符。会话和消息单独存入 `app_local_data_dir` 下的 `agent-history/history.sqlite`。Windows 使用本地数据目录。iOS 在打开 SQLite 前将整个目录标为排除备份，失败则拒绝打开。Android 使用系统的 `noBackupFilesDir` 子目录。两端均覆盖 WAL、SHM 和临时日志。会话标题限 1–200 个 Unicode 字符，消息限单条 1 MiB、每会话 500 条且正文合计 32 MiB。读取从最新消息往前，每页至多 4 MiB，按序号升序返回，`next_before` 为下一页的排他上界。
+
+会话列表与随机代次 `epoch` 一起返回。创建只接受本次提问开始时的代次，核对与创建、清空与换代共用同一把锁。旧代请求返回 `history_cleared`。会话 ID 不复用，清空后读取或追加旧 ID 返回 `not_found`。历史连接开启 `secure_delete`，单条删除和清空提交后都执行 `wal_checkpoint(TRUNCATE)`，清空时另用 `VACUUM` 回收旧版本遗留的空闲页。若读事务挡住截断，按结果码判定并在后台退避重试。上述措施减少 SQLite 文件中的残留，不能保证存储介质或系统快照无法恢复。
 
 ### 凭据与版本
 
@@ -67,7 +69,7 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 凭据账号由提供方 UUID 和规范化 origin 摘要组成。校验版本和写入在同一提供方的独占操作内完成，跨 origin 改址先清理旧凭据，清理失败或超时不提交新地址。删除提供方时在同一事务内撤销选中状态、删除配置并登记待清理账号。后台清理成功才移除记录，重启和读取配置时重试。重新创建提供方使用新 UUID，不会重用旧账号。
 
-系统调用使用独立、有界的阻塞工作线程，最多等待 5 秒，超时返回 `credential_unavailable` 或将单个状态标为 `unavailable`。操作系统调用未返回前保留该项占用。配置更新只需要最近的状态快照，停用和取消不等待凭据查询。迟到的状态不得覆盖此后写入的新状态。
+系统调用使用独立、有界的阻塞工作线程，最多等待 5 秒。读取超时返回 `credential_unavailable`，查询超时将单个状态标为 `unavailable`。写入、删除和跨 origin 清理超时返回 `credential_pending`，条目保持 `pending`，再次写入返回 `busy`。系统答复后工作线程更新状态、释放占用，macOS 通知两个窗口刷新。配置更新只需要最近的状态快照，停用和取消不等待凭据查询。迟到的状态不得覆盖此后写入的新状态。
 
 - macOS 与 iOS 通过 Security.framework 存取通用密码。状态查询关闭交互且只请求属性，iOS 使用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`。
 - Windows 用 `CredWriteW` 写入 `CRED_PERSIST_LOCAL_MACHINE` 通用凭据。先写备用尾段，再切换首段编号，适配长密钥。存在性查询使用 `CredReadW`，系统返回的整条记录可能包含凭据缓冲区，应用仅判断是否成功并立即释放，不访问或复制凭据内容。
@@ -77,13 +79,19 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 历史记录不授予阅读权限。普通 `search_status` 继续返回启动时的快照。问答使用 `agent_search_status`，按任务的原始范围和窗口代次领取。单书搜索核对原会话和内容身份。书库搜索在启动前记下登记版本，领取时重新打开候选书核验内容哈希，并检查书库可见性和登记变更。已移出、移出再加入、来源被替换的命中都不交付。整个结果至多 8 页，不返回不可用书目清单。
 
-`agent_toc`、`agent_read` 和 `agent_cite` 在读取前和返回前核对授权。引文按折叠空白后逐字匹配，Locator 使用原文和相邻上下文。每次向模型发送前，运行时须用 `agent_scope_check` 复核已收集原文的所有书。任一书失效即拒绝整批。用户移出书籍不会删除会话历史。
+`agent_toc`、`agent_read` 和 `agent_cite` 在读取前和返回前核对授权。引文按折叠空白后逐字匹配，Locator 使用原文和相邻上下文。每轮由本地主窗口通过 `agent_grant_open` 领取随机授权和仍可用的历史来源子集。授权仅留在内存，每窗口保留最近 8 个，重载、销毁或启用状态变化时清空。单书授权弱引用原会话，限定书籍 ID。书库授权在同一事务读取登记版本和当时的可见 ID，排除之后新增、替换、移出再加入的书。运行时可以用 `agent_scope_check` 提前提示。发送时必须带 `grant`、含历史在内的全部来源 `books` 和 `confirmation`。Rust 按授权复核每本来源的内容身份、可见性与登记变化，失效即拒绝整批。关书或移出时取消来源含该书的活动请求，保留本地会话历史。
+
+来源清单和确认结果由可信主界面生成，代理不从模型协议中的自由文本推断出处。发送前和追加会话时检查所有活动书页凭证，检查范围包含 JSON 键、重复字段、Unicode 和百分号转义。匹配时只返回 `invalid_input`。
 
 ### 网络与生命周期
 
 只有启用后的 `ai_fetch_start` 可以发起模型请求。同步 IPC 入口在调度前固定窗口代次与启用代次。登记和实际发送前再次核对，重载、销毁、停用都会撤销活动请求并使未登记的旧请求失效。请求须包含用户确认时的提供方版本，读取凭据、联网和发送前均复核，变化返回 `provider_changed`。Rust 校验固定端点与唯一的 model，自行构造 URL 和请求头，将鉴权头标记为敏感。无重试、无重定向。仅返回状态码、host、允许的响应头和分块字节，发现响应头或跨块正文逐字回显密钥则中断。
 
-明文 HTTP、无密钥 HTTPS 和明确指定的本地服务只连接回环、IPv4 私网或 IPv6 ULA。还原 IPv4 映射地址，拒绝含任一非本地候选的解析结果，连接器仅能使用本次校验后的地址，禁用代理和二次解析。带密钥的公网 HTTPS 可以遵循系统代理。五端使用 reqwest、rustls、ring 与 webpki-roots 1.0.10，避免依赖目标设备上的 OpenSSL 或 Android 证书校验器的 Java 初始化，不自动信任系统新增的私有根证书。
+启用发送前确认时，`not_required` 返回 `confirmation_required`，`confirmed` 和 `none_new` 可以继续。读取凭据前、读取后及解析本地地址后均检查配置。HTTP/1 客户端完成 TCP/TLS 建连后首次拉取正文，才在阻塞线程复核来源、活动凭证、当前提供方及其版本、启用状态和确认设置。磁盘读取、哈希、数据库和网络等待均不占用交付所需的注册表锁。
+
+正文发送的生效点是 `CheckedBody::poll_frame` 向 HTTP 栈交付唯一的数据帧。慢检查开始前记下配置和登记的代次对象。交付时依次持会话注册表读锁、请求表锁，核对原会话、窗口与启用代次、活动请求对象、授权和代次对象，在锁内取走正文。配置写入或书库登记在返回前持同一请求表锁更换代次对象，旧结果必须重验。关书在会话写锁内撤销，移书在书库活动锁内撤销，两者都从请求表摘除受影响请求。撤销先完成时，即使连接已建立、慢检查已通过，HTTP 栈也拿不到正文。已经交付的帧可能仍在网络缓冲区中，取消不能收回已交付数据。
+
+明文 HTTP、无密钥 HTTPS 和明确指定的本地服务只连接回环、IPv4 私网或 IPv6 ULA。还原 IPv4 映射地址，拒绝含任一非本地候选的解析结果，连接器仅能使用本次校验后的地址，禁用代理和二次解析。`localhost` 和 `.localhost` 即使使用带密钥的 HTTPS，也只给连接器 IPv6 和 IPv4 回环地址，不申请局域网权限，不使用系统代理或外部解析器。带密钥的公网 HTTPS 可以遵循系统代理。五端使用 reqwest、rustls、ring 与 webpki-roots 1.0.10，避免依赖目标设备上的 OpenSSL 或 Android 证书校验器的 Java 初始化，不自动信任系统新增的私有根证书。
 
 Android API 37 在解析明确的局域网目标前申请本地网络权限，包括带密钥的 HTTPS。识别非回环私网 IP、单标签名称以及 `.local`、`.lan`、`.home.arpa`、`.internal` 后缀，排除 localhost 和回环地址。普通公网域名不触发预授权。仅靠域名无法预判自定义公网域名是否由内网 DNS 解析为私网地址。iOS 提供本地网络用途说明。
 
@@ -166,6 +174,8 @@ Android API 37 在解析明确的局域网目标前申请本地网络权限，�
 当前在桌面用 `cargo test -p chimera-app --lib protocol::tests::mobile_content` 运行合成样本。它覆盖两种移动策略的关闭行为和桌面协议对照，不运行原生 WebView，也不构成启用依据。
 
 ## 桌面验证
+
+`smoke`、`mobile-reader-test-host` 和 `reader-network-smoke` 都要求调试断言，发布构建启用其中任一功能将编译失败。
 
 `--features smoke` 且 `CHIMERA_SMOKE=1` 时，Rust 按固定阶段统计协议的会话判定及 HTTP 状态、命令是否进入应用 handler 及授权判定、导航决定。统计不含书名、URL、请求参数、凭证或内容。同书 script、iframe 和 fetch 各有成功对照，跨书负例要求 Rust 收到请求并返回 403。导航检查同时要求书页的站外 CSP 拒绝，以及 Rust 拒绝合成的顶层导航并允许主界面重载。重载后复核原会话已经失效。
 

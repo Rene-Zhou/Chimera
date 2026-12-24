@@ -238,7 +238,7 @@ use std::collections::HashSet;
 
 // 会话按对象复核。全库按搜索开始时的登记版本排除移出后重新加入的旧命中。
 // 重新打开并哈希候选来源，最后再统一核对登记，避免核验后一本书时前一本书被移出。
-fn allowed_books(
+pub(super) fn allowed_books(
     state: &AppState,
     scope: &AgentScope,
     ids: &[BookId],

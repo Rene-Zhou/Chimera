@@ -208,6 +208,28 @@ impl Store {
         self.read_library(latest_revision).map(LibraryRevision)
     }
 
+    /// 在同一快照读取登记版本和可见 ID。兼容打开不会使旧版本过期，
+    /// 因此还需要这份集合来排除签发授权之后才首次打开的书。
+    pub fn library_membership(
+        &self,
+    ) -> Result<(LibraryRevision, std::collections::HashSet<BookId>)> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        self.read_library(|db| {
+            let mut stmt = db
+                .prepare("SELECT id FROM books WHERE in_library=1")
+                .map_err(database_error)?;
+            let mut rows = stmt.query([]).map_err(database_error)?;
+            let mut members = std::collections::HashSet::new();
+            while let Some(row) = rows.next().map_err(database_error)? {
+                let id: String = row.get(0).map_err(database_error)?;
+                members.insert(id.parse().map_err(format_error)?);
+            }
+            Ok((LibraryRevision(latest_revision(db)?), members))
+        })
+    }
+
     /// 创建临时会话前按已核实的规范路径快速预检。写入时须调用 `register_book_since` 复核。
     pub fn registration_current(&self, revision: LibraryRevision, book: &Book) -> Result<bool> {
         self.read_library(|connection| revision.current(connection, book))

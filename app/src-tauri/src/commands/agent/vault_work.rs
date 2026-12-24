@@ -2,7 +2,7 @@
 //! 超时只停止等待，实际退出前仍持有该项的占用，避免迟到写入覆盖新值。
 use super::*;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -14,16 +14,23 @@ const LIMIT: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct Work {
-    active: Mutex<HashSet<String>>,
+    active: Mutex<HashMap<String, Option<Completion>>>,
     cache: Mutex<HashMap<String, Arc<KeyStatus>>>,
 }
 
+type Completion = Box<dyn FnOnce() + Send>;
 pub(super) type Lease = Arc<Reservation>;
 pub(super) struct Reservation(Arc<Work>, String);
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.0.active.lock() {
-            active.remove(&self.1);
+        let notify = self
+            .0
+            .active
+            .lock()
+            .ok()
+            .and_then(|mut active| active.remove(&self.1).flatten());
+        if let Some(notify) = notify {
+            notify();
         }
     }
 }
@@ -31,10 +38,22 @@ impl Drop for Reservation {
 impl Work {
     pub(super) fn reserve(self: &Arc<Self>, name: String) -> ApiResult<Lease> {
         let mut active = self.active.lock().map_err(|_| ApiError::Internal)?;
-        if active.len() >= 64 || !active.insert(name.clone()) {
+        if active.len() >= 64 || active.contains_key(&name) {
             return Err(ApiError::Busy);
         }
+        active.insert(name.clone(), None);
         Ok(Arc::new(Reservation(self.clone(), name)))
+    }
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) fn on_completion(&self, id: &str, notify: Completion) {
+        if let Ok(mut active) = self.active.lock()
+            && let Some(slot) = active.get_mut(id)
+        {
+            *slot = Some(notify);
+            return;
+        }
+        // 系统恰好在返回超时与登记回调之间完成。
+        notify();
     }
     fn observed(&self, account: &str) -> Option<Arc<KeyStatus>> {
         self.cache.lock().ok().and_then(|m| m.get(account).cloned())
@@ -59,7 +78,7 @@ impl Work {
     pub(super) fn remember(&self, account: String, status: KeyStatus) {
         if let Ok(mut cache) = self.cache.lock() {
             if cache.len() >= 100 && !cache.contains_key(&account) {
-                cache.clear()
+                cache.retain(|_, status| **status == KeyStatus::Pending)
             }
             cache.insert(account, Arc::new(status));
         }
@@ -91,6 +110,38 @@ pub(super) fn run<T: Send + 'static>(
         .map_err(|_| ApiError::CredentialUnavailable)?
 }
 
+// 先占用账号并发布 pending，旧查询不能覆盖它。只有实际执行的线程可以结束
+// pending，调用方超时后不会再写缓存，也不会提交依赖此次操作的配置。
+pub(super) fn mutate(
+    lease: Lease,
+    account: String,
+    success: KeyStatus,
+    mutation: impl FnOnce(&str) -> ApiResult<()> + Send + 'static,
+) -> ApiResult<()> {
+    let work = lease.0.clone();
+    work.remember(account.clone(), KeyStatus::Pending);
+    let name = account.clone();
+    let owner = work.clone();
+    let rx = spawn(lease, move || {
+        let result = mutation(&name);
+        owner.remember(
+            name,
+            if result.is_ok() {
+                success
+            } else {
+                KeyStatus::Unavailable
+            },
+        );
+        result
+    })
+    .inspect_err(|_| work.remember(account, KeyStatus::Unavailable))?;
+    match rx.recv_timeout(LIMIT) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(ApiError::CredentialPending),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(ApiError::CredentialUnavailable),
+    }
+}
+
 // 每次刷新共用同一等待预算。写配置和停用时直接用上次的状态，绝不触发系统查询。
 pub(super) fn refresh(agent: &Agent, providers: &[Provider]) {
     let deadline = Instant::now() + LIMIT;
@@ -103,6 +154,9 @@ pub(super) fn refresh(agent: &Agent, providers: &[Provider]) {
         let vault = agent.vault.clone();
         let name = account.clone();
         let observed = agent.work.observed(&account);
+        if observed.as_deref() == Some(&KeyStatus::Pending) {
+            continue;
+        }
         if let Ok(rx) = spawn(lease, move || vault.present(&name)) {
             waiting.push((observed, account, rx));
         }
