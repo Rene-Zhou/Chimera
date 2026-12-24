@@ -75,6 +75,7 @@
 | 5.2 后端 | GPT 6.3 Astra / xhigh | `crates/`、`app/src-tauri/`、`app/ipc/`（线格式样本与测试）、`Cargo.lock` |
 | 5.1 运行时 | GPT 6.3 Astra / high | `app/ui/src/agent/`、`app/ui/package.json`、`pnpm-lock.yaml`、`app/ui/tests/agent/`、`app/ui/vite.config.ts`、`app/ui/playwright.config.ts`、`tools/agent-eval/` |
 | 5.3 与 5.5 界面 | Claude Opus 5.6 / high | `app/ui/src/` 其余部分、`app/ui/tests/e2e/`、`docs/DESIGN.md` §4.13 与 §4.15 |
+| 5.6 书页网络隔离 | GPT 6.3 Astra | `app/bridge/`、书页协议与原生阅读宿主、`crates/chimera-content/`、`tools/mobile-*`、CI 计量步骤 |
 | 5.5 预设与兼容冒烟 | 预设表随 5.1，冒烟在集成后 | `app/ui/src/agent/presets.ts` |
 
 契约文件（`app/ipc/agent.ts`、`app/ui/src/agent/types.ts`）只接受向后兼容的增量。破坏性改动先回报主代理。
@@ -83,7 +84,13 @@
 
 ## 8. 首次安全评审（2026-12-24）
 
-结论为暂不合入，4 项高危：移动端书页可经 WebRTC 与预连接产生网络流量（H1）、录入 Key 期间切换协议（H2）、确认后发送地址可变（H3）、移出书库的书仍可能进入请求（H4）。H2–H4 与中危项的修法已写入上文契约。H1 由单独工作包处理，修复并在完整安装包上复测前，不发起合入 `v2` 的 PR。
+结论为暂不合入，4 项高危：移动端书页可经 WebRTC 与预连接产生网络流量（H1）、录入 Key 期间切换协议（H2）、确认后发送地址可变（H3）、移出书库的书仍可能进入请求（H4）。H2–H4 与中危项的修法已写入上文契约，运行时与后端已合入 `phase-5`，待复审。
+
+H1 由 WP5.6 处理，已合入 `phase-5`。实测发现 macOS 桌面书页也有同样的泄漏。同一份样本向本机随机 TCP 与 UDP 端口发起连接，修复后 macOS、iOS、Android 在问答关闭和开启时收包均为 0（修复前三端均非 0）。做法见 [WP4_READER.md](WP4_READER.md) 与 `app/src-tauri/SECURITY.md`。尚未覆盖的部分：
+
+- Windows 与 Linux 尚未编译和运行，由 `ci-v2.yml` 的「桌面书页回环计量」步骤验证。
+- 计量只覆盖回环地址，未测 DNS 查询。隔离由 WebView 引擎设置与脚本共同实现，没有操作系统级的断网保证。
+- 移动端结果来自 WP5.6 分支，还需在集成后的完整安装包上复测。复测通过前不发起合入 `v2` 的 PR。
 
 ## 9. 验收
 
