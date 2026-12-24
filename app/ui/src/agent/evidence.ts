@@ -4,6 +4,9 @@ import type { Citation, Grounding, OutgoingRequest, SentExcerpt, StoredMessage }
 /** 只在回答开头识别，避免引用或讨论标记本身时误判。 */
 export const NOT_FOUND = "[[CHIMERA_NOT_FOUND]]";
 
+/** 单次授权和请求至多 256 本来源书（Rust），为本次提问新读到的书留出余量。 */
+const HISTORY_BOOKS = 200;
+
 /** 从最近一轮开始配对。来源撤销后可能补入更早的问答，故先收集候选，再按预算裁剪。 */
 export function historyCandidates(history: StoredMessage[]) {
   const turns = [];
@@ -24,7 +27,10 @@ export function historyCandidates(history: StoredMessage[]) {
     const known = declared && user.context.every(item => declared.has(item.book) && declared.has(item.locator.book))
       && assistant.answer.citations.every(cite => declared.has(cite.locator.book))
       && assistant.answer.requests.every(request => request.excerpts.every(item => declared.has(item.book)));
-    if (known) for (const id of declared) books.add(id);
+    if (known) {
+      if (new Set([...books, ...declared]).size > HISTORY_BOOKS) break;
+      for (const id of declared) books.add(id);
+    }
     turns.push({ question, reply, sources: known ? [...declared] : undefined });
   }
   return { turns, books: [...books] };

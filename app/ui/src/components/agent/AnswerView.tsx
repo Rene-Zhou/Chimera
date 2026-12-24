@@ -5,7 +5,7 @@ import type { LucideIcon } from "lucide-react";
 import { ArrowUpRight, Check, FileText, ListTree, LoaderCircle, Quote, Search, ShieldCheck, TriangleAlert, X } from "lucide-react";
 import type { Answer, Citation, ToolStep } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
-import { egressOf, explainError, stepLabel } from "../../state/agentAnswer";
+import { egressOf, explainError, isTrimmed, stepLabel } from "../../state/agentAnswer";
 import { newConversation, openCitation, retryAnswer } from "../../state/agent";
 import { activeProvider, isExposed, useAiConfig } from "../../state/aiConfig";
 import { Icon } from "../Icon";
@@ -105,11 +105,12 @@ function EgressLine({ answer, running }: { answer: Answer; running: boolean }) {
   if (!egress) return null;
   const host = egress.hosts.map((h) => destination(h, t)).join("、");
   const count = egress.excerpts.length;
+  const line = egress.uncertain === "all" ? "maybe" : "line";
   return (
     <>
       <div className="egress" data-testid="agent-egress">
         <Icon icon={ShieldCheck} size="sm" />
-        <span>{count ? t("agent.egress.line", { host, count, chars: egress.chars }) : t("agent.egress.lineNone", { host })}{egress.history && egress.history.messages > 0 && t("agent.egress.history", { count: egress.history.messages, chars: egress.history.chars })}</span>
+        <span>{count ? t(`agent.egress.${line}`, { host, count, chars: egress.chars }) : t(`agent.egress.${line}None`, { host })}{egress.history && egress.history.messages > 0 && t("agent.egress.history", { count: egress.history.messages, chars: egress.history.chars })}{egress.uncertain === "some" && t("agent.egress.lastUncertain")}</span>
         {!running && (
           <button aria-expanded={open} aria-controls={id} onClick={() => setOpen(!open)}>
             {t(open ? "agent.egress.hide" : "agent.egress.show")}
@@ -224,6 +225,7 @@ export const AnswerView = memo(function AnswerView({ answer, running, last }: { 
         </p>
       )}
       {text && <div className="answer"><Markdown text={answer.text} cite={cite} /></div>}
+      {!running && isTrimmed(answer) && <p className="a-note" data-tone="muted" data-testid="agent-trimmed"><span>{t("agent.trimmed")}</span></p>}
       {citations.length > 0 && (
         <div className="cards" role="group" aria-label={t("agent.cite.list")}>
           {[...citations].sort((a, b) => a.number - b.number).map((c) => <CitationCard key={c.number} citation={c} hot={hot === c.number} onHot={setHot} />)}

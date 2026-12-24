@@ -372,6 +372,43 @@ describe("对话切换", () => {
     expect(state().messages).toHaveLength(2);
   });
 
+  it("回答途中清空失败：中断的回答标为已停止，结果未定时不能提问，之后用原代次继续", async () => {
+    await send("第一问");
+    asks[0]!.end({ text: "完整" });
+    await flush();
+    await send("第二问");
+    asks[1]!.handlers.onUpdate({ ...emptyAnswer, text: "半句" });
+    let fail!: () => void;
+    ipc.handlers.conversations_clear = () => new Promise((_, reject) => { fail = () => reject({ code: "storage" }); });
+    const cleared = clearConversations();
+    const rejected = expect(cleared).rejects.toEqual({ code: "storage" });
+    expect(lastAnswer()).toMatchObject({ text: "半句", status: "cancelled" });
+    // 其他读取也不能提前恢复提问。
+    await loadConversations();
+    void prepareEpoch();
+    await send("抢先");
+    expect(asks).toHaveLength(2);
+    expect(state()).toMatchObject({ draft: "抢先", epoch: null });
+    fail();
+    await rejected;
+    expect(state().epoch).toBe(epoch);
+    await send("第三问");
+    const history = asks[2]!.input.history.flatMap((m) => (m.role === "assistant" ? [[m.answer.text, m.answer.status]] : []));
+    expect(history).toEqual([["完整", "complete"], ["半句", "cancelled"]]);
+  });
+
+  it("清空通知附带的代次已经持有时，不打断新的提问", async () => {
+    clearStored();
+    await loadConversations();
+    expect(state().epoch).toBe(epoch);
+    await send("新问题");
+    historyClearedElsewhere(epoch);
+    expect(asks[0]!.cancelled).toBe(false);
+    expect(state().running).not.toBeNull();
+    historyClearedElsewhere("更新的代次");
+    expect(asks[0]!.cancelled).toBe(true);
+  });
+
   it("打开历史：恢复范围，认不出的消息单独说明，后到的打开结果作废", async () => {
     const summary: ConversationSummary = { id: "old", title: "旧", scope: { type: "book", book: B }, created_at: 1, updated_at: 1 };
     ipc.handlers.conversation_get = () => ({ summary, messages: [{ seq: 1, content: '{"v":1,"role":"user","text":"q","context":[]}' }, { seq: 2, content: "坏" }], next_before: null });

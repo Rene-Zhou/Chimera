@@ -20,7 +20,7 @@ const agentErrorCodes = [
   "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
   "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
   "request_too_large", "response_too_large", "request_expired", "provider_changed",
-  "confirmation_required", "credential_pending", "history_cleared",
+  "confirmation_required", "credential_pending", "history_cleared", "not_delivered",
 ] as const;
 export type AgentErrorCode = CommandErrorCode | typeof agentErrorCodes[number];
 export interface AgentCommandError { code: AgentErrorCode }
@@ -197,7 +197,7 @@ export interface AgentCommands {
   ai_key_set: { args: { id: ProviderId; revision: string; key: string }; result: null };
   ai_key_clear: { args: { id: ProviderId }; result: null };
 
-  /** 正文确认已交付网络层，且取得上游响应头后才返回成功。上游提前响应而正文未交付时返回 stream_error。
+  /** 正文确认已交付网络层，且取得上游响应头后才返回成功。上游提前响应而正文未交付时返回 not_delivered。
    * 同一窗口至多两个活动请求，超出返回 busy。 */
   ai_fetch_start: { args: { request: AiFetchStart }; result: AiFetchStarted };
   /** 长轮询。每个请求至多一个未完成的 poll。done 或出错后请求即释放。 */

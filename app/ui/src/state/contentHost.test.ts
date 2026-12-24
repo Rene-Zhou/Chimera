@@ -131,6 +131,15 @@ describe("绑定核对", () => {
 });
 
 describe("ready", () => {
+  it("路径含有效会话凭证时不接受", () => {
+    const token = "Synthetic-credential_".padEnd(43, "0");
+    const { sessions } = useBooks.getState();
+    useBooks.setState({ sessions: { ...sessions, S1: { ...sessions.S1!, contentBase: base(BOOK, token) } } });
+    ready(`/${token}.htm`);
+    expect(tabById(tab.id)?.ready).toBe(false);
+    ready();
+    expect(tabById(tab.id)?.ready).toBe(true);
+  });
   it("清理标题、执行待定的 reveal；目录标题按精确路径优先", () => {
     useTabs.getState().update(tab.id, { docUrl: B + "dir/page.htm", pendingReveal: { path: "/dir/page.htm", locator: { path: "/dir/page.htm", quote: { exact: "x" } }, highlight: true } });
     ready("/dir/page.htm", "   ");

@@ -7,12 +7,12 @@ interface PreparedRequest {
   record(started: boolean): void;
 }
 
-// 只排除明确发生在发送前的拒绝。其余错误可能已送达，包括网络错误、超时、
+// 只排除能确定正文没有交付的拒绝。其余错误可能已送达，包括网络错误、超时、
 // 在途取消，以及上游重定向也会返回的 endpoint_denied。
 const refusedBeforeSend = new Set<AgentErrorCode>([
   "confirmation_required", "not_found", "session_closed", "provider_changed", "ai_disabled",
   "provider_not_configured", "credential_missing", "credential_unavailable", "credential_pending",
-  "invalid_input", "forbidden", "busy", "request_too_large",
+  "invalid_input", "forbidden", "busy", "request_too_large", "not_delivered",
 ]);
 
 /** SDK 的 URL、请求头一概不转发。只有 Rust 按保存的提供方决定目的地和鉴权。 */

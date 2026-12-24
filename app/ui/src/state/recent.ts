@@ -17,7 +17,7 @@ import { sectionPath } from "../lib/sitemap";
 import { surfaceShowing, useReadingSurface } from "../reader/surface";
 import { tocNodeFor } from "../reader/tocSync";
 import { tocModel } from "./books";
-import { savedTitle } from "./credentials";
+import { savedLocator, savedTitle } from "./credentials";
 import { flushSettings, useSettings, type SavedRecentPage } from "./settings";
 import { currentShell } from "./shell";
 import { isPreviewTab, readingTabId, useTabs, type Tab } from "./tabs";
@@ -145,7 +145,7 @@ function tabQuery(tab: Tab): string | null | undefined {
 export function pageOfTab(tab: Tab, at: number): RecentPage | null {
   if (tab.kind !== "page" || !tab.ready || !tab.path || tab.closing) return null;
   const query = tabQuery(tab);
-  if (query === undefined) return null;
+  if (query === undefined || !savedLocator({ book: tab.bookId, path: tab.path })) return null;
   const model = tocModel(tab.bookId);
   const node = model ? tocNodeFor(model, tab.path, null, query) : null;
   const section = model && node !== null ? sectionPath(model, node).slice(0, -1) : [];

@@ -38,6 +38,8 @@ export interface OutgoingRequest {
   fresh: number[];
   /** 全部片段的 Unicode 字符数。 */
   chars: number;
+  /** 无法确定正文是否送达（取消、超时、连接中断等）。界面不得说成已发送。 */
+  uncertain?: true;
 }
 
 export interface ToolStep {

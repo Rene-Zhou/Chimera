@@ -223,6 +223,24 @@ test.describe("问答栏", () => {
     });
   }
 
+  test("不能确定是否送达的请求写成可能已发往，未交付时不列出", async ({ page }) => {
+    await openPanel(page);
+    await ask(page);
+    const lost = { ...m.request([m.excerpt()]), uncertain: true as const };
+    const line = page.getByTestId("agent-egress").last();
+    await m.finish(page, { status: "error", error: "timeout", requests: [lost] });
+    await expect(line).toContainText("可能已发往 api.example.com，含原文 1 段");
+    await answer(page).getByRole("button", { name: "重试" }).click();
+    await m.waitForRun(page, 2);
+    await m.finish(page, { status: "error", error: "timeout", requests: [m.request([]), lost] });
+    await expect(line).toContainText("最后一次请求中断，不能确定是否送达");
+    await answer(page).getByRole("button", { name: "重试" }).click();
+    await m.waitForRun(page, 3);
+    await m.finish(page, { status: "error", error: "not_delivered" });
+    await expect(answer(page).getByRole("alert")).toContainText("内容没有发出");
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
+  });
+
   test("服务配置已变化：列出新的去向，用户点击才重新发送", async ({ page }) => {
     await openPanel(page);
     await ask(page);

@@ -266,6 +266,8 @@ const alive = (c: Conversation) => !c.dead && c.generation === generation;
 /** 取得历史代次，不拒绝。失败记入 `epochFailed`，由用户重试。清空之前发出的读取作废。 */
 export function prepareEpoch(): Promise<void> {
   if (get().epoch !== null) return Promise.resolve();
+  // 清空的结果未定，先等它结束。
+  if (clearing) return clearing.catch(() => {}).then(prepareEpoch);
   if (epochRead) return epochRead;
   const mine = generation;
   const pending = () => mine === generation && get().epoch === null;
@@ -292,8 +294,9 @@ function historyCleared(next: HistoryEpoch | null = null) {
   prefetchEpoch();
 }
 
-/** 独立设置窗口清空了历史（`chimera-history-cleared`），或后端指出代次已换。 */
-export function historyClearedElsewhere() {
+/** 独立设置窗口清空了历史（`chimera-history-cleared`），或后端指出代次已换。`next` 为通知附带的新代次，已经持有时不重复清空。 */
+export function historyClearedElsewhere(next?: unknown) {
+  if (typeof next === "string" && next === get().epoch) return;
   historyCleared();
   if (get().list.status !== "idle") void loadConversations();
 }
@@ -361,7 +364,8 @@ export async function loadConversations(): Promise<void> {
     // 没有收到事件时，从代次发现另一个窗口清空过。
     const known = get().epoch;
     if (known !== null && known !== epoch) historyCleared(epoch);
-    set({ epoch, epochFailed: false, list: { status: "ready", items } });
+    // 本窗口正在清空时不恢复提问，由清空的结果决定。
+    set({ ...(!clearing && { epoch, epochFailed: false }), list: { status: "ready", items } });
   } catch {
     if (mine === listSeq) set({ list: { status: "error", items: get().list.items } });
   }
@@ -502,15 +506,23 @@ export async function removeConversation(id: string): Promise<boolean> {
   return true;
 }
 
-/** 清空全部会话。失败时拒绝。也供独立设置窗口使用。 */
+/** 清空全部会话。结果未定之前不能提问，失败时拒绝并恢复原代次。也供独立设置窗口使用。 */
 export async function clearConversations(): Promise<void> {
   detachRun();
+  const held = get().epoch;
+  const before = generation;
+  set({ epoch: null, epochFailed: false });
   const mine = invokeAgent("conversations_clear").then(() => historyCleared());
   clearing = mine;
   try {
     await mine;
   } finally {
     if (clearing === mine) clearing = null;
+    // 失败：代次没有换。
+    if (generation === before && !clearing && get().epoch === null) {
+      if (held !== null) set({ epoch: held });
+      else prefetchEpoch();
+    }
   }
 }
 
@@ -554,6 +566,8 @@ function detachRun() {
   if (!run) return;
   const r = run;
   cancelRun(r);
+  // 对话可能保留下来（清空或删除失败），中断的回答不能当作已完成的一轮进入历史。
+  show(r, { ...r.last, status: "cancelled" });
   run = null;
   set({ running: null, confirm: null });
 }
@@ -655,7 +669,7 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
 /** 能否提问：已启用、已选择服务、已持有历史代次，且没有进行中的回答。 */
 function ready(): boolean {
   const config = useAiConfig.getState().config;
-  return !run && get().epoch !== null && Boolean(config?.enabled) && activeProvider(config) !== null && currentTarget().state === "ready";
+  return !run && !clearing && get().epoch !== null && Boolean(config?.enabled) && activeProvider(config) !== null && currentTarget().state === "ready";
 }
 
 /** 发送输入框中的问题。 */

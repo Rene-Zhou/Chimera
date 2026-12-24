@@ -6,7 +6,7 @@ import type { Locator } from "../../../bridge/protocol";
 export const emptyAnswer: Answer = { text: "", steps: [], citations: [], requests: [], status: "complete", grounding: "uncited" };
 
 /** 读回的回答可能只是占位：内容被拒绝保存，只留下提问。 */
-type SavedAnswer = Answer & { notSaved?: true };
+type SavedAnswer = Answer & { notSaved?: true; /** 正文过长，只保存了开头。 */ trimmed?: true };
 
 /** 代替无法保存的回答写入，使问答仍然成对。状态为失败，不会作为历史重发。 */
 export const unsavedAnswer: SavedAnswer = { ...emptyAnswer, status: "error", notSaved: true };
@@ -29,6 +29,8 @@ export interface Egress {
   chars: number;
   requests: number;
   history: SentHistory | null;
+  /** 无法确定是否送达的请求：全部，或只是其中一部分。 */
+  uncertain: "all" | "some" | null;
 }
 
 /** 随请求重发的历史对话。 */
@@ -60,6 +62,7 @@ export function egressOf(answer: Answer): Egress | null {
     excerpts: list,
     chars: list.reduce((n, e) => n + charCount(e.text), 0),
     requests: requests.length,
+    uncertain: requests.every((r) => r.uncertain) ? "all" : requests.some((r) => r.uncertain) ? "some" : null,
     // 每次请求重发的是同一份历史，不累加。
     history: requests.reduce<SentHistory | null>((most, r) => {
       const h = historyOf(r);
@@ -70,9 +73,9 @@ export function egressOf(answer: Answer): Egress | null {
 
 // ───────────── 存储 ─────────────
 
-/** 单条消息的后端上限是 1 MiB，留出余量。 */
-const MAX_BYTES = 960 * 1024;
-const TRIMMED_CHARS = 1000;
+/** 单条消息的后端上限。 */
+const MAX_BYTES = 1024 * 1024;
+const bytes = (text: string) => new TextEncoder().encode(text).length;
 
 /** 各轮请求都含前几轮的全部片段。入库时每段只在首次发送的那一轮保留，{@link egressOf} 的结果不变。 */
 function dedupeRequests(requests: OutgoingRequest[]): OutgoingRequest[] {
@@ -88,17 +91,25 @@ function dedupeRequests(requests: OutgoingRequest[]): OutgoingRequest[] {
   });
 }
 
-/** 生成入库文本。仍然过大时截短片段文字。 */
+/** 生成入库文本。过大时只截短回答正文并注明，发送记录始终完整。仍放不下时由 Rust 拒绝，按未保存处理。 */
 export function serializeMessage(message: StoredMessage): string {
   if (message.v !== 1 || message.role !== "assistant") return JSON.stringify(message);
   const answer = { ...message.answer, requests: dedupeRequests(message.answer.requests) };
   const text = JSON.stringify({ ...message, answer });
-  if (new TextEncoder().encode(text).length <= MAX_BYTES) return text;
-  const requests = answer.requests.map((r) => ({
-    ...r,
-    excerpts: r.excerpts.map((e) => (charCount(e.text) > TRIMMED_CHARS ? { ...e, text: [...e.text].slice(0, TRIMMED_CHARS).join("") + "……" } : e)),
-  }));
-  return JSON.stringify({ ...message, answer: { ...answer, requests } });
+  if (bytes(text) <= MAX_BYTES) return text;
+  const trimmed = (end: number) => {
+    // 不从代理对中间截断。
+    const at = /[\uD800-\uDBFF]/.test(answer.text[end - 1] ?? "") ? end - 1 : end;
+    return JSON.stringify({ ...message, answer: { ...answer, text: answer.text.slice(0, at), trimmed: true } });
+  };
+  if (bytes(trimmed(0)) > MAX_BYTES) return text;
+  let low = 0, high = answer.text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    if (bytes(trimmed(middle)) <= MAX_BYTES) low = middle;
+    else high = middle - 1;
+  }
+  return trimmed(low);
 }
 
 type Raw = Record<string, unknown>;
@@ -142,19 +153,22 @@ export function parseMessage(content: string): StoredMessage | null {
   if (!isObject(raw) || raw.v !== 1) return null;
   if (raw.role === "user") {
     if (typeof raw.text !== "string") return null;
+    let conflict = false;
     const context = list<ContextItem>(raw.context, (c) => {
       const locator = parseLocator(c.locator);
       if (!locator) return null;
+      if (c.book !== locator.book) conflict = true;
       return { kind: c.kind === "selection" ? "selection" : "page", book: locator.book, title: str(c.title), locator, ...(typeof c.text === "string" && { text: c.text }) };
     });
-    return { v: 1, role: "user", text: raw.text, context };
+    // 书籍标识自相矛盾时来源不明，这一轮不能进入历史。
+    return conflict ? null : { v: 1, role: "user", text: raw.text, context };
   }
   if (raw.role !== "assistant" || !isObject(raw.answer)) return null;
   const a = raw.answer;
   const requests = list<OutgoingRequest>(a.requests, (r) => {
     const history = historyOf(r);
     const excerpts = list<SentExcerpt>(r.excerpts, (e) => ({ book: str(e.book), path: str(e.path), title: str(e.title), text: str(e.text), source: oneOf(e.source, ["context", "search", "read", "toc"], "read") }));
-    return { host: str(r.host), model: str(r.model), excerpts, fresh: Array.isArray(r.fresh) ? r.fresh.filter((i): i is number => Number.isInteger(i)) : [], chars: num(r.chars), ...(history && { history }) };
+    return { host: str(r.host), model: str(r.model), excerpts, fresh: Array.isArray(r.fresh) ? r.fresh.filter((i): i is number => Number.isInteger(i)) : [], chars: num(r.chars), ...(history && { history }), ...(r.uncertain === true && { uncertain: true as const }) };
   });
   const citations = list<Citation>(a.citations, (c) => {
     const locator = parseLocator(c.locator);
@@ -184,6 +198,7 @@ export function parseMessage(content: string): StoredMessage | null {
       ...(typeof a.error === "string" && { error: a.error as AgentErrorCode }),
       ...(typeof a.httpStatus === "number" && { httpStatus: a.httpStatus }),
       ...(a.notSaved === true && { notSaved: true }),
+      ...(a.trimmed === true && { trimmed: true }),
     },
   };
 }
@@ -227,6 +242,7 @@ const BY_CODE: Partial<Record<AgentErrorCode, [string, ErrorAction]>> = {
   tls_error: ["tls", "settings"],
   timeout: ["timeout", "retry"],
   stream_error: ["stream", "retry"],
+  not_delivered: ["notDelivered", "retry"],
   request_too_large: ["requestTooLarge", "new"],
   response_too_large: ["responseTooLarge", "retry"],
   request_expired: ["expired", "retry"],
@@ -260,6 +276,9 @@ export function explainError(answer: Pick<SavedAnswer, "error" | "httpStatus" | 
   const [key, action] = (answer.error && BY_CODE[answer.error]) || ["unknown", "retry" as const];
   return { key, action };
 }
+
+/** 读回的回答是否只有开头部分。 */
+export const isTrimmed = (answer: SavedAnswer): boolean => answer.trimmed === true;
 
 /** 供测试核对每个键都有文案。 */
 export const errorKeys: readonly string[] = [...new Set([...Object.values(BY_CODE).map(([key]) => key), "http401", "http402", "http403", "http404", "http429", "http5xx", "http4xx", "unknown", "notSaved"])];

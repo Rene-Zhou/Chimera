@@ -22,6 +22,7 @@ import { useSettings } from "./settings";
 import i18n from "../i18n";
 import { adoptOpened, bindingCurrent, capturePositionOf, closeSession, confirmDocument, forgetRecordedPosition, isActiveTab, loadIndex, newHomeTab, openExternal, openPage, recordPosition, revealInTab, sessionOf } from "./actions";
 import { bookData, tocModel } from "./books";
+import { savedLocator } from "./credentials";
 import { limitsFor, takeNavigate, takeSensitive } from "./limits";
 import { libraryFile, useLibrary, withBookOperation } from "./library";
 import { callHooks } from "./readerHooks";
@@ -66,6 +67,8 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
     case "ready": {
       const model = tocModel(tab.bookId);
       const path = message.payload.path;
+      // 书中没有这样的路径，只可能是书页脚本伪造。不接受，也就不会写入最近页面和标签快照。
+      if (!savedLocator({ book: tab.bookId, path })) return;
       const docUrl = confirmDocument(tab, path, message.payload.query);
       const node = model ? tocNodeFor(model, path, null, documentQuery(docUrl)) : null;
       const title = cleanTitle(message.payload.title) || (node !== null && model ? model.nodes[node]!.title : "") || fileName(path);

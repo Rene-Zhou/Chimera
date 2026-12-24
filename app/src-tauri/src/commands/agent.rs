@@ -615,8 +615,9 @@ pub(crate) async fn conversations_clear(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> ApiResult<()> {
-    change(window.clone(), &state, clear_history).await?;
+    let epoch = change(window.clone(), &state, clear_history).await?;
     #[cfg(target_os = "macos")]
-    crate::desktop::notify_history_cleared(&window);
+    crate::desktop::notify_history_cleared(&window, &epoch);
+    let _ = epoch;
     Ok(())
 }

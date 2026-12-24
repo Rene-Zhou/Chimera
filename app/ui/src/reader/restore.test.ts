@@ -273,3 +273,15 @@ it("预检失败的主窗口既不恢复也不保存快照，关闭全部标签�
     suspendTabRestoreForTest(false);
   }
 });
+
+it("待定锚点含会话凭证时只保存页面路径", () => {
+  const token = "Synthetic-credential_".padEnd(43, "0");
+  useBooks.setState({ sessions: { a: { contentBase: `https://chm.test/${a.bookId}/${token}/` } as never } });
+  const plain = { position: null, fragment: "s1", pendingReveal: null };
+  useTabs.getState().update(a.id, plain);
+  expect(snapshotTabs().tabs[0]?.locator).toEqual({ book: a.bookId, path: "/p.htm", fragment: "s1" });
+  useTabs.getState().update(a.id, { ...plain, fragment: token });
+  expect(snapshotTabs().tabs[0]?.locator).toEqual({ book: a.bookId, path: "/p.htm" });
+  useTabs.getState().update(a.id, { ...plain, path: `/${token}.htm` });
+  expect(JSON.stringify(snapshotTabs())).not.toContain(token);
+});

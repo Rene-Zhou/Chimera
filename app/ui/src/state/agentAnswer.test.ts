@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Answer, OutgoingRequest, SentExcerpt } from "../agent/types";
 import i18n from "../i18n";
-import { charCount, egressOf, emptyAnswer, errorKeys, explainError, historyOf, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel } from "./agentAnswer";
+import { charCount, egressOf, emptyAnswer, errorKeys, explainError, historyOf, isTrimmed, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel } from "./agentAnswer";
 
 const BOOK = "a".repeat(64);
 const ex = (text: string, patch: Partial<SentExcerpt> = {}): SentExcerpt => ({ book: BOOK, path: "/a.htm", title: "A", text, source: "read", ...patch });
@@ -63,10 +63,48 @@ describe("存储", () => {
     expect(back?.role === "assistant" && egressOf(back.answer)).toEqual(egressOf(a));
   });
 
-  it("超过单条上限时截短片段", () => {
-    const requests = Array.from({ length: 200 }, (_, i) => req([ex(`${i}` + "书".repeat(8000))]));
-    const content = serializeMessage({ v: 1, role: "assistant", answer: answer({ requests }) });
-    expect(new TextEncoder().encode(content).length).toBeLessThan(1024 * 1024);
+  it("超过单条上限时只截短正文并注明，发送记录保持完整", () => {
+    const size = (s: string) => new TextEncoder().encode(s).length;
+    const read = (a: Answer) => {
+      const content = serializeMessage({ v: 1, role: "assistant", answer: a });
+      const back = parseMessage(content);
+      if (back?.role !== "assistant") throw Error();
+      return { content, answer: back.answer };
+    };
+    const requests = [req([ex("书".repeat(8000))])];
+    // 低于上限时原样保存。
+    const near = read(answer({ text: "a".repeat(965 * 1024), requests }));
+    expect(near.answer.text).toHaveLength(965 * 1024);
+    expect(isTrimmed(near.answer)).toBe(false);
+    for (const text of ["a".repeat(2 ** 20), "😀\n".repeat(300_000)]) {
+      const a = answer({ text, requests });
+      const back = read(a);
+      expect(size(back.content)).toBeLessThanOrEqual(1024 * 1024);
+      expect(size(back.content)).toBeGreaterThan(1024 * 1024 - 16);
+      expect(text.startsWith(back.answer.text)).toBe(true);
+      expect(back.answer.text).not.toMatch(/[\uD800-\uDBFF]$/);
+      expect(isTrimmed(back.answer)).toBe(true);
+      expect(egressOf(back.answer)).toEqual(egressOf(a));
+    }
+    // 发送记录本身就放不下：不改动，由 Rust 拒绝。
+    const huge = answer({ text: "短", requests: Array.from({ length: 200 }, (_, i) => req([ex(`${i}` + "书".repeat(8000))])) });
+    expect(read(huge).answer.text).toBe("短");
+    expect(egressOf(read(huge).answer)).toEqual(egressOf(huge));
+  });
+
+  it("无法确定是否送达的请求读回后仍如实区分", () => {
+    const sent = req([ex("one")]), lost = { ...req([ex("one"), ex("two")], [1]), uncertain: true as const };
+    const read = (requests: OutgoingRequest[]) => {
+      const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: answer({ requests }) }));
+      return back?.role === "assistant" ? egressOf(back.answer)?.uncertain : undefined;
+    };
+    expect([read([sent]), read([sent, lost]), read([lost])]).toEqual([null, "some", "all"]);
+  });
+
+  it("上下文的书籍标识自相矛盾时整条不识别", () => {
+    const item = (book: string) => JSON.stringify({ v: 1, role: "user", text: "q", context: [{ kind: "page", book, title: "t", locator: { book: BOOK, path: "/a.htm" } }] });
+    expect(parseMessage(item(BOOK))).toMatchObject({ context: [{ book: BOOK }] });
+    expect(parseMessage(item("f".repeat(64)))).toBeNull();
   });
 
   it("suggested 只在对应引用存在时保留", () => {

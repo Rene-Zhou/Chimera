@@ -94,10 +94,14 @@ pub(crate) fn merge_preferences(
     Ok(store.merge_settings(&patch)?)
 }
 
-pub(crate) fn notify_history_cleared(window: &WebviewWindow) {
+/// 附带新代次，另一窗口已经读到它时不再重复清空。
+pub(crate) fn notify_history_cleared(window: &WebviewWindow, epoch: &str) {
     let other = if window.label() == MAIN { PREFS } else { MAIN };
     if let Some(peer) = window.get_webview_window(other) {
-        let _ = peer.eval("window.dispatchEvent(new Event('chimera-history-cleared'))");
+        let detail = serde_json::Value::from(epoch);
+        let _ = peer.eval(format!(
+            "window.dispatchEvent(new CustomEvent('chimera-history-cleared',{{detail:{detail}}}))"
+        ));
     }
 }
 

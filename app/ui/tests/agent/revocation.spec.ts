@@ -50,12 +50,16 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
   });
 
   test(`H5 ${endpoint} 提前应答使 start 失败，不能把片段标为已发或继续工具循环`, async ({ page }) => {
-    const out = await run(page, [search, "ok"], "stream_error", true, preset);
+    const out = await run(page, [search, "ok"], "not_delivered", true, preset);
     expect(out.attempts).toHaveLength(1);
     expect(out.attempts[0]!.body).toContain(exact);
     expect(out.attempts[0]!.confirmation).toBe("not_required");
-    expect(out.result).toMatchObject({ status: "error", error: "stream_error" });
+    expect(out.result).toMatchObject({ status: "error", error: "not_delivered", requests: [] });
     expect(out.marked).toBe(0);
     expect(out.calls).not.toContain("ai_fetch_poll");
+    // 不能确定是否送达的失败仍要列出，但标为不确定。
+    const cut = await run(page, [search, "ok"], "stream_error", true, preset);
+    expect(cut.result.requests).toMatchObject([{ uncertain: true }]);
+    expect(cut.marked).toBe(0);
   });
 }

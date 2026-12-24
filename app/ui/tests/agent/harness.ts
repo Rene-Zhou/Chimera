@@ -3,7 +3,7 @@ import type { AgentRun, Answer, OutgoingRequest, StoredMessage } from "../../src
 import { attack, book, exact, path, target } from "./fixtures";
 
 export type Mode = "normal" | "decline" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
-  | "cleared" | "clearAtStart" | "clearAtPoll" | "stream_error"
+  | "cleared" | "clearAtStart" | "clearAtPoll" | "stream_error" | "not_delivered"
   | "grantDenied" | "later" | "required" | "twice" | "refuse" | "stale" | "disabled" | "network_error" | "timeout" | "history"
   | "changed" | "closed" | "removed" | "revoked" | "revokedLater" | "fields";
 declare global {
@@ -124,6 +124,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
             throw { code: "confirmation_required" };
           }
           if (mode === "changed" && request.revision !== provider.revision) throw { code: "provider_changed" };
+          if (mode === "not_delivered") throw { code: mode };
           starts.push(request);
           if (mode === "clearAtStart") throw { code: "history_cleared" };
           if (mode === "stream_error" || mode === "network_error" || mode === "timeout") throw { code: mode };
@@ -168,7 +169,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
       if (mode === "changed") provider.revision = "after-confirm";
       if (mode === "pending") { cancel(); return new Promise<never>(() => {}); }
       if (mode === "later" && !force && starts.length === 1) return "not_required";
-      if (mode === "stream_error" || mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
+      if (mode === "stream_error" || mode === "not_delivered" || mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
       return mode === "decline" || mode === "refuse" ? "declined" : "confirmed";
     },
   });

@@ -235,7 +235,8 @@ fn wire_matches_typescript() {
             ProviderChanged,
             ConfirmationRequired,
             CredentialPending,
-            HistoryCleared
+            HistoryCleared,
+            NotDelivered
         ])
     );
 }
@@ -364,7 +365,7 @@ fn clear_rotates_even_empty_history_and_invalidates_queued_creation() {
     let snapshot = list(&state.history).unwrap();
     assert_eq!(snapshot.epoch, first.epoch);
     assert_eq!(snapshot.items[0].id, chat.id);
-    clear_history(&state).unwrap();
+    let cleared = clear_history(&state).unwrap();
     assert!(matches!(
         create(&state, &first.epoch, "stale", db::Scope::Library),
         Err(ApiError::HistoryCleared)
@@ -373,6 +374,7 @@ fn clear_rotates_even_empty_history_and_invalidates_queued_creation() {
     let next = list(&state.history).unwrap();
     assert!(next.items.is_empty());
     assert_ne!(next.epoch, first.epoch);
+    assert_eq!(next.epoch, cleared);
     clear_history(&state).unwrap();
     assert_ne!(next.epoch, list(&state.history).unwrap().epoch);
 }

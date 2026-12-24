@@ -76,7 +76,7 @@ async fn early_response(response: &[u8], switch: bool) {
     }
     socket.write_all(response).await.unwrap();
     let result = timeout(LIMIT, task).await.unwrap().unwrap();
-    assert_eq!(result.err(), Some(ApiError::StreamError));
+    assert_eq!(result.err(), Some(ApiError::NotDelivered));
     assert!(state.sessions.network.poll(&id).await.is_err());
     no_body(&mut socket).await;
     resume.send(()).unwrap();

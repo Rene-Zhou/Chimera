@@ -303,9 +303,11 @@ fn check_sources(state: &AppState, req: &Fetch, grant: &Grant) -> ApiResult<()> 
     Ok(())
 }
 
-pub(super) fn clear_history(state: &AppState) -> ApiResult<()> {
+/// 成功后返回新的历史代次。
+pub(super) fn clear_history(state: &AppState) -> ApiResult<String> {
     let mut epoch = state.history.epoch.lock().map_err(|_| ApiError::Storage)?;
     let next = new_id();
+    let cleared = next.clone();
     // 代次 → 历史库 → 请求表。只在 COMMIT 前拿请求表锁，绝不反向索取会话锁。
     state.history.open()?.clear_conversations_guarded(|| {
         let mut reg = state
@@ -322,7 +324,7 @@ pub(super) fn clear_history(state: &AppState) -> ApiResult<()> {
             reg.stop_matching(|_| true, ApiError::HistoryCleared);
         })
     })?;
-    Ok(())
+    Ok(cleared)
 }
 
 impl Registry {
@@ -901,7 +903,7 @@ async fn connect(
             .as_ref()
             .err()
             .copied()
-            .unwrap_or(ApiError::StreamError))
+            .unwrap_or(ApiError::NotDelivered))
     }))?;
     let response = response?;
     if response.status().is_redirection() {

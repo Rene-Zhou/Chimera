@@ -216,6 +216,9 @@
     },
     {
       "code": "history_cleared"
+    },
+    {
+      "code": "not_delivered"
     }
   ]
 }

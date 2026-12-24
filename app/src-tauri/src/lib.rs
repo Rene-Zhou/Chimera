@@ -117,6 +117,8 @@ enum ApiError {
     ConfirmationRequired,
     #[error("会话历史已清空")]
     HistoryCleared,
+    #[error("上游提前响应，正文没有交付")]
+    NotDelivered,
     #[error("网络错误")]
     NetworkError,
     #[error("TLS错误")]

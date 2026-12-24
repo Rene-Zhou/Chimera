@@ -53,3 +53,7 @@ it("书页上报的位置进入状态前去除凭证，普通锚点与引文不�
   expect(JSON.stringify(position())).not.toContain(TOKEN);
   expect(position()).toMatchObject({ path: "/dir/a.htm", progress: 0.6 });
 });
+
+it("含凭证的页面不进入最近页面", () => {
+  expect(pageOfTab({ ...page("标题"), path: `/${TOKEN}.htm` }, 1)).toBeNull();
+});

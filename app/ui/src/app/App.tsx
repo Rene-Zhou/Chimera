@@ -248,15 +248,16 @@ export function App() {
       void refreshPreferences();
       void refreshAiConfig();
     };
+    const cleared = (e: Event) => historyClearedElsewhere((e as CustomEvent<unknown>).detail);
     window.addEventListener("chimera-preferences", changed);
     if (!preferences) {
       window.addEventListener("chimera-import", openV1Import);
-      window.addEventListener("chimera-history-cleared", historyClearedElsewhere);
+      window.addEventListener("chimera-history-cleared", cleared);
     }
     return () => {
       window.removeEventListener("chimera-preferences", changed);
       window.removeEventListener("chimera-import", openV1Import);
-      window.removeEventListener("chimera-history-cleared", historyClearedElsewhere);
+      window.removeEventListener("chimera-history-cleared", cleared);
     };
   }, [preferences]);
   return preferences ? <PreferencesApp /> : <ReaderApp />;

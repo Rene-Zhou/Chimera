@@ -33,7 +33,7 @@ export const agentWire = {
     "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
     "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
     "request_too_large", "response_too_large", "request_expired", "provider_changed",
-    "confirmation_required", "credential_pending", "history_cleared",
+    "confirmation_required", "credential_pending", "history_cleared", "not_delivered",
   ] as const).map(code => ({code})),
 } satisfies {
   config: AgentCommands["ai_config_get"]["result"];

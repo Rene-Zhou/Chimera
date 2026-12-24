@@ -86,7 +86,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
         },
         record(started) {
           if (started) evidence.markSent(request);
-          answer.requests.push(request);
+          answer.requests.push(started ? request : { ...request, uncertain: true });
           update();
         },
       };
