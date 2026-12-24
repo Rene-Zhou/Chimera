@@ -17,7 +17,8 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
   let finished = false;
   function publish() {
     frame = undefined;
-    const snapshot = structuredClone({ ...answer, ...ground(answer.text, issued) });
+    const incomplete = !finished || answer.status !== "complete";
+    const snapshot = structuredClone({ ...answer, ...ground(answer.text, issued, incomplete) });
     try { handlers.onUpdate(snapshot); } catch { /* 界面卸载不影响 done。 */ }
     return snapshot;
   }
@@ -34,7 +35,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
     await import("./compat");
     const { streamAnswer } = await import("./sdk");
     signal.throwIfAborted();
-    const evidence = new Evidence();
+    const evidence = new Evidence(input.history);
     const books = new Set<string>();
     const context = [];
     for (const item of input.context) {

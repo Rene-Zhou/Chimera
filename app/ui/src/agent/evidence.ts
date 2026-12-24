@@ -1,5 +1,31 @@
 import type { Provider } from "../../../ipc/agent";
-import type { Citation, Grounding, OutgoingRequest, SentExcerpt } from "./types";
+import type { Citation, Grounding, OutgoingRequest, SentExcerpt, StoredMessage } from "./types";
+
+/** 只在回答开头识别，避免引用或讨论标记本身时误判。 */
+export const NOT_FOUND = "[[CHIMERA_NOT_FOUND]]";
+
+function recentHistory(history: StoredMessage[]) {
+  const messages: { role: "user" | "assistant"; content: string }[] = [];
+  let chars = 0;
+  // 仅配对相邻问答。跳过无效轮次，遇到超出预算的完整轮次就停止，不拼接半轮。
+  for (let i = history.length - 1; i > 0; i--) {
+    const assistant = history[i];
+    const user = history[i - 1];
+    if (assistant?.role !== "assistant" || user?.role !== "user") continue;
+    i--;
+    if (assistant.answer.status !== "complete") continue;
+    const question = user.text.trim();
+    const reply = assistant.answer.text.replace(/\[\^\d+\]/g, "").trim();
+    if (!question || !reply) continue;
+    // 每个码点至多占两个 UTF-16 单元，先排除明显放不下的大段文本。
+    if (question.length + reply.length > 2 * (40_000 - chars)) break;
+    const size = Array.from(question).length + Array.from(reply).length;
+    if (chars + size > 40_000) break;
+    chars += size;
+    messages.push({ role: "assistant", content: reply }, { role: "user", content: question });
+  }
+  return { messages: messages.reverse(), chars };
+}
 
 /** 每次提问独立的原文清单。只登记完整交给 SDK 的数据，绝不截断 JSON 或边界。 */
 export class Evidence {
@@ -7,6 +33,13 @@ export class Evidence {
   private packets: { encoded: string; excerpts: SentExcerpt[] }[] = [];
   private sent = new Set<string>();
   private remaining = 60_000;
+
+  /** SDK 和每轮请求预览共用同一份裁剪后的正文。 */
+  readonly history;
+
+  constructor(history: StoredMessage[] = []) {
+    this.history = recentHistory(history);
+  }
 
   private wrap(value: unknown) {
     const json = JSON.stringify(value).replaceAll("<", "\\u003c");
@@ -37,7 +70,10 @@ export class Evidence {
 
   // 在最终序列化之后复核。SDK 如丢弃或改写原文，拒绝发送，避免预览与实发不符。
   outgoing(body: string, { host, model }: Provider): OutgoingRequest {
-    const request: OutgoingRequest = { host, model, excerpts: [], fresh: [], chars: 0 };
+    const request: OutgoingRequest = {
+      host, model, excerpts: [], fresh: [], chars: 0,
+      history: { messages: this.history.messages.length, chars: this.history.chars },
+    };
     for (const { encoded, excerpts } of this.packets) {
       if (!body.includes(JSON.stringify(encoded).slice(1, -1))) throw Error();
       for (const excerpt of excerpts) {
@@ -53,7 +89,12 @@ export class Evidence {
 }
 
 /** 只显示本轮正文实际使用且签发过的编号。用空格隔开伪标记两侧，避免拼出新编号。 */
-export function ground(raw: string, issued: Citation[]) {
+export function ground(raw: string, issued: Citation[], incomplete = false) {
+  const start = raw.trimStart();
+  const missing = start.startsWith(NOT_FOUND);
+  // 快照基于完整累积文本。收到足够字符之前暂存可能的前缀，普通 Markdown 会自动恢复。
+  if (missing) raw = start.slice(NOT_FOUND.length).trimStart();
+  else if (incomplete && NOT_FOUND.startsWith(start)) raw = "";
   const used = new Set<number>();
   const text = raw.replace(/\[\^(\d+)\]/g, (marker, digits: string) => {
     const number = Number(digits);
@@ -62,6 +103,6 @@ export function ground(raw: string, issued: Citation[]) {
     return marker;
   });
   const citations = issued.filter(item => used.has(item.number));
-  const grounding: Grounding = citations.length ? "cited" : text.includes("书中未找到") ? "not_found" : "uncited";
+  const grounding: Grounding = citations.length ? "cited" : missing ? "not_found" : "uncited";
   return { text, citations, grounding };
 }

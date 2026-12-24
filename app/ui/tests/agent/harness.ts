@@ -1,5 +1,5 @@
 import type { AiFetchStart, Provider } from "../../../ipc/agent";
-import type { AgentRun, Answer, OutgoingRequest } from "../../src/agent/types";
+import type { AgentRun, Answer, OutgoingRequest, StoredMessage } from "../../src/agent/types";
 import { attack, book, exact, path, target } from "./fixtures";
 
 export type Mode = "normal" | "decline" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending";
@@ -15,7 +15,7 @@ window.addEventListener("securitypolicyviolation", e => window.violations.push(e
 window.fetch = async () => { window.violations.push("fetch"); throw Error(); };
 Reflect.deleteProperty(AbortSignal, "any");
 
-async function runAgent(provider: Provider, streams: string[], mode: Mode, attach: boolean) {
+async function runAgent(provider: Provider, streams: string[], mode: Mode, attach: boolean, history: StoredMessage[]) {
   const { ask } = await import("../../src/agent/runtime");
   const starts: AiFetchStart[] = [];
   const calls: string[] = [];
@@ -46,7 +46,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
           return { book, nodes: [
             { id: 0, title, path, parent_id: null },
             { id: 1, title: "火炬隐藏", path, parent_id: 0 },
-            { id: 2, title: "其他", path, parent_id: null },
+            { id: 2, title: "目录中未命中的节点", path, parent_id: null },
           ] };
         case "agent_cite":
           if (request.path !== path || !exact.includes(request.exact)) throw { code: "not_found" };
@@ -83,7 +83,7 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
     },
   });
   run = ask({
-    provider, scope, locale: "zh-CN", history: [], question: "火炬照明范围有多大？请查书并给出逐字引用。",
+    provider, scope, locale: "zh-CN", history, question: "火炬照明范围有多大？请查书并给出逐字引用。",
     context: attach ? [{ kind: "selection", book, locator: target, title, text: attack },
       { kind: "page", book, locator: target, title }] : [],
   }, {
