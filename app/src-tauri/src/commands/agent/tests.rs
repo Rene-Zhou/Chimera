@@ -110,7 +110,12 @@ fn wire_matches_typescript() {
         },
     )
     .unwrap();
-    p.has_key = true;
+    p.revision = "version".into();
+    p.status(KeyStatus::Present);
+    assert_eq!(fetch.revision, p.revision);
+    let _: AgentScope = serde_json::from_value(wire["search"]["scope"].clone()).unwrap();
+    let _: Vec<chimera_locator::BookId> =
+        serde_json::from_value(wire["check"]["books"].clone()).unwrap();
     let mut locator =
         chimera_locator::Locator::page("00".repeat(32).parse().unwrap(), "/sample.htm");
     locator.quote = Some(chimera_locator::TextQuote {
@@ -123,6 +128,7 @@ fn wire_matches_typescript() {
     let title = "Sample".to_owned();
     let section_path = vec![title.clone()];
     let history = db::Conversation {
+        next_before: None,
         summary: db::Summary {
             id: "chat".into(),
             title: title.clone(),
@@ -199,7 +205,8 @@ fn wire_matches_typescript() {
             StreamError,
             RequestTooLarge,
             ResponseTooLarge,
-            RequestExpired
+            RequestExpired,
+            ProviderChanged
         ])
     );
 }
@@ -230,4 +237,91 @@ fn ranges_are_unicode_based_and_revocation_prevents_delivery() {
     }
     let result = scoped(&state, &scope, &book.id, |_| state.library.remove(&book.id));
     assert_eq!(result, Err(ApiError::Forbidden));
+}
+
+#[test]
+fn review_agent_results_recheck_session_library_and_source() {
+    use crate::search::Status;
+    let temp = tempfile::tempdir().unwrap();
+    let mut state = super::super::tests::library_state();
+    state.library = crate::library::Library::new(
+        state.store.clone(),
+        state.sessions.clone(),
+        temp.path().join("cache"),
+    );
+    let path = temp.path().join("sample.chm");
+    std::fs::copy(&sample("basic-utf8.chm").file, &path).unwrap();
+    let book = Arc::new(crate::book::Book::open(&path).unwrap());
+    state.library.register(book.saved(false).unwrap()).unwrap();
+    let session = state.sessions.open(book.clone(), 0, None).unwrap();
+    let single = AgentScope::Session {
+        session: session.token.clone(),
+    };
+    let library = AgentScope::Library;
+    let run = |scope: &AgentScope| {
+        let request = serde_json::from_value(
+            json!({"scope":scope,"query":"brass shutter","exact":true,"limit":8}),
+        )
+        .unwrap();
+        let id = state
+            .jobs
+            .start(request, &state.sessions, &state.library, 0)
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while matches!(state.jobs.status(&id, 0).unwrap(), Status::Running { .. }) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let result = search_delivery(&state, scope, &id).unwrap();
+        assert_eq!(json!(result)["result"]["groups"][0]["book"], json!(book.id));
+        id
+    };
+    let job = run(&single);
+    assert!(search_delivery(&state, &library, &job).is_err());
+    state.sessions.close(&session.token).unwrap();
+    assert!(matches!(
+        search_delivery(&state, &single, &job),
+        Err(ApiError::SessionClosed)
+    ));
+    assert_eq!(
+        check_scope(&state, &single, &[]),
+        Err(ApiError::SessionClosed)
+    );
+    let job = run(&library);
+    let ids = std::slice::from_ref(&book.id);
+    assert_eq!(check_scope(&state, &library, ids), Ok(()));
+    state.library.remove(&book.id).unwrap();
+    assert_eq!(check_scope(&state, &library, ids), Err(ApiError::NotFound));
+    assert_eq!(
+        json!(search_delivery(&state, &library, &job).unwrap())["result"]["groups"],
+        json!([])
+    );
+    assert_eq!(
+        json!(state.jobs.status(&job, 0).unwrap())["result"]["groups"][0]["book"],
+        json!(book.id)
+    );
+    state.library.register(book.saved(false).unwrap()).unwrap();
+    assert_eq!(
+        json!(search_delivery(&state, &library, &job).unwrap())["result"]["groups"],
+        json!([])
+    );
+    let job = run(&library);
+    std::fs::copy(&sample("anchors.chm").file, &path).unwrap();
+    assert_eq!(check_scope(&state, &library, ids), Err(ApiError::NotFound));
+    assert_eq!(
+        json!(search_delivery(&state, &library, &job).unwrap())["result"]["groups"],
+        json!([])
+    );
+}
+
+#[test]
+fn mobile_history_uses_a_directory_excluded_before_sqlite_opens() {
+    let source = include_str!("../../lib.rs");
+    assert!(source.contains("app_local_data_dir()"));
+    assert!(source.contains("open_history"));
+    assert!(include_str!("credentials/apple.m").contains("NSURLIsExcludedFromBackupKey"));
+    assert!(include_str!("credentials/android.rs").contains("noBackupFilesDir"));
+    let windows = include_str!("credentials/windows.rs");
+    assert!(windows.contains("CRED_PERSIST_LOCAL_MACHINE"));
+    assert!(!windows.contains("CRED_PERSIST_ENTERPRISE"));
 }

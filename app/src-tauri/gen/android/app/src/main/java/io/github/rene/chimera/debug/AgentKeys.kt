@@ -14,6 +14,7 @@ import javax.crypto.spec.GCMParameterSpec
 @androidx.annotation.Keep
 internal class AgentKeys(private val activity: MainActivity) {
     fun perform(op: Int, account: String, input: ByteArray): ByteArray? {
+        if (op == 6) return activity.noBackupFilesDir.absolutePath.toByteArray()
         if (op == 4) {
             activity.ensureLocalNetwork()
             return null
@@ -23,6 +24,11 @@ internal class AgentKeys(private val activity: MainActivity) {
             val alias = "chimera.agent.$account"
             val file = AtomicFile(File(activity.noBackupFilesDir, alias))
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (op == 5) {
+                if (!file.baseFile.exists()) return null
+                check(file.baseFile.length() in 29L..4124L && store.containsAlias(alias))
+                return byteArrayOf(1)
+            }
             if (op == 3) {
                 file.delete()
                 check(!file.baseFile.exists())

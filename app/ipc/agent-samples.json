@@ -10,6 +10,9 @@
         "name": "Demo",
         "baseUrl": "https://example.org/v1",
         "host": "example.org",
+        "origin": "https://example.org",
+        "revision": "version",
+        "keyStatus": "present",
         "endpoint": "messages",
         "model": "sample",
         "insecure": false,
@@ -21,9 +24,26 @@
     "activeProvider": null,
     "confirmBeforeSend": true
   },
+  "search": {
+    "scope": {
+      "type": "session",
+      "session": "tab"
+    },
+    "job": "search"
+  },
+  "check": {
+    "scope": {
+      "type": "session",
+      "session": "tab"
+    },
+    "books": [
+      "0000000000000000000000000000000000000000000000000000000000000000"
+    ]
+  },
   "fetch": {
     "requestId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
     "providerId": "provider",
+    "revision": "version",
     "endpoint": "messages",
     "body": "{\"model\":\"sample\"}"
   },
@@ -96,6 +116,7 @@
       "created_at": 10,
       "updated_at": 11
     },
+    "next_before": null,
     "messages": [
       {
         "seq": 1,
@@ -139,6 +160,9 @@
     },
     {
       "code": "request_expired"
+    },
+    {
+      "code": "provider_changed"
     }
   ]
 }

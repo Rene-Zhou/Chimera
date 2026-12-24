@@ -1388,6 +1388,7 @@ mod tests {
             store,
             session_writes: Default::default(),
             agent: Default::default(),
+            history: Default::default(),
             warmup: None,
             v1_dir: None,
             sessions,

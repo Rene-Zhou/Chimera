@@ -11,11 +11,12 @@
 | reqwest 0.13.5 | HTTP 客户端 | MIT 或 Apache-2.0 |
 | rustls 0.23.48 | TLS 1.2 与 1.3 | Apache-2.0、ISC 或 MIT |
 | ring 0.17.14 | rustls 密码实现 | Apache-2.0 及 ISC |
-| webpki-roots 1.0.6 | TLS 信任根 | CDLA-Permissive-2.0，分发数据时附上[许可全文](https://github.com/rustls/webpki-roots/blob/main/LICENSE) |
+| webpki-roots 1.0.10 | TLS 信任根 | CDLA-Permissive-2.0，分发数据时附上[许可全文](https://github.com/rustls/webpki-roots/blob/main/LICENSE) |
 | tokio 1.54.1 | 异步任务、超时与有界队列 | MIT |
 | uuid 1.29.3 | 本机标识与请求编号 | Apache-2.0 或 MIT |
 | zeroize 1.9.2 | 释放时擦除密钥缓冲区 | Apache-2.0 或 MIT |
-| keyring 3.6.3、dbus-secret-service 4.2.1 | Windows Credential Manager 与 Linux Secret Service | MIT 或 Apache-2.0 |
+| windows-sys 0.61.2 | Windows Credential Manager 本机凭据 | MIT 或 Apache-2.0 |
+| keyring 3.6.3、dbus-secret-service 4.2.1 | Linux Secret Service | MIT 或 Apache-2.0 |
 | cc 1.14.0 | 编译 Apple Keychain 适配器，仅构建时使用 | MIT 或 Apache-2.0 |
 
 ## chmlib 0.40a

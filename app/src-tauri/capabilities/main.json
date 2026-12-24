@@ -6,6 +6,7 @@
     "main"
   ],
   "permissions": [
+    "allow-ai-fetch-start",
     "allow-desktop-window",
     "allow-pick-book",
     "allow-open-book",
@@ -42,9 +43,10 @@
     "allow-ai-provider-remove",
     "allow-ai-key-set",
     "allow-ai-key-clear",
-    "allow-ai-fetch-start",
     "allow-ai-fetch-poll",
     "allow-ai-fetch-cancel",
+    "allow-agent-search-status",
+    "allow-agent-scope-check",
     "allow-agent-toc",
     "allow-agent-read",
     "allow-agent-cite",
