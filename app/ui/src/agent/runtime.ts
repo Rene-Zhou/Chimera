@@ -1,5 +1,5 @@
 import { invokeAgent, type AgentCommandError } from "../../../ipc/agent";
-import { Evidence, ground } from "./evidence";
+import { Evidence, ground, historyCandidates } from "./evidence";
 import { ipcFetch } from "./transport";
 import type { AgentRuntime, Answer, Citation } from "./types";
 
@@ -10,6 +10,10 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
   const provider = { ...input.provider };
   const scope = { ...input.scope };
   const issued: Citation[] = [];
+  // 历史来源参与每次发送复核，但不扩大工具可直接读取的书目。
+  const books = new Set<string>();
+  let historyBooks = new Set<string>();
+  const sources = () => [...new Set([...historyBooks, ...books])];
   const answer: Answer = {
     text: "", steps: [], citations: [], requests: [], status: "complete", grounding: "uncited",
   };
@@ -18,7 +22,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
   function publish() {
     frame = undefined;
     const incomplete = !finished || answer.status !== "complete";
-    const snapshot = structuredClone({ ...answer, ...ground(answer.text, issued, incomplete) });
+    const snapshot = structuredClone({ ...answer, sources: sources(), ...ground(answer.text, issued, incomplete) });
     if (!snapshot.citations.some(c => c.number === snapshot.suggested)) delete snapshot.suggested;
     try { handlers.onUpdate(snapshot); } catch { /* 界面卸载不影响 done。 */ }
     return snapshot;
@@ -38,11 +42,14 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       answer.error = "content_unavailable";
       return;
     }
+    const candidates = historyCandidates(input.history);
+    const { grant, allowed } = await invokeAgent("agent_grant_open", { scope, books: candidates.books }).catch(fail);
+    signal.throwIfAborted();
+    const evidence = new Evidence(candidates.turns, allowed);
+    historyBooks = evidence.history.books;
     await import("./compat");
     const { streamAnswer } = await import("./sdk");
     signal.throwIfAborted();
-    const evidence = new Evidence(input.history);
-    const books = new Set<string>();
     const context = [];
     for (const item of input.context) {
       const { book, locator } = item;
@@ -54,24 +61,35 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       signal.throwIfAborted();
       books.add(book);
       context.push(evidence.context({
-        source: "context", book, path: page.path, title: item.title,
+        source: "context", book, path: page.path, title: page.title,
         text: selection ? item.text ?? "" : page.text,
       }));
     }
 
-    const fetch = ipcFetch(provider, async body => {
-      signal.throwIfAborted();
+    const fetch = ipcFetch(provider, body => {
       const request = evidence.outgoing(body, provider);
-      if (request.fresh.length && handlers.confirm && !await handlers.confirm(structuredClone(request))) {
-        answer.status = "declined";
-        controller.abort();
-      }
-      signal.throwIfAborted();
-      // 用户确认期间范围也可能撤销。每一轮都复核，包括无新片段以及只有上下文的请求。
-      await invokeAgent("agent_scope_check", { scope, books: [...books] }).catch(fail);
-      signal.throwIfAborted();
-      answer.requests.push(request);
-      update();
+      const allBooks = sources();
+      return {
+        async authorize(required) {
+          signal.throwIfAborted();
+          await invokeAgent("agent_scope_check", { scope, books: allBooks }).catch(fail);
+          signal.throwIfAborted();
+          if (!required && !request.fresh.length) return { grant, books: allBooks, confirmation: "none_new" };
+          const confirmation = await handlers.confirm(structuredClone(request), required);
+          signal.throwIfAborted();
+          if (confirmation === "confirmed" || (!required && confirmation === "not_required")) {
+            return { grant, books: allBooks, confirmation };
+          }
+          answer.status = "declined";
+          controller.abort();
+          throw signal.reason;
+        },
+        record(started) {
+          if (started) evidence.markSent(request);
+          answer.requests.push(request);
+          update();
+        },
+      };
     }, (code, status) => {
       answer.error = code;
       if (status) answer.httpStatus = status;

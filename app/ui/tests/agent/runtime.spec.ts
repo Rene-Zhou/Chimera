@@ -111,7 +111,7 @@ function turn(question: string, text: string, status: AnswerStatus = "complete")
   return [
     { v: 1, role: "user", text: question, context: [] },
     { v: 1, role: "assistant", answer: {
-      text, status, steps: [], requests: [], citations: [], grounding: "uncited",
+      text, status, sources: [], steps: [], requests: [], citations: [], grounding: "uncited",
     } },
   ];
 }
