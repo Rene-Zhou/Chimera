@@ -14,14 +14,26 @@
 
 ## 平台与导航
 
-| 平台 | Wry 0.58.2 的初始化脚本 | 导航拦截 |
+| 平台 | 主窗口 IPC 初始化（Wry 0.58.2） | 导航拦截 |
 | --- | --- | --- |
 | macOS WKWebView | 使用 `WKUserScript` 的 main-frame-only 参数。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WK navigation delegate 将顶层和子框架以 URL 传给同一回调，Tauri 没有目标 frame 字段。回调允许主界面文档与格式正确的内容地址，拒绝其他地址。依靠 iframe sandbox 阻止正文发起顶层导航，并以主界面 CSP 限定 iframe 来源。 |
 | Linux WebKitGTK | 使用 `UserContentInjectedFrames::TopFrame`。脚本由 WebView 注册，无 HTML 响应注入。 | Wry 的 WebKitGTK navigation-action 回调也只传 URL。采用与 macOS 相同的过滤、CSP 和 sandbox。 |
 | Windows WebView2 | Wry 对初始化脚本调用 `AddScriptToExecuteOnDocumentCreated`，子框架也会执行。脚本在 `window === window.top` 和精确主界面地址两项检查后才安装 IPC 函数。WebView2 注册脚本，无 HTML 响应注入。 | Wry 回调绑定顶层 `NavigationStarting`，仅允许主界面文档。子框架的离线限制由主界面和书页 CSP、iframe sandbox 与内容改写共同执行。 |
-| Android / iOS | 移动端内容协议在第 4 阶段的隔离方案通过安全评审前返回 501，打开书页返回 `content_unavailable`。Android 缺少 `DOCUMENT_START_SCRIPT` 时，Wry 的 HTML 回退会在自定义协议响应中内嵌初始化脚本。Tauri 2.13.0 也会将注册的 `chm` 协议分类为 Local。 | 移动端只允许主界面文档导航。 |
+| Android / iOS | 主窗口内容协议永久返回 501。移动书页使用独立原生阅读视图，无 Tauri 初始化脚本、IPC 或插件。 | 移动主窗口只允许主界面文档导航。阅读视图另行限制父页与当前正文。 |
 
-三平台均拒绝新窗口。书页 CSP 禁止连接外网、对象加载与表单提交。 Windows 的 Chromium 会拒绝有不透明祖先的嵌套框架通过 `frame-ancestors` 校验。Windows 书页响应保留 `sandbox allow-scripts`，同书嵌入由父页按会话限定的 `frame-src` 和协议层会话校验控制。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
+### 书页网络限制（WP5 H1）
+
+所有平台在文档开始时对所有阅读框架注册[固定脚本](../bridge/offline.js)，将标准、WebKit 和 Mozilla 前缀的 PeerConnection 构造器设为不可写、不可配置的 undefined。脚本只使用 Web 平台对象，不含凭证、标识、消息通道和宿主回调。桌面通过 Tauri 的全帧初始化注册，原有 IPC 初始化单独保留。书页的 CSP 仍允许内联和 eval，增加 `worker-src 'none'`。内容服务在 HTML 分词时处理预连接、DNS 预取、预加载、推测规则、ping 和相关 meta，协议层拒绝传入的 Link 与 DNS 预取覆盖头，并强制 `X-DNS-Prefetch-Control: off`。
+
+- **macOS、Linux** 在主窗口的 WebKit 内容控制器上安装只针对子框架的 HTTP(S)、WS(S)、FTP 拦截规则。编译异步进行，协议工作线程等待最多 5 秒，尚未安装则返回 503。Linux 同时关闭 WebRTC 和 DNS 预取设置。
+- **Windows** 的内嵌资源构建设置 WebView2 代理、禁用 DNS 预取、限制主机解析及非代理 WebRTC UDP。开发服务器模式保留原连接方式。命令行参数能否生效取决于运行时，须执行真实 WebView2 回环验收。
+- **Android、Windows** 的 HTTP 映射书页要求 Trusted Types，只允许 default 策略。在完成构造器限制的子框架里才注册透传策略，保留旧页的动态脚本、事件和 HTML 写入。策略不承担净化职责。实测 Android 在单独使用文档开始脚本时，初始空框架中的 javascript: 仍可见 WebRTC。加入该 CSP 后，此用例不再回报脚本执行。没有策略的文档可能拒绝旧式写入。
+- **iOS** 沿用独立非持久 WKWebView 与内容规则，在首次加载前将脚本装进所有框架的页面世界。固定父页的专用处理器只在原隔离世界、主帧和匹配的视图上处理消息。
+- **Android** 独立阅读视图要求 `DOCUMENT_START_SCRIPT`、`PROXY_OVERRIDE` 及全来源的文档开始脚本。预检等待 ProxyController 将进程内 WebView 代理指向 `127.0.0.1:0`，删除隐式绕行，不设直连回退。Rust 问答客户端不使用这个 WebView 设置。缺少能力或注册失败会拒绝挂载。没有新建代理服务。
+
+[完整应用验收](../../docs/WP4_READER.md#书页回环计量)只对固定目标端口计量。它不证明没有 DNS 查询、发往本机代理地址的连接尝试或其他未监测流量。书页与联网代理仍在同一应用权限范围内。主界面的独立联网能力也不在书页测量范围内。
+
+桌面三平台均拒绝新窗口。书页 CSP 限制连接、对象加载与表单提交。Windows 的 Chromium 会拒绝有不透明祖先的嵌套框架通过 `frame-ancestors` 校验。Windows 书页响应保留 `sandbox allow-scripts`，同书嵌入由父页按会话限定的 `frame-src` 和协议层会话校验控制。opener 的 JavaScript 点击处理关闭，Rust 在原生确认后才将外链交给系统。冒烟用例通过 CSP 报告核验站外子框架导航受阻，用 sandbox 的 SecurityError 核验正文无法发起顶层导航。
 
 ## IPC 与 Tauri 内置命令
 
@@ -94,7 +106,7 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 
 **Android API 29+**
 
-1. 新建 `android.webkit.WebView` 和专属 client，启用脚本供 bridge 使用。[WebSettings](https://developer.android.com/reference/android/webkit/WebSettings) 关闭文件和 content 访问、DOM 存储、网络加载与缓存复用，禁止混合内容、下载、外部 Intent、新窗口和权限授予。保留系统安全设置，不改全局 Cookie、Service Worker、缓存或其他视图。不得加入 `addJavascriptInterface`、Wry 初始化脚本或 HTML 回退。
+1. 新建 `android.webkit.WebView` 和专属 client，启用脚本供 bridge 使用。[WebSettings](https://developer.android.com/reference/android/webkit/WebSettings) 关闭文件和 content 访问、DOM 存储、网络加载与缓存复用，禁止混合内容、下载、外部 Intent、新窗口和权限授予。保留系统安全设置，不改全局 Cookie、Service Worker 或缓存。WebView 进程级代理配置见上文。不得加入 `addJavascriptInterface`、Wry 初始化脚本或 HTML 回退。
 2. [shouldInterceptRequest](https://developer.android.com/reference/android/webkit/WebViewClient#shouldInterceptRequest%28android.webkit.WebView,%20android.webkit.WebResourceRequest%29) 仅在初始主帧请求提供包内 `http://reader.localhost/index.html`。子资源沿用 `http://chm.localhost/<BookId>/<会话凭证>/…`，在本视图内精确匹配后按 `chm://localhost` 语义解析。两者均为进程内虚拟地址，不做 DNS、套接字、重定向或网络兜底。其他交给回调的请求返回本地拒绝响应，不能返回 `null`。顶层导航还由 `shouldOverrideUrlLoading` 和宿主发起加载前的校验限制。该回调和资源拦截各自覆盖有限，仍需沙箱、CSP 与 `blockNetworkLoads=true`。若某版本在此配置下不能加载虚拟地址，保持关闭。
 3. 初始顶层加载成功、尚未创建 iframe 时，用 [createWebMessageChannel 和 postWebMessage](https://developer.android.com/reference/android/webkit/WebView#postWebMessage%28android.webkit.WebMessage,%20android.net.Uri%29) 把一个端口仅交给精确的 `http://reader.localhost`。顶层只接受这一次初始化，关闭窗口消息监听后才挂载 iframe。原生端口与书页端口分离，均随视图失效。重建 Activity 时重新创建，不恢复 WebView 历史。
 4. 资源回调在非 UI 线程限时等待 Rust 处理，返回 [WebResourceResponse](https://developer.android.com/reference/android/webkit/WebResourceResponse)，分开设置 MIME、字符集、状态码、固定非空原因短语、响应头和只读流。超时取消并返回空 503。流关闭、视图销毁或失去绑定时释放原生句柄，后续读取终止。禁止 UI 线程同步等待队列或调用 JavaScript 等待响应。

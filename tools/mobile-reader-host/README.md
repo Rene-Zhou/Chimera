@@ -80,6 +80,6 @@ chmcmd --no-html-scan reader-css.hhp
 | iOS | `bash tools/mobile-reader-host/network.sh build-ios` | `bash tools/mobile-reader-host/network.sh ios "$UDID"` |
 | 桌面 | `pnpm build` | `cargo run -p chimera-app --features reader-network-smoke`，再用 `python3 tools/mobile-reader-host/check-network.py desktop` 检查本次标准输出 |
 
-移动端在构建与验收之间安装刚生成的完整 APK 或模拟器归档内的 Chimera.app。使用 T3 的 device_list、device_open 和返回的绑定命令执行 `open io.github.rene.chimera.debug`。等待本次界面从 off 进入 on 并显示完整结论后再读取报告。任何启动失败、崩溃或超时都算失败，不能沿用前一次日志。验收后恢复普通包。独立 reader、chm、runtime 宿主没有网络权限，不能替代本项。
+移动端在构建与验收之间安装刚生成的完整 APK 或模拟器归档内的 Chimera.app。先运行表中的验收命令，脚本会记录旧报告时间。看到等候提示后，用 T3 的 device_list、device_open 和返回的绑定命令执行 `open io.github.rene.chimera.debug`。界面从 off 进入 on 并显示完整结论，脚本只接受 60 秒内更新的报告。任何启动失败、崩溃或超时都算失败，不能沿用前一次日志。验收后恢复普通包。独立 reader、chm、runtime 宿主没有网络权限，不能替代本项。
 
 每轮监听设备 127.0.0.1 的两个随机端口，先分别用原生 TCP 与 UDP 验证收包和来源，再打开合成书。每轮约 7 秒。两轮分别关闭、开启问答，不添加提供方或密钥。测试通过要求两次问答状态复核成功、脚本完成且两轮收包均为零。旧页面兼容对照覆盖内联处理器、eval 和 document.write。输出的 checks 顺序为正文、同步空框架、嵌套、document.open/write、弹窗、Worker、同书子页、srcdoc、blob、data、javascript。closed 表示接口不可用，denied 表示操作被拒绝，silent 仅表示观察期内没有回执。TCP 为接受的连接数，UDP 为数据报数。本测试不统计 DNS、未完成连接或其他端口的包。
