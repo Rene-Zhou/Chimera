@@ -1,9 +1,9 @@
 import { test, expect } from "@playwright/test";
-import { presets } from "../../src/agent/presets";
+import { PRESETS } from "../../src/agent/presets";
 import { answer, attack, cite, exact, open, read, search, target } from "./fixtures";
 import { run } from "./browser";
 
-for (const preset of presets) {
+for (const preset of PRESETS) {
   test(`${preset.id} 在正式 CSP 下完成检索、阅读、引用`, async ({ page }) => {
     const out = await run(page, [search, read, cite, answer], "normal", false, preset);
     expect(out.result.status).toBe("complete");

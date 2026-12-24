@@ -1,7 +1,7 @@
 import { test, expect, type Page } from "@playwright/test";
 import { readFileSync } from "node:fs";
 import { build } from "vite";
-import { presets, type ProviderPreset } from "../../src/agent/presets";
+import { PRESETS, type ProviderPreset } from "../../src/agent/presets";
 import type { Mode } from "./harness";
 import { sse, type Turn } from "./fixtures";
 
@@ -26,7 +26,7 @@ test.beforeAll(async () => {
 
 /** 加载带正式 CSP 的独立测试页面，验证浏览器只访问构建资源。 */
 export async function run(page: Page, turns: Turn[], mode: Mode = "normal", attach = false,
-  preset: ProviderPreset = presets.find(p => p.id === "deepseek")!) {
+  preset: ProviderPreset = PRESETS.find(p => p.id === "deepseek")!) {
   const unexpected: string[] = [];
   page.on("pageerror", () => unexpected.push("pageerror"));
   page.on("console", msg => { if (msg.type() === "error") unexpected.push("console.error"); });

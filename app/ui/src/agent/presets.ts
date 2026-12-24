@@ -1,13 +1,13 @@
 import type { ProviderInput } from "../../../ipc/agent";
 
-/** 仅用于预填。保存时将 id 写入 ProviderInput.preset，Key 由原生窗口录入。 */
+/** 仅用于预填。保存时将 id 写入 ProviderInput.preset，Key 在设置页密码框录入，不经此处。 */
 export interface ProviderPreset extends Omit<ProviderInput, "preset"> {
   id: string;
   keyUrl: string;
 }
 
 /** 2026-12-24 按官方快速入门核对。百炼使用仍受支持、无需填写工作空间 ID 的域名。 */
-export const presets: readonly ProviderPreset[] = [
+export const PRESETS: readonly ProviderPreset[] = [
   {
     id: "openai", name: "OpenAI", endpoint: "responses",
     baseUrl: "https://api.openai.com/v1", model: "gpt-6.3-astra",

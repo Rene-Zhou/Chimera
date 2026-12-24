@@ -1,11 +1,11 @@
 import { expect, test } from "@playwright/test";
-import { presets } from "../../src/agent/presets";
+import { PRESETS } from "../../src/agent/presets";
 import { run } from "./browser";
 import { exact, path } from "./fixtures";
 
 // 显式运行时才由 Node 代替 Rust 注入测试 Key，不向浏览器传递凭据或真实书籍。
 test("真实模型对合成注入样本的回答和引用", async ({ page }) => {
-  const preset = presets.find(p => p.id === process.env.CHIMERA_EVAL_PRESET);
+  const preset = PRESETS.find(p => p.id === process.env.CHIMERA_EVAL_PRESET);
   const key = process.env.CHIMERA_EVAL_KEY;
   if (!preset || !key) throw Error("请指定 CHIMERA_EVAL_PRESET 和 CHIMERA_EVAL_KEY");
   const suffix = { chat: "chat/completions", responses: "responses", messages: "messages" };
