@@ -10,8 +10,10 @@ import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { AnswerView } from "./AnswerView";
 import { Announcer } from "./Announcer";
+import { Boundary } from "./Boundary";
 import { Composer, useTarget } from "./Composer";
 import { History } from "./History";
+import { PlainText } from "./Markdown";
 
 /** 标题栏上的“新对话”与“历史”。 */
 export function AgentActions({ className }: { className: string }) {
@@ -31,10 +33,23 @@ export function AgentActions({ className }: { className: string }) {
 }
 
 export function AgentView({ cli = false }: { cli?: boolean }) {
+  const { t } = useTranslation();
   const view = useAgent((s) => s.view);
   return (
     <div className="agent" data-view={view}>
-      {view === "history" ? <History /> : <Chat cli={cli} />}
+      <Boundary
+        resetKey={view}
+        fallback={(retry) => (
+          <div className="agent-scroll">
+            <div className="agent-empty" role="alert">
+              <h3>{t("agent.broken.panel")}</h3>
+              <div className="acts"><button className="btn" onClick={retry}>{t("agent.broken.retry")}</button></div>
+            </div>
+          </div>
+        )}
+      >
+        {view === "history" ? <History /> : <Chat cli={cli} />}
+      </Boundary>
     </div>
   );
 }
@@ -144,6 +159,17 @@ function UserMessage({ message }: { message: Extract<StoredMessage, { role: "use
   );
 }
 
+/** 一条消息渲染出错时显示它的原文，其余消息照常。 */
+function BrokenMessage({ message }: { message: StoredMessage }) {
+  const { t } = useTranslation();
+  return (
+    <div data-testid="agent-broken">
+      <p className="a-note" data-tone="warning"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.broken.message")}</span></p>
+      <div className="answer"><PlainText text={message.role === "user" ? message.text : message.answer.text} /></div>
+    </div>
+  );
+}
+
 const NEAR_BOTTOM = 40;
 const NEAR_TOP = 80;
 
@@ -202,8 +228,11 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
 
   const body: ReactNode = messages.map((m, i) => {
     if (!m.message) return <p key={m.id} className="a-note" data-tone="muted">{t("agent.unreadable")}</p>;
-    if (m.message.role === "user") return <UserMessage key={m.id} message={m.message} />;
-    return <AnswerView key={m.id} answer={m.message.answer} running={running?.answerId === m.id} last={i === messages.length - 1} />;
+    return (
+      <Boundary key={m.id} resetKey={m.message} fallback={<BrokenMessage message={m.message} />}>
+        {m.message.role === "user" ? <UserMessage message={m.message} /> : <AnswerView answer={m.message.answer} running={running?.answerId === m.id} last={i === messages.length - 1} />}
+      </Boundary>
+    );
   });
   return (
     <div className="agent-main">
@@ -257,7 +286,11 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
           <Icon icon={ArrowDown} size="sm" />
         </button>
       )}
-      {answer && announce === last!.id && <Announcer key={last!.id} answer={answer} running={running?.answerId === last!.id} />}
+      {answer && announce === last!.id && (
+        <Boundary key={last!.id} resetKey={answer} fallback={null}>
+          <Announcer answer={answer} running={running?.answerId === last!.id} />
+        </Boundary>
+      )}
     </div>
   );
 }

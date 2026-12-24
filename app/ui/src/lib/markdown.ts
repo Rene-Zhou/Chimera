@@ -22,6 +22,49 @@ export type Block =
   | { t: "list"; ordered: boolean; start: number; items: ListItem[] }
   | { t: "table"; head: Inline[][]; rows: Inline[][][] };
 
+/** 单条回答的渲染预算。超出时整条按纯文本显示（{@link plainChunks}）。 */
+const MAX_CHARS = 100_000;
+const MAX_NODES = 10_000;
+
+let nodesLeft = Infinity;
+
+/** 计入一个要渲染的节点。 */
+function spend(count = 1) {
+  nodesLeft -= count;
+  if (nodesLeft < 0) throw new RangeError("markdown budget");
+}
+
+/** 在预算内解析一条回答。超出预算或解析出错时返回 null。 */
+export function parseAnswer(src: string): Block[] | null {
+  if (src.length > MAX_CHARS) return null;
+  nodesLeft = MAX_NODES;
+  try {
+    return parseMarkdown(src);
+  } catch {
+    return null;
+  } finally {
+    nodesLeft = Infinity;
+  }
+}
+
+const CHUNK = 16_384;
+
+/** 把纯文本分块，优先在换行处断开。末尾追加内容时，前面的块不变，不必重新渲染。 */
+export function plainChunks(src: string): string[] {
+  const out: string[] = [];
+  let from = 0;
+  while (src.length - from > CHUNK) {
+    const line = src.lastIndexOf("\n", from + CHUNK - 1);
+    let end = line >= from ? line + 1 : from + CHUNK;
+    // 不拆开代理对。
+    if (line < from && /[\ud800-\udbff]/.test(src[end - 1]!)) end -= 1;
+    out.push(src.slice(from, end));
+    from = end;
+  }
+  out.push(src.slice(from));
+  return out;
+}
+
 /** 成对记号之间的最大距离。 */
 const WINDOW = 2000;
 const MAX_NEST = 6;
@@ -51,8 +94,12 @@ const isSpace = (c: string | undefined) => c === undefined || /\s/.test(c);
 export function parseInline(src: string, depth = 0): Inline[] {
   const out: Inline[] = [];
   let text = "";
+  const push = (node: Inline) => {
+    spend();
+    out.push(node);
+  };
   const flush = () => {
-    if (text) out.push({ t: "text", text });
+    if (text) push({ t: "text", text });
     text = "";
   };
   let i = 0;
@@ -70,7 +117,7 @@ export function parseInline(src: string, depth = 0): Inline[] {
       const end = findClose(src, mark, i + ticks);
       if (end > 0) {
         flush();
-        out.push({ t: "code", text: src.slice(i + ticks, end).trim() });
+        push({ t: "code", text: src.slice(i + ticks, end).trim() });
         i = end + ticks;
       } else {
         text += mark;
@@ -82,7 +129,7 @@ export function parseInline(src: string, depth = 0): Inline[] {
       const cite = c === "[" ? /^\[\^(\d{1,4})\]/.exec(src.slice(i, i + 8)) : null;
       if (cite) {
         flush();
-        out.push({ t: "cite", number: Number(cite[1]) });
+        push({ t: "cite", number: Number(cite[1]) });
         i += cite[0].length;
         continue;
       }
@@ -92,8 +139,8 @@ export function parseInline(src: string, depth = 0): Inline[] {
       if (end > 0 && !src.slice(open, mid).includes("[") && !/\s\S*\s/.test(src.slice(mid + 2, end).replace(/"[^"]*"/, ""))) {
         flush();
         const label = src.slice(open, mid);
-        if (c === "!" || depth >= MAX_NEST) out.push({ t: "text", text: label });
-        else out.push(...parseInline(label, depth + 1));
+        if (c === "!" || depth >= MAX_NEST) push({ t: "text", text: label });
+        else for (const node of parseInline(label, depth + 1)) out.push(node);
         i = end + 1;
         continue;
       }
@@ -109,7 +156,7 @@ export function parseInline(src: string, depth = 0): Inline[] {
         const end = closeEmphasis(src, mark, inside);
         if (end > 0) {
           flush();
-          out.push({ t: mark.length === 2 ? "strong" : "em", children: parseInline(src.slice(inside, end), depth + 1) });
+          push({ t: mark.length === 2 ? "strong" : "em", children: parseInline(src.slice(inside, end), depth + 1) });
           i = end + mark.length;
           continue;
         }
@@ -170,9 +217,13 @@ const indentOf = (line: string) => {
 export function parseMarkdown(src: string, depth = 0): Block[] {
   const lines = src.replace(/\r\n?/g, "\n").split("\n");
   const out: Block[] = [];
+  const push = (block: Block) => {
+    spend();
+    out.push(block);
+  };
   let para: string[] = [];
   const flush = () => {
-    if (para.length) out.push({ t: "p", children: parseInline(para.join("\n")) });
+    if (para.length) push({ t: "p", children: parseInline(para.join("\n")) });
     para = [];
   };
   let i = 0;
@@ -186,7 +237,7 @@ export function parseMarkdown(src: string, depth = 0): Block[] {
       // 流式输出时结尾围栏可能还没到，按代码块显示到末尾。
       while (i < lines.length && !(lines[i]!.trim().startsWith(fence[1]!) && /^[`~]+$/.test(lines[i]!.trim()))) body.push(lines[i++]!);
       i += 1;
-      out.push({ t: "code", text: body.join("\n") });
+      push({ t: "code", text: body.join("\n") });
       continue;
     }
     if (!line.trim()) {
@@ -197,7 +248,7 @@ export function parseMarkdown(src: string, depth = 0): Block[] {
     const heading = HEADING.exec(line);
     if (heading) {
       flush();
-      out.push({ t: "heading", level: heading[1]!.length, children: parseInline(stripClosing(heading[2]!)) });
+      push({ t: "heading", level: heading[1]!.length, children: parseInline(stripClosing(heading[2]!)) });
       i += 1;
       continue;
     }
@@ -213,16 +264,17 @@ export function parseMarkdown(src: string, depth = 0): Block[] {
       i += 2;
       while (i < lines.length && lines[i]!.trim() && lines[i]!.includes("|")) {
         const row = cells(lines[i++]!);
+        spend(head.length + 1);
         rows.push(head.map((_, k) => parseInline(row[k] ?? "")));
       }
-      out.push({ t: "table", head: head.map((c) => parseInline(c)), rows });
+      push({ t: "table", head: head.map((c) => parseInline(c)), rows });
       continue;
     }
     if (/^ {0,3}>/.test(line)) {
       flush();
       const body: string[] = [];
       while (i < lines.length && /^ {0,3}>/.test(lines[i]!)) body.push(lines[i++]!.replace(/^ {0,3}> ?/, ""));
-      out.push({ t: "quote", children: parseInline(body.join("\n")) });
+      push({ t: "quote", children: parseInline(body.join("\n")) });
       continue;
     }
     const item = ITEM.exec(line);
@@ -249,13 +301,15 @@ export function parseMarkdown(src: string, depth = 0): Block[] {
           else own.push(l);
           i += 1;
         }
-        const strip = Math.min(...deeper.filter((l) => l.trim()).map(indentOf), Infinity);
+        let strip = Infinity;
+        for (const l of deeper) if (l.trim()) strip = Math.min(strip, indentOf(l));
         const nested = deeper.length ? parseMarkdown(deeper.map((l) => l.replace(/\t/g, "    ").slice(Number.isFinite(strip) ? strip : 0)).join("\n"), depth + 1) : [];
+        spend();
         items.push({ children: parseInline(own.join("\n")), nested });
         // 项与项之间的空行不拆开列表。
         if (i < lines.length && !lines[i]!.trim() && ITEM.test(lines[i + 1] ?? "") && indentOf(lines[i + 1]!) === base) i += 1;
       }
-      out.push({ t: "list", ordered, start: ordered ? parseInt(item[2]!, 10) : 1, items });
+      push({ t: "list", ordered, start: ordered ? parseInt(item[2]!, 10) : 1, items });
       continue;
     }
     para.push(line.trim());

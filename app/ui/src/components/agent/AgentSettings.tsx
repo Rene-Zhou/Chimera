@@ -7,13 +7,14 @@ import { useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, Plus, TriangleAlert } from "lucide-react";
 import type { AiEndpoint, Provider, ProviderInput } from "../../../../ipc/agent";
 import { clearConversations } from "../../state/agent";
-import { agentErrorCode, checkBaseUrl, loadAiConfig, originChanged, patchAiConfig, removeProvider, saveProvider, useAiConfig } from "../../state/aiConfig";
+import { agentErrorCode, checkBaseUrl, isExposed, loadAiConfig, originChanged, patchAiConfig, removeProvider, saveProvider, useAiConfig } from "../../state/aiConfig";
 import { providerPresets, type ProviderPreset } from "../../state/agentRuntime";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { Seg, Switch } from "../SettingsDialog";
 import { ConfirmButton } from "./ConfirmButton";
 import { KeyStatus } from "./KeyStatus";
+import { destination } from "./parts";
 
 interface Draft {
   id?: string;
@@ -23,6 +24,26 @@ interface Draft {
 }
 
 type Page = { kind: "main" } | { kind: "choose" } | { kind: "edit"; draft: Draft };
+
+const PENDING_POLL_MS = 2000;
+
+/** 钥匙串尚未答复时定时重新读取配置，直到状态改变或离开设置页。上一次读取返回后才计时。 */
+function usePendingKeys() {
+  const pending = useAiConfig((s) => s.config?.providers.some((p) => p.keyStatus === "pending") ?? false);
+  useEffect(() => {
+    if (!pending) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let live = true;
+    const wait = () => {
+      timer = setTimeout(() => void loadAiConfig().then(() => live && wait()), PENDING_POLL_MS);
+    };
+    wait();
+    return () => {
+      live = false;
+      clearTimeout(timer);
+    };
+  }, [pending]);
+}
 
 const custom = (endpoint: AiEndpoint): ProviderInput => ({ name: "", endpoint, baseUrl: "", model: "" });
 
@@ -34,6 +55,7 @@ export function AgentSettings() {
   const [saved, setSaved] = useState<{ id: string; rekey: boolean } | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  usePendingKeys();
   // 每次进入都重新读取：另一个窗口可能改过。
   useEffect(() => {
     void loadAiConfig();
@@ -44,7 +66,8 @@ export function AgentSettings() {
     try {
       await action();
     } catch (e) {
-      setError(t(agentErrorCode(e) === "credential_unavailable" ? "agent.config.keychain" : "agent.settings.saveFailed"));
+      const code = agentErrorCode(e);
+      setError(t(code === "credential_unavailable" ? "agent.config.keychain" : code === "credential_pending" ? "agent.settings.pending" : "agent.settings.saveFailed"));
       // 设置可能已写入，只是读回时失败；也可能已在别处删除。以重新读取的结果为准。
       await loadAiConfig();
     }
@@ -161,14 +184,14 @@ function ProviderRow({ provider, active, fresh, rekey, onActivate, onEdit, onRem
         <input type="radio" name="ai-provider" checked={active} onChange={onActivate} />
         <span className="tx">
           <span className="t">{provider.name}</span>
-          <span className="p">{provider.host} · {provider.model} · {t(`agent.endpoint.${provider.endpoint}`)}</span>
+          <span className="p">{destination(provider.host, t)} · {provider.model} · {t(`agent.endpoint.${provider.endpoint}`)}</span>
         </span>
       </label>
       <div className="acts">
         <button className="btn ghost" aria-label={t("agent.settings.editNamed", { name: provider.name })} onClick={onEdit}>{t("agent.settings.edit")}</button>
         <ConfirmButton icon label={t("agent.settings.removeNamed", { name: provider.name })} confirm={t("agent.settings.removeConfirm")} onConfirm={onRemove} />
       </div>
-      {provider.insecure && <p className="warn"><Icon icon={TriangleAlert} size="sm" />{t("agent.settings.insecure")}</p>}
+      {isExposed(provider) && <p className="warn"><Icon icon={TriangleAlert} size="sm" />{t("agent.settings.insecure")}</p>}
       {rekey && <p className="warn" role="status"><Icon icon={TriangleAlert} size="sm" />{t("agent.key.rekey")}</p>}
       <KeyStatus provider={provider} fresh={fresh} />
     </li>
@@ -243,7 +266,8 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
       onSaved(await saveProvider(clean, draft.id));
     } catch (err) {
       const code = agentErrorCode(err);
-      setError(t(code === "invalid_input" || code === "endpoint_denied" ? "agent.form.badUrl" : code === "not_found" || code === "provider_not_configured" ? "agent.form.gone" : code === "credential_unavailable" ? "agent.form.keychain" : "agent.settings.saveFailed"));
+      if (code === "credential_pending") void loadAiConfig();
+      setError(t(code === "invalid_input" || code === "endpoint_denied" ? "agent.form.badUrl" : code === "not_found" || code === "provider_not_configured" ? "agent.form.gone" : code === "credential_unavailable" ? "agent.form.keychain" : code === "credential_pending" ? "agent.settings.pending" : "agent.settings.saveFailed"));
       setBusy(false);
     }
   };

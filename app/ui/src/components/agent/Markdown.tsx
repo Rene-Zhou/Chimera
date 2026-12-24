@@ -1,6 +1,6 @@
-/** 渲染受限 Markdown。只产生 React 文本节点：没有 HTML、图片或可点击的链接。 */
+/** 渲染受限 Markdown。只产生 React 文本节点：没有 HTML、图片或可点击的链接。超出渲染预算时整条按纯文本显示。 */
 import { Fragment, memo, useMemo, type ReactNode } from "react";
-import { parseMarkdown, type Block, type Inline } from "../../lib/markdown";
+import { parseAnswer, plainChunks, type Block, type Inline } from "../../lib/markdown";
 
 type RenderCite = (number: number, key: string) => ReactNode;
 
@@ -61,6 +61,15 @@ function blocks(list: Block[], cite: RenderCite): ReactNode[] {
 }
 
 export const Markdown = memo(function Markdown({ text, cite }: { text: string; cite: RenderCite }) {
-  const parsed = useMemo(() => parseMarkdown(text), [text]);
-  return <>{blocks(parsed, cite)}</>;
+  const parsed = useMemo(() => parseAnswer(text), [text]);
+  return parsed ? <>{blocks(parsed, cite)}</> : <PlainText text={text} />;
 });
+
+const PlainChunk = memo(function PlainChunk({ text }: { text: string }) {
+  return <div className="plain">{text}</div>;
+});
+
+/** 分块显示的纯文本。流式更新只重新渲染最后一块，屏幕外的块不参与排版。 */
+export function PlainText({ text }: { text: string }) {
+  return <>{plainChunks(text).map((chunk, i) => <PlainChunk key={i} text={chunk} />)}</>;
+}

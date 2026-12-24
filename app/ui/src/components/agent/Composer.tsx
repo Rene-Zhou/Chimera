@@ -5,13 +5,14 @@ import { ArrowUp, FileText, Plus, Square, TextSelect, TriangleAlert, X } from "l
 import type { ContextItem } from "../../agent/types";
 import type { Provider } from "../../../../ipc/agent";
 import { attachedContext, availableContext, openConversationBook, pageKey, QUESTION_MAX, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent } from "../../state/agent";
+import { isExposed } from "../../state/aiConfig";
 import { useBooks } from "../../state/books";
 import { useLibrary } from "../../state/library";
 import { useTabs } from "../../state/tabs";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { KeyBanner } from "./KeyStatus";
-import { useAgentBookTitle } from "./parts";
+import { destination, useAgentBookTitle } from "./parts";
 
 /** 当前提问范围，随标签、书库和会话变化。 */
 export function useTarget() {
@@ -57,8 +58,10 @@ export function Composer({ provider }: { provider: Provider }) {
   const target = useTarget();
   const tab = useTabs((s) => s.tabs.find((x) => x.id === s.activeId) ?? null);
   const library = useLibrary((s) => s.books);
+  const sessions = useBooks((s) => s.sessions);
+  const data = useBooks((s) => s.data);
   const area = useRef<HTMLTextAreaElement>(null);
-  const available = availableContext(target, tab, library);
+  const available = availableContext(target, tab, library, { sessions, data });
   const attached = attachedContext(available, { dismissedPage, dismissedSelection });
   const boundBook = bound?.type === "book" ? bound.book : null;
   const boundTitle = useAgentBookTitle(boundBook);
@@ -113,6 +116,7 @@ export function Composer({ provider }: { provider: Provider }) {
   };
   const effective = target.state === "ready" ? target.stored.type : scope;
   const empty = !draft.trim();
+  const exposed = isExposed(provider);
   return (
     <div className="composer" data-testid="agent-composer">
       <KeyBanner provider={provider} />
@@ -167,9 +171,9 @@ export function Composer({ provider }: { provider: Provider }) {
             </button>
           ))}
         </div>
-        <span className="dest" data-testid="agent-dest" data-insecure={provider.insecure || undefined} title={`${provider.name} · ${provider.model}`}>
-          {provider.insecure && <Icon icon={TriangleAlert} size="sm" />}
-          <span>{t(provider.insecure ? "agent.dest.insecure" : "agent.dest.host", { host: provider.host })}</span>
+        <span className="dest" data-testid="agent-dest" data-insecure={exposed || undefined} title={`${provider.name} · ${provider.model}`}>
+          {exposed && <Icon icon={TriangleAlert} size="sm" />}
+          <span>{t(exposed ? "agent.dest.insecure" : "agent.dest.host", { host: destination(provider.host, t) })}</span>
         </span>
       </div>
     </div>

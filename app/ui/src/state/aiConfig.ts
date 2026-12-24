@@ -17,35 +17,53 @@ export const useAiConfig = create<AiConfigState>(() => ({ status: "idle", config
 /** 读取与写入共用的序号：较早发出的读取不能覆盖后来的写入结果。 */
 let revision = 0;
 
+/** 已知的外部变更次数，以及当前配置反映到第几次。不相等时，本地的“无需确认”不可信。 */
+let changes = 0;
+let seen = 0;
+
 export function agentErrorCode(error: unknown): AgentErrorCode {
   return typeof error === "object" && error !== null && "code" in error ? (error as AgentCommandError).code : "internal";
 }
 
-function accept(config: AiConfig) {
+/** 采用写入命令返回的配置。写入期间另一个窗口又改过时，返回值可能已过时，须重新读取。 */
+async function write(run: () => Promise<AiConfig>): Promise<void> {
+  const since = changes;
+  const config = await run();
   revision += 1;
   useAiConfig.setState({ status: "ready", config, error: null });
+  if (since === changes) seen = since;
+  else await loadAiConfig();
+}
+
+/** 有新片段时是否必须弹框。没有读到最新配置时一律确认，最终由 Rust 在发送时把关。 */
+export function confirmationNeeded(): boolean {
+  return seen !== changes || useAiConfig.getState().config?.confirmBeforeSend !== false;
 }
 
 /** 读取配置。失败时保留已有配置，没有配置时进入 error。 */
 export async function loadAiConfig(): Promise<void> {
   revision += 1;
   const mine = revision;
+  const since = changes;
   if (!useAiConfig.getState().config) useAiConfig.setState({ status: "loading", error: null });
   try {
     const config = await invokeAgent("ai_config_get");
-    if (mine === revision) useAiConfig.setState({ status: "ready", config, error: null });
+    if (mine !== revision) return;
+    seen = since;
+    useAiConfig.setState({ status: "ready", config, error: null });
   } catch (e) {
     if (mine === revision) useAiConfig.setState({ status: useAiConfig.getState().config ? "ready" : "error", error: agentErrorCode(e) });
   }
 }
 
-/** 另一个窗口改了配置。尚未读取过时不必读取。 */
+/** 本地配置已过时：另一个窗口改过，或 Rust 指出与它不符。读到新配置之前 {@link confirmationNeeded} 为真。尚未读取过时不必读取。 */
 export async function refreshAiConfig(): Promise<void> {
+  changes += 1;
   if (useAiConfig.getState().status !== "idle") await loadAiConfig();
 }
 
 export async function patchAiConfig(patch: AgentCommands["ai_config_set"]["args"]["patch"]): Promise<void> {
-  accept(await invokeAgent("ai_config_set", { patch }));
+  await write(() => invokeAgent("ai_config_set", { patch }));
 }
 
 /** 新建（省略 id）或修改提供方。没有当前服务时把新建的设为当前。 */
@@ -53,7 +71,7 @@ export async function saveProvider(provider: ProviderInput, id?: string): Promis
   const saved = await invokeAgent("ai_provider_save", { ...(id !== undefined && { id }), provider });
   if (id === undefined && !useAiConfig.getState().config?.activeProvider) {
     try {
-      accept(await invokeAgent("ai_config_set", { patch: { activeProvider: saved.id } }));
+      await patchAiConfig({ activeProvider: saved.id });
       return saved;
     } catch {
       // 提供方已经保存，不能报成失败，否则重试会重复新建。改为重新读取。
@@ -64,7 +82,22 @@ export async function saveProvider(provider: ProviderInput, id?: string): Promis
 }
 
 export async function removeProvider(id: string): Promise<void> {
-  accept(await invokeAgent("ai_provider_remove", { id }));
+  await write(() => invokeAgent("ai_provider_remove", { id }));
+}
+
+/** 写入或删除 Key，之后以重新读取的配置为准。系统钥匙串没有及时答复时结果未定，读取失败也不能显示为旧状态。 */
+async function changeKey(id: string, run: () => Promise<null>): Promise<void> {
+  try {
+    await run();
+  } catch (e) {
+    const { config } = useAiConfig.getState();
+    if (agentErrorCode(e) === "credential_pending" && config) {
+      useAiConfig.setState({ config: { ...config, providers: config.providers.map((p) => (p.id === id ? { ...p, keyStatus: "pending", hasKey: false } : p)) } });
+    }
+    throw e;
+  } finally {
+    await loadAiConfig();
+  }
 }
 
 /**
@@ -72,11 +105,7 @@ export async function removeProvider(id: string): Promise<void> {
  * 由 Rust 核对。配置已变化时拒绝（`provider_changed`），并重新读取配置。
  */
 export async function saveKey(id: string, revision: string, key: string): Promise<void> {
-  try {
-    await invokeAgent("ai_key_set", { id, revision, key });
-  } finally {
-    await loadAiConfig();
-  }
+  await changeKey(id, () => invokeAgent("ai_key_set", { id, revision, key }));
 }
 
 /** Rust 只接受 1–4096 个可见 ASCII 字符（首尾空白已去除）。 */
@@ -85,8 +114,7 @@ export function validKey(key: string): boolean {
 }
 
 export async function clearKey(id: string): Promise<void> {
-  await invokeAgent("ai_key_clear", { id });
-  await loadAiConfig();
+  await changeKey(id, () => invokeAgent("ai_key_clear", { id }));
 }
 
 /** 当前服务。未选择或已删除时为 null。 */
@@ -94,14 +122,28 @@ export function activeProvider(config: AiConfig | null): Provider | null {
   return config?.providers.find((p) => p.id === config.activeProvider) ?? null;
 }
 
+/** 去掉端口与 IPv6 方括号。 */
+const hostName = (host: string) => host.replace(/(^[^:]*|\]):\d+$/, "$1").replace(/^\[|\]$/g, "").toLowerCase();
+
+/** 回环地址。发往这里的内容不离开本机。 */
+export function isLoopback(host: string): boolean {
+  const name = hostName(host);
+  return name === "localhost" || name.endsWith(".localhost") || name === "::1" || /^127(\.\d{1,3}){3}$/.test(name);
+}
+
+/** 以明文 http 离开本机，同一网络中的其他设备可能看到。界面据此警告。 */
+export function isExposed({ insecure, host }: Pick<Provider, "insecure" | "host">): boolean {
+  return insecure && !isLoopback(host);
+}
+
 /** 本机或局域网地址。这些服务可以不带 Key。 */
 export function isLocalHost(host: string): boolean {
-  const name = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "").toLowerCase();
-  if (name === "localhost" || name.endsWith(".localhost") || name.endsWith(".local") || name.endsWith(".lan")) return true;
-  if (name.includes(":")) return name === "::1" || /^f[cd][0-9a-f]{2}:/.test(name) || /^fe[89ab][0-9a-f]:/.test(name);
+  const name = hostName(host);
+  if (isLoopback(host) || name.endsWith(".local") || name.endsWith(".lan")) return true;
+  if (name.includes(":")) return /^f[cd][0-9a-f]{2}:/.test(name) || /^fe[89ab][0-9a-f]:/.test(name);
   if (!/^\d+(\.\d+){3}$/.test(name)) return !name.includes(".");
   const [a, b] = name.split(".").map(Number) as [number, number];
-  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
+  return a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31) || (a === 169 && b === 254);
 }
 
 /** 看起来需要 Key 却没有保存。只用于提示，是否放行由 Rust 决定。 */
@@ -119,7 +161,7 @@ export function originChanged(before: string, after: string): boolean {
 }
 
 /** 前端对接口地址的初步检查。最终由 Rust 校验。 */
-export function checkBaseUrl(value: string): "ok" | "insecure" | "public_http" | "invalid" {
+export function checkBaseUrl(value: string): "ok" | "loopback" | "insecure" | "public_http" | "invalid" {
   let url: URL;
   try {
     url = new URL(value.trim());
@@ -129,11 +171,13 @@ export function checkBaseUrl(value: string): "ok" | "insecure" | "public_http" |
   if (url.username || url.password || url.search || url.hash || !url.hostname) return "invalid";
   if (url.protocol === "https:") return "ok";
   if (url.protocol !== "http:") return "invalid";
+  if (isLoopback(url.hostname)) return "loopback";
   return isLocalHost(url.hostname) ? "insecure" : "public_http";
 }
 
 /** 测试用。 */
 export function resetAiConfig() {
   revision += 1;
+  seen = changes;
   useAiConfig.setState({ status: "idle", config: null, error: null });
 }

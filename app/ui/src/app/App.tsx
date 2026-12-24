@@ -17,7 +17,7 @@ import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from 
 import { installReader, startReader } from "../reader";
 import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
-import { syncConversations, useAgent, watchAgentConfig } from "../state/agent";
+import { historyClearedElsewhere, useAgent, watchAgentConfig } from "../state/agent";
 import { loadAiConfig, refreshAiConfig } from "../state/aiConfig";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
@@ -243,17 +243,20 @@ export function App() {
   const preferences = window.chimeraMacWindow === "preferences";
   useEffect(() => {
     if (!window.chimeraMacWindow) return;
-    // 另一个窗口改了设置、问答配置或清空了会话。
+    // 另一个窗口改了设置或问答配置。
     const changed = () => {
       void refreshPreferences();
       void refreshAiConfig();
-      if (!preferences) void syncConversations();
     };
     window.addEventListener("chimera-preferences", changed);
-    if (!preferences) window.addEventListener("chimera-import", openV1Import);
+    if (!preferences) {
+      window.addEventListener("chimera-import", openV1Import);
+      window.addEventListener("chimera-history-cleared", historyClearedElsewhere);
+    }
     return () => {
       window.removeEventListener("chimera-preferences", changed);
       window.removeEventListener("chimera-import", openV1Import);
+      window.removeEventListener("chimera-history-cleared", historyClearedElsewhere);
     };
   }, [preferences]);
   return preferences ? <PreferencesApp /> : <ReaderApp />;

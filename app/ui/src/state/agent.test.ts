@@ -3,22 +3,24 @@ import type { AiConfig, ConversationSummary } from "../../../ipc/agent";
 import type { AgentRuntime, Answer, AskHandlers, AskInput, OutgoingRequest, StoredMessage } from "../agent/types";
 import { installIpc, type IpcMock } from "../test/ipc";
 import {
-  attachedContext, availableContext, clearConversations, collapseRetries, loadOlderMessages, conversationTitle, newConversation, openConversation, removeConversation, resetAgent, resolveTarget, retryAnswer,
+  attachedContext, availableContext, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, removeConversation, resetAgent, resolveTarget, retryAnswer,
   sendQuestion, setAgentScope, stopAnswer, useAgent, watchAgentConfig, type Target,
 } from "./agent";
 import { emptyAnswer } from "./agentAnswer";
 import { setRuntimeLoader } from "./agentRuntime";
-import { resetAiConfig, useAiConfig } from "./aiConfig";
-import { useBooks, type OpenSession } from "./books";
+import { refreshAiConfig, resetAiConfig, useAiConfig } from "./aiConfig";
+import { treeFrom, useBooks, type OpenSession } from "./books";
 import { useLibrary } from "./library";
 import { makeTab, useTabs } from "./tabs";
 
 const A = "a".repeat(64), B = "b".repeat(64);
+/** 合成的书页会话凭证，与 Rust 的长度相同。 */
+const CREDENTIAL = "Synthetic-credential_".padEnd(43, "0");
 const config: AiConfig = {
   schema_version: 1, enabled: true, activeProvider: "p", confirmBeforeSend: false,
   providers: [{ id: "p", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: true, keyStatus: "present" }],
 };
-const session = (book: string) => ({ info: { book } }) as unknown as OpenSession;
+const session = (book: string) => ({ info: { book, title: `书 ${book[0]}` }, contentBase: `https://chm.test/${book}/${CREDENTIAL}/` }) as unknown as OpenSession;
 const row = (book: string) => ({ book, file: `/${book[0]}.chm`, title: book[0]! }) as never;
 const flush = () => vi.waitFor(() => new Promise<void>((r) => setTimeout(r, 0)));
 
@@ -26,6 +28,12 @@ interface Fake { input: AskInput; handlers: AskHandlers; cancelled: boolean; end
 let asks: Fake[];
 let ipc: IpcMock;
 let stored: Record<string, StoredMessage[]>;
+/** 模拟 Rust 的历史代次：清空后换新值，旧值不能再创建会话。 */
+let epoch: string;
+const clearStored = () => {
+  stored = {};
+  epoch += "'";
+};
 const runtime: AgentRuntime = {
   ask(input, handlers) {
     let end = (_: Answer) => {};
@@ -52,26 +60,29 @@ beforeEach(() => {
   resetAiConfig();
   asks = [];
   stored = {};
+  epoch = "e1";
   setRuntimeLoader(async () => runtime);
   useAiConfig.setState({ status: "ready", config });
-  useBooks.setState({ sessions: { SA: session(A), SB: session(B) } });
+  useBooks.setState({ sessions: { SA: session(A), SB: session(B) }, data: {} });
   useLibrary.setState({ books: [row(A), row(B)] });
   const tab = { ...makeTab({ kind: "page", session: "SA", bookId: A, title: "页 A" }), ready: true, path: "/a.htm" };
   useTabs.setState({ tabs: [tab], activeId: tab.id });
   let n = 0;
   ipc = installIpc({
     conversation_create: (a) => {
+      const { epoch: asked, ...rest } = a as { epoch: string };
+      if (asked !== epoch) throw { code: "history_cleared" };
       const id = `c${(n += 1)}`;
       stored[id] = [];
-      return { id, ...(a as object), created_at: 1, updated_at: 1 } as ConversationSummary;
+      return { id, ...rest, created_at: 1, updated_at: 1 } as ConversationSummary;
     },
     conversation_append: (a) => {
       const { id, content } = a as { id: string; content: string };
       return stored[id]!.push(JSON.parse(content) as StoredMessage);
     },
     conversation_remove: (a) => { delete stored[(a as { id: string }).id]; return null; },
-    conversations_clear: () => { stored = {}; return null; },
-    conversations_list: () => [],
+    conversations_clear: () => { clearStored(); return null; },
+    conversations_list: () => ({ epoch, items: [] }),
   });
 });
 afterEach(() => {
@@ -129,7 +140,7 @@ describe("提问与保存", () => {
     setRuntimeLoader(() => Promise.reject(new Error("x")));
     await send("留着");
     expect(state()).toMatchObject({ draft: "留着", messages: [], bound: null, running: null, unavailable: true, conversation: null });
-    expect(ipc.calls).toEqual([]);
+    expect(ipc.calls.map((c) => c.command).filter((c) => c !== "conversations_list")).toEqual([]);
   });
 
   it("写入失败只提示，不影响继续提问", async () => {
@@ -144,17 +155,47 @@ describe("提问与保存", () => {
 });
 
 describe("发送前确认", () => {
-  const confirm = () => asks[0]!.handlers.confirm!(request);
+  const confirm = (required = false) => asks[0]!.handlers.confirm(request, required);
 
   it("关闭时直接放行，回答途中开启后立即生效", async () => {
     await send();
-    expect(await confirm()).toBe(true);
+    expect(await confirm()).toBe("not_required");
     useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
     const pending = confirm();
     expect(state().confirm?.request).toEqual(request);
     state().confirm!.answer(true);
-    expect(await pending).toBe(true);
+    expect(await pending).toBe("confirmed");
     expect(state().confirm).toBeNull();
+  });
+
+  it("设置在别处改变后，读到新配置之前一律弹框，读取失败也保持", async () => {
+    ipc.handlers.ai_config_get = () => { throw { code: "storage" }; };
+    await send();
+    const refreshing = refreshAiConfig();
+    const first = confirm();
+    expect(state().confirm).not.toBeNull();
+    state().confirm!.answer(true);
+    expect(await first).toBe("confirmed");
+    await refreshing;
+    const second = confirm();
+    expect(state().confirm).not.toBeNull();
+    state().confirm!.answer(false);
+    expect(await second).toBe("declined");
+    ipc.handlers.ai_config_get = () => config;
+    await refreshAiConfig();
+    expect(await confirm()).toBe("not_required");
+  });
+
+  it("Rust 要求确认时必须弹框，不看本地配置，并重新读取配置", async () => {
+    ipc.handlers.ai_config_get = () => ({ ...config, confirmBeforeSend: true });
+    await send();
+    const pending = confirm(true);
+    expect(state().confirm?.request).toEqual(request);
+    await flush();
+    expect(useAiConfig.getState().config?.confirmBeforeSend).toBe(true);
+    expect(state().confirm).not.toBeNull();
+    state().confirm!.answer(true);
+    expect(await pending).toBe("confirmed");
   });
 
   it("拒绝的请求不计入去向，也不写入已发送记录", async () => {
@@ -164,7 +205,7 @@ describe("发送前确认", () => {
     asks[0]!.handlers.onUpdate({ ...emptyAnswer, requests: [request] });
     expect(lastAnswer()?.requests).toEqual([]);
     state().confirm!.answer(false);
-    expect(await pending).toBe(false);
+    expect(await pending).toBe("declined");
     asks[0]!.end({ status: "declined", requests: [request] });
     await flush();
     expect(lastAnswer()).toMatchObject({ status: "declined", requests: [] });
@@ -179,7 +220,7 @@ describe("发送前确认", () => {
     const { end } = asks[0]!;
     asks[0]!.end = () => end({ status: "declined" });
     stopAnswer();
-    expect(await pending).toBe(false);
+    expect(await pending).toBe("declined");
     expect(state().confirm).toBeNull();
     await flush();
     expect(lastAnswer()?.status).toBe("cancelled");
@@ -191,7 +232,7 @@ describe("发送前确认", () => {
     await send();
     const pending = confirm();
     useAiConfig.setState({ config: { ...config, enabled: false } });
-    expect(await pending).toBe(false);
+    expect(await pending).toBe("declined");
     expect(asks[0]!.cancelled).toBe(true);
     off();
   });
@@ -228,6 +269,86 @@ describe("对话切换", () => {
     await flush();
     expect(stored).toEqual({});
     expect(state().messages).toEqual([]);
+  });
+
+  /** 另一个窗口清空：Rust 先换代次，事件随后到达。 */
+  const clearElsewhere = () => {
+    clearStored();
+    historyClearedElsewhere();
+  };
+  const deferred = <T,>() => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, resolve };
+  };
+
+  it("首次提问尚未取得会话编号时另一窗口清空：取消回答，不留下任何会话", async () => {
+    const reply = deferred<void>();
+    const create = ipc.handlers.conversation_create!;
+    ipc.handlers.conversation_create = async (a) => {
+      await reply.promise;
+      return create(a);
+    };
+    await send();
+    asks[0]!.handlers.onUpdate({ ...emptyAnswer, text: "半句" });
+    expect(state().conversation).toBeNull();
+    clearElsewhere();
+    expect(asks[0]!.cancelled).toBe(true);
+    expect(state()).toMatchObject({ messages: [], running: null, bound: null });
+    reply.resolve();
+    await flush();
+    expect(stored).toEqual({});
+    expect(state()).toMatchObject({ messages: [], conversation: null, unsaved: false });
+    // 清空后的提问使用新代次，照常保存。
+    ipc.handlers.conversation_create = create;
+    await send("新的");
+    asks[1]!.end({ text: "答" });
+    await flush();
+    expect(Object.values(stored).map((m) => m.length)).toEqual([2]);
+  });
+
+  it("运行时尚未加载完时新建对话再清空：旧提问不再写入", async () => {
+    const loading = deferred<AgentRuntime>();
+    setRuntimeLoader(() => loading.promise);
+    await send("旧提问");
+    newConversation();
+    await clearConversations();
+    loading.resolve(runtime);
+    await flush();
+    expect(asks).toHaveLength(0);
+    expect(stored).toEqual({});
+    expect(ipc.calls.some((c) => c.command === "conversation_create")).toBe(false);
+    expect(state()).toMatchObject({ messages: [], unsaved: false });
+  });
+
+  it("清空前发出的历史读取迟到返回时作废", async () => {
+    const summary: ConversationSummary = { id: "old", title: "旧", scope: { type: "book", book: A }, created_at: 1, updated_at: 1 };
+    const list = deferred<unknown>(), page = deferred<unknown>();
+    ipc.handlers.conversations_list = () => list.promise;
+    ipc.handlers.conversation_get = () => page.promise;
+    const listing = loadConversations();
+    const opening = openConversation("old");
+    ipc.handlers.conversations_list = () => ({ epoch, items: [] });
+    clearElsewhere();
+    list.resolve({ epoch: "e1", items: [summary] });
+    page.resolve({ summary, messages: [{ seq: 1, content: '{"v":1,"role":"user","text":"q","context":[]}' }], next_before: null });
+    await Promise.all([listing, opening]);
+    await flush();
+    expect(state()).toMatchObject({ messages: [], conversation: null, opening: null, list: { status: "ready", items: [] } });
+    // 迟到的旧代次也不会被后续提问使用。
+    await send();
+    await flush();
+    expect(Object.keys(stored)).toHaveLength(1);
+  });
+
+  it("没有收到事件时，创建返回 history_cleared 也按清空处理，不提示错误", async () => {
+    await loadConversations();
+    clearStored();
+    await send();
+    await flush();
+    expect(asks[0]!.cancelled).toBe(true);
+    expect(state()).toMatchObject({ messages: [], running: null, unsaved: false });
+    expect(stored).toEqual({});
   });
 
   it("清空失败时保留当前对话", async () => {
@@ -320,12 +441,34 @@ describe("范围与上下文", () => {
   it("只附加范围内且已就绪的页面，移除的胶囊不发送", () => {
     const target = resolveTarget(input());
     const tab = { ...useTabs.getState().tabs[0]!, selection: { text: " 选中 ", locator: null } };
-    const got = availableContext(target, tab, []);
+    const got = availableContext(target, tab, [], useBooks.getState());
     expect(attachedContext(got, { dismissedPage: null, dismissedSelection: null }).map((c) => c.kind)).toEqual(["page", "selection"]);
     expect(attachedContext(got, { dismissedPage: `${A}:/a.htm`, dismissedSelection: "选中" })).toEqual([]);
     const other: Target = { state: "ready", scope: { type: "session", session: "SB" }, stored: { type: "book", book: B } };
-    expect(availableContext(other, tab, [])).toEqual({ page: null, selection: null });
-    expect(availableContext(target, { ...tab, ready: false }, [])).toEqual({ page: null, selection: null });
+    expect(availableContext(other, tab, [], useBooks.getState())).toEqual({ page: null, selection: null });
+    expect(availableContext(target, { ...tab, ready: false }, [], useBooks.getState())).toEqual({ page: null, selection: null });
+  });
+
+  it("附加内容的标题不取自书页，凭证从选区与位置中去除", () => {
+    const evil = { ...useTabs.getState().tabs[0]!, title: `T ${CREDENTIAL}`, selection: { text: `前${CREDENTIAL}后`, locator: { book: A, path: "/a.htm", fragment: CREDENTIAL, css: `[id="${CREDENTIAL}"]`, quote: { exact: `前${CREDENTIAL}后`, prefix: CREDENTIAL } } } };
+    const books = () => useBooks.getState();
+    const got = availableContext(resolveTarget(input()), evil, [], books());
+    expect(got.page?.title).toBe("a.htm");
+    expect(got.selection).toMatchObject({ title: "a.htm", text: "前 后", locator: { path: "/a.htm", quote: { exact: "前 后" } } });
+    expect(JSON.stringify(got)).not.toContain(CREDENTIAL);
+    const node = { id: 0, parent_id: null, title: "目录标题", path: "/a.htm", fragment: null, href: null, query: null, image_number: null };
+    useBooks.getState().setData(A, "toc", { status: "ready", value: treeFrom({ schema_version: 1, book: A, nodes: [node] }) });
+    expect(availableContext(resolveTarget(input()), evil, [], books()).page?.title).toBe("目录标题");
+    // 路径也由书页上报。含凭证时不附加，只含凭证的选区视为空。
+    expect(availableContext(resolveTarget(input()), { ...evil, path: `/${CREDENTIAL}.htm` }, [], books())).toEqual({ page: null, selection: null });
+    expect(availableContext(resolveTarget(input()), { ...evil, selection: { text: CREDENTIAL, locator: null } }, [], books()).selection).toBeNull();
+  });
+
+  it("提问文字中的凭证不进入请求、会话标题与存储", async () => {
+    await send(`看 ${CREDENTIAL}`);
+    await flush();
+    expect(asks[0]!.input.question).toBe("看");
+    expect(JSON.stringify([stored, ipc.calls, asks[0]!.input])).not.toContain(CREDENTIAL);
   });
 
   it("标题取自提问，过长时截断", () => {
