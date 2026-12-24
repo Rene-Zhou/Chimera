@@ -66,6 +66,8 @@ export interface Answer {
   requests: OutgoingRequest[];
   status: AnswerStatus;
   grounding: Grounding;
+  /** 模型建议打开的引用编号，必在 citations 中。界面只显示按钮，用户点击才打开。 */
+  suggested?: number;
   error?: AgentErrorCode;
   /** 上游 HTTP 状态码，仅 status 为 error 时可能存在。 */
   httpStatus?: number;
@@ -90,8 +92,6 @@ export interface AskHandlers {
   onUpdate(answer: Answer): void;
   /** 仅在 fresh 非空且用户开启发送前确认时调用。返回 false 则不发送，回答以 declined 结束。 */
   confirm?(request: OutgoingRequest): Promise<boolean>;
-  /** 模型请求打开已在范围内核验的页面。每个回答至多一次，由界面在新标签或最近页面中打开。 */
-  open(locator: Locator): Promise<void>;
 }
 
 export interface AgentRun {
