@@ -2,7 +2,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import { invokeAgent, type AgentScope } from "../../../ipc/agent";
 import { invokeCommand } from "../../../ipc/commands";
-import type { AskHandlers, Citation, SentExcerpt, ToolStep } from "./types";
+import type { Answer, Citation, SentExcerpt, ToolStep } from "./types";
 import type { Evidence } from "./evidence";
 
 const book = z.string().min(1).max(64);
@@ -17,7 +17,7 @@ async function search(scope: AgentScope, query: string, signal: AbortSignal) {
     if (signal.aborted) cancel();
     for (;;) {
       signal.throwIfAborted();
-      const result = await invokeCommand("search_status", { job });
+      const result = await invokeAgent("agent_search_status", { scope, job });
       if (result.state === "finished") {
         const excerpts: SentExcerpt[] = [];
         for (const group of result.result.groups) {
@@ -39,10 +39,9 @@ async function search(scope: AgentScope, query: string, signal: AbortSignal) {
 /** 范围来自界面。只有通过本次受限查询发现的书才能作为后续工具的目标。 */
 export function bookTools(
   scope: AgentScope, signal: AbortSignal, evidence: Evidence, books: Set<string>,
-  issued: Citation[], steps: ToolStep[], update: () => void, open: AskHandlers["open"],
+  issued: Citation[], answer: Answer, update: () => void,
 ) {
   const readPages = new Set<string>();
-  let opened = false;
 
   async function run(
     name: ToolStep["tool"], label: string, execute: (step: ToolStep) => Promise<string>,
@@ -50,7 +49,7 @@ export function bookTools(
     signal.throwIfAborted();
     if (evidence.exhausted) return "";
     const step: ToolStep = { id: crypto.randomUUID(), tool: name, state: "running", label };
-    steps.push(step);
+    answer.steps.push(step);
     update();
     try {
       const result = await execute(step);
@@ -72,7 +71,7 @@ export function bookTools(
         const hits = await search(scope, query, signal);
         for (const hit of hits) books.add(hit.book);
         step.count = hits.length;
-        return evidence.tool(hits, hits);
+        return evidence.tool(hits);
       }),
     }),
     read: tool({
@@ -90,7 +89,7 @@ export function bookTools(
         const { title, text, next_offset } = result;
         const excerpt: SentExcerpt = { source: "read", book, path: result.path, title, text };
         readPages.add(JSON.stringify([book, result.path]));
-        return evidence.tool({ ...excerpt, offset: result.offset, next_offset }, [excerpt]);
+        return evidence.tool({ ...excerpt, offset: result.offset, next_offset });
       }),
     }),
     toc: tool({
@@ -100,17 +99,15 @@ export function bookTools(
         if (!books.has(book)) throw Error();
         const { nodes } = await invokeAgent("agent_toc", { scope, book });
         const levels = new Map<number, number>();
-        const entries = [];
-        const excerpts: SentExcerpt[] = [];
-        for (const { id, parent_id, title, path, fragment } of nodes) {
+        const entries: (SentExcerpt & { level: number })[] = [];
+        for (const { id, parent_id, title, path } of nodes) {
           const level = parent_id === null ? 1 : (levels.get(parent_id) ?? Infinity) + 1;
           levels.set(id, level);
           if (level > (depth ?? 3) || (keyword && !title.toLowerCase().includes(keyword.toLowerCase()))) continue;
-          entries.push({ level, path, fragment, title });
-          excerpts.push({ source: "toc", book, path: path ?? "", title, text: title });
+          entries.push({ source: "toc", book, path: path ?? "", title, text: title, level });
           if (entries.length === 80) break;
         }
-        return evidence.tool({ book, entries }, excerpts);
+        return evidence.tool(entries);
       }),
     }),
     cite: tool({
@@ -126,14 +123,12 @@ export function bookTools(
       }),
     }),
     open: tool({
-      description: "仅在用户明确要求打开时，用 cite 签发的编号打开原文。每次提问至多一次。",
+      description: "仅在用户要求时建议查看一条已签发的引用。请在正文引用该编号，由用户点击按钮打开。",
       inputSchema: z.strictObject({ number: z.int().positive() }),
       execute: ({ number }) => run("open", `[^${number}]`, async () => {
-        const citation = issued[number - 1];
-        if (opened || !citation) throw Error();
-        opened = true;
-        await open(citation.locator);
-        return evidence.tool({ opened: true });
+        if (answer.suggested !== undefined || !issued[number - 1]) throw Error();
+        answer.suggested = number;
+        return evidence.tool({ suggested: number });
       }),
     }),
   };
