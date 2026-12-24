@@ -624,8 +624,7 @@ impl Job {
             return error(StatusCode::SERVICE_UNAVAILABLE);
         }
         let base = &self.session.base;
-        let policy =
-            content_policy(base, &platform.ancestors()) + "; worker-src 'none'; frame-src " + base;
+        let policy = content_policy(base, &platform.ancestors()) + "; frame-src " + base;
         if path == "_chimera/bridge.js" {
             content
                 .headers

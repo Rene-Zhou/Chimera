@@ -175,7 +175,7 @@ pub fn csp(frame_ancestors: &[String]) -> String {
     };
     format!(
         "default-src 'self' data: blob: 'unsafe-inline' 'unsafe-eval'; connect-src 'none'; \
-object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {ancestors}"
+worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors {ancestors}"
     )
 }
 
@@ -480,6 +480,7 @@ mod tests {
     #[test]
     fn csp_forbids_network_and_objects() {
         let p = csp(&["tauri://localhost".to_owned(), "chm:".to_owned()]);
+        assert!(p.contains("worker-src 'none'"));
         assert!(p.contains("connect-src 'none'"));
         assert!(p.contains("object-src 'none'"));
         assert!(p.ends_with("frame-ancestors tauri://localhost chm:"));

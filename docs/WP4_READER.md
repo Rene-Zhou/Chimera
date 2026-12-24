@@ -12,6 +12,24 @@
 
 [独立 TS 类型](../app/ipc/mobile-reader.ts)与 [Rust 镜像](../app/src-tauri/src/protocol/mobile/contract.rs)约定四个命令，[线格式向量](../app/ipc/mobile-reader-samples.json)只含合成数据。
 
+## 书页回环计量
+
+WP5 增加了问答联网权限。移动预检与实际挂载的私有原生 Init 控制对象新增 `offline` 固定脚本字段，仅供原生 WebView 注册。原生向父页发送的 `text`、书页 bridge、IPC 与 capability 均不变。书页仍可运行内联脚本、事件处理器、eval 和 document.write。Worker 被 CSP 禁止，预加载提示被移除。Android 缺少文档开始或代理覆盖能力时无法完成阅读预检。各平台细节见[安全设计](../app/src-tauri/SECURITY.md#书页网络限制wp5-h1)。
+
+按[完整应用验收](../tools/mobile-reader-host/README.md#完整应用的书页网络验收)在独立模拟器中安装完整调试包。要求两轮真实问答状态复核、原生 TCP/UDP 阳性对照、合成书完成标记及零收包。桌面 CI 跑真实 WebView 计量，移动 CI 校验带探针和普通构建，设备计量另跑。只编译通过不能作为设备结果。
+
+2026-12-24，本地测试以 4a47f46 加探针为基线。每格为 TCP 接受连接数 / UDP 数据报数，均只计向设备自身 127.0.0.1 测试端口的流量。每轮独立阳性对照为 1 / 1。
+
+| 平台 | 修改前问答关 | 修改前问答开 | 修改后问答关 | 修改后问答开 |
+| --- | --- | --- | --- | --- |
+| Android API 37，WebView 145.0.7632.218 | 2 / 5 | 2 / 5 | 0 / 0 | 0 / 0 |
+| iOS 27.3 模拟器 | 0 / 5 | 0 / 5 | 0 / 0 | 0 / 0 |
+| macOS WKWebView | 4 / 5 | 4 / 4 | 0 / 0 | 0 / 0 |
+
+三端对新空框架的同步访问被拒绝，弹窗未打开，Worker 被拒绝。同书子页在 macOS 报告构造器已移除，Android 的 srcdoc 也报告已移除。其余未回执的子页不推断为成功注入。另用 Chromium 和 WebKit 路由测试强制加载同书嵌套页，并核对 document.open/write 替换文档后的首段脚本和 eval。
+
+本次未在 Windows、Linux、真机、最低支持系统或局域网授权切换后复测。没有独立计量 DNS、TCP 半连接和其他端口，也未证明系统级完全断网。若发布要求由操作系统强制无网络能力，仍需评估独立无网络权限的阅读环境及单独授权的问答代理。禁用任意书页脚本会影响 DHTML、内联处理器、eval 和脚本驱动的框架导航，尚未采用。
+
 ## 工作包边界
 
 | 后续工作 | 接入点和交付条件 |

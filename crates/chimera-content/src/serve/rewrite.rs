@@ -94,6 +94,54 @@ fn head_position(text: &str) -> usize {
     }
 }
 
+// 在 WebView 预加载扫描前处理。字符引用必须先按浏览器属性规则解码。
+// 混合 rel 保留普通用途，如同书 CSS。动态创建的节点另由原生策略约束。
+fn strip_network_hints(el: &mut Element<'_, '_>) -> lol_html::HandlerResult {
+    match el.tag_name().as_str() {
+        "a" | "area" => el.remove_attribute("ping"),
+        "link" if el.has_attribute("rel") => {
+            let Some(rel) = attribute(el, "rel") else {
+                el.remove();
+                return Ok(());
+            };
+            let mut filtered = false;
+            let keep = rel
+                .split_ascii_whitespace()
+                .filter(|token| {
+                    let hint = [
+                        "preconnect",
+                        "dns-prefetch",
+                        "prefetch",
+                        "prerender",
+                        "preload",
+                        "modulepreload",
+                    ]
+                    .iter()
+                    .any(|hint| token.eq_ignore_ascii_case(hint));
+                    filtered |= hint;
+                    !hint
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            if filtered {
+                if keep.is_empty() {
+                    el.remove();
+                } else {
+                    el.set_attribute("rel", &attr(&keep))?;
+                }
+            }
+        }
+        "script"
+            if attribute(el, "type")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("speculationrules")) =>
+        {
+            el.remove()
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn rewrite_urls(
     el: &mut Element<'_, '_>,
     links: &Links,
@@ -205,6 +253,7 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
             if overflow.get() {
                 return Err("HTML 输出超过上限".into());
             }
+            strip_network_hints(el)?;
             if el.tag_name() == "meta" {
                 if el.has_attribute("charset") {
                     el.set_attribute("charset", "utf-8")?;
@@ -215,7 +264,10 @@ pub(super) fn html(service: &ContentService, path: &str, bytes: &[u8]) -> Option
                         Some(v) if v.eq_ignore_ascii_case("content-type") => {
                             el.set_attribute("content", HTML)?
                         }
-                        Some(v) if !v.eq_ignore_ascii_case("refresh") => (),
+                        Some(v)
+                            if !v.eq_ignore_ascii_case("refresh")
+                                && !v.eq_ignore_ascii_case("x-dns-prefetch-control")
+                                && !v.eq_ignore_ascii_case("link") => {}
                         _ => el.remove(),
                     }
                 }

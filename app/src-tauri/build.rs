@@ -15,6 +15,16 @@ fn main() {
         ))
         && !cfg!(any(feature = "smoke", feature = "mobile-reader-test-host"));
     check_debug_bundle();
+    if target == "macos" {
+        let source = "src/protocol/offline.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("chimera_reader_rules");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+    }
     if matches!(target.as_str(), "macos" | "ios") {
         let source = "src/commands/agent/credentials/apple.m";
         println!("cargo:rerun-if-changed={source}");

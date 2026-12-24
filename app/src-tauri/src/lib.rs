@@ -195,7 +195,7 @@ impl AppState {
         smoke: Option<Arc<Smoke>>,
     ) -> anyhow::Result<Self> {
         let path = app.path();
-        let db_path = if smoke.is_some() {
+        let db_path = if smoke.is_some() || cfg!(feature = "reader-network-smoke") {
             None
         } else {
             let state_dir = match env_path("CHIMERA_STATE_DIR") {
@@ -557,6 +557,22 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                 let builder = WebviewWindowBuilder::from_config(app, config)?;
                 #[cfg(target_os = "macos")]
                 let builder = desktop::overlay(builder);
+                // 保留 Wry 默认参数。开发服务器仍使用原来的本机连接。
+                #[cfg(windows)]
+                let builder = if dev_origin.is_none() {
+                    builder.additional_browser_args(concat!(
+                        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection ",
+                        "--autoplay-policy=no-user-gesture-required --dns-prefetch-disable ",
+                        "--proxy-server=http://127.0.0.1:0 --proxy-bypass-list=<-loopback> ",
+                        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp ",
+                        "--host-resolver-rules=\"MAP * ~NOTFOUND\""
+                    ))
+                } else {
+                    builder
+                };
+                #[cfg(desktop)]
+                let builder =
+                    builder.initialization_script_for_all_frames(protocol::OFFLINE_SCRIPT);
                 let window = builder
                     .initialization_script(&script)
                     .on_navigation(move |url| {
@@ -581,8 +597,17 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
                         {
                             reader_commands::connect(webview.clone());
                         }
+                        #[cfg(feature = "reader-network-smoke")]
+                        if payload.event() == PageLoadEvent::Finished
+                            && webview.label() == MAIN
+                            && is_shell_url(payload.url(), None)
+                        {
+                            smoke::network::start(webview.clone());
+                        }
                     })
                     .build()?;
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                window.with_webview(protocol::offline::install)?;
                 #[cfg(all(feature = "smoke", target_os = "linux"))]
                 if smoke.is_some() {
                     use webkit2gtk::{SecurityManagerExt, WebContextExt, WebViewExt};

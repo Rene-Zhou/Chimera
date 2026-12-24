@@ -6,6 +6,10 @@ import android.os.Looper
 import android.view.View
 import android.webkit.*
 import androidx.annotation.Keep
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import io.github.rene.chimera.debug.composition.ReaderLayer
 import org.json.JSONObject
 import java.io.IOException
@@ -36,6 +40,27 @@ internal class AndroidPort(
     private var surface: Surface? = null
     private var dispatching = false
     private var running = false
+    private var proxyReady = false
+
+    /** 每个阅读视图先注册全帧脚本。首次预检还须等进程内 WebView 代理设置生效。 */
+    private fun secure(reader: WebView, offline: String, ready: Runnable) {
+        check(WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT))
+        check(WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE))
+        WebViewCompat.addDocumentStartJavaScript(reader, offline, setOf("*"))
+        if (proxyReady) {
+            ready.run()
+            return
+        }
+        // 不提供 DIRECT 或隐式回环例外。端口 0 不对应可用代理，无需启动本地服务。
+        // ProxyController 只影响 WebView，问答走 Rust 网络客户端。
+        val config = ProxyConfig.Builder().addProxyRule("http://127.0.0.1:0")
+            .removeImplicitRules().build()
+        ProxyController.getInstance().setProxyOverride(config, main.context.mainExecutor) {
+            proxyReady = true
+            ready.run()
+        }
+    }
+
     private val timer = object : Runnable {
         override fun run() {
             if (!running) return
@@ -122,10 +147,17 @@ internal class AndroidPort(
         val view = surface
         if (kind == "init") {
             if (view != null) return false
+            val offline = control.optString("offline")
+            if (offline.isBlank()) return false
             val fresh = Surface(key, control.getString("prefix"))
             surface = fresh
-            fresh.open(control.getString("text"))
-            return true
+            return try {
+                fresh.open(control.getString("text"), offline)
+                true
+            } catch (_: RuntimeException) {
+                // 不具备隔离功能时拒绝 Init，由既有 Hide / Destroy 收尾。
+                false
+            }
         }
         if (kind == "rebind") {
             if (view == null || view.loader.key[1] != key[1] || view.loader.key[2] != key[2]) return false
@@ -168,7 +200,7 @@ internal class AndroidPort(
         @Volatile private var closed = false
         @Volatile private var booting = true
 
-        fun open(init: String) {
+        fun open(init: String, offline: String) {
             reader.apply {
                 isSaveEnabled = false
                 isSaveFromParentEnabled = false
@@ -194,7 +226,9 @@ internal class AndroidPort(
                     override fun onConsoleMessage(message: ConsoleMessage) = true
                 }
                 webViewClient = Client(init)
-                loadUrl(INDEX)
+                secure(this, offline) {
+                    if (!closed) loadUrl(INDEX)
+                }
             }
         }
 

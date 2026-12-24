@@ -10,7 +10,7 @@ if mode not in ("reader", "jvm"):
 counts = {"chromium": 0, "webkit": 0} if mode == "reader" else {"JVM": 0}
 required = {
     group: {"真实 bridge 正向导航"} if mode == "reader"
-    else {"AndroidBookFilesTest", "AndroidFileHostTest", "ReaderLayerTest"}
+    else {"AndroidBookFilesTest", "AndroidFileHostTest", "ReaderLayerTest", "ReaderMemoryTest"}
     for group in counts
 }
 for path in paths:

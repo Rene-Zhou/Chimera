@@ -47,6 +47,7 @@ pub(crate) trait Port {
 pub(crate) enum Control<'a> {
     Init {
         prefix: &'a str,
+        offline: &'static str,
         text: String,
         #[serde(skip)]
         source: Source,
@@ -102,6 +103,7 @@ impl<P: Port> Adapter for Native<P> {
                 self.resources = resources.clone();
                 Control::Init {
                     prefix,
+                    offline: crate::protocol::OFFLINE_SCRIPT,
                     text: wire::init(&id.bind, prefix)?,
                     source: Source { binding, resources },
                 }
