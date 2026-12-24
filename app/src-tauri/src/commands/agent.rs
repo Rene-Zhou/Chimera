@@ -20,7 +20,10 @@ pub(crate) use tools::*;
 use url::Url;
 
 pub(crate) struct Agent {
-    network: Network,
+    #[cfg(test)]
+    before_body: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    resolving: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     gate: Mutex<()>,
     work: Arc<vault_work::Work>,
     vault: Arc<dyn Vault>,
@@ -34,14 +37,14 @@ impl Default for Agent {
 impl Agent {
     fn new(vault: Arc<dyn Vault>) -> Self {
         Self {
-            network: Default::default(),
+            #[cfg(test)]
+            before_body: Default::default(),
+            #[cfg(test)]
+            resolving: Default::default(),
             gate: Mutex::new(()),
             work: Default::default(),
             vault,
         }
-    }
-    pub(crate) fn reset(&self) {
-        self.network.cancel_all()
     }
     fn lock(&self) -> ApiResult<std::sync::MutexGuard<'_, ()>> {
         self.gate.lock().map_err(|_| ApiError::Internal)
@@ -100,6 +103,7 @@ enum KeyStatus {
     Present,
     Missing,
     Unavailable,
+    Pending,
 }
 
 impl Provider {
@@ -280,8 +284,9 @@ fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
     let mut result = snapshot(state)?;
     state.store.set_ai_settings(&settings)?;
     if result.settings.enabled != settings.enabled {
-        state.agent.network.enable_changed();
+        state.sessions.network.enable_changed();
     }
+    state.sessions.network.changed();
     result.settings = settings;
     Ok(result)
 }
@@ -294,12 +299,9 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
     if let Some(old) = old.as_ref().filter(|old| old.origin != p.origin) {
         let previous = old.account()?;
         let vault = state.agent.vault.clone();
-        let work = state.agent.work.clone();
         // 系统调用超时后仍可能结束，只有按时收到清理确认的调用方才能提交配置。
-        vault_work::run(lease.clone(), move || {
-            vault.clear(&previous)?;
-            work.remember(previous, KeyStatus::Missing);
-            Ok(())
+        vault_work::mutate(lease.clone(), previous, KeyStatus::Missing, move |name| {
+            vault.clear(name)
         })?;
         let _lock = state.agent.lock()?;
         confirmed(state, &p.id, &old.revision)?;
@@ -335,6 +337,7 @@ fn commit_provider(state: &AppState, mut p: Provider, account: String) -> ApiRes
         model: model.clone(),
         preset: preset.clone(),
     })?;
+    state.sessions.network.changed();
     state.agent.work.remember(account, p.key_status);
     Ok(p)
 }
@@ -345,6 +348,7 @@ fn remove(state: &AppState, id: &str) -> ApiResult<Config> {
         let mut config = snapshot(state)?;
         let account = provider(state, id)?.account()?;
         state.store.retire_ai_provider(id, &account)?;
+        state.sessions.network.changed();
         config.providers.retain(|p| p.id != id);
         config
     };
@@ -366,10 +370,32 @@ async fn change<T: Send + 'static>(
     let state = state.clone();
     let result = blocking(move || work(&state)).await;
     #[cfg(target_os = "macos")]
-    if result.is_ok() {
+    if result.is_ok() || matches!(result, Err(ApiError::CredentialPending)) {
         crate::desktop::notify_change(&window);
     }
     let _ = window;
+    result
+}
+
+async fn credential_change<T: Send + 'static>(
+    window: WebviewWindow,
+    state: &AppState,
+    id: Option<String>,
+    work: impl FnOnce(&AppState) -> ApiResult<T> + Send + 'static,
+) -> ApiResult<T> {
+    let result = change(window.clone(), state, work).await;
+    #[cfg(target_os = "macos")]
+    if matches!(result, Err(ApiError::CredentialPending))
+        && let Some(id) = id.as_deref()
+    {
+        use tauri::Manager;
+        let app = window.app_handle().clone();
+        state.agent.work.on_completion(
+            id,
+            Box::new(move || crate::desktop::notify_credentials(&app)),
+        );
+    }
+    let _ = id;
     result
 }
 
@@ -393,7 +419,7 @@ pub(crate) async fn ai_provider_save(
     id: Option<String>,
     provider: ProviderInput,
 ) -> ApiResult<Provider> {
-    change(window, &state, move |s| save(s, id, provider)).await
+    credential_change(window, &state, id.clone(), move |s| save(s, id, provider)).await
 }
 #[tauri::command]
 pub(crate) async fn ai_provider_remove(
@@ -409,13 +435,9 @@ fn store_key(state: &AppState, id: &str, revision: &str, secret: Secret) -> ApiR
     let p = confirmed(state, id, revision)?;
     let secret = secret.trimmed()?;
     let state = state.clone();
-    vault_work::run(lease, move || {
-        let account = p.account()?;
+    vault_work::mutate(lease, p.account()?, KeyStatus::Present, move |name| {
         confirmed(&state, &p.id, &p.revision)?;
-        state.agent.vault.set(&account, &secret)?;
-        drop(secret);
-        state.agent.work.remember(account, KeyStatus::Present);
-        Ok(())
+        state.agent.vault.set(name, &secret)
     })
 }
 
@@ -427,7 +449,10 @@ pub(crate) async fn ai_key_set(
     revision: String,
     key: Secret,
 ) -> ApiResult<()> {
-    change(window, &state, move |s| store_key(s, &id, &revision, key)).await
+    credential_change(window, &state, Some(id.clone()), move |s| {
+        store_key(s, &id, &revision, key)
+    })
+    .await
 }
 #[tauri::command]
 pub(crate) async fn ai_key_clear(
@@ -435,17 +460,16 @@ pub(crate) async fn ai_key_clear(
     state: State<'_, AppState>,
     id: String,
 ) -> ApiResult<()> {
-    change(window, &state, move |s| {
-        let lease = s.agent.work.reserve(id.clone())?;
-        let account = provider(s, &id)?.account()?;
-        let agent = s.agent.clone();
-        vault_work::run(lease, move || {
-            agent.vault.clear(&account)?;
-            agent.work.remember(account, KeyStatus::Missing);
-            Ok(())
-        })
+    credential_change(window, &state, Some(id.clone()), move |s| clear_key(s, &id)).await
+}
+
+fn clear_key(state: &AppState, id: &str) -> ApiResult<()> {
+    let lease = state.agent.work.reserve(id.to_owned())?;
+    let account = provider(state, id)?.account()?;
+    let vault = state.agent.vault.clone();
+    vault_work::mutate(lease, account, KeyStatus::Missing, move |name| {
+        vault.clear(name)
     })
-    .await
 }
 
 pub(crate) fn history_directory(root: &std::path::Path) -> ApiResult<std::path::PathBuf> {
@@ -464,14 +488,51 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
+#[derive(Serialize)]
+pub(crate) struct HistoryList {
+    epoch: String,
+    items: Vec<db::Summary>,
+}
+
+fn list(history: &crate::LocalHistory) -> ApiResult<HistoryList> {
+    let mut epoch = history.epoch.lock().map_err(|_| ApiError::Storage)?;
+    Ok(HistoryList {
+        epoch: epoch.get_or_insert_with(new_id).clone(),
+        items: history.open()?.conversations()?,
+    })
+}
+
+fn create(
+    history: &crate::LocalHistory,
+    epoch: &str,
+    title: &str,
+    scope: db::Scope,
+) -> ApiResult<db::Summary> {
+    let current = history.epoch.lock().map_err(|_| ApiError::Storage)?;
+    if current.as_deref() != Some(epoch) {
+        return Err(ApiError::HistoryCleared);
+    }
+    Ok(history
+        .open()?
+        .create_conversation(&new_id(), title, scope, now())?)
+}
+
+fn clear_history(history: &crate::LocalHistory) -> ApiResult<()> {
+    let mut epoch = history.epoch.lock().map_err(|_| ApiError::Storage)?;
+    history.open()?.clear_conversations()?;
+    *epoch = Some(new_id());
+    Ok(())
+}
+
 #[tauri::command]
-pub(crate) async fn conversations_list(state: State<'_, AppState>) -> ApiResult<Vec<db::Summary>> {
+pub(crate) async fn conversations_list(state: State<'_, AppState>) -> ApiResult<HistoryList> {
     let history = state.history.clone();
-    blocking(move || Ok(history.open()?.conversations()?)).await
+    blocking(move || list(&history)).await
 }
 #[tauri::command]
 pub(crate) async fn conversation_create(
     state: State<'_, AppState>,
+    epoch: String,
     title: String,
     scope: db::Scope,
 ) -> ApiResult<db::Summary> {
@@ -479,12 +540,7 @@ pub(crate) async fn conversation_create(
         return Err(ApiError::InvalidInput);
     }
     let history = state.history.clone();
-    blocking(move || {
-        Ok(history
-            .open()?
-            .create_conversation(&new_id(), &title, scope, now())?)
-    })
-    .await
+    blocking(move || create(&history, &epoch, &title, scope)).await
 }
 #[tauri::command]
 pub(crate) async fn conversation_get(
@@ -510,15 +566,20 @@ pub(crate) async fn conversation_append(
     id: String,
     content: String,
 ) -> ApiResult<i64> {
-    let history = state.history.clone();
-    blocking(
-        move || match history.open()?.append_message(&id, &content, now())? {
-            db::Append::Missing => Err(ApiError::NotFound),
-            db::Append::Full => Err(ApiError::InvalidInput),
-            db::Append::Saved(seq) => Ok(seq),
-        },
-    )
-    .await
+    let state = state.inner().clone();
+    blocking(move || append(&state, &id, &content)).await
+}
+
+fn append(state: &AppState, id: &str, content: &str) -> ApiResult<i64> {
+    if content.len() > 1024 * 1024 {
+        return Err(ApiError::InvalidInput);
+    }
+    reject_token(state, content)?;
+    match state.history.open()?.append_message(id, content, now())? {
+        db::Append::Missing => Err(ApiError::NotFound),
+        db::Append::Full => Err(ApiError::InvalidInput),
+        db::Append::Saved(seq) => Ok(seq),
+    }
 }
 #[tauri::command]
 pub(crate) async fn conversation_rename(
@@ -556,8 +617,41 @@ pub(crate) async fn conversations_clear(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> ApiResult<()> {
-    change(window, &state, |s| {
-        Ok(s.history.open()?.clear_conversations()?)
-    })
-    .await
+    change(window.clone(), &state, |s| clear_history(&s.history)).await?;
+    #[cfg(target_os = "macos")]
+    crate::desktop::notify_history_cleared(&window);
+    Ok(())
+}
+
+// 凭证只含 ASCII。按原始文本扫描所有键和值，不能先转成 Value 丢掉重名字段。
+// 同时接受不透明的会话文本，不要求解析或重写 StoredMessage。
+fn reject_token(state: &AppState, text: &str) -> ApiResult<()> {
+    if state.sessions.query_has_token(text)? {
+        return Err(ApiError::InvalidInput);
+    }
+    if !text.contains("\\u00") {
+        return Ok(());
+    }
+    let mut decoded = String::with_capacity(text.len());
+    let mut tail = text;
+    while let Some((before, after)) = tail.split_once("\\u00") {
+        // 工具结果可能已经被序列化为嵌套的 JSON 字符串。
+        decoded.push_str(before.trim_end_matches('\\'));
+        if let Some(ascii) = after
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .filter(u8::is_ascii)
+        {
+            decoded.push(ascii as char);
+            tail = &after[2..];
+        } else {
+            decoded.push_str("\\u00");
+            tail = after;
+        }
+    }
+    decoded.push_str(tail);
+    if state.sessions.query_has_token(&decoded)? {
+        return Err(ApiError::InvalidInput);
+    }
+    Ok(())
 }

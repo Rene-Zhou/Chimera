@@ -23,6 +23,8 @@ serde_json.workspace = true
 tauri-build = { version = "=2.8.0", features = [] }
 
 [dependencies]
+bytes = "=1.12.2"
+http-body = "=1.1.0"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls-no-provider", "system-proxy"] }
 rustls = { version = "=0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "=1.0.10"

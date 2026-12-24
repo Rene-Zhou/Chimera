@@ -132,3 +132,74 @@ fn review_history_size_and_page_bounds() {
             .is_err()
     );
 }
+
+fn contains_marker(path: &Path, marker: &str) -> bool {
+    std::fs::read(path)
+        .unwrap_or_default()
+        .windows(marker.len())
+        .any(|s| s == marker.as_bytes())
+}
+
+#[test]
+fn deletion_scrubs_database_and_truncates_wal_including_legacy_free_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let wal = dir.path().join("history.sqlite-wal");
+    let store = Store::open_history(&path).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let seed = |id: &str, marker: &str| {
+        store
+            .create_conversation(id, marker, Scope::Library, 1)
+            .unwrap();
+        store.append_message(id, &marker.repeat(5000), 2).unwrap();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        assert!(contains_marker(&path, marker));
+        store.append_message(id, marker, 3).unwrap();
+        assert!(contains_marker(&wal, marker));
+    };
+    let check = |marker: &str| {
+        assert!(!contains_marker(&path, marker));
+        assert!(!contains_marker(&wal, marker));
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+    };
+    seed("one", "SYNTHETIC-DELETED-SINGLE");
+    assert!(store.remove_conversation("one").unwrap());
+    check("SYNTHETIC-DELETED-SINGLE");
+    seed("two", "SYNTHETIC-DELETED-ALL");
+    seed("legacy", "SYNTHETIC-OLD-FREE-PAGE");
+    db.execute_batch(
+        "PRAGMA secure_delete=OFF; PRAGMA foreign_keys=ON;
+        DELETE FROM conversations WHERE id='legacy'; PRAGMA wal_checkpoint(TRUNCATE)",
+    )
+    .unwrap();
+    assert!(contains_marker(&path, "SYNTHETIC-OLD-FREE-PAGE"));
+    store.clear_conversations().unwrap();
+    check("SYNTHETIC-DELETED-ALL");
+    check("SYNTHETIC-OLD-FREE-PAGE");
+}
+
+#[test]
+fn checkpoint_retries_when_a_reader_held_the_previous_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let wal = dir.path().join("history.sqlite-wal");
+    let store = Store::open_history(&path).unwrap();
+    let marker = "SYNTHETIC-BUSY-READER";
+    store
+        .create_conversation("c", marker, Scope::Library, 1)
+        .unwrap();
+    store.append_message("c", marker, 2).unwrap();
+    let reader = Connection::open(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM messages;")
+        .unwrap();
+    store.clear_conversations().unwrap();
+    assert!(contains_marker(&wal, marker));
+    reader.execute_batch("ROLLBACK").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    while std::fs::metadata(&wal).unwrap().len() > 0 {
+        assert!(std::time::Instant::now() < until);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!contains_marker(&path, marker));
+}

@@ -54,12 +54,17 @@ fn input(url: &str, endpoint: Endpoint) -> ProviderInput {
         preset: None,
     }
 }
-fn request(provider: &Provider) -> Fetch {
+fn request(state: &AppState, provider: &Provider) -> Fetch {
     Fetch {
         request_id: uuid::Uuid::new_v4().to_string(),
         provider_id: provider.id.clone(),
         revision: provider.revision.clone(),
         endpoint: provider.input.endpoint,
+        grant: open_grant(state, AgentScope::Library, vec![])
+            .unwrap()
+            .grant,
+        books: vec![],
+        confirmation: Confirmation::NotRequired,
         body: r#"{"model":"demo"}"#.into(),
     }
 }
@@ -169,14 +174,14 @@ async fn endpoints_headers_status_stream_utf8_and_no_key() {
             socket.write_all(b"\xb8\xad").await.unwrap();
             socket.write_all(&vec![b'x'; 65536]).await.unwrap();
         });
-        let req = request(&p);
+        let req = request(&state, &p);
         let id = req.request_id.clone();
         let head = start(&state, req).await.unwrap();
         assert_eq!(head.status, 429);
         assert_eq!(head.headers.len(), 2);
         let mut data = Vec::new();
         loop {
-            let chunk = state.agent.network.poll(&id).await.unwrap();
+            let chunk = state.sessions.network.poll(&id).await.unwrap();
             let bytes = STANDARD.decode(chunk.data).unwrap();
             assert!(bytes.len() <= 32768);
             data.extend(bytes);
@@ -192,7 +197,7 @@ async fn endpoints_headers_status_stream_utf8_and_no_key() {
 #[tokio::test]
 async fn reject_mismatch_missing_key_and_size_before_network() {
     let (state, p) = setup("https://192.0.2.1/v1", Endpoint::Chat, None);
-    let mut req = request(&p);
+    let mut req = request(&state, &p);
     req.endpoint = Endpoint::Messages;
     assert!(matches!(
         start(&state, req).await,
@@ -202,21 +207,21 @@ async fn reject_mismatch_missing_key_and_size_before_network() {
         r#"{"model":"other"}"#,
         r#"{"model":"other","model":"demo"}"#,
     ] {
-        let mut req = request(&p);
+        let mut req = request(&state, &p);
         req.body = body.into();
         assert!(matches!(
             start(&state, req).await,
             Err(ApiError::EndpointDenied)
         ));
     }
-    let mut req = request(&p);
+    let mut req = request(&state, &p);
     req.body = "x".repeat(2097153);
     assert!(matches!(
         start(&state, req).await,
         Err(ApiError::RequestTooLarge)
     ));
     assert!(matches!(
-        start(&state, request(&p)).await,
+        start(&state, request(&state, &p)).await,
         Err(ApiError::CredentialMissing)
     ));
     configure(
@@ -228,7 +233,7 @@ async fn reject_mismatch_missing_key_and_size_before_network() {
     )
     .unwrap();
     assert!(matches!(
-        start(&state, request(&p)).await,
+        start(&state, request(&state, &p)).await,
         Err(ApiError::AiDisabled)
     ));
 }
@@ -259,7 +264,7 @@ async fn redirects_oversized_responses_and_echoes_are_not_delivered() {
                 .await
                 .unwrap();
         });
-        let err = start(&state, request(&p)).await.err().unwrap();
+        let err = start(&state, request(&state, &p)).await.err().unwrap();
         assert_eq!(err, error);
         assert!(
             !format!("{err:?}{err}{}", serde_json::to_string(&err).unwrap()).contains("unit-key")
@@ -274,12 +279,12 @@ async fn cancel_before_start_during_headers_and_pending_poll() {
         Endpoint::Chat,
         None,
     );
-    let net = &state.agent.network;
-    let req = request(&p);
+    let net = &state.sessions.network;
+    let req = request(&state, &p);
     net.cancel(&req.request_id).unwrap();
     assert!(matches!(start(&state, req).await, Err(ApiError::Cancelled)));
     for headers in [false, true] {
-        let req = request(&p);
+        let req = request(&state, &p);
         let id = req.request_id.clone();
         let s = state.clone();
         let pending = tokio::spawn(async move { start(&s, req).await });
@@ -358,7 +363,7 @@ async fn waiting() -> (
         Endpoint::Chat,
         None,
     );
-    let req = request(&p);
+    let req = request(&state, &p);
     let id = req.request_id.clone();
     let s = state.clone();
     let pending = tokio::spawn(async move { start(&s, req).await });
@@ -385,7 +390,7 @@ async fn idle_poll_and_abandoned_queue_have_separate_deadlines() {
             .unwrap();
         pending.await.unwrap().unwrap();
         tokio::time::pause();
-        let net = &state.agent.network;
+        let net = &state.sessions.network;
         if polling {
             let mut poll = std::pin::pin!(net.poll(&id));
             assert!(
@@ -417,13 +422,13 @@ async fn total_deadline_even_with_a_live_poll() {
         advance(Duration::from_secs(50)).await;
         socket.write_all(b"x").await.unwrap();
         tokio::time::resume();
-        let chunk = state.agent.network.poll(&id).await.unwrap();
+        let chunk = state.sessions.network.poll(&id).await.unwrap();
         assert_eq!(chunk.data, "eA==");
         tokio::time::pause();
     }
     advance(Duration::from_secs(51)).await;
     assert!(matches!(
-        state.agent.network.poll(&id).await,
+        state.sessions.network.poll(&id).await,
         Err(ApiError::Timeout)
     ));
 }
@@ -464,7 +469,7 @@ async fn no_content_length_still_enforces_16_mib() {
     });
     pending.await.unwrap().unwrap();
     loop {
-        match state.agent.network.poll(&id).await {
+        match state.sessions.network.poll(&id).await {
             Ok(chunk) => assert!(!chunk.done),
             Err(error) => {
                 assert_eq!(error, ApiError::ResponseTooLarge);
@@ -506,7 +511,7 @@ async fn unavailable_vault_never_falls_back_or_changes_origin() {
     ));
     assert_eq!(provider(&state, &p.id).unwrap().host, p.host);
     assert!(matches!(
-        start(&state, request(&p)).await,
+        start(&state, request(&state, &p)).await,
         Err(ApiError::CredentialUnavailable)
     ));
 }
@@ -550,7 +555,7 @@ async fn invalid_tls_returns_only_the_error_code() {
         assert!(socket.read(&mut hello).await.unwrap() > 0);
         socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
     });
-    let err = start(&state, request(&p)).await.err().unwrap();
+    let err = start(&state, request(&state, &p)).await.err().unwrap();
     assert_eq!(err, ApiError::TlsError);
     assert_eq!(
         serde_json::to_value(err).unwrap(),
@@ -594,7 +599,7 @@ async fn review_old_confirmation_never_connects_to_changed_path() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (state, p) = setup(&url, Endpoint::Chat, None);
-    let confirmed = request(&p);
+    let confirmed = request(&state, &p);
     save(
         &state,
         Some(p.id.clone()),
@@ -615,7 +620,7 @@ async fn review_queued_start_cannot_survive_reload_or_disable_enable() {
             Endpoint::Chat,
             None,
         );
-        let future = start(&state, request(&p));
+        let future = start(&state, request(&state, &p));
         if reload {
             state.reset_window()
         } else {
@@ -716,7 +721,7 @@ fn review_android_lan_permission_precedes_local_dns_even_for_keyed_https() {
             .find("blocking(credentials::android::request_lan)")
             .unwrap()
             < source
-                .find("resolve_before(until, destination(&url))")
+                .find("resolve_before(until, destination(&url, &state))")
                 .unwrap()
     );
 }
@@ -797,7 +802,11 @@ fn timed_out_origin_cleanup_cannot_commit_in_the_background() {
         Some(p.id.clone()),
         input("https://new.test", Endpoint::Chat),
     );
-    assert!(matches!(result, Err(ApiError::CredentialUnavailable)));
+    assert!(matches!(result, Err(ApiError::CredentialPending)));
+    assert_eq!(
+        snapshot(&state).unwrap().providers[0].key_status,
+        KeyStatus::Pending
+    );
     entered.try_recv().unwrap();
     resume.send(()).unwrap();
     let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -814,7 +823,7 @@ async fn changing_revision_while_reading_key_stops_before_connection() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (mut state, p) = setup(&url, Endpoint::Chat, None);
     let (entered, resume) = waiting_vault(&mut state);
-    let req = request(&p);
+    let req = request(&state, &p);
     let s = state.clone();
     let task = tokio::spawn(async move { start(&s, req).await });
     tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(2)))
@@ -929,4 +938,506 @@ fn mixed_key_status_is_per_entry_and_never_loads_plaintext() {
         ]
     );
     assert_eq!(vault.reads.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn revocation_while_reading_key_prevents_connection() {
+    before_connection(false).await;
+}
+
+#[tokio::test]
+async fn revocation_during_resolution_prevents_connection() {
+    before_connection(true).await;
+}
+
+async fn before_connection(during_resolution: bool) {
+    for action in ["close", "remove", "readd", "confirm", "disable", "switch"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (mut state, p) = setup(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Endpoint::Chat,
+            None,
+        );
+        let (entered, resume) = if during_resolution {
+            let (entered, rx) = std::sync::mpsc::channel();
+            let (tx, resume) = std::sync::mpsc::channel();
+            *state.agent.resolving.lock().unwrap() = Some(Box::new(move || {
+                entered.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }));
+            (rx, tx)
+        } else {
+            waiting_vault(&mut state)
+        };
+        let book = crate::tests::sample("anchors.chm");
+        state.library.register(book.saved(false).unwrap()).unwrap();
+        let session = state.sessions.open(book.clone(), 0, None).unwrap();
+        let scope = if action == "close" {
+            AgentScope::Session {
+                session: session.token.clone(),
+            }
+        } else {
+            AgentScope::Library
+        };
+        let ids = std::slice::from_ref(&book.id);
+        check_scope(&state, &scope, ids).unwrap();
+        let mut req = request(&state, &p);
+        req.books = ids.to_vec();
+        req.grant = open_grant(&state, scope, req.books.clone()).unwrap().grant;
+        let s = state.clone();
+        let task = tokio::spawn(async move { start(&s, req).await });
+        tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(2)))
+            .await
+            .unwrap()
+            .unwrap();
+        revoke(&state, action, &session);
+        resume.send(()).unwrap();
+        tokio::select! {
+            _=listener.accept()=>panic!("撤权后仍然建立连接 {action}"),
+            result=task=>{
+                let error=result.unwrap().err().unwrap();
+                if action=="confirm" {assert_eq!(error,ApiError::ConfirmationRequired);}
+            },
+        }
+    }
+}
+
+fn revoke(state: &AppState, action: &str, session: &crate::protocol::Session) {
+    match action {
+        "close" => state.sessions.close(&session.token).unwrap(),
+        "remove" | "readd" => {
+            state.library.remove(&session.book.id).unwrap();
+            if action == "readd" {
+                state
+                    .library
+                    .register(session.book.saved(false).unwrap())
+                    .unwrap();
+            }
+        }
+        "switch" => {
+            let next = save(state, None, input("http://127.0.0.1:1", Endpoint::Chat)).unwrap();
+            configure(
+                state,
+                Patch {
+                    active_provider: Some(Some(next.id)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        "confirm" => {
+            configure(
+                state,
+                Patch {
+                    confirm_before_send: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        "disable" => {
+            configure(
+                state,
+                Patch {
+                    enabled: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test]
+async fn first_body_pull_after_connection_observes_revocation() {
+    for action in [
+        "close", "remove", "readd", "confirm", "disable", "revision", "switch", "reload", "evict",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (state, p) = setup(&url, Endpoint::Chat, None);
+        let book = crate::tests::sample("anchors.chm");
+        state.library.register(book.saved(false).unwrap()).unwrap();
+        let session = state.sessions.open(book.clone(), 0, None).unwrap();
+        let mut req = request(&state, &p);
+        req.books = vec![book.id.clone()];
+        if action == "close" {
+            req.grant = open_grant(
+                &state,
+                AgentScope::Session {
+                    session: session.token.clone(),
+                },
+                vec![],
+            )
+            .unwrap()
+            .grant;
+        }
+        let (entered, rx) = std::sync::mpsc::channel();
+        let (tx, resume) = std::sync::mpsc::channel();
+        *state.agent.before_body.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        let s = state.clone();
+        let task = tokio::spawn(async move { start(&s, req).await });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .unwrap();
+        match action {
+            "revision" => {
+                save(
+                    &state,
+                    Some(p.id),
+                    input(&format!("{url}/new"), Endpoint::Chat),
+                )
+                .unwrap();
+            }
+            "reload" => state.reset_window(),
+            "evict" => {
+                for _ in 0..8 {
+                    open_grant(&state, AgentScope::Library, vec![]).unwrap();
+                }
+            }
+            _ => revoke(&state, action, &session),
+        }
+        tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(3), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap();
+        match action {
+            "confirm" => assert_eq!(error, ApiError::ConfirmationRequired),
+            "revision" | "switch" => assert_eq!(error, ApiError::ProviderChanged),
+            _ => {}
+        }
+        let mut bytes = Vec::new();
+        let result = tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut bytes))
+            .await
+            .unwrap();
+        if let Err(e) = result {
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        assert!(
+            bytes.is_empty() || bytes.ends_with(b"\r\n\r\n"),
+            "拒绝后收到正文 {action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn removal_or_close_interrupts_active_response_only_for_matching_sources() {
+    for action in ["close", "remove"] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (state, p) = setup(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            Endpoint::Chat,
+            None,
+        );
+        let book = crate::tests::sample("anchors.chm");
+        state.library.register(book.saved(false).unwrap()).unwrap();
+        let session = state.sessions.open(book.clone(), 0, None).unwrap();
+        let mut req = request(&state, &p);
+        req.books = vec![book.id.clone()];
+        let id = req.request_id.clone();
+        let s = state.clone();
+        let task = tokio::spawn(async move { start(&s, req).await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        received(&mut socket).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        task.await.unwrap().unwrap();
+        let other = crate::tests::sample("basic-utf8.chm");
+        state.library.register(other.saved(false).unwrap()).unwrap();
+        state.library.remove(&other.id).unwrap();
+        let mut poll = std::pin::pin!(state.sessions.network.poll(&id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut poll)
+                .await
+                .is_err()
+        );
+        revoke(&state, action, &session);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), poll)
+                .await
+                .unwrap(),
+            Err(ApiError::Cancelled)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn grants_bind_session_membership_and_registration_even_after_readdition() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, p) = setup(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Endpoint::Chat,
+        None,
+    );
+    let book = crate::tests::sample("anchors.chm");
+    let other = crate::tests::sample("basic-utf8.chm");
+    state.library.register(book.saved(false).unwrap()).unwrap();
+    let session = state.sessions.open(book.clone(), 0, None).unwrap();
+    let scoped = open_grant(
+        &state,
+        AgentScope::Session {
+            session: session.token.clone(),
+        },
+        vec![book.id.clone(), other.id.clone()],
+    )
+    .unwrap();
+    assert_eq!(scoped.allowed, std::slice::from_ref(&book.id));
+    let library = open_grant(
+        &state,
+        AgentScope::Library,
+        vec![book.id.clone(), other.id.clone()],
+    )
+    .unwrap();
+    assert_eq!(library.allowed, std::slice::from_ref(&book.id));
+    state.library.register(other.saved(false).unwrap()).unwrap();
+    revoke(&state, "readd", &session);
+    for grant in [scoped.grant, library.grant] {
+        for source in [&book.id, &other.id] {
+            let mut req = request(&state, &p);
+            req.grant = grant.clone();
+            req.books = vec![source.clone()];
+            tokio::select! {
+                _=listener.accept()=>panic!("过期授权已联网"),
+                result=start(&state,req)=>assert!(matches!(result,Err(ApiError::NotFound|ApiError::SessionClosed))),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn active_page_credentials_are_rejected_in_requests_and_messages() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, p) = setup(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Endpoint::Chat,
+        None,
+    );
+    let session = state
+        .sessions
+        .open(crate::tests::sample("anchors.chm"), 0, None)
+        .unwrap();
+    let token = &session.token;
+    let history = state.history.open().unwrap();
+    history
+        .create_conversation("chat", "synthetic", db::Scope::Library, 1)
+        .unwrap();
+    for value in [
+        token.clone(),
+        token.bytes().map(|b| format!("\\u{b:04x}")).collect(),
+        token.bytes().map(|b| format!("\\\\u{b:04x}")).collect(),
+        format!("%{:02X}{}", token.as_bytes()[0], &token[1..]),
+    ] {
+        let mut req = request(&state, &p);
+        req.body = format!(r#"{{"model":"demo","messages":[{{"title":"{value}","title":"ok"}}]}}"#);
+        assert_eq!(
+            append(&state, "chat", &req.body),
+            Err(ApiError::InvalidInput)
+        );
+        tokio::select! {
+            _=listener.accept()=>panic!("含会话凭证的请求已连接"),
+            result=start(&state,req)=>assert!(matches!(result,Err(ApiError::InvalidInput))),
+        }
+    }
+    assert!(
+        history
+            .conversation("chat")
+            .unwrap()
+            .unwrap()
+            .messages
+            .is_empty()
+    );
+}
+
+#[test]
+fn keyed_localhost_is_pinned_without_lan_permission() {
+    for host in ["localhost", "localhost.", "a.localhost", "a.localhost."] {
+        let url = Url::parse(&format!("https://{host}/v1")).unwrap();
+        assert!(!needs_lan(&url));
+        assert!(must_pin(&url, true));
+    }
+    assert!(!must_pin(&Url::parse("https://example.org").unwrap(), true));
+}
+
+#[test]
+fn pending_set_and_clear_stay_exclusive_until_the_system_answers() {
+    struct Delayed(Memory, Mutex<std::sync::mpsc::Receiver<()>>);
+    impl Vault for Delayed {
+        fn present(&self, id: &str) -> ApiResult<bool> {
+            self.0.present(id)
+        }
+        fn set(&self, id: &str, s: &Secret) -> ApiResult<()> {
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            self.0.set(id, s)
+        }
+        fn get(&self, id: &str) -> ApiResult<Option<Secret>> {
+            self.0.get(id)
+        }
+        fn clear(&self, id: &str) -> ApiResult<()> {
+            self.1
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap();
+            self.0.clear(id)
+        }
+    }
+    let (mut state, p) = setup("https://example.test", Endpoint::Chat, None);
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.agent = Arc::new(Agent::new(Arc::new(Delayed(
+        Memory::default(),
+        Mutex::new(rx),
+    ))));
+    let set = || store_key(&state, &p.id, &p.revision, Secret::new("synthetic".into()));
+    for result in [KeyStatus::Present, KeyStatus::Missing] {
+        let pending = if result == KeyStatus::Present {
+            set()
+        } else {
+            clear_key(&state, &p.id)
+        };
+        assert_eq!(pending, Err(ApiError::CredentialPending));
+        assert_eq!(
+            config(&state).unwrap().providers[0].key_status,
+            KeyStatus::Pending
+        );
+        assert_eq!(set(), Err(ApiError::Busy));
+        let (done, notified) = std::sync::mpsc::channel();
+        state
+            .agent
+            .work
+            .on_completion(&p.id, Box::new(move || done.send(()).unwrap()));
+        tx.send(()).unwrap();
+        notified.recv_timeout(Duration::from_secs(2)).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while state.agent.work.reserve(p.id.clone()).is_err() {
+            assert!(std::time::Instant::now() < until);
+            std::thread::yield_now();
+        }
+        assert_eq!(snapshot(&state).unwrap().providers[0].key_status, result);
+        assert_eq!(config(&state).unwrap().providers[0].key_status, result);
+    }
+}
+
+#[tokio::test]
+async fn confirmation_is_required_before_network_and_other_modes_still_send() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, p) = setup(
+        &format!(
+            "http://reader.localhost:{}",
+            listener.local_addr().unwrap().port()
+        ),
+        Endpoint::Chat,
+        Some("synthetic-key"),
+    );
+    configure(
+        &state,
+        Patch {
+            confirm_before_send: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tokio::select! {
+        _=listener.accept()=>panic!("缺少确认时已建立连接"),
+        result=start(&state,request(&state,&p))=>assert!(matches!(result,Err(ApiError::ConfirmationRequired))),
+    }
+    for confirmation in [Confirmation::Confirmed, Confirmation::NoneNew] {
+        let mut req = request(&state, &p);
+        req.confirmation = confirmation;
+        let id = req.request_id.clone();
+        let s = state.clone();
+        let task = tokio::spawn(async move { start(&s, req).await });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let sent = received(&mut socket).await;
+        assert!(sent.contains("authorization: bearer synthetic-key"));
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap().status, 200);
+        assert!(state.sessions.network.poll(&id).await.unwrap().done);
+    }
+}
+
+#[tokio::test]
+async fn only_last_eight_grants_survive_and_all_history_sources_must_match() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, p) = setup(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Endpoint::Chat,
+        None,
+    );
+    let first = crate::tests::sample("anchors.chm");
+    let second = crate::tests::sample("basic-utf8.chm");
+    for book in [&first, &second] {
+        state.library.register(book.saved(false).unwrap()).unwrap();
+    }
+    let owner = state.sessions.open(first.clone(), 0, None).unwrap();
+    let mut wrong = request(&state, &p);
+    wrong.grant = open_grant(
+        &state,
+        AgentScope::Session {
+            session: owner.token.clone(),
+        },
+        vec![],
+    )
+    .unwrap()
+    .grant;
+    wrong.books = vec![second.id.clone()];
+    tokio::select! {
+        _=listener.accept()=>panic!("单书授权包含了其他来源"),
+        result=start(&state,wrong)=>assert!(matches!(result,Err(ApiError::NotFound))),
+    }
+    let expired = request(&state, &p);
+    let survivor = request(&state, &p);
+    let mut history = request(&state, &p);
+    history.books = vec![first.id.clone(), second.id.clone()];
+    for _ in 0..6 {
+        open_grant(&state, AgentScope::Library, vec![]).unwrap();
+    }
+    state.library.remove(&second.id).unwrap();
+    state
+        .library
+        .register(second.saved(false).unwrap())
+        .unwrap();
+    for req in [expired, history] {
+        tokio::select! {
+            _=listener.accept()=>panic!("过期授权或历史来源已联网"),
+            result=start(&state,req)=>assert!(matches!(result,Err(ApiError::NotFound))),
+        }
+    }
+    let mut survivor = survivor;
+    survivor.books = vec![first.id.clone()];
+    let s = state.clone();
+    let task = tokio::spawn(async move { start(&s, survivor).await });
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    received(&mut socket).await;
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        .await
+        .unwrap();
+    assert_eq!(task.await.unwrap().unwrap().status, 200);
 }

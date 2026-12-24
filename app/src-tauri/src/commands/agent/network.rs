@@ -1,6 +1,12 @@
 //! 单窗口请求登记表。取消和超时走独立通知，不会被已装满的正文队列阻塞。
 use super::*;
+use crate::protocol::Session;
+use chimera_locator::BookId;
+use std::collections::{HashSet, VecDeque};
+use std::sync::{OnceLock, Weak};
+mod body;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use body::CheckedBody;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
@@ -28,7 +34,123 @@ pub(crate) struct Fetch {
     pub(super) revision: String,
     pub(super) endpoint: Endpoint,
     pub(super) body: String,
+    pub(super) grant: String,
+    pub(super) books: Vec<BookId>,
+    pub(super) confirmation: Confirmation,
 }
+#[derive(Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Confirmation {
+    Confirmed,
+    NoneNew,
+    NotRequired,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AgentGrant {
+    pub(super) grant: String,
+    pub(super) allowed: Vec<BookId>,
+}
+
+struct Grant {
+    generation: u64,
+    revision: chimera_store::LibraryRevision,
+    scope: Scope,
+}
+enum Scope {
+    Session(Weak<Session>),
+    Library(HashSet<BookId>),
+}
+
+impl Grant {
+    fn owner(&self) -> ApiResult<Option<Arc<Session>>> {
+        match &self.scope {
+            Scope::Session(session) => session.upgrade().map(Some).ok_or(ApiError::SessionClosed),
+            Scope::Library(_) => Ok(None),
+        }
+    }
+    fn allowed(&self, state: &AppState, ids: &[BookId]) -> ApiResult<HashSet<BookId>> {
+        let scope = match &self.scope {
+            Scope::Session(weak) => {
+                let owner = weak.upgrade().ok_or(ApiError::SessionClosed)?;
+                if !Arc::ptr_eq(&owner, &state.sessions.get(&owner.token)?) {
+                    return Err(ApiError::SessionClosed);
+                }
+                if !state
+                    .store
+                    .registration_current(self.revision, &owner.book.saved(false)?)?
+                {
+                    return Err(ApiError::NotFound);
+                }
+                AgentScope::Session {
+                    session: owner.token.clone(),
+                }
+            }
+            Scope::Library(_) => AgentScope::Library,
+        };
+        let mut allowed = tools::allowed_books(state, &scope, ids, Some(self.revision))?;
+        if let Scope::Library(members) = &self.scope {
+            allowed.retain(|id| members.contains(id));
+        }
+        Ok(allowed)
+    }
+}
+
+pub(super) fn open_grant(
+    state: &AppState,
+    scope: AgentScope,
+    mut books: Vec<BookId>,
+) -> ApiResult<AgentGrant> {
+    let network = &state.sessions.network;
+    let epoch = network.epoch()?;
+    let generation = state.sessions.generation()?;
+    let (revision, scope) = match scope {
+        AgentScope::Session { session } => (
+            state.store.library_revision()?,
+            Scope::Session(Arc::downgrade(&state.sessions.get(&session)?)),
+        ),
+        AgentScope::Library => {
+            let (revision, members) = state.store.library_membership()?;
+            (revision, Scope::Library(members))
+        }
+    };
+    let grant = Arc::new(Grant {
+        generation,
+        revision,
+        scope,
+    });
+    let allowed = grant.allowed(state, &books)?;
+    books.retain(|id| allowed.contains(id));
+    let owner = grant.owner()?;
+    let id = new_id();
+    state
+        .sessions
+        .while_registered(generation, owner.as_deref(), || {
+            let mut reg = network.0.lock().map_err(|_| ApiError::Internal)?;
+            if epoch != reg.epoch {
+                return Err(ApiError::Cancelled);
+            }
+            if reg.grants.len() == 8 {
+                reg.grants.pop_front();
+            }
+            reg.grants.push_back((id.clone(), grant));
+            Ok(AgentGrant {
+                grant: id,
+                allowed: books,
+            })
+        })
+}
+
+#[tauri::command]
+pub(crate) async fn agent_grant_open(
+    state: State<'_, AppState>,
+    scope: AgentScope,
+    books: Vec<BookId>,
+) -> ApiResult<AgentGrant> {
+    let state = state.inner().clone();
+    blocking(move || open_grant(&state, scope, books)).await
+}
+
 #[derive(Serialize)]
 pub(crate) struct Started {
     pub(super) status: u16,
@@ -53,6 +175,9 @@ struct Epoch {
 #[derive(Default)]
 struct Registry {
     epoch: Epoch,
+    // 复核期间配置或登记发生变化，HTTP 正文必须重验，旧见证不再可用。
+    policy: Arc<()>,
+    grants: VecDeque<(String, Arc<Grant>)>,
     active: HashMap<String, Arc<Slot>>,
     // cancel 可能比 start 先被调度。过载时拒绝新请求，不能通过驱逐取消记录恢复发送。
     cancelled: HashMap<String, Instant>,
@@ -61,6 +186,8 @@ struct Registry {
     errors: HashMap<String, (Instant, ApiError)>,
 }
 struct Slot {
+    books: HashSet<BookId>,
+    delivery: OnceLock<ApiResult<()>>,
     stop: watch::Sender<Option<ApiError>>,
     deadline: watch::Sender<Option<Instant>>,
     data: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
@@ -98,7 +225,33 @@ fn check_id(id: &str) -> ApiResult<()> {
     }
 }
 
+fn check_sources(state: &AppState, req: &Fetch, grant: &Grant) -> ApiResult<()> {
+    let allowed = grant.allowed(state, &req.books)?;
+    if !req.books.iter().all(|id| allowed.contains(id)) {
+        return Err(ApiError::NotFound);
+    }
+    Ok(())
+}
+
+impl Registry {
+    fn grant(&self, id: &str) -> ApiResult<&Arc<Grant>> {
+        self.grants
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, grant)| grant)
+            .ok_or(ApiError::NotFound)
+    }
+}
+
 impl Network {
+    fn grant(&self, id: &str) -> ApiResult<Arc<Grant>> {
+        self.0
+            .lock()
+            .map_err(|_| ApiError::Internal)?
+            .grant(id)
+            .cloned()
+    }
+
     fn epoch(&self) -> ApiResult<Epoch> {
         Ok(self.0.lock().map_err(|_| ApiError::Internal)?.epoch)
     }
@@ -111,8 +264,14 @@ impl Network {
         Ok(())
     }
 
-    fn register(&self, id: &str, epoch: Epoch) -> ApiResult<(Arc<Slot>, mpsc::Sender<Vec<u8>>)> {
+    fn register(
+        &self,
+        id: &str,
+        epoch: Epoch,
+        books: &[BookId],
+    ) -> ApiResult<(Arc<Slot>, mpsc::Sender<Vec<u8>>)> {
         check_id(id)?;
+        let books = books.iter().cloned().collect();
         let mut reg = self.0.lock().map_err(|_| ApiError::Internal)?;
         if reg.epoch != epoch {
             return Err(ApiError::Cancelled);
@@ -131,6 +290,8 @@ impl Network {
         reg.errors.remove(id);
         let (tx, rx) = mpsc::channel(8);
         let slot = Arc::new(Slot {
+            books,
+            delivery: OnceLock::new(),
             stop: watch::channel(None).0,
             deadline: watch::channel(None).0,
             data: tokio::sync::Mutex::new(rx),
@@ -169,10 +330,35 @@ impl Network {
         }
         Ok(())
     }
+    pub(crate) fn changed(&self) {
+        if let Ok(mut reg) = self.0.lock() {
+            reg.policy = Arc::new(());
+        }
+    }
+
+    pub(crate) fn cancel_book(&self, book: &BookId) {
+        if let Ok(mut reg) = self.0.lock() {
+            reg.policy = Arc::new(());
+            let reg = &mut *reg;
+            let now = Instant::now();
+            reg.errors.retain(|_, (until, _)| *until > now);
+            reg.active.retain(|id, slot| {
+                if !slot.books.contains(book) {
+                    return true;
+                }
+                slot.stop.send_replace(Some(ApiError::Cancelled));
+                if reg.errors.len() < 256 {
+                    reg.errors
+                        .insert(id.clone(), (now + UNPOLLED, ApiError::Cancelled));
+                }
+                false
+            });
+        }
+    }
     pub(super) fn enable_changed(&self) {
         self.revoke(false)
     }
-    pub(super) fn cancel_all(&self) {
+    pub(crate) fn cancel_all(&self) {
         self.revoke(true)
     }
     fn revoke(&self, window: bool) {
@@ -182,6 +368,7 @@ impl Network {
             } else {
                 reg.epoch.enable = reg.epoch.enable.wrapping_add(1)
             }
+            reg.grants.clear();
             for (_, slot) in reg.active.drain() {
                 slot.stop.send_replace(Some(ApiError::Cancelled));
             }
@@ -232,7 +419,7 @@ pub(crate) fn ai_fetch_start(invoke: tauri::ipc::Invoke) {
     use tauri::{Manager, ipc::InvokeBody};
     let window = invoke.message.webview_ref();
     let state = window.state::<AppState>();
-    let epoch = state.agent.network.epoch();
+    let epoch = state.sessions.network.epoch();
     let InvokeBody::Json(body) = invoke.message.payload() else {
         invoke.resolver.reject(ApiError::InvalidInput);
         return;
@@ -253,21 +440,22 @@ pub(crate) fn ai_fetch_start(invoke: tauri::ipc::Invoke) {
 
 #[cfg(test)]
 pub(super) fn start(state: &AppState, request: Fetch) -> impl Future<Output = ApiResult<Started>> {
-    begin(state, request, state.agent.network.epoch())
+    begin(state, request, state.sessions.network.epoch())
 }
 
 async fn begin(state: &AppState, request: Fetch, epoch: ApiResult<Epoch>) -> ApiResult<Started> {
     let epoch = epoch?;
-    let net = state.agent.network.clone();
+    let net = state.sessions.network.clone();
     let id = request.request_id.clone();
-    let (slot, tx) = net.register(&id, epoch)?;
+    let (slot, tx) = net.register(&id, epoch, &request.books)?;
     let (head, rx) = oneshot::channel();
     let state = state.clone();
     let worker = slot.clone();
     let end = Instant::now() + TOTAL;
     tokio::spawn(async move {
         let run = async {
-            let (mut response, started, key) = connect(state, request, epoch).await?;
+            let (mut response, started, key) =
+                connect(state, request, epoch, worker.clone()).await?;
             worker
                 .deadline
                 .send_replace(Some(Instant::now() + UNPOLLED));
@@ -297,11 +485,11 @@ pub(crate) async fn ai_fetch_poll(
     state: State<'_, AppState>,
     request_id: String,
 ) -> ApiResult<Chunk> {
-    state.agent.network.poll(&request_id).await
+    state.sessions.network.poll(&request_id).await
 }
 #[tauri::command]
 pub(crate) fn ai_fetch_cancel(state: State<'_, AppState>, request_id: String) -> ApiResult<()> {
-    state.agent.network.cancel(&request_id)
+    state.sessions.network.cancel(&request_id)
 }
 
 pub(super) fn local(ip: IpAddr) -> bool {
@@ -358,7 +546,7 @@ pub(super) fn needs_lan(url: &Url) -> bool {
         return false;
     };
     let host = host.trim_end_matches('.');
-    if host == "localhost" || host.ends_with(".localhost") {
+    if localhost(url) {
         return false;
     }
     !host.contains('.')
@@ -367,9 +555,39 @@ pub(super) fn needs_lan(url: &Url) -> bool {
             .any(|suffix| host.ends_with(suffix))
 }
 
-async fn destination(url: &Url) -> ApiResult<Pinned> {
+fn localhost(url: &Url) -> bool {
+    url.domain().is_some_and(|host| {
+        let host = host.trim_end_matches('.');
+        host == "localhost" || host.ends_with(".localhost")
+    })
+}
+
+pub(super) fn must_pin(url: &Url, has_key: bool) -> bool {
+    !has_key
+        || url.scheme() == "http"
+        || localhost(url)
+        || needs_lan(url)
+        || literal(url).is_some_and(local)
+}
+
+async fn destination(url: &Url, _state: &AppState) -> ApiResult<Pinned> {
+    #[cfg(test)]
+    {
+        let wait = _state.agent.resolving.lock().unwrap().take();
+        if let Some(wait) = wait {
+            tokio::task::spawn_blocking(wait)
+                .await
+                .map_err(|_| ApiError::Internal)?;
+        }
+    }
     let port = url.port_or_known_default().ok_or(ApiError::InvalidInput)?;
-    let addrs = if let Some(ip) = literal(url) {
+    let addrs = if localhost(url) {
+        // 不把带密钥的 localhost 服务交给系统代理、域名搜索后缀或外部解析器。
+        vec![
+            SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+            SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port),
+        ]
+    } else if let Some(ip) = literal(url) {
         vec![SocketAddr::new(ip, port)]
     } else {
         tokio::net::lookup_host((url.host_str().ok_or(ApiError::InvalidInput)?, port))
@@ -400,19 +618,35 @@ fn transport_error(err: reqwest::Error) -> ApiError {
     ApiError::NetworkError
 }
 
+fn policy(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<Provider> {
+    let _gate = state.agent.lock()?;
+    state.sessions.network.verify(epoch, &req.request_id)?;
+    let settings = state.store.ai_settings()?;
+    if !settings.enabled {
+        return Err(ApiError::AiDisabled);
+    }
+    let p = confirmed(state, &req.provider_id, &req.revision)?;
+    if settings.active_provider.as_deref() != Some(&req.provider_id) {
+        return Err(ApiError::ProviderChanged);
+    }
+    if settings.confirm_before_send && req.confirmation == Confirmation::NotRequired {
+        return Err(ApiError::ConfirmationRequired);
+    }
+    Ok(p)
+}
+
 fn prepare(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<(Provider, Option<Secret>)> {
     #[derive(Deserialize)]
     struct Model {
         model: String,
     }
-    state.agent.network.verify(epoch, &req.request_id)?;
-    if !state.store.ai_settings()?.enabled {
-        return Err(ApiError::AiDisabled);
-    }
     if req.body.len() > REQUEST {
         return Err(ApiError::RequestTooLarge);
     }
-    let p = confirmed(state, &req.provider_id, &req.revision)?;
+    let p = policy(state, req, epoch)?;
+    reject_token(state, &req.body)?;
+    let grant = state.sessions.network.grant(&req.grant)?;
+    check_sources(state, req, &grant)?;
     // 结构体反序列化拒绝重名 model，额外要求外层对象，不能用位置数组。
     if req.endpoint != p.input.endpoint
         || !req.body.trim_start().starts_with('{')
@@ -427,7 +661,7 @@ fn prepare(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<(Provider, 
     let s = state.clone();
     let id = req.request_id.clone();
     let (p, secret) = vault_work::run(lease, move || {
-        s.agent.network.verify(epoch, &id)?;
+        s.sessions.network.verify(epoch, &id)?;
         confirmed(&s, &p.id, &p.revision)?;
         let secret = s.agent.vault.get(&p.account()?)?;
         Ok((p, secret))
@@ -458,11 +692,12 @@ async fn connect(
     state: AppState,
     req: Fetch,
     epoch: Epoch,
+    slot: Arc<Slot>,
 ) -> ApiResult<(reqwest::Response, Started, Option<Secret>)> {
     let s = state.clone();
     let (req, p, key) = blocking(move || {
         let (p, key) = prepare(&s, &req, epoch)?;
-        Ok((req, p, key))
+        Ok((Arc::new(req), p, key))
     })
     .await?;
     let url = Url::parse(&format!("{}/{}", p.input.base_url, p.input.endpoint.path()))
@@ -487,31 +722,24 @@ async fn connect(
         .redirect(reqwest::redirect::Policy::none())
         .http1_only();
     let verify = || {
-        let s = state.clone();
-        let request_id = req.request_id.clone();
-        let id = p.id.clone();
-        let revision = p.revision.clone();
+        let state = state.clone();
+        let req = req.clone();
         blocking(move || {
-            let _lock = s.agent.lock()?;
-            s.agent.network.verify(epoch, &request_id)?;
-            confirmed(&s, &id, &revision)?;
-            if !s.store.ai_settings()?.enabled {
-                return Err(ApiError::AiDisabled);
-            }
+            policy(&state, &req, epoch)?;
+            state.sessions.network.grant(&req.grant)?;
             Ok(())
         })
     };
     verify().await?;
-    let lan = needs_lan(&url);
     #[cfg(target_os = "android")]
-    if lan {
+    if needs_lan(&url) {
         blocking(credentials::android::request_lan).await?;
         verify().await?;
     }
-    let budget = if lan || p.insecure || key.is_none() || literal(&url).is_some_and(local) {
+    let budget = if must_pin(&url, key.is_some()) {
         // 校验全部候选地址，再把不可变副本交给本次连接器，绝不回退 DNS 或系统代理。
         let until = Instant::now() + CONNECT;
-        let pinned = resolve_before(until, destination(&url)).await?;
+        let pinned = resolve_before(until, destination(&url, &state)).await?;
         let left = until
             .checked_duration_since(Instant::now())
             .ok_or(ApiError::Timeout)?;
@@ -527,7 +755,12 @@ async fn connect(
     let mut send = client
         .post(url)
         .header("content-type", "application/json")
-        .body(req.body);
+        .body(reqwest::Body::wrap(CheckedBody::new(
+            state.clone(),
+            req.clone(),
+            epoch,
+            slot.clone(),
+        )));
     if p.input.endpoint == Endpoint::Messages {
         send = send.header("anthropic-version", "2023-06-01");
     }
@@ -536,11 +769,13 @@ async fn connect(
         send = send.header(name, header);
     }
     verify().await?;
-    state.agent.network.verify(epoch, &req.request_id)?;
     let response = timeout(FIRST, send.send())
         .await
-        .map_err(|_| ApiError::Timeout)?
-        .map_err(transport_error)?;
+        .map_err(|_| ApiError::Timeout)?;
+    if let Some(Err(reason)) = slot.delivery.get() {
+        return Err(*reason);
+    }
+    let response = response.map_err(transport_error)?;
     if response.status().is_redirection() {
         return Err(ApiError::EndpointDenied);
     }
@@ -722,15 +957,15 @@ mod limits {
     async fn connect_budget_and_two_slot_queue_are_bounded() {
         let net = Network::default();
         let id = new_id();
-        let (slot, tx) = net.register(&id, net.epoch().unwrap()).unwrap();
+        let (slot, tx) = net.register(&id, net.epoch().unwrap(), &[]).unwrap();
         assert_eq!(tx.capacity(), 8);
-        let _other = net.register(&new_id(), net.epoch().unwrap()).unwrap();
+        let _other = net.register(&new_id(), net.epoch().unwrap(), &[]).unwrap();
         assert!(matches!(
-            net.register(&new_id(), net.epoch().unwrap()),
+            net.register(&new_id(), net.epoch().unwrap(), &[]),
             Err(ApiError::Busy)
         ));
         assert!(matches!(
-            net.register(&id, net.epoch().unwrap()),
+            net.register(&id, net.epoch().unwrap(), &[]),
             Err(ApiError::Busy)
         ));
         let start = Instant::now();
@@ -739,6 +974,6 @@ mod limits {
         assert_eq!(start.elapsed(), Duration::from_secs(15));
         net.cancel_all();
         assert_eq!(slot.stopped().await, ApiError::Cancelled);
-        assert!(net.register(&new_id(), net.epoch().unwrap()).is_ok());
+        assert!(net.register(&new_id(), net.epoch().unwrap(), &[]).is_ok());
     }
 }

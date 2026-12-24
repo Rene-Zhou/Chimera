@@ -1,5 +1,10 @@
 //! Chimera 的 Tauri 宿主。
 
+#[cfg(all(not(debug_assertions), feature = "smoke"))]
+compile_error!("smoke is debug only");
+#[cfg(all(not(debug_assertions), feature = "mobile-reader-test-host"))]
+compile_error!("mobile-reader-test-host is debug only");
+
 #[cfg(all(
     chimera_mobile_reader,
     not(all(
@@ -106,6 +111,12 @@ enum ApiError {
     CredentialMissing,
     #[error("凭据不可用")]
     CredentialUnavailable,
+    #[error("凭据操作仍在等待系统答复")]
+    CredentialPending,
+    #[error("需要确认后再发送")]
+    ConfirmationRequired,
+    #[error("会话历史已清空")]
+    HistoryCleared,
     #[error("网络错误")]
     NetworkError,
     #[error("TLS错误")]
@@ -147,6 +158,7 @@ impl From<chimera_store::StoreError> for ApiError {
 // Android 取得 noBackupFilesDir 要经过视图线程，首次使用时才在阻塞线程打开。
 #[derive(Default)]
 struct LocalHistory {
+    epoch: std::sync::Mutex<Option<String>>,
     root: Option<PathBuf>,
     store: std::sync::Mutex<Option<Arc<Store>>>,
 }
@@ -258,7 +270,7 @@ impl AppState {
     }
 
     fn reset_window(&self) {
-        self.agent.reset();
+        self.sessions.network.cancel_all();
         if let Some(generation) = self.sessions.clear() {
             self.jobs.cancel_window(generation);
             self.library.retry();
@@ -269,7 +281,7 @@ impl AppState {
     fn reset_main(manager: &impl Manager<tauri::Wry>) {
         let state = manager.state::<Self>();
         #[cfg(chimera_mobile_reader)]
-        state.agent.reset();
+        state.sessions.network.cancel_all();
         #[cfg(chimera_mobile_reader)]
         if let Some(reader) = manager.try_state::<reader_commands::Dispatch>()
             && reader.reset(&state)

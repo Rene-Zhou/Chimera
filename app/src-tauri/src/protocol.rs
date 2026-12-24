@@ -255,6 +255,8 @@ struct Host {
 }
 
 pub(crate) struct Sessions {
+    // 与会话共用窗口生命周期。授权只弱引用会话，关闭时在同一临界区撤销请求。
+    pub(crate) network: crate::commands::Network,
     #[cfg(feature = "mobile-reader-runtime")]
     platform: Option<mobile::Platform>,
     // 首次写入和书库登记都在取得书库活动锁后才取此锁。撤销不用活动锁。
@@ -293,6 +295,7 @@ impl Sessions {
             },
             #[cfg(feature = "mobile-reader-runtime")]
             operations: RwLock::new(()),
+            network: Default::default(),
             registry: Arc::default(),
             content,
             dev_origin: None,
@@ -444,7 +447,7 @@ impl Sessions {
 
     // 视图只在此锁内做身份检查或非阻塞交接。后台慢操作用 while_current，
     // 撤销在其结束后取得注册表写锁，仍与每一次实际交付互斥。
-    fn while_registered<T>(
+    pub(crate) fn while_registered<T>(
         &self,
         generation: u64,
         source: Option<&Session>,
@@ -467,12 +470,18 @@ impl Sessions {
 
     /// 查询中不得夹带任一活动内容会话的原始或百分号转义凭证。
     pub fn query_has_token(&self, query: &str) -> ApiResult<bool> {
-        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
-        let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
-        Ok(registry
+        let keys: Vec<_> = self
+            .registry
+            .read()
+            .map_err(|_| ApiError::Internal)?
             .sessions
             .records
             .keys()
+            .cloned()
+            .collect();
+        let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
+        Ok(keys
+            .iter()
             .any(|key| query.contains(key) || decoded.contains(key)))
     }
 
@@ -505,6 +514,9 @@ impl Sessions {
         ))]
         host.revoke(token);
         let removed = host.sessions.records.remove(token);
+        if let Some(session) = &removed {
+            self.network.cancel_book(&session.book.id);
+        }
         drop(host);
         drop(removed);
         Ok(())

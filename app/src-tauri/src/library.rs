@@ -307,6 +307,10 @@ impl Library {
                 .retain(|(session, _)| session.strong_count() > 0);
             activity.previews.push((session, request.revision));
         }
+        sessions.network.changed();
+        for id in &registration.replaced {
+            sessions.network.cancel_book(id);
+        }
         if !registration.replaced.is_empty() {
             self.retry();
         }
@@ -343,6 +347,7 @@ impl Library {
     pub fn remove(&self, book: &BookId) -> ApiResult<()> {
         let _activity = self.shared.lock()?;
         self.shared.store.remove_from_library(book)?;
+        self.shared.sessions.network.cancel_book(book);
         #[cfg(any(target_os = "android", all(test, unix)))]
         if let Some(files) = &self.files {
             files.collect();

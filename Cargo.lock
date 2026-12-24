@@ -651,6 +651,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
+ "bytes",
  "cc",
  "chimera-chm",
  "chimera-content",
@@ -658,6 +659,7 @@ dependencies = [
  "chimera-locator",
  "chimera-store",
  "getrandom 0.4.4",
+ "http-body",
  "keyring",
  "libc",
  "percent-encoding",

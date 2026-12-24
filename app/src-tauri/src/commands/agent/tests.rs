@@ -143,6 +143,26 @@ fn wire_matches_typescript() {
     };
     assert_eq!(wire["history"], json!(history));
     assert_eq!(
+        wire["list"],
+        json!(HistoryList {
+            epoch: "generation".into(),
+            items: vec![history.summary]
+        })
+    );
+    assert_eq!(
+        wire["grant"],
+        json!(AgentGrant {
+            grant: fetch.grant,
+            allowed: fetch.books
+        })
+    );
+    assert!(fetch.confirmation == Confirmation::NotRequired);
+    for required in ["books", "confirmation", "grant"] {
+        let mut payload = wire["fetch"].clone();
+        payload.as_object_mut().unwrap().remove(required);
+        assert!(serde_json::from_value::<Fetch>(payload).is_err());
+    }
+    assert_eq!(
         wire["page"],
         json!(Page {
             schema_version: 1,
@@ -206,7 +226,10 @@ fn wire_matches_typescript() {
             RequestTooLarge,
             ResponseTooLarge,
             RequestExpired,
-            ProviderChanged
+            ProviderChanged,
+            ConfirmationRequired,
+            CredentialPending,
+            HistoryCleared
         ])
     );
 }
@@ -324,4 +347,26 @@ fn mobile_history_uses_a_directory_excluded_before_sqlite_opens() {
     let windows = include_str!("credentials/windows.rs");
     assert!(windows.contains("CRED_PERSIST_LOCAL_MACHINE"));
     assert!(!windows.contains("CRED_PERSIST_ENTERPRISE"));
+}
+
+#[test]
+fn clear_rotates_even_empty_history_and_invalidates_queued_creation() {
+    let state = super::super::tests::library_state();
+    let first = list(&state.history).unwrap();
+    assert!(first.items.is_empty());
+    let chat = create(&state.history, &first.epoch, "test", db::Scope::Library).unwrap();
+    let snapshot = list(&state.history).unwrap();
+    assert_eq!(snapshot.epoch, first.epoch);
+    assert_eq!(snapshot.items[0].id, chat.id);
+    clear_history(&state.history).unwrap();
+    assert!(matches!(
+        create(&state.history, &first.epoch, "stale", db::Scope::Library),
+        Err(ApiError::HistoryCleared)
+    ));
+    assert_eq!(append(&state, &chat.id, "{}"), Err(ApiError::NotFound));
+    let next = list(&state.history).unwrap();
+    assert!(next.items.is_empty());
+    assert_ne!(next.epoch, first.epoch);
+    clear_history(&state.history).unwrap();
+    assert_ne!(next.epoch, list(&state.history).unwrap().epoch);
 }

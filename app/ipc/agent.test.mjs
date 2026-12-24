@@ -16,7 +16,7 @@ test("only the seven preferences commands are shared, with no key reader", () =>
     .map(s => s.slice(6).replaceAll("-", "_"));
   assert.deepEqual(commands(prefs), PREFERENCES_AGENT_COMMANDS);
   assert.equal(commands(prefs).length, 7);
-  assert.equal(commands(main).length, 21);
+  assert.equal(commands(main).length, 22);
   assert.deepEqual(commands(main).filter(s => s.startsWith("ai_key_")), ["ai_key_set", "ai_key_clear"]);
   assert.deepEqual(main.webviews, ["main"]);
   assert.deepEqual(prefs.webviews, ["preferences"]);
@@ -37,8 +37,9 @@ test("only error codes reach the caller", async () => {
 
 test("agent-only result delivery and send-time scope check are main-only", () => {
   const main = load("../src-tauri/capabilities/main.json");
-  for (const name of ["agent-search-status", "agent-scope-check"]) {
+  for (const name of ["agent-search-status", "agent-scope-check", "agent-grant-open"]) {
     assert.ok(main.permissions.includes("allow-" + name));
+    assert.ok(!PREFERENCES_AGENT_COMMANDS.includes(name.replaceAll("-", "_")));
   }
 });
 

@@ -40,7 +40,41 @@
       "0000000000000000000000000000000000000000000000000000000000000000"
     ]
   },
+  "grant": {
+    "grant": "round",
+    "allowed": [
+      "0000000000000000000000000000000000000000000000000000000000000000"
+    ]
+  },
+  "list": {
+    "epoch": "generation",
+    "items": [
+      {
+        "id": "chat",
+        "title": "Sample",
+        "scope": {
+          "type": "book",
+          "book": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "created_at": 10,
+        "updated_at": 11
+      }
+    ]
+  },
+  "create": {
+    "epoch": "generation",
+    "title": "Sample",
+    "scope": {
+      "type": "book",
+      "book": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
   "fetch": {
+    "grant": "round",
+    "books": [
+      "0000000000000000000000000000000000000000000000000000000000000000"
+    ],
+    "confirmation": "not_required",
     "requestId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
     "providerId": "provider",
     "revision": "version",
@@ -163,6 +197,15 @@
     },
     {
       "code": "provider_changed"
+    },
+    {
+      "code": "confirmation_required"
+    },
+    {
+      "code": "credential_pending"
+    },
+    {
+      "code": "history_cleared"
     }
   ]
 }

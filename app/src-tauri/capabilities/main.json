@@ -46,6 +46,7 @@
     "allow-ai-fetch-poll",
     "allow-ai-fetch-cancel",
     "allow-agent-search-status",
+    "allow-agent-grant-open",
     "allow-agent-scope-check",
     "allow-agent-toc",
     "allow-agent-read",

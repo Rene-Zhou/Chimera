@@ -42,6 +42,7 @@ macro_rules! production_commands {
             ai_fetch_poll,
             ai_fetch_cancel,
             agent_search_status,
+            agent_grant_open,
             agent_scope_check,
             agent_toc,
             agent_read,
