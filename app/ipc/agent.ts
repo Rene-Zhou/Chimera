@@ -4,7 +4,9 @@
  * API Key 只能经 ai_key_set 写入，契约不提供读取或回显的途径。
  */
 import type { Locator } from "../bridge/protocol";
-import type { BookId, CommandError, CommandErrorCode, SessionId, Sitemap } from "./commands";
+import type {
+  BookId, CommandError, CommandErrorCode, SearchJobId, SearchStatus, SessionId, Sitemap,
+} from "./commands";
 
 /** 前端生成的 UUID v4，小写带连字符。取消可以先于 start 返回。 */
 export type AiRequestId = string;
@@ -17,7 +19,7 @@ export type AiEndpoint = "chat" | "responses" | "messages";
 const agentErrorCodes = [
   "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
   "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
-  "request_too_large", "response_too_large", "request_expired",
+  "request_too_large", "response_too_large", "request_expired", "provider_changed",
 ] as const;
 export type AgentErrorCode = CommandErrorCode | typeof agentErrorCodes[number];
 export interface AgentCommandError { code: AgentErrorCode }
@@ -32,18 +34,24 @@ export interface ProviderInput {
   baseUrl: string;
   /** 1–200 个 Unicode 字符。 */
   model: string;
-  /** 来自预设时的标识，仅用于界面显示。 */
+  /** 来自预设时的标识，仅用于界面显示。至多 64 个 ASCII 字符。 */
   preset?: string;
 }
 
 export interface Provider extends ProviderInput {
   id: ProviderId;
+  /** 不透明版本。baseUrl、endpoint 或 model 每次改变都换新值，不复用旧值。 */
+  revision: string;
   /** Rust 规范化后的 host[:port]，界面显示数据去向时使用。 */
   host: string;
+  /** 规范化的 scheme://host[:port]。录入 Key 时显示。 */
+  origin: string;
   /** 以明文 http 发送。界面须提示。 */
   insecure: boolean;
-  /** 只表示是否已保存，不含 Key 的任何片段。 */
+  /** 等价于 keyStatus === "present"。 */
   hasKey: boolean;
+  /** 只表示条目是否存在，不含 Key 的任何片段。unavailable 只影响本项，不使整个配置读取失败。 */
+  keyStatus: "present" | "missing" | "unavailable";
 }
 
 export interface AiConfig {
@@ -59,6 +67,8 @@ export interface AiConfig {
 export interface AiFetchStart {
   requestId: AiRequestId;
   providerId: ProviderId;
+  /** 用户确认去向时的 Provider.revision。Rust 在读取 Key 和联网前核对，不符返回 provider_changed。 */
+  revision: string;
   /** 须与已保存配置一致，否则 endpoint_denied。 */
   endpoint: AiEndpoint;
   /** JSON 对象文本。model 须与已保存配置一致，UTF-8 至多 2 MiB。 */
@@ -157,9 +167,9 @@ export interface AgentCommands {
   /** 同时删除 Key。删除当前项时 activeProvider 置空。 */
   ai_provider_remove: { args: { id: ProviderId }; result: AiConfig };
   /** 只写。仅由用户在密码框提交时调用，写入系统钥匙串并覆盖旧值。
-   * host 为界面录入时显示的 Provider.host，与当前配置不符时返回 invalid_input，不写入。
+   * revision 为开始录入时的 Provider.revision，与当前配置不符时返回 provider_changed，不写入。
    * 去除首尾空白后须为 1–4096 个可见 ASCII 字符。 */
-  ai_key_set: { args: { id: ProviderId; host: string; key: string }; result: null };
+  ai_key_set: { args: { id: ProviderId; revision: string; key: string }; result: null };
   ai_key_clear: { args: { id: ProviderId }; result: null };
 
   /** 取得上游响应头后返回。同一窗口至多两个活动请求，超出返回 busy。 */
@@ -169,6 +179,11 @@ export interface AgentCommands {
   /** 幂等，未知编号也成功。唤醒等待中的 start / poll，二者返回 cancelled。 */
   ai_fetch_cancel: { args: { requestId: AiRequestId }; result: null };
 
+  /** 领取问答发起的 search_start 结果。交付前按 scope 复核每本书，剔除已撤销的书。
+   * 问答不得使用 search_status，后者保留启动时的快照。 */
+  agent_search_status: { args: { scope: AgentScope; job: SearchJobId }; result: SearchStatus };
+  /** 全部书仍在范围内才成功，否则返回 not_found 或 session_closed。每次发送前调用。 */
+  agent_scope_check: { args: { scope: AgentScope; books: BookId[] }; result: null };
   agent_toc: { args: { scope: AgentScope; book: BookId }; result: Sitemap };
   agent_read: { args: { request: AgentReadInput }; result: AgentPage };
   /** 引文不在该页时返回 not_found。 */
@@ -177,8 +192,12 @@ export interface AgentCommands {
   /** 按 updated_at 倒序，至多 200 条。 */
   conversations_list: { args: undefined; result: ConversationSummary[] };
   conversation_create: { args: { title: string; scope: ConversationScope }; result: ConversationSummary };
-  conversation_get: { args: { id: ConversationId }; result: { summary: ConversationSummary; messages: ConversationMessage[] } };
-  /** 返回新的 seq。单条至多 1 MiB，每个会话至多 500 条。 */
+  /** 从最新消息往前分页，页内按 seq 升序，每页正文合计至多 4 MiB。next_before 传给下次的 before，读完为 null。 */
+  conversation_get: {
+    args: { id: ConversationId; before?: number };
+    result: { summary: ConversationSummary; messages: ConversationMessage[]; next_before: number | null };
+  };
+  /** 返回新的 seq。单条至多 1 MiB，每个会话至多 500 条且合计 32 MiB。 */
   conversation_append: { args: { id: ConversationId; content: string }; result: number };
   conversation_rename: { args: { id: ConversationId; title: string }; result: null };
   conversation_remove: { args: { id: ConversationId }; result: null };
