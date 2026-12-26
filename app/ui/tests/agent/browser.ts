@@ -48,7 +48,7 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
   const url = new URL(preset.baseUrl);
   const provider = { ...preset, host: url.host, origin: url.origin, revision: "initial",
     insecure: false, hasKey: true, keyStatus: "present" as const };
-  const streams = turns.map((turn, i) => sse(provider.endpoint, i, turn));
+  const streams = turns.map((turn, i) => sse(provider.endpoint, i, turn, mode === "thinking" ? provider.host : undefined));
   const out = await page.evaluate(({ provider, streams, mode, attach, history }) =>
     window.runAgent(provider, streams, mode, attach, history), { provider, streams, mode, attach, history });
   expect(unexpected).toEqual([]);
