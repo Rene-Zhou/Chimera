@@ -76,6 +76,8 @@ Tauri 2.13.0 在进入应用 handler 前按下表处理插件命令。当前 cap
 系统调用使用独立、有界的阻塞工作线程，最多等待 5 秒。读取超时返回 `credential_unavailable`，查询超时将单个状态标为 `unavailable`。写入、删除和跨 origin 清理超时返回 `credential_pending`，条目保持 `pending`，再次写入返回 `busy`。系统答复后工作线程更新状态、释放占用，macOS 通知两个窗口刷新。配置更新只需要最近的状态快照，停用和取消不等待凭据查询。迟到的状态不得覆盖此后写入的新状态。
 
 - macOS 与 iOS 通过 Security.framework 存取通用密码。状态查询关闭交互且只请求属性，iOS 使用 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`。
+  - macOS 由系统判断新进程能否沿用已有授权。应用标识相同仍可能因临时签名变更而被拒绝。[本机验收包](../../docs/RELEASE_V2.md#macos-本机打包和启动)复用同一签名身份，不放宽条目的访问控制，不修改用户信任设置。旧条目的授权由 macOS 决定。
+  - [跨构建测试](../../tools/macos-keychain-test/run.sh)在独立临时钥匙串写入合成凭据。测试进程关闭交互，先核对条目存在，再校验读回的内容。用 A 写入、A 复读、B 升级读取、A 回退复读，避免把条目不存在、钥匙串锁定或二进制未更换误判成授权问题。
 - Windows 用 `CredWriteW` 写入 `CRED_PERSIST_LOCAL_MACHINE` 通用凭据。先写备用尾段，再切换首段编号，适配长密钥。存在性查询使用 `CredReadW`，系统返回的整条记录可能包含凭据缓冲区，应用仅判断是否成功并立即释放，不访问或复制凭据内容。
 - Linux 通过加密会话访问 Secret Service，状态查询只取条目属性。Android 用 Keystore 生成不可导出的 AES 密钥，以账号作附加认证数据，随机 IV 和 AES-GCM 密文存入 `noBackupFilesDir` 的原子文件，状态只检查文件和别名。
 

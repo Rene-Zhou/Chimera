@@ -28,7 +28,7 @@
 - **内容隔离**：书页运行在独立隔离上下文（桌面 `chm://` sandbox iframe；移动端独立原生 WebView，主窗口 `CONTENT_ENABLED = false`），不得获得任何 IPC 权限；修改 capabilities 时须经过安全评审。
 - **chmlib** 仅允许作为 `chimera-testkit` 的开发依赖，不得进入任何产品分发 crate。
 - **AI 工具只读**；API Key 仅存于系统钥匙串，不得进入配置文件或日志。只允许录入时经过主界面或设置窗口的密码框，提交后立即清空，不提供任何读回途径。
-- **LaunchServices / 调试包卫生**：调试包使用独立 bundle id（`io.github.rene.chimera.debug`），且不声明 `.chm` 文档类型（原因见 [`docs/DEV_ENV.md`](docs/DEV_ENV.md)）。
+- **LaunchServices / 调试包卫生**。调试包使用独立标识 `io.github.rene.chimera.debug`，不声明 `.chm` 文档类型。macOS 交付验收使用 `pnpm build:macos:debug`，在同一台 Mac 上复用本机签名身份，避免每次重建后重新授权钥匙串。见[打包和升级验收](docs/RELEASE_V2.md#macos-本机打包和启动)。
 - **私有语料不入库**：不得把基准书或 C 层真实书的内容写入仓库、测试快照或日志。C 层书统一放在 `fixtures/corpus-c/`（已 gitignore）；在 worktree 中将 `CHIMERA_CORPUS_C` 指向主仓库的 `fixtures/corpus-c`（本机默认为 `/Users/rene/Dev/Chimera/fixtures/corpus-c`）。
 
 ## 风格

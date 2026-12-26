@@ -242,6 +242,12 @@ macOS 实书复验在 1871×1039 窗口、深色、140% 缩放下依次点击引
 - `CHIMERA_SMOKE=1` 的 macOS WebView 检查通过。书页不能使用 IPC 或跨书取资源，同书资源可读，外部导航受阻，重载后旧授权失效。未指定基准书。
 - 按[调试包构建步骤](RELEASE_V2.md#macos-本机打包和启动)指定独立的 `CARGO_TARGET_DIR=target/phase-5-models`（相对仓库根目录）生成 macOS 应用。调试标识和文件关联检查 5/5 通过。已有桌面实例在运行，未启动第二个常规宿主，未复跑 11 个预设的桌面联调和双状态书页网络计量。本轮模型验证使用模拟 IPC 与本地回环服务，未连接真实账号。
 
+### macOS 更新后反复要求钥匙串授权（2026-12-27）
+
+前两版验收包都使用 `io.github.rene.chimera.debug`。用 `codesign -d -r-` 检查发现，链接器的临时签名将身份绑定到单个构建的 `CDHash`。两个可执行文件分别通过自身要求，交叉校验均失败。保持钥匙串解锁、应用路径和账号一致，在禁止交互的测试进程里重现了旧问题。A 能写入并复读，B 查得到该条目但读取返回 `-25293`，换回 A 仍可读取。
+
+[Zed 的凭据实现](https://github.com/zed-industries/zed/blob/653d9b9fb1201edc55902db5996e190e260f720c/crates/zed_credentials_provider/src/zed_credentials_provider.rs#L42-L65)在稳定渠道使用系统钥匙串，开发渠道默认改用本地文件。Chimera 的调试版和正式版都只在系统钥匙串保存 API Key。调试版按[本机打包步骤](RELEASE_V2.md#macos-本机打包和启动)复用签名身份，正式分发使用 Developer ID。
+
 ## 9. 验收
 
 2026-12-27 起，按[界面规范](../AGENTS.md#界面与文案交付前逐项检查)和以下项目验收。§8 中的发送确认与清单测试是旧版的历史记录。

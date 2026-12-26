@@ -75,10 +75,18 @@ ls -lh target/release/bundle/dmg/*.dmg
 
 检查 `CFBundleIdentifier=io.github.rene.chimera`、`LSMinimumSystemVersion=14.0`、`CFBundleDocumentTypes` 的 `chm` 及 `CFBundleURLTypes` 的 `chimera`。启动冒烟可直接运行包内二进制，给 `CHIMERA_STATE_DIR` 和 `CHIMERA_CACHE_DIR` 指定临时目录，并传入仓库的 A 层 CHM 样本。避免在常用桌面会话把本地验收包注册为正式文档处理程序。
 
-调试包可在 `app/src-tauri` 用 `pnpm dlx @tauri-apps/cli@2.13.0 build --debug --bundles app --config '{"bundle":{"active":true}}' -- --locked` 构建，检查 `target/debug/bundle/macos/Chimera.app/Contents/Info.plist`。应为 `io.github.rene.chimera.debug`，且没有 `CFBundleDocumentTypes`、`UTImportedTypeDeclarations`、`UTExportedTypeDeclarations` 和 `CFBundleURLTypes`。Tauri CLI 会将清单中的 Tauri 依赖改写为等效的内联表，提交时保留原清单写法。
+本机调试包从仓库根目录构建。
+
+```sh
+pnpm build:macos:debug
+```
+
+默认产物为 `target/debug/bundle/macos/Chimera.app`。设置 `CARGO_TARGET_DIR` 可更换输出根目录。打包时复用本机调试签名，校验签名和标识 `io.github.rene.chimera.debug`，拒绝声明文档类型、UTI 或 URL 协议的调试包。只将本机身份用于开发，正式分发使用上文的 Developer ID 流程。
 
 ## macOS 升级验收
 
+- 在同一台 Mac 上用 `pnpm build:macos:debug` 更新。临时签名的身份绑定单次构建，重新编译就可能触发钥匙串授权。首次切换到固定签名后，先前由其他身份保存的条目仍受原授权保护，macOS 可能要求重新授权。应用保留原条目和账号。参见 Apple [代码签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)和[钥匙串如何识别应用](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/AboutCS/AboutCS.html)。
+- 运行 `tools/macos-keychain-test/run.sh --adhoc-only` 复现旧签名行为，再运行 `tools/macos-keychain-test/run.sh` 验证修复。两次都应看到不同的 A、B 构建哈希。前者的 B 命中同一条目但读取被拒，后者的 B 应在无交互时读回完全相同的凭据。
 - 首次读写打开书库会升级到数据库版本 010。应用与 CLI 应一起更新，最高支持 009 的旧版无法再打开升级后的库。用测试库检查既有问答服务、模型和 Key 关联原样保留，无需重新录入。
 - 升级 Cask 后，v2 在空书库首次启动时直接显示打开文件入口，不探测 v1 目录，设置中没有旧版导入入口。
 - 检查已有 v2 书签、阅读位置、目录展开状态和偏好仍可用，包括先前已导入的数据。v1 的 JSON 文件保持原样。

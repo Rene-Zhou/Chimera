@@ -4,6 +4,8 @@
 
 默认配置是调试包 `io.github.rene.chimera.debug`。在本目录运行 `cargo tauri dev` 时，[开发配置](tauri.conf.json)会构建 bridge 并启动 Vite。`tauri.release.conf.json` 仅用于[正式打包](../../docs/RELEASE_V2.md)，使用 `io.github.rene.chimera` 并声明 CHM 文件关联与 `chimera://` 协议。
 
+macOS 验收包在仓库根目录用 `pnpm build:macos:debug` 构建。更新时复用同一台 Mac 上的调试签名，详见[钥匙串升级验收](../../docs/RELEASE_V2.md#macos-升级验收)。
+
 正式版复用 CLI 所在平台的 `store.sqlite` 与 `indexes/<BookId>`。调试版有独立的默认目录。可用 `CHIMERA_STATE_DIR` 和 `CHIMERA_CACHE_DIR` 指定状态与缓存目录。
 
 ## IPC 与交接

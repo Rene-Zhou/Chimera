@@ -32,6 +32,8 @@ pnpm build                        # 生成 bridge 和 UI 资源
 cargo run -p chimera-app
 ```
 
+在 macOS 上交付可反复升级的调试包时，从仓库根目录运行 `pnpm build:macos:debug`。问答验收使用生成的 [Chimera.app](RELEASE_V2.md#macos-本机打包和启动)。直接运行 `cargo run` 或 `cargo tauri dev` 仍适合日常开发，临时签名会随编译结果变化，不能据此验证钥匙串授权能否跨版本沿用。
+
 环境变量:
 
 - `CHIMERA_BENCHMARK_CHM`:基准书路径(默认 `fixtures/corpus-c/DND.26.09.13.chm`;注意 v1 的 Swift 测试仍然读取 `~/Downloads/DND.26.09.13.chm`)
