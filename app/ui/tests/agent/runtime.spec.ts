@@ -14,7 +14,7 @@ for (const preset of PRESETS) {
     expect(out.result.citations.map(c => c.locator.quote?.exact)).toEqual([exact]);
     expect(out.result.requests.map(r => r.fresh)).toEqual([[], [0], [1], []]);
     expect(out.result.requests.map(r => r.excerpts.length)).toEqual([0, 1, 2, 2]);
-    expect(out.confirmed).toEqual(out.result.requests.slice(1, 3));
+    expect(out.attempts).toHaveLength(4);
     if (preset.endpoint === "chat") expect(out.starts[1]!.body).toContain("reasoning_content");
   });
 }
@@ -34,7 +34,7 @@ test("注入、越权、伪造引文和重复打开", async ({ page }) => {
   expect(out.calls.filter(c => c === "agent_cite")).toHaveLength(2);
   expect(out.calls).not.toContain("search_start");
   expect(out.result.citations).toHaveLength(1);
-  expect(out.confirmed[0]!.excerpts.map(e => e.text)).toEqual([attack, exact + attack]);
+  expect(out.result.requests[0]!.excerpts.map(e => e.text)).toEqual([attack, exact + attack]);
   expect(out.result.steps.filter(s => s.state === "failed")).toHaveLength(5);
 });
 
@@ -69,17 +69,15 @@ test("有已核验的引用时优先按 cited 处理", async ({ page }) => {
   expect(out.result.text).toBe(answer);
 });
 
-test("拒绝后续原文，不发起下一次请求", async ({ page }) => {
-  const out = await run(page, [search], "decline");
-  expect(out.result.status).toBe("declined");
-  expect(out.starts).toHaveLength(1);
-});
-
 for (const mode of ["early", "poll", "search", "pending"] as const) {
   test(`取消 ${mode}`, async ({ page }) => {
     const out = await run(page, [search], mode);
     expect(out.result.status).toBe("cancelled");
-    if (mode !== "pending") {
+    if (mode === "pending") {
+      expect(out.checks).toEqual([[], [target.book]]);
+      expect(out.attempts).toHaveLength(1);
+      expect(out.calls).not.toContain("ai_fetch_cancel");
+    } else {
       const command = mode === "search" ? "search_cancel" : "ai_fetch_cancel";
       expect(out.calls.filter(c => c === command)).toHaveLength(1);
     }
@@ -100,7 +98,7 @@ test("停止于第 12 步", async ({ page }) => {
   expect(out.result.status).toBe("step_limit");
 });
 
-test("工具合计至多六万字符，丢弃的原文不进入预览", async ({ page }) => {
+test("工具合计至多六万字符，丢弃的原文不进入请求记录", async ({ page }) => {
   const out = await run(page, [search, ...Array(10).fill(read), NOT_FOUND + "\n书中未找到"], "long");
   const last = out.result.requests.at(-1)!;
   expect(last.chars).toBe(56003);
@@ -123,6 +121,7 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
     const history: StoredMessage[] = [
       ...turn("最早", "超出预算"),
       ...turn("一", long + "[^1]"),
+      ...turn("旧问题", "拒发前的回答", "declined"),
       ...turn("中断", "部分回答", "cancelled"),
       ...turn("错误", "", "error"),
       ...turn("无效", "[^9]"),
@@ -133,7 +132,6 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
     const out = await run(page, [search, "ok"], "normal", false, preset, history);
     expect(out.result.status).toBe("complete");
     expect(out.starts).toHaveLength(2);
-    expect(out.confirmed[0]!.history).toEqual({ messages: 4, chars: 40000 });
     for (const [i, start] of out.starts.entries()) {
       const body = JSON.parse(start.body);
       type Message = { role: string; content: string | { text: string }[] };
@@ -150,7 +148,7 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
       expect(out.result.requests[i]!.history).toEqual({
         messages: prior.length, chars: prior.reduce((total, m) => total + Array.from(m.text).length, 0),
       });
-      expect(start.body).not.toMatch(/超出预算|中断|部分回答|错误|无效|孤立|未答|\[\^2\]/);
+      expect(start.body).not.toMatch(/超出预算|旧问题|拒发前的回答|中断|部分回答|错误|无效|孤立|未答|\[\^2\]/);
     }
   });
 }

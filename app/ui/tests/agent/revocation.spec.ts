@@ -53,7 +53,6 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
     const out = await run(page, [search, "ok"], "not_delivered", true, preset);
     expect(out.attempts).toHaveLength(1);
     expect(out.attempts[0]!.body).toContain(exact);
-    expect(out.attempts[0]!.confirmation).toBe("not_required");
     expect(out.result).toMatchObject({ status: "error", error: "not_delivered", requests: [] });
     expect(out.marked).toBe(0);
     expect(out.calls).not.toContain("ai_fetch_poll");

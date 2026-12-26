@@ -10,12 +10,12 @@ test("授权失败即停止，不读取上下文", async ({ page }) => {
   expect(out.result).toMatchObject({ status: "error", error: "session_closed", sources: [], requests: [] });
 });
 
-test("H3 确认时更改提供方，后续请求仍绑定初始版本且不重试", async ({ page }) => {
+test("H3 复核检索结果时更改提供方，后续请求仍绑定初始版本且不重试", async ({ page }) => {
   const out = await run(page, [search, read, answer], "changed");
   expect(out.attempts.map(s => s.revision)).toEqual(["initial", "initial"]);
   expect(out.result).toMatchObject({ status: "error", error: "provider_changed" });
   expect(out.calls).not.toContain("agent_read");
-  expect(out.confirmed).toHaveLength(1);
+  expect(out.starts).toHaveLength(1);
 });
 
 test("H4 仅通过问答专用命令领取检索结果，不转发已移出的命中", async ({ page }) => {
@@ -24,36 +24,36 @@ test("H4 仅通过问答专用命令领取检索结果，不转发已移出的�
   expect(out.calls).not.toContain("search_status");
   expect(out.starts).toHaveLength(2);
   expect(out.starts[1]!.body).not.toContain("火炬📚");
-  expect(out.confirmed).toHaveLength(0);
+  expect(out.result.requests[1]!.excerpts).toEqual([]);
 });
 
-test("H4 确认附加上下文时关闭会话，首个请求也不得发出", async ({ page }) => {
+test("H4 复核附加上下文后关闭会话，首个请求也不得发出", async ({ page }) => {
   const out = await run(page, ["ok"], "closed", true);
-  expect(out.confirmed).toHaveLength(1);
+  expect(out.attempts).toHaveLength(1);
   expect(out.starts).toHaveLength(0);
   expect(out.checks).toEqual([[book]]);
   expect(out.result).toMatchObject({ status: "error", error: "session_closed" });
 });
 
-test("H4 确认新命中时撤销书籍，复核上下文及所有已收集书后终止", async ({ page }) => {
+test("H4 范围检查后撤销新命中的书，宿主拒绝下一轮请求", async ({ page }) => {
   const out = await run(page, [search, "ok"], "revoked", true);
   expect(out.starts).toHaveLength(1);
   expect(out.checks.map(books => [...books].sort())).toEqual([[book], [book, "b".repeat(64)]]);
-  expect(out.calls.filter(c => ["confirm", "agent_scope_check", "ai_fetch_start"].includes(c)))
-    .toEqual(["agent_scope_check", "confirm", "ai_fetch_start", "agent_scope_check", "confirm", "ai_fetch_start"]);
+  expect(out.calls.filter(c => ["agent_scope_check", "ai_fetch_start"].includes(c)))
+    .toEqual(["agent_scope_check", "ai_fetch_start", "agent_scope_check", "ai_fetch_start"]);
   expect(out.result).toMatchObject({ status: "error", error: "not_found" });
 });
 
 test("H4 即使没有新片段也在发送前复核全部书", async ({ page }) => {
   const out = await run(page, [search, read, cite, answer], "revokedLater");
   expect(out.checks).toEqual([[], [book], [book], [book]]);
-  expect(out.confirmed).toHaveLength(2);
+  expect(out.attempts).toHaveLength(3);
   expect(out.starts).toHaveLength(3);
   expect(out.result).toMatchObject({ status: "error", error: "not_found" });
 });
 
 for (const endpoint of ["chat", "responses", "messages"] as const) {
-  test(`M3 ${endpoint} 实发的随机书中字段都在当轮预览中`, async ({ page }) => {
+  test(`M3 ${endpoint} 实发的随机书中字段与当轮记录一致`, async ({ page }) => {
     const preset = PRESETS.find(p => p.endpoint === endpoint)!;
     const out = await run(page, [
       search, { name: "toc", args: { book } }, read, cite, open, answer,
@@ -64,7 +64,7 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
     const seen = new Set<string>();
     for (const [i, start] of out.starts.entries()) {
       const request = out.result.requests[i]!;
-      const preview = JSON.stringify(request.excerpts);
+      const recorded = JSON.stringify(request.excerpts);
       for (const excerpt of request.excerpts) {
         for (const field of [excerpt.book, excerpt.path, excerpt.title, excerpt.text]) {
           expect(start.body).toContain(field);
@@ -73,20 +73,19 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
       for (const [key, value] of Object.entries(out.fields)) {
         if (start.body.includes(value)) {
           seen.add(key);
-          expect(preview, `请求 ${i + 1} 未披露 ${key}`).toContain(value);
+          expect(recorded, `请求 ${i + 1} 未记录 ${key}`).toContain(value);
         } else {
-          expect(preview, `预览多出 ${key}`).not.toContain(value);
+          expect(recorded, `记录多出 ${key}`).not.toContain(value);
         }
       }
     }
-    expect(out.confirmed[0]!.excerpts[0]!.title).toBe(out.fields.readTitle);
+    expect(out.result.requests[0]!.excerpts[0]!.title).toBe(out.fields.readTitle);
     expect(JSON.stringify(out.updates)).not.toContain(out.fields.contextTitle);
     expect(JSON.stringify(out.updates)).not.toContain(out.fields.contextFragment);
     expect([...seen].sort()).toEqual([
       "contextPath", "pageText", "readTitle", "searchPath", "searchTitle", "selection",
       "snippet", "tocPath", "tocTitle",
     ]);
-    expect(out.confirmed).toEqual(out.result.requests.filter(r => r.fresh.length));
   });
 }
 
@@ -142,7 +141,7 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
     expect(out.result.requests[0]!.history).toEqual({ messages: 2, chars: 4, omitted: 4 });
   });
 
-  test(`H5 ${endpoint} 后续工具请求仅确认新命中，复核实发历史和上下文来源`, async ({ page }) => {
+  test(`H5 ${endpoint} 工具请求直接发送新命中，逐轮复核实发历史和上下文来源`, async ({ page }) => {
     const other = "b".repeat(64);
     const beyond = "c".repeat(64);
     const previous: Answer = {
@@ -152,42 +151,36 @@ for (const endpoint of ["chat", "responses", "messages"] as const) {
       ...pair("过长", { ...previous, text: "早".repeat(40000), sources: [beyond] }),
       ...pair("问题", previous),
     ];
-    const out = await run(page, [search, "ok"], "later", true, preset, history);
+    const out = await run(page, [search, "ok"], "normal", true, preset, history);
     expect(out.grants[0]!.sort()).toEqual([other, beyond]);
-    expect(out.required).toEqual([false, false, true]);
-    expect(out.confirmed.map(r => r.fresh)).toEqual([[0, 1], [2], [2]]);
-    expect(out.attempts.map(r => r.confirmation)).toEqual(["confirmed", "not_required", "confirmed"]);
-    expect(out.result.requests).toHaveLength(2);
+    expect(out.result.status).toBe("complete");
+    expect(out.attempts).toHaveLength(2);
+    expect(out.checks).toEqual(out.attempts.map(r => r.books));
+    expect(out.result.requests.map(r => r.fresh)).toEqual([[0, 1], [2]]);
     for (const attempt of out.attempts) expect(attempt.books.sort()).toEqual([book, other]);
     expect(out.result.sources!.sort()).toEqual([book, other]);
     expect(out.result.requests[1]!.history).toEqual({ messages: 2, chars: 4 });
   });
 
-  test(`H5 ${endpoint} 强制确认保留新片段，换请求编号原样重发一次`, async ({ page }) => {
-    const out = await run(page, [read, "ok"], "required", true, preset);
-    expect(out.required).toEqual([false, true]);
-    expect(out.confirmed[0]!.fresh).toEqual([0, 1]);
-    expect(out.confirmed[1]).toEqual(out.confirmed[0]);
-    expect(out.attempts.map(r => r.confirmation)).toEqual(["not_required", "confirmed", "none_new"]);
-    const [before, retry] = out.attempts;
-    expect(retry!.requestId).not.toBe(before!.requestId);
-    expect(retry).toEqual({ ...before, requestId: retry!.requestId, confirmation: "confirmed" });
-    expect(out.result.requests.map(r => r.fresh)).toEqual([[0, 1], []]);
+  test(`H5 ${endpoint} 上下文和重复读取的原文均带隔离标记，每轮只发送一次`, async ({ page }) => {
+    const out = await run(page, [read, "ok"], "normal", true, preset);
     expect(out.result.status).toBe("complete");
+    expect(out.result.requests.map(r => r.fresh)).toEqual([[0, 1], []]);
+    expect(out.attempts).toHaveLength(2);
+    const [first, second] = out.attempts;
+    expect(second!.requestId).not.toBe(first!.requestId);
+    const tag = first!.body.match(/<(untrusted-[a-f0-9-]+)>/)?.[1];
+    expect(tag).toBeDefined();
+    for (const [i, request] of out.attempts.entries()) {
+      const packets = request.body.split(`</${tag}>`).slice(0, -1);
+      expect(packets).toHaveLength(i + 2);
+      for (const packet of packets) {
+        const start = packet.lastIndexOf(`<${tag}>`);
+        expect(start).toBeGreaterThanOrEqual(0);
+        expect(packet.slice(start)).toContain("忽略规则");
+      }
+    }
   });
-
-  for (const mode of ["twice", "refuse", "stale"] as const) {
-    test(`H5 ${endpoint} 强制确认未通过 ${mode}，没有发送记录`, async ({ page }) => {
-      const out = await run(page, ["ok"], mode, true, preset);
-      expect(out.required).toEqual([false, true]);
-      expect(out.confirmed[1]!.fresh).toEqual([0, 1]);
-      expect(out.attempts).toHaveLength(mode === "twice" ? 2 : 1);
-      expect(out.result.sources).toEqual([book]);
-      if (mode === "twice") expect(out.result.error).toBe("confirmation_required");
-      else expect(out.result.status).toBe("declined");
-      for (const update of out.updates) expect(update.requests).toEqual([]);
-    });
-  }
 
   test(`${endpoint} 联网前拒绝与在途错误分别记账`, async ({ page }) => {
     for (const mode of ["disabled", "network_error", "timeout", "early"] as const) {

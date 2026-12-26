@@ -1,7 +1,6 @@
 // 仅由 run.mjs 在临时 Vite 构建中加载。启动前先核对临时书库标记。
 import { finishPreferences } from "../../app/ui/src/app/desktop";
 import { invokeCommand } from "../../app/ui/src/ipc/client";
-import { closeV1Import } from "../../app/ui/src/reader/v1Import";
 import { activeTab } from "../../app/ui/src/state/tabs";
 import { newConversation, useAgent } from "../../app/ui/src/state/agent";
 import { patchAiConfig, saveProvider, useAiConfig } from "../../app/ui/src/state/aiConfig";
@@ -68,7 +67,6 @@ async function ask(cancel) {
 
 async function main() {
   await wait("合成书", () => activeTab()?.ready && activeTab().bookId === __BOOK__ && config());
-  closeV1Import();
   if (config().enabled || config().providers.length || window.chimeraMacWindow !== "main") throw Error();
   const save = ({ id, model, name, baseUrl, endpoint }) => saveProvider({
     preset: id, model, name, endpoint, baseUrl: __ORIGIN__ + new URL(baseUrl).pathname,

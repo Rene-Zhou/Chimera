@@ -1,10 +1,10 @@
 import type { AiFetchStart, Provider } from "../../../ipc/agent";
-import type { AgentRun, Answer, OutgoingRequest, StoredMessage } from "../../src/agent/types";
+import type { AgentRun, Answer, StoredMessage } from "../../src/agent/types";
 import { attack, book, exact, path, target } from "./fixtures";
 
-export type Mode = "normal" | "decline" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
+export type Mode = "normal" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
   | "cleared" | "clearAtStart" | "clearAtPoll" | "stream_error" | "not_delivered"
-  | "grantDenied" | "later" | "required" | "twice" | "refuse" | "stale" | "disabled" | "network_error" | "timeout" | "history"
+  | "grantDenied" | "disabled" | "network_error" | "timeout" | "history"
   | "changed" | "closed" | "removed" | "revoked" | "revokedLater" | "fields";
 declare global {
   interface Window {
@@ -31,7 +31,6 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
   const starts: AiFetchStart[] = [];
   const attempts: AiFetchStart[] = [];
   const grants: string[][] = [];
-  const required: boolean[] = [];
   const calls: string[] = [];
   const checks: string[][] = [];
   const fields = {
@@ -45,7 +44,6 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
     prefix: crypto.randomUUID(), suffix: crypto.randomUUID(), css: crypto.randomUUID(),
   };
   const random = mode === "fields";
-  const confirmed: OutgoingRequest[] = [];
   const updates: Answer[] = [];
   let run: AgentRun;
   let opened = 0;
@@ -74,6 +72,11 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
           return { grant: "current-grant", allowed: request.books.filter((id: string) => mode !== "history" || id !== book) };
         case "agent_scope_check":
           checks.push(request.books);
+          if (mode === "changed" && starts.length === 1) provider.revision = "changed-during-check";
+          if (mode === "pending" && starts.length === 1) {
+            cancel();
+            return new Promise<never>(() => {});
+          }
           if (mode === "revokedLater" && starts.length === 3) throw { code: "not_found" };
           return null;
         case "agent_read":
@@ -116,13 +119,9 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
         case "search_cancel": return null;
         case "ai_fetch_start": {
           attempts.push(request);
-          if (mode === "closed" && confirmed.length) throw { code: "session_closed" };
-          if (mode === "revoked" && confirmed.length === 2) throw { code: "not_found" };
+          if (mode === "closed") throw { code: "session_closed" };
+          if (mode === "revoked" && attempts.length === 2) throw { code: "not_found" };
           if (mode === "disabled") throw { code: "ai_disabled" };
-          if (mode === "twice" || (mode === "later" && attempts.length === 2)
-              || (["required", "refuse", "stale"].includes(mode) && attempts.length === 1)) {
-            throw { code: "confirmation_required" };
-          }
           if (mode === "changed" && request.revision !== provider.revision) throw { code: "provider_changed" };
           if (mode === "not_delivered") throw { code: mode };
           starts.push(request);
@@ -162,20 +161,10 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
   }, {
     onUpdate: state => updates.push(state),
     ...legacy,
-    async confirm(request, force) {
-      required.push(force);
-      calls.push("confirm");
-      confirmed.push(request);
-      if (mode === "changed") provider.revision = "after-confirm";
-      if (mode === "pending") { cancel(); return new Promise<never>(() => {}); }
-      if (mode === "later" && !force && starts.length === 1) return "not_required";
-      if (mode === "stream_error" || mode === "not_delivered" || mode === "stale" || (!force && ["required", "twice", "refuse"].includes(mode))) return "not_required";
-      return mode === "decline" || mode === "refuse" ? "declined" : "confirmed";
-    },
   });
   const result = await run.done;
   await new Promise(resolve => setTimeout(resolve, 20));
   Evidence.prototype.markSent = markSent;
-  return { result, marked, grantEpoch, attempts, starts, confirmed, required, grants, calls, checks, fields, opened, updates, violations: window.violations };
+  return { result, marked, grantEpoch, attempts, starts, grants, calls, checks, fields, opened, updates, violations: window.violations };
 }
 window.runAgent = runAgent;

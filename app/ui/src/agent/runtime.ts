@@ -3,7 +3,7 @@ import { Evidence, ground, historyCandidates } from "./evidence";
 import { ipcFetch } from "./transport";
 import type { AgentRuntime, Answer, Citation } from "./types";
 
-/** 开始一次独立的流式问答。只有调用时才加载 SDK，取消无需等待确认框或 IPC 返回。 */
+/** 开始一次独立的流式问答。只有调用时才加载 SDK，取消无需等待 IPC 返回。 */
 export const ask: AgentRuntime["ask"] = (input, handlers) => {
   const controller = new AbortController();
   const { signal } = controller;
@@ -66,24 +66,14 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
       }));
     }
 
-    const fetch = ipcFetch(provider, body => {
+    const fetch = ipcFetch(provider, async body => {
       const request = evidence.outgoing(body, provider);
       const allBooks = sources();
+      signal.throwIfAborted();
+      await invokeAgent("agent_scope_check", { scope, books: allBooks }).catch(fail);
+      signal.throwIfAborted();
       return {
-        async authorize(required) {
-          signal.throwIfAborted();
-          await invokeAgent("agent_scope_check", { scope, books: allBooks }).catch(fail);
-          signal.throwIfAborted();
-          if (!required && !request.fresh.length) return { grant, books: allBooks, confirmation: "none_new" };
-          const confirmation = await handlers.confirm(structuredClone(request), required);
-          signal.throwIfAborted();
-          if (confirmation === "confirmed" || (!required && confirmation === "not_required")) {
-            return { grant, books: allBooks, confirmation };
-          }
-          answer.status = "declined";
-          controller.abort();
-          throw signal.reason;
-        },
+        grant, books: allBooks,
         record(started) {
           if (started) evidence.markSent(request);
           answer.requests.push(started ? request : { ...request, uncertain: true });
@@ -107,7 +97,7 @@ export const ask: AgentRuntime["ask"] = (input, handlers) => {
     finished = true;
     if (frame !== undefined) cancelAnimationFrame(frame);
     if (signal.aborted || answer.error === "cancelled") {
-      if (answer.status !== "declined") answer.status = "cancelled";
+      answer.status = "cancelled";
       delete answer.error;
       delete answer.httpStatus;
     } else if (answer.error) answer.status = "error";
