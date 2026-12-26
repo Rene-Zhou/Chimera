@@ -16,6 +16,17 @@ export type ConversationId = string;
 
 export type AiEndpoint = "chat" | "responses" | "messages";
 
+/** 模型的思考档位。省略时使用服务默认值。 */
+export type AiEffort = "default" | "off" | "on" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+/** 同一服务的模型共用地址与 Key。 */
+export interface AiModel {
+  /** 去掉首尾空格后为 1–200 个 Unicode 字符，不能含控制字符。 */
+  id: string;
+  effort?: AiEffort;
+  favorite?: boolean;
+}
+
 const agentErrorCodes = [
   "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
   "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
@@ -33,15 +44,17 @@ export interface ProviderInput {
   /** 含版本前缀，如 https://api.openai.com/v1。Rust 追加固定的端点路径。
    * 拒绝用户信息、查询串与锚点。http 仅限回环和私有网段地址。 */
   baseUrl: string;
-  /** 1–200 个 Unicode 字符。 */
+  /** 当前选中的模型 ID。仅 models 为空数组时使用空字符串，此时不能提问。 */
   model: string;
+  /** 最多 256 个不同的模型。省略时按单个 model 处理。 */
+  models?: AiModel[];
   /** 来自预设时的标识，仅用于界面显示。至多 64 个 ASCII 字符。 */
   preset?: string;
 }
 
 export interface Provider extends ProviderInput {
   id: ProviderId;
-  /** 不透明版本。baseUrl、endpoint 或 model 每次改变都换新值，不复用旧值。 */
+  /** 不透明版本。提供方配置变更后换新值，不复用旧值。 */
   revision: string;
   /** Rust 规范化后的 host[:port]，界面显示数据去向时使用。 */
   host: string;
@@ -175,13 +188,31 @@ export interface ConversationMessage {
 
 export interface AgentCommands {
   ai_config_get: { args: undefined; result: AiConfig };
-  /** 至少一个字段。启用时不检查 Key，发送时再检查。 */
+  /** 至少一个字段。selection 和 favorite 各自单独提交。启用时不检查 Key，发送时再检查。 */
   ai_config_set: {
-    args: { patch: { enabled?: boolean; activeProvider?: ProviderId | null } };
+    args: { patch: {
+      enabled?: boolean;
+      activeProvider?: ProviderId | null;
+      /** 激活服务并选中已配置的模型。省略 effort 保留原档位。 */
+      selection?: { id: ProviderId; revision: string; model: string; effort?: AiEffort };
+      /** 只更改收藏，不切换服务或模型。 */
+      favorite?: { id: ProviderId; revision: string; model: string; favorite: boolean };
+    } };
     result: AiConfig;
   };
-  /** 省略 id 为新建。更改 baseUrl 的 scheme、host 或 port 时，先删除已存 Key，再保存新配置。 */
-  ai_provider_save: { args: { id?: ProviderId; provider: ProviderInput }; result: Provider };
+  /** 省略 id 为新建。编辑时传入 revision，版本不符返回 provider_changed。
+   * 更改 baseUrl 的 scheme、host 或 port 时，先删除已存 Key，再保存新配置。 */
+  ai_provider_save: { args: { id?: ProviderId; revision?: string; provider: ProviderInput }; result: Provider };
+  /** 用户显式获取指定服务的模型列表。 */
+  ai_models_list: {
+    args: { id: ProviderId; revision: string };
+    result: { status: number; models: string[]; truncated: boolean };
+  };
+  /** 用户显式测试已配置的模型。 */
+  ai_model_test: {
+    args: { id: ProviderId; revision: string; model: string };
+    result: { status: number; ok: boolean };
+  };
   /** 同时删除 Key。删除当前项时 activeProvider 置空。 */
   ai_provider_remove: { args: { id: ProviderId }; result: AiConfig };
   /** 只写。仅由用户在密码框提交时调用，写入系统钥匙串并覆盖旧值。
@@ -236,6 +267,7 @@ export interface AgentCommands {
 export const PREFERENCES_AGENT_COMMANDS = [
   "ai_config_get", "ai_config_set", "ai_provider_save", "ai_provider_remove",
   "ai_key_set", "ai_key_clear", "conversations_clear",
+  "ai_models_list", "ai_model_test",
 ] as const satisfies readonly (keyof AgentCommands)[];
 
 type Args<C extends keyof AgentCommands> = AgentCommands[C]["args"];
