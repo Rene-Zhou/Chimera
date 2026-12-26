@@ -94,6 +94,13 @@ fn wire_matches_typescript() {
     let patch: Patch = serde_json::from_value(wire["patch"].clone()).unwrap();
     assert_eq!(patch.active_provider, Some(None));
     assert_eq!(patch.enabled, Some(false));
+    let selection: Patch = serde_json::from_value(wire["selection"].clone()).unwrap();
+    assert_eq!(
+        selection.selection.unwrap().effort,
+        Some(db::AiEffort::Xhigh)
+    );
+    let favorite: Patch = serde_json::from_value(wire["favorite"].clone()).unwrap();
+    assert!(favorite.favorite.unwrap().favorite);
     let fetch: Fetch = serde_json::from_value(wire["fetch"].clone()).unwrap();
     assert!(fetch.endpoint == Endpoint::Messages);
     assert_eq!(fetch.provider_id, "provider");
@@ -377,4 +384,197 @@ fn clear_rotates_even_empty_history_and_invalidates_queued_creation() {
     assert_eq!(next.epoch, cleared);
     clear_history(&state).unwrap();
     assert_ne!(next.epoch, list(&state.history).unwrap().epoch);
+}
+
+#[test]
+fn model_input_accepts_legacy_ids_and_bounds_explicit_lists() {
+    let mut state = super::super::tests::library_state();
+    state.agent = Arc::new(Agent::new(Arc::new(network_tests::Memory::default())));
+    let save = |value| {
+        let input = serde_json::from_value(value).map_err(|_| ApiError::InvalidInput)?;
+        save_checked(&state, None, None, input)
+    };
+    let mut draft = json!({"name":"test", "endpoint":"chat", "baseUrl":"https://example.test",
+                          "model":"  a,b / c  "});
+    let legacy = save(draft.clone()).unwrap();
+    assert_eq!(legacy.input.models, db::AiModel::single("a,b / c"));
+    draft["model"] = json!("");
+    assert!(matches!(save(draft.clone()), Err(ApiError::InvalidInput)));
+    draft["models"] = json!([]);
+    let empty = save(draft.clone()).unwrap();
+    assert!(empty.input.models.is_empty());
+    store_key(
+        &state,
+        &empty.id,
+        &empty.revision,
+        Secret::new("synthetic".into()),
+    )
+    .unwrap();
+    let select = json!({"selection":{"id":empty.id,"revision":empty.revision,"model":""}});
+    assert!(matches!(
+        configure(&state, serde_json::from_value(select).unwrap()),
+        Err(ApiError::InvalidInput)
+    ));
+    draft["model"] = json!("a");
+    for invalid in [
+        json!([]),
+        json!([{"id":"b"}]),
+        json!([{"id":"a"},{"id":" a "}]),
+        json!([{"id":"a"},{"id":" "}]),
+        json!([{"id":"a"},{"id":"b\nc"}]),
+        json!([{"id":"a"},{"id":"字".repeat(201)}]),
+        json!([{"id":"a","effort":"unknown"}]),
+        json!([{"id":"a","key":"unexpected"}]),
+    ] {
+        draft["models"] = invalid;
+        assert!(matches!(save(draft.clone()), Err(ApiError::InvalidInput)));
+    }
+    let mut models = (0..255)
+        .map(|i| json!({"id":i.to_string()}))
+        .collect::<Vec<_>>();
+    let longest = "字".repeat(200);
+    models.push(json!({"id": format!(" {longest} ")}));
+    draft["model"] = json!(longest);
+    draft["models"] = json!(models);
+    assert_eq!(save(draft.clone()).unwrap().input.models[255].id, longest);
+    draft["models"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"extra"}));
+    assert!(matches!(save(draft), Err(ApiError::InvalidInput)));
+}
+
+#[test]
+fn model_patches_preserve_credentials_and_reject_stale_window_edits() {
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = Arc::new(network_tests::Memory::default());
+    let open = || {
+        let mut state =
+            super::super::tests::state_at(&tmp.path().join("db"), tmp.path().join("cache"));
+        state.agent = Arc::new(Agent::new(vault.clone()));
+        state
+    };
+    let state = open();
+    let draft = json!({"name":"test", "endpoint":"chat", "baseUrl":"https://example.test/v1",
+                       "model":"one", "models":[{"id":"one","effort":"low"},{"id":"two"}]});
+    let create = || {
+        save_checked(
+            &state,
+            None,
+            None,
+            serde_json::from_value(draft.clone()).unwrap(),
+        )
+        .unwrap()
+    };
+    let a = create();
+    let b = create();
+    let account = b.account().unwrap();
+    store_key(&state, &b.id, &b.revision, Secret::new("synthetic".into())).unwrap();
+    let apply = |value| configure(&state, serde_json::from_value(value).unwrap());
+    apply(json!({"enabled":true, "activeProvider":a.id})).unwrap();
+    let target = json!({"id":b.id, "revision":b.revision, "model":"two"});
+    let favorite = json!({"id":b.id,"revision":b.revision,"model":"two","favorite":true});
+    for invalid in [
+        json!({"favorite":favorite,"selection":target}),
+        json!({"favorite":favorite,"activeProvider":null}),
+        json!({"selection":target,"enabled":false}),
+        json!({"selection":{"id":b.id,"revision":b.revision,"model":"unlisted"}}),
+    ] {
+        assert!(matches!(apply(invalid), Err(ApiError::InvalidInput)));
+    }
+    assert!(
+        serde_json::from_value::<Patch>(json!({"favorite":favorite,"selection":null})).is_err()
+    );
+    let starred = apply(json!({"favorite":favorite})).unwrap();
+    assert_eq!(starred.settings.active_provider, Some(a.id));
+    let edited = &starred.providers[1];
+    assert_eq!(edited.input.model, "one");
+    assert!(edited.input.models[1].favorite);
+    assert_ne!(edited.revision, b.revision);
+    assert!(matches!(
+        apply(json!({"selection":target})),
+        Err(ApiError::ProviderChanged)
+    ));
+    let mut stale = draft;
+    stale["baseUrl"] = json!("https://other.test");
+    assert!(matches!(
+        save_checked(
+            &state,
+            Some(b.id.clone()),
+            Some(b.revision),
+            serde_json::from_value(stale).unwrap()
+        ),
+        Err(ApiError::ProviderChanged)
+    ));
+    let select =
+        |revision: &str, model: &str| json!({"id":b.id, "revision":revision, "model":model});
+    let mut selection = select(&edited.revision, "two");
+    selection["effort"] = json!("high");
+    let changed = apply(json!({"selection":selection})).unwrap();
+    assert_eq!(changed.settings.active_provider.as_ref(), Some(&b.id));
+    let current = &changed.providers[1];
+    assert_ne!(current.revision, edited.revision);
+    assert!(current.has_key);
+    let same = apply(json!({"selection":select(&current.revision, "two")})).unwrap();
+    assert_eq!(same.providers[1].revision, current.revision);
+    let first = apply(json!({"selection":select(&current.revision, "one")})).unwrap();
+    let back = apply(json!({"selection":select(&first.providers[1].revision, "two")})).unwrap();
+    assert_ne!(back.providers[1].revision, current.revision);
+    drop(state);
+
+    let reopened = config(&open()).unwrap();
+    assert!(reopened.settings.enabled);
+    assert_eq!(reopened.settings.active_provider, Some(b.id));
+    let saved = &reopened.providers[1];
+    assert_eq!(saved.revision, back.providers[1].revision);
+    assert_eq!(saved.input.model, "two");
+    assert_eq!(saved.input.models[0].effort, db::AiEffort::Low);
+    assert_eq!(saved.input.models[1].effort, db::AiEffort::High);
+    assert!(saved.input.models[1].favorite);
+    assert_eq!(saved.account().unwrap(), account);
+    assert!(saved.has_key);
+}
+
+#[tokio::test]
+async fn effort_edit_invalidates_requests_without_renewing_book_grants() {
+    let mut state = super::super::tests::library_state();
+    state.agent = Arc::new(Agent::new(Arc::new(network_tests::Memory::default())));
+    let book = sample("anchors.chm");
+    state.library.register(book.saved(false).unwrap()).unwrap();
+    let input = serde_json::from_value(json!({
+        "name":"test", "endpoint":"chat", "baseUrl":"http://127.0.0.1:1", "model":"one"
+    }))
+    .unwrap();
+    let p = save_checked(&state, None, None, input).unwrap();
+    let apply = |patch| configure(&state, serde_json::from_value(patch).unwrap()).unwrap();
+    apply(json!({"activeProvider":p.id,"enabled":true}));
+    let grant = open_grant(
+        &state,
+        AgentScope::Library,
+        vec![book.id.clone()],
+        &list(&state.history).unwrap().epoch,
+    )
+    .unwrap();
+    let request = |revision: &str| Fetch {
+        request_id: new_id(),
+        provider_id: p.id.clone(),
+        revision: revision.into(),
+        endpoint: Endpoint::Chat,
+        body: r#"{"model":"one"}"#.into(),
+        grant: grant.grant.clone(),
+        books: vec![book.id.clone()],
+    };
+    let config = apply(json!({"selection":{
+        "id":p.id,"revision":p.revision,"model":"one","effort":"on"
+    }}));
+    assert!(matches!(
+        start(&state, request(&p.revision)).await,
+        Err(ApiError::ProviderChanged)
+    ));
+    state.library.remove(&book.id).unwrap();
+    state.library.register(book.saved(false).unwrap()).unwrap();
+    assert!(matches!(
+        start(&state, request(&config.providers[0].revision)).await,
+        Err(ApiError::NotFound)
+    ));
 }

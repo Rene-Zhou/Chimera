@@ -266,11 +266,13 @@ fn provider_at_revision(state: &AppState, id: &str, revision: &str) -> ApiResult
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Patch {
-    #[serde(default, deserialize_with = "boolean")]
+    #[serde(default, deserialize_with = "present")]
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "super::present_note")]
     active_provider: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
     selection: Option<Selection>,
+    #[serde(default, deserialize_with = "present")]
     favorite: Option<Favorite>,
 }
 
@@ -280,6 +282,7 @@ struct Selection {
     id: String,
     revision: String,
     model: String,
+    #[serde(default, deserialize_with = "present")]
     effort: Option<db::AiEffort>,
 }
 
@@ -291,8 +294,11 @@ struct Favorite {
     model: String,
     favorite: bool,
 }
-fn boolean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    bool::deserialize(d).map(Some)
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
@@ -362,7 +368,9 @@ fn save_checked(
         if value.chars().any(char::is_control) {
             return Err(ApiError::InvalidInput);
         }
-        *value = value.trim().to_owned();
+        if value.len() != value.trim().len() {
+            *value = value.trim().to_owned();
+        }
         Ok(())
     }
     normalize(&mut input.model)?;
