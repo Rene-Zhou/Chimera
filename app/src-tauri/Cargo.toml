@@ -66,6 +66,7 @@ libc = "=0.2.191"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
 
 [dev-dependencies]
+rusqlite.workspace = true
 tokio = { version = "=1.54.1", features = ["test-util", "io-util"] }
 tempfile = "=3.27.0"
 

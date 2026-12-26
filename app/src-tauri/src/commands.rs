@@ -16,10 +16,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 use url::Url;
 
-use crate::book::{
-    Book, BookInfo, Node, Page, hash_book, local_file, locator_path, validate_file_path,
-    validate_locator,
-};
+use crate::book::{Book, BookInfo, Node, Page, local_file, locator_path, validate_locator};
 use crate::library::{Intent, Prepared, Registration};
 use crate::open_requests::OpenRequest;
 use crate::protocol::{OpenPermit, Opening, Session, Sessions, random_token, valid_token};
@@ -939,45 +936,6 @@ pub(crate) async fn settings_merge(
     Ok(())
 }
 
-#[tauri::command]
-pub(crate) async fn import_v1(
-    state: State<'_, AppState>,
-    directory: Option<PathBuf>,
-) -> ApiResult<chimera_store::V1ImportReport> {
-    import_v1_from(&state, directory).await
-}
-
-async fn import_v1_from(
-    state: &AppState,
-    directory: Option<PathBuf>,
-) -> ApiResult<chimera_store::V1ImportReport> {
-    let directory = directory
-        .or_else(|| state.v1_dir.clone())
-        .ok_or(ApiError::InvalidInput)?;
-    validate_file_path(&directory)?;
-    let store = state.store.clone();
-    let revision = store.library_revision()?;
-    let library = state.library.clone();
-    let network = state.sessions.network.clone();
-    blocking(move || {
-        if !directory.is_dir() {
-            return Err(ApiError::NotFound);
-        }
-        let reservations = std::cell::RefCell::new(Vec::new());
-        let (report, revoked) =
-            store.import_v1_with_revocations(revision, &directory, &|path| {
-                let id = hash_book(path)?;
-                let usage = library.importing(&id).map_err(std::io::Error::other)?;
-                reservations.borrow_mut().push(usage);
-                Ok(id)
-            })?;
-        network.cancel_books(&revoked);
-        library.retry();
-        Ok(report)
-    })
-    .await
-}
-
 const LINK_CONFIRMATION_TTL: Duration = Duration::from_secs(120);
 const MAX_CONFIRMATIONS: usize = 32;
 
@@ -1383,7 +1341,7 @@ mod tests {
         state_at(Path::new(":memory:"), PathBuf::new())
     }
 
-    fn state_at(db: &Path, cache: PathBuf) -> AppState {
+    pub(super) fn state_at(db: &Path, cache: PathBuf) -> AppState {
         let store = Arc::new(chimera_store::Store::open(db).unwrap());
         let sessions = Arc::new(Sessions::default());
         AppState {
@@ -1393,7 +1351,6 @@ mod tests {
             agent: Default::default(),
             history: Default::default(),
             warmup: None,
-            v1_dir: None,
             sessions,
             jobs: Default::default(),
             pending: Default::default(),

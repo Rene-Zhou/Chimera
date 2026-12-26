@@ -242,7 +242,7 @@ fn config(state: &AppState) -> ApiResult<Config> {
     snapshot(state)
 }
 
-fn confirmed(state: &AppState, id: &str, revision: &str) -> ApiResult<Provider> {
+fn provider_at_revision(state: &AppState, id: &str, revision: &str) -> ApiResult<Provider> {
     let p = provider(state, id)?;
     if p.revision != revision {
         return Err(ApiError::ProviderChanged);
@@ -257,8 +257,6 @@ pub(crate) struct Patch {
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "super::present_note")]
     active_provider: Option<Option<String>>,
-    #[serde(default, deserialize_with = "boolean")]
-    confirm_before_send: Option<bool>,
 }
 fn boolean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
@@ -266,10 +264,7 @@ fn boolean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
     let _lock = state.agent.lock()?;
-    if patch.enabled.is_none()
-        && patch.active_provider.is_none()
-        && patch.confirm_before_send.is_none()
-    {
+    if patch.enabled.is_none() && patch.active_provider.is_none() {
         return Err(ApiError::InvalidInput);
     }
     let mut settings = state.store.ai_settings()?;
@@ -281,9 +276,6 @@ fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
             provider(state, id)?;
         }
         settings.active_provider = active;
-    }
-    if let Some(confirm) = patch.confirm_before_send {
-        settings.confirm_before_send = confirm;
     }
     let mut result = snapshot(state)?;
     state.store.set_ai_settings(&settings)?;
@@ -308,13 +300,13 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
             vault.clear(name)
         })?;
         let _lock = state.agent.lock()?;
-        confirmed(state, &p.id, &old.revision)?;
+        provider_at_revision(state, &p.id, &old.revision)?;
         p.status(KeyStatus::Missing);
         return commit_provider(state, p, account);
     }
     let _lock = state.agent.lock()?;
     if let Some(old) = old {
-        confirmed(state, &p.id, &old.revision)?;
+        provider_at_revision(state, &p.id, &old.revision)?;
         p.status(state.agent.work.cached(&account));
     } else {
         if state.store.ai_provider_snapshots()?.len() >= 50 {
@@ -436,11 +428,11 @@ pub(crate) async fn ai_provider_remove(
 
 fn store_key(state: &AppState, id: &str, revision: &str, secret: Secret) -> ApiResult<()> {
     let lease = state.agent.work.reserve(id.to_owned())?;
-    let p = confirmed(state, id, revision)?;
+    let p = provider_at_revision(state, id, revision)?;
     let secret = secret.trimmed()?;
     let state = state.clone();
     vault_work::mutate(lease, p.account()?, KeyStatus::Present, move |name| {
-        confirmed(&state, &p.id, &p.revision)?;
+        provider_at_revision(&state, &p.id, &p.revision)?;
         state.agent.vault.set(name, &secret)
     })
 }

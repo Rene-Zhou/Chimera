@@ -27,7 +27,6 @@ macro_rules! production_commands {
             position_set,
             settings_get,
             settings_merge,
-            import_v1,
             prepare_external_link,
             open_external_link,
             resolve_open_book,

@@ -72,7 +72,6 @@ fn request(state: &AppState, provider: &Provider) -> Fetch {
             .unwrap()
             .grant,
         books: vec![],
-        confirmation: Confirmation::NotRequired,
         body: r#"{"model":"demo"}"#.into(),
     }
 }
@@ -85,7 +84,6 @@ fn setup(url: &str, endpoint: Endpoint, key: Option<&str>) -> (AppState, Provide
         Patch {
             enabled: Some(true),
             active_provider: Some(Some(provider.id.clone())),
-            ..Default::default()
         },
     )
     .unwrap();
@@ -603,11 +601,11 @@ fn review_stale_input_after_scheme_change_and_aba() {
     assert_ne!(update(model).revision, ep.revision);
 }
 #[tokio::test]
-async fn review_old_confirmation_never_connects_to_changed_path() {
+async fn stale_provider_revision_never_connects_to_changed_path() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (state, p) = setup(&url, Endpoint::Chat, None);
-    let confirmed = request(&state, &p);
+    let stale = request(&state, &p);
     save(
         &state,
         Some(p.id.clone()),
@@ -615,8 +613,8 @@ async fn review_old_confirmation_never_connects_to_changed_path() {
     )
     .unwrap();
     tokio::select! {
-        _=listener.accept()=>panic!("旧确认已发往新地址"),
-        result=start(&state,confirmed)=>assert_eq!(serde_json::json!(result.err())["code"],"provider_changed"),
+        _=listener.accept()=>panic!("旧请求已发往新地址"),
+        result=start(&state,stale)=>assert_eq!(serde_json::json!(result.err())["code"],"provider_changed"),
     }
 }
 #[tokio::test]
@@ -959,7 +957,7 @@ async fn revocation_during_resolution_prevents_connection() {
 }
 
 async fn before_connection(during_resolution: bool) {
-    for action in ["close", "remove", "readd", "confirm", "disable", "switch"] {
+    for action in ["close", "remove", "readd", "disable", "switch"] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (mut state, p) = setup(
             &format!("http://{}", listener.local_addr().unwrap()),
@@ -1006,7 +1004,7 @@ async fn before_connection(during_resolution: bool) {
             _=listener.accept()=>panic!("撤权后仍然建立连接 {action}"),
             result=task=>{
                 let error=result.unwrap().err().unwrap();
-                if action=="confirm" {assert_eq!(error,ApiError::ConfirmationRequired);}
+                if action == "switch" { assert_eq!(error, ApiError::ProviderChanged); }
             },
         }
     }
@@ -1035,16 +1033,6 @@ fn revoke(state: &AppState, action: &str, session: &crate::protocol::Session) {
             )
             .unwrap();
         }
-        "confirm" => {
-            configure(
-                state,
-                Patch {
-                    confirm_before_send: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
         "disable" => {
             configure(
                 state,
@@ -1062,7 +1050,7 @@ fn revoke(state: &AppState, action: &str, session: &crate::protocol::Session) {
 #[tokio::test]
 async fn first_body_pull_after_connection_observes_revocation() {
     for action in [
-        "close", "remove", "readd", "confirm", "disable", "revision", "switch", "reload", "evict",
+        "close", "remove", "readd", "disable", "revision", "switch", "reload", "evict",
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1123,10 +1111,8 @@ async fn first_body_pull_after_connection_observes_revocation() {
             .unwrap()
             .err()
             .unwrap();
-        match action {
-            "confirm" => assert_eq!(error, ApiError::ConfirmationRequired),
-            "revision" | "switch" => assert_eq!(error, ApiError::ProviderChanged),
-            _ => {}
+        if matches!(action, "revision" | "switch") {
+            assert_eq!(error, ApiError::ProviderChanged);
         }
         let mut bytes = Vec::new();
         let result = tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut bytes))
@@ -1346,47 +1332,70 @@ fn pending_set_and_clear_stay_exclusive_until_the_system_answers() {
 }
 
 #[tokio::test]
-async fn confirmation_is_required_before_network_and_other_modes_still_send() {
+async fn legacy_database_with_confirmation_enabled_still_sends_after_restart() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (state, p) = setup(
-        &format!(
-            "http://reader.localhost:{}",
-            listener.local_addr().unwrap().port()
-        ),
-        Endpoint::Chat,
-        Some("synthetic-key"),
+    let url = format!(
+        "http://reader.localhost:{}",
+        listener.local_addr().unwrap().port()
     );
-    configure(
-        &state,
-        Patch {
-            confirm_before_send: Some(true),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    tokio::select! {
-        _=listener.accept()=>panic!("缺少确认时已建立连接"),
-        result=start(&state,request(&state,&p))=>assert!(matches!(result,Err(ApiError::ConfirmationRequired))),
-    }
-    for confirmation in [Confirmation::Confirmed, Confirmation::NoneNew] {
-        let mut req = request(&state, &p);
-        req.confirmation = confirmation;
-        let id = req.request_id.clone();
-        let s = state.clone();
-        let task = tokio::spawn(async move { start(&s, req).await });
-        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
-            .await
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("store.sqlite");
+    let vault = Arc::new(Memory::default());
+    let open = || {
+        let mut state = super::super::tests::state_at(&path, temp.path().join("cache"));
+        state.agent = Arc::new(Agent::new(vault.clone()));
+        state
+    };
+    let book = crate::tests::sample("anchors.chm");
+    let p = {
+        let state = open();
+        assert!(!state.store.ai_settings().unwrap().enabled);
+        state.library.register(book.saved(false).unwrap()).unwrap();
+        let p = save(&state, None, input(&url, Endpoint::Chat)).unwrap();
+        store_key(
+            &state,
+            &p.id,
+            &p.revision,
+            Secret::new("synthetic-key".into()),
+        )
+        .unwrap();
+        p
+    };
+    // 在已关闭的合成书库中还原旧版问答设置，重开后直接发送，不先改写配置。
+    assert_eq!(
+        rusqlite::Connection::open(&path)
             .unwrap()
-            .unwrap();
-        let sent = received(&mut socket).await;
-        assert!(sent.contains("authorization: bearer synthetic-key"));
-        socket
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-            .await
-            .unwrap();
-        assert_eq!(task.await.unwrap().unwrap().status, 200);
+            .execute(
+                "UPDATE ai_settings SET enabled=1, active_provider=?1, confirm_before_send=1
+                 WHERE singleton=1",
+                [&p.id],
+            )
+            .unwrap(),
+        1
+    );
+    let state = open();
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(
+                received(&mut socket)
+                    .await
+                    .contains("authorization: bearer synthetic-key")
+            );
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    });
+    for _ in 0..2 {
+        let mut req = request(&state, &p);
+        req.books = vec![book.id.clone()];
+        let id = req.request_id.clone();
+        assert_eq!(start(&state, req).await.unwrap().status, 200);
         assert!(state.sessions.network.poll(&id).await.unwrap().done);
     }
+    server.await.unwrap();
 }
 
 #[tokio::test]

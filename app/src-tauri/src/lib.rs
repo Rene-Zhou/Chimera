@@ -113,8 +113,6 @@ enum ApiError {
     CredentialUnavailable,
     #[error("凭据操作仍在等待系统答复")]
     CredentialPending,
-    #[error("需要确认后再发送")]
-    ConfirmationRequired,
     #[error("会话历史已清空")]
     HistoryCleared,
     #[error("上游提前响应，正文没有交付")]
@@ -192,7 +190,6 @@ struct AppState {
     session_writes: Arc<session_writes::SessionWrites>,
     library: library::Library,
     warmup: Option<search::Warmup>,
-    v1_dir: Option<PathBuf>,
     sessions: Arc<Sessions>,
     jobs: Arc<search::Jobs>,
     pending: Arc<OpenRequests>,
@@ -225,13 +222,6 @@ impl AppState {
             None if cfg!(windows) => path.app_local_data_dir()?,
             None => path.app_cache_dir()?,
         };
-        let v1_dir = if cfg!(target_os = "macos") {
-            path.home_dir()
-                .ok()
-                .map(|home| home.join("Library/Application Support/Chimera"))
-        } else {
-            None
-        };
         let store = Arc::new(store);
         let library = if smoke.is_some() {
             library::Library::new(store.clone(), sessions.clone(), index_root)
@@ -261,7 +251,6 @@ impl AppState {
                 .then(|| search::Warmup::new(library.clone()).ok())
                 .flatten(),
             library,
-            v1_dir,
             sessions,
             jobs: Arc::new(search::Jobs::default()),
             pending,
