@@ -248,6 +248,10 @@ macOS 实书复验在 1871×1039 窗口、深色、140% 缩放下依次点击引
 
 [Zed 的凭据实现](https://github.com/zed-industries/zed/blob/653d9b9fb1201edc55902db5996e190e260f720c/crates/zed_credentials_provider/src/zed_credentials_provider.rs#L42-L65)在稳定渠道使用系统钥匙串，开发渠道默认改用本地文件。Chimera 的调试版和正式版都只在系统钥匙串保存 API Key。调试版按[本机打包步骤](RELEASE_V2.md#macos-本机打包和启动)复用签名身份，正式分发使用 Developer ID。
 
+`tools/macos-keychain-test/run.sh` 用两份不同二进制复用产品的 `apple.m`。在关闭系统交互的独立进程中，用 A 写入、A 复读、换 B 读取、再换回 A 读取，4/4 次操作成功，三次读回内容均与合成凭据一致。`tools/macos-debug/test.sh` 通过 11/11 项，包括同一身份双向匹配、其他证书被拒、签名材料损坏时拒绝重建、默认钥匙串和搜索列表不变。
+
+连续执行两次 `pnpm build:macos:debug` 生成完整的 Chimera.app，2/2 通过 `codesign --verify --deep --strict` 和调试标识、文件关联检查。两次 `CDHash` 不同，指定要求相同，第二版通过第一版的签名要求。没有读取用户已有的 API Key。旧条目首次换签仍可能需要用户授权，[Apple 对“允许一次”和“始终允许”的说明](https://support.apple.com/zh-cn/guide/keychain-access/kyca1243/mac)适用于这次过渡。
+
 ## 9. 验收
 
 2026-12-27 起，按[界面规范](../AGENTS.md#界面与文案交付前逐项检查)和以下项目验收。§8 中的发送确认与清单测试是旧版的历史记录。

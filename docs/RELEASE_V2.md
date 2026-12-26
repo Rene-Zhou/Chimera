@@ -83,6 +83,8 @@ pnpm build:macos:debug
 
 默认产物为 `target/debug/bundle/macos/Chimera.app`。设置 `CARGO_TARGET_DIR` 可更换输出根目录。打包时复用本机调试签名，校验签名和标识 `io.github.rene.chimera.debug`，拒绝声明文档类型、UTI 或 URL 协议的调试包。只将本机身份用于开发，正式分发使用上文的 Developer ID 流程。
 
+第一次构建会在 `~/Library/Application Support/Chimera Debug Signing/` 创建该用户专用的签名材料。后续构建，包括其他 worktree 和切换输出目录时，均复用此目录。不要将它随构建缓存清理、提交或分发。材料不完整或证书指纹不符时，构建会停止，需恢复原目录。测试使用 `CHIMERA_DEBUG_SIGNING_DIR` 指向隔离的临时目录。
+
 ## macOS 升级验收
 
 - 在同一台 Mac 上用 `pnpm build:macos:debug` 更新。临时签名的身份绑定单次构建，重新编译就可能触发钥匙串授权。首次切换到固定签名后，先前由其他身份保存的条目仍受原授权保护，macOS 可能要求重新授权。应用保留原条目和账号。参见 Apple [代码签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)和[钥匙串如何识别应用](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/AboutCS/AboutCS.html)。
