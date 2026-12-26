@@ -22,13 +22,14 @@ const SAVE_ERROR: Partial<Record<AgentErrorCode, string>> = {
 };
 
 /** 密码框。`provider` 在录入期间不变：`revision` 变化时外层换一个新的表单。旁边显示的 origin 与随 Key 提交的 revision 属于同一份配置。 */
-function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
+function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel, onEdit }: {
   provider: Provider;
   autoFocus: boolean;
   /** 说明由外层保存：目标地址变化时本表单会重建，说明仍要留下。 */
   error: string | null;
   onError: (text: string | null) => void;
   onSaved: () => void;
+  onEdit: (dirty: boolean) => void;
   onCancel?: (() => void) | undefined;
 }) {
   const { t } = useTranslation();
@@ -43,6 +44,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
     live.current = true;
     const wipe = () => {
       if (el) el.value = "";
+      onEdit(false);
     };
     window.addEventListener("pagehide", wipe);
     return () => {
@@ -50,7 +52,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
       window.removeEventListener("pagehide", wipe);
       wipe();
     };
-  }, []);
+  }, [onEdit]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -58,6 +60,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
     if (!el || busy) return;
     const key = el.value.trim();
     el.value = "";
+    onEdit(false);
     if (!validKey(key)) {
       onError(t(key ? "agent.key.error.format" : "agent.key.error.empty"));
       return;
@@ -97,6 +100,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
         aria-describedby={hint}
         aria-invalid={error ? true : undefined}
         disabled={busy}
+        onInput={(e) => onEdit(!!e.currentTarget.value)}
         autoFocus={autoFocus}
       />
       <button className="btn primary" type="submit" disabled={busy}>{t("agent.key.save")}</button>
@@ -126,10 +130,11 @@ export function KeyStatus({ provider, fresh = false, onChange }: { provider: Pro
   if (pending && editing) setEditing(false);
   const form = !pending && (editing || (keyStatus === "missing" && !optional));
   // 录入期间配置变了（多半来自另一个窗口）：下面的 key 会换掉整个密码框，已输入的内容随之清空，这里说明原因。
-  const [pinned, setPinned] = useState(revision);
-  if (pinned !== revision) {
-    setPinned(revision);
-    setError(form ? t("agent.key.error.changed") : null);
+  const [dirty, setDirty] = useState(false);
+  const [pinned, setPinned] = useState(provider);
+  if (pinned.revision !== revision) {
+    setPinned(provider);
+    setError(form && dirty ? t(pinned.baseUrl === provider.baseUrl ? "agent.key.error.revised" : "agent.key.error.changed") : null);
   }
   const recheck = async () => {
     setBusy(true);
@@ -168,6 +173,7 @@ export function KeyStatus({ provider, fresh = false, onChange }: { provider: Pro
           autoFocus={editing || fresh}
           error={error}
           onError={setError}
+          onEdit={setDirty}
           onSaved={() => {
             onChange?.();
             setEditing(false);

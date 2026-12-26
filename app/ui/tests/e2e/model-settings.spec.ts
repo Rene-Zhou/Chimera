@@ -48,6 +48,11 @@ test("主窗口可先保存空服务，录入一次 Key，启用后才按需获�
   const h = await settings(page, enabledConfig({ enabled: false, activeProvider: null, providers: [] }));
   await button(page, "添加服务").click();
   await button(page, "OpenAI 兼容接口").click();
+  const first = textbox(page, "模型");
+  await expect(first).toHaveAttribute("placeholder", "可留空，保存后获取列表");
+  await first.fill("example");
+  await expect(first).not.toHaveAttribute("placeholder");
+  await first.clear();
   await textbox(page, "名称").fill("我的服务");
   await textbox(page, "接口地址").fill("https://service.example/v1");
   await button(page, "保存").click();
@@ -239,4 +244,16 @@ test("英文窄屏从书库打开设置，长模型可选可测，取消不会�
   expect(await fits()).toBe(true);
   await button(page, "Cancel").click();
   expect((await h.ipc()).filter((c) => c.command === "ai_provider_save")).toEqual([]);
+});
+
+test("切换模型不误报地址变更，正在录入的 Key 则清空并提醒", async ({ page }) => {
+  await settings(page, enabledConfig({ providers: [provider({ models: original, keyStatus: "missing" })] }));
+  await radio(page, "second").check();
+  await expect(page.getByTestId("key-status").getByRole("alert")).toHaveCount(0);
+  const password = page.locator('input[type="password"]');
+  await password.fill("example-only");
+  await radio(page, "manual").check();
+  await expect(password).toHaveValue("");
+  await expect(page.getByTestId("key-status").getByRole("alert")).toContainText("服务设置已变更");
+  expect(await keySets(page)).toEqual([]);
 });

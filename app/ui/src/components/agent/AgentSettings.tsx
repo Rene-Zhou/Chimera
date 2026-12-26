@@ -336,6 +336,7 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
                 aria-label={t("agent.form.select", { model: value || index + 1 })}
                 onChange={() => setSelected(index)} />
               <input className="txt" value={value} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+                placeholder={!draft.id && index === 0 && !value ? t("agent.form.optional") : undefined}
                 aria-label={rows.length === 1 ? t("agent.form.model") : t("agent.form.numbered", { index: index + 1 })}
                 onChange={(e) => setRows(rows.map((v, i) => i === index ? e.target.value : v))} />
               <button className="ibtn" type="button" aria-label={t("agent.form.remove", { model: value || index + 1 })}
@@ -356,7 +357,6 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
             focusRow(empty === -1 ? rows.length : empty);
           }}><Icon icon={Plus} size="sm" />{t("agent.form.add")}</button>
         ) : <p className="hint">{t("agent.form.limit")}</p>}
-        {!draft.id && <p className="hint">{t("agent.form.optional")}</p>}
       </div>
       {error && <p className="err" role="alert">{error}</p>}
       <div className="ce-foot">
