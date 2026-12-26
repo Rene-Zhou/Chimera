@@ -34,7 +34,9 @@ export interface Tab {
    */
   docUrl: string | null;
   nav: number;
-  /** 只有本标签的前进和后退允许复用上一份复杂文档。 */
+  /** 本次导航是否已在候选 iframe 中确认引用。 */
+  hitPrepared?: boolean;
+  /** 本标签的前进和后退可复用上一份复杂文档，并恢复焦点。 */
   historyNavigation?: boolean;
   /** 规范化后的当前页路径（ready 之后才可靠）。 */
   path: string | null;

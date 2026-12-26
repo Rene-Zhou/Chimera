@@ -96,7 +96,7 @@ export function handleContentMessage(message: ContentToHost, binding: FrameBindi
       });
       const revealed = binding.native
         ? binding.native.initialReveal || binding.native.reload
-        : pending?.path === path && revealInTab(tab.id, { ...pending.locator, path }, pending.highlight) !== null;
+        : binding.located || (pending?.path === path && revealInTab(tab.id, { ...pending.locator, path }, pending.highlight) !== null);
       const updated = tabById(tab.id);
       if (updated) callHooks("onReady", updated, message.payload, revealed);
       return;
