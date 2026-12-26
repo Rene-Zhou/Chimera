@@ -213,7 +213,7 @@ test("英文手机 300px 显示长模型、思考档位、范围与发送，返�
   await button(page, "Stop answering").click();
 });
 
-test("真实 SDK 发送和重试使用新选的服务、模型和版本", async ({ page }) => {
+test("真实 SDK 发送使用所选思考强度，换服务重试时不沿用旧档位", async ({ page }) => {
   await m.prepareAgent(page, { config });
   await page.unroute("**/assets/runtime-*.js");
   await page.addInitScript((stream) => {
@@ -235,11 +235,14 @@ test("真实 SDK 发送和重试使用新选的服务、模型和版本", async 
   await picker(page).click();
   await search(page).fill("Beta flash");
   await search(page).press("Enter");
+  await effort(page).click();
+  await page.getByRole("menuitemradio", { name: "高", exact: true }).click();
+  await expect(effort(page)).toHaveText("高");
   await button(page, "发送").click();
   await expect(page.getByTestId("agent-answer")).toHaveAttribute("data-status", "complete");
   const [first] = await requests();
   expect(first!.providerId).toBe("p2");
-  expect(JSON.parse(first!.body)).toMatchObject({ model: "deepseek-flash" });
+  expect(JSON.parse(first!.body)).toMatchObject({ model: "deepseek-flash", thinking: { type: "enabled" }, reasoning_effort: "high" });
   await picker(page).click();
   await search(page).fill("Alpha pro");
   await search(page).press("Enter");
@@ -251,5 +254,8 @@ test("真实 SDK 发送和重试使用新选的服务、模型和版本", async 
   const [, second] = await requests();
   expect(second!.providerId).toBe("p1");
   expect(second!.revision).not.toBe(first!.revision);
-  expect(JSON.parse(second!.body)).toMatchObject({ model });
+  const body = JSON.parse(second!.body);
+  expect(body.model).toBe(model);
+  expect(body).not.toHaveProperty("thinking");
+  expect(body).not.toHaveProperty("reasoning_effort");
 });
