@@ -58,6 +58,14 @@
 - `ai_config_set` 每次只接受一种模型操作。`selection` 在同一事务中选中服务和模型，可选的 `effort` 只修改该模型。省略时恢复其上次选择。`favorite` 只改变收藏。两者都带服务 ID、版本和已配置的模型 ID。配置内容不变时保留版本，实际变更时换新。跨窗口沿用 `chimera-preferences` 通知。
 - 思考档位按实际地址、接口和模型确定。默认档不强加参数，未知模型或不再支持的档位回退到默认。选择器和发送逻辑共用[同一份能力表](../app/ui/src/agent/effort.ts)。协议依据包括 [DeepSeek 思考模式](https://api-docs.deepseek.com/guides/thinking_mode/)、[OpenAI 推理与工具调用](https://developers.openai.com/api/docs/guides/reasoning)和 [Anthropic effort](https://platform.claude.com/docs/en/build-with-claude/effort)。多步查书按接口要求传回本轮必要的推理字段，界面和会话历史不展示内部推理过程。
 
+| 发送接口 | 设置思考档位时检查的字段 |
+|---|---|
+| Chat Completions | 依服务使用 `reasoning_effort`、`thinking.type` 或 `enable_thinking`。[OpenRouter](https://openrouter.ai/docs/guides/best-practices/reasoning-tokens) 使用 `reasoning.effort`。保留当前工具轮次需要的 `reasoning_content`、`reasoning_details` 或[签名](https://ai.google.dev/gemini-api/docs/openai) |
+| Responses | `reasoning.effort`。保留 `store: false`，按服务处理加密块、[推理正文](https://api-docs.deepseek.com/guides/responses_api/)或摘要 |
+| Messages | 依模型使用 `output_config.effort` 与 `thinking.type`。后续工具轮次保留所需的思考块和签名 |
+
+即使选择默认档，服务也可能发回下一步所需的推理信息。只在一次提问内续传，切换模型、重试或继续对话时重新创建运行时。新增模型时须检查[实际请求样本](../app/ui/tests/agent/effort.spec.ts)，覆盖首次提问和工具返回后的后续请求。
+
 ### 3.2 获取列表与测通
 
 问答启用后，用户可任选已保存的服务操作，不改变当前提问目标。两条命令都校验服务 ID 与版本，复用鉴权、地址限制、请求上限和撤销机制。不会随启动、打开设置、保存 Key 或切换模型自动执行。
@@ -222,6 +230,17 @@ M4、M5、L1 与发布门控已修复。H4-A、H4-B、M1、M3、M6 的主要路�
 macOS 实书复验在 1871×1039 窗口、深色、140% 缩放下依次点击引用 1、2、1、2。前台原尺寸测量本进程窗口，4/4 个落点均保持可读。轮廓约 0.73 秒后开始淡出，约 2.35 秒后移除，3.05 秒后继续向上滚动 450 像素。从跳转后 200 ms 到下次点击前 20 ms，362/362 次实际窗口采样均有正文与高亮。只留计数，不保存书页图像。
 
 合入 `88c9534` 后，`pnpm lint`、`pnpm typecheck` 通过。`pnpm test` 通过 468 项单元测试（UI 461、bridge 7）和 652 项浏览器测试（UI 588、bridge 64，含 30 项引用测试），0 失败，按配置跳过 6 项截图。按[调试包构建步骤](RELEASE_V2.md#macos-本机打包和启动)生成 macOS 调试包，独立标识和文件关联检查 5/5 通过。
+
+### 多模型与思考强度（2026-12-27）
+
+- 独立复核了主窗口与 macOS 设置窗口的新增命令、Rust 分派、凭据绑定、版本检查与正文授权，未发现阻塞项。书页仍无问答 IPC。测试一个已保存但未选用的模型不改变当前提问目标。
+- 默认档位下，DeepSeek Responses、百炼 Responses 和 OpenRouter Chat 返回的部分推理字段在工具循环中丢失。修正前 3 组四轮查书场景均失败。修正后只续传本轮服务实际返回的必要字段，在 Chromium 和 WebKit 上 6/6 通过。输入区切换到另一服务的高档模型后，实际 SDK 请求包含该模型和高档参数。切回原服务重试，未沿用前一服务的参数。
+- 旧库验收使用临时数据库。新版 CLI 对 009、010 均可只读列出书库，原版本号和服务选择不变。旧版 CLI 能读 009，打开 010 时按预期拒绝。存储测试另行验证 009 读写升级、并发编辑冲突和事务回滚。
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。`cargo test --workspace` 通过 670 项，0 失败，按配置忽略 5 项，含 15 项获取列表与测试模型的检查。IPC 三份类型契约与 12 项 Node 测试通过。
+- 合入最终能力表后，手机用例误用 Chat 测试需 Responses 的档位，选区用例在书页异步上报前移走了焦点。修正接口，并在选中、切服务、改档位后分别检查已附加的选区，再核对实际提问内容。
+- `pnpm lint` 检查 212 个文件，0 警告、0 错误。`pnpm typecheck` 两包通过。`pnpm test` 单元测试 515 项（UI 508、bridge 7），浏览器测试 772 项（UI 708、bridge 64）通过，0 失败，6 项截图按配置跳过。浏览器测试包含选择器 14 项、服务设置 18 项、思考档位请求 88 项。`node tests/agent/size.mjs` 确认 SDK 和 Zod 仍按需加载。
+- `CHIMERA_SMOKE=1` 的 macOS WebView 检查通过。书页不能使用 IPC 或跨书取资源，同书资源可读，外部导航受阻，重载后旧授权失效。未指定基准书。
+- 按[调试包构建步骤](RELEASE_V2.md#macos-本机打包和启动)指定独立的 `CARGO_TARGET_DIR=target/phase-5-models`（相对仓库根目录）生成 macOS 应用。调试标识和文件关联检查 5/5 通过。已有桌面实例在运行，未启动第二个常规宿主，未复跑 11 个预设的桌面联调和双状态书页网络计量。本轮模型验证使用模拟 IPC 与本地回环服务，未连接真实账号。
 
 ## 9. 验收
 
