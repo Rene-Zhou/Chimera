@@ -66,7 +66,7 @@ export function ContentFrame({ tab, active, lang }: { tab: Tab; active: boolean;
   }, [tab.nav]);
   const failed = useCallback((c: Candidate, cancel = false) => {
     if (pending.current !== c.hit) return;
-    if (cancel || c.retry) {
+    if (cancel || c.retry || !c.hit.current) {
       pending.current = null;
       c.hit.finish(cancel ? null : false);
       setFrames(f => {
@@ -192,6 +192,7 @@ function PageFrame({ slot, tab, active, lang, current, visible, show, discard, r
     const conn = new FrameConnection(iframe, { tabId: id, bookId, session }, (message, binding) => {
       if (checking) {
         const { hit } = checking;
+        if (!hit.current) return onDeadline();
         if (message.type === "ready") {
           const { path, query } = message.payload;
           if (ready || path !== hit.locator.path || !savedLocator({ book: bookId, path }) ||
@@ -204,7 +205,9 @@ function PageFrame({ slot, tab, active, lang, current, visible, show, discard, r
           return;
         }
         if (!ready || message.type !== "revealResult" || message.payload.requestId !== reveal) return;
-        if (!message.payload.found || message.payload.resolvedBy === "none") return onDeadline();
+        // agent_cite 同时携带 quote 和 progress；按进度滚动成功不代表书页存在该引文。
+        const { found, resolvedBy } = message.payload;
+        if (!found || resolvedBy === "none" || (hit.requireQuote && resolvedBy !== "quote")) return onDeadline();
         if (!hit.finish(true)) {
           conn.close();
           clearTimeout(timer);
@@ -269,7 +272,10 @@ function PageFrame({ slot, tab, active, lang, current, visible, show, discard, r
     const conn = connection.current;
     if (!active || !current || !conn) return;
     conn.stageHit = stage;
-    return () => { delete conn.stageHit; };
+    return () => {
+      conn.cancelHit();
+      delete conn.stageHit;
+    };
   }, [active, current, stage, nav]);
 
   return (

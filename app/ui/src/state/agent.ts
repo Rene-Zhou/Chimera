@@ -117,7 +117,7 @@ export interface AgentShell {
 
 const wideShell: AgentShell = {
   async openCitation(locator, newTab) {
-    await openLocator(locator, { newTab, highlight: true });
+    await openLocator(locator, { newTab, highlight: true, requireQuote: true });
   },
   async openBook(book) {
     const entry = useLibrary.getState().books.find((b) => b.book === book);

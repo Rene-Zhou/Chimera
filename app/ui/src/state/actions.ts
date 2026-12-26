@@ -478,6 +478,8 @@ export type OpenTarget = PageAddress & {
   newTab?: boolean;
   /** 宽屏阅读器点击引用或搜索结果，跨文档时先在独立 iframe 中确认定位。 */
   prepareHit?: boolean;
+  /** 问答的跨页引用只有实际命中引文时才能接管正文。 */
+  requireQuote?: boolean;
   /** 搜索命中仍属于本次查询和来源标签。 */
   valid?: () => boolean;
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
@@ -524,6 +526,13 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   if (!tab || tab.closing) return null;
   const s = sessionOf(tab);
   if (!s) return null;
+  // 在异步解析前绑定来源。目录、书签和历史即使指向同页同锚点，也取代尚未完成的引用。
+  const origin = connections.get(tab.id);
+  const source = !target.newTab && origin instanceof FrameConnection ? origin : null;
+  const latest = source?.beginNavigation();
+  const preparing = source && target.prepareHit && target.reveal?.locator.quote && !target.historyDirection;
+  const stage = preparing ? source.stageHit : undefined;
+  if (preparing && (!stage || !isActiveTab(tab.id))) return null;
   // 前进、后退的目标来自本标签历史。并行取回当前位置与解析目标，慢页沿用最近上报的位置。
   const leaving = target.historyDirection ? capturePosition(tab, 24) : null;
   const exact = Boolean(target.reveal && !target.historyDirection);
@@ -531,6 +540,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   const navigationCurrent = () => {
     const current = tabById(tab.id);
     return current?.session === tab.session && current.nav === tab.nav && current.fragment === tab.fragment && !current.closing &&
+      (!preparing || (latest?.() === true && isActiveTab(tab.id) && connections.get(tab.id) === source && source.stageHit === stage)) &&
       (!target.valid || target.valid()) && (!target.binding || bindingCurrent(target.binding) !== null);
   };
   if (!navigationCurrent()) return null;
@@ -594,21 +604,17 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
     return tabById(tab.id);
   };
   // 跨页引用在原连接存活期间试载。失败不写入历史，来源导航或重新加载后拒绝迟到的结果。
-  if (target.prepareHit && exact && highlight && locator.quote && conn instanceof FrameConnection && conn.stageHit) {
-    const generation = conn.currentGeneration;
-    const stage = conn.stageHit;
+  if (stage && highlight) {
     return new Promise(resolve => {
       stage(new StagedHit(url, locator, (found) => {
-        const valid = navigationCurrent() && connections.get(tab.id) === conn &&
-          !conn.isClosed && conn.currentGeneration === generation;
-        if (!found || !valid) {
-          if (valid && found === false) notify(i18n.t("errors.page.default"));
+        if (!found) {
+          if (found === false) notify(i18n.t("errors.page.default"));
           resolve(null);
           return false;
         }
         resolve(commit(true));
         return true;
-      }));
+      }, target.requireQuote, navigationCurrent));
     });
   }
   return commit(false);

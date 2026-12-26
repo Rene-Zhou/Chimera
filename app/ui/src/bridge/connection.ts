@@ -53,19 +53,41 @@ export class StagedHit {
     readonly url: string,
     readonly locator: PageLocator,
     private complete: ((found: boolean | null) => boolean) | null,
+    readonly requireQuote = false,
+    private valid: (() => boolean) | null = () => true,
   ) {}
+
+  /** 来源标签和点击仍有效时才允许重试或提交。 */
+  get current(): boolean {
+    return this.valid?.() ?? false;
+  }
 
   /** null 表示取消。一次性结算并释放来源连接，避免跨页持有已卸载的 iframe。 */
   finish(found: boolean | null): boolean {
     const done = this.complete;
-    this.complete = null;
-    return done?.(found) ?? false;
+    const result = found !== null && this.current ? found : null;
+    this.complete = this.valid = null;
+    return done?.(result) ?? false;
   }
 }
 
 export class FrameConnection {
   /** 由可见书页提供，使用同一标签的独立 sandbox 试载目标。 */
   stageHit?: (hit: StagedHit) => void;
+
+  private navigation = 0;
+
+  /** 每次标签内导航都让此前的试载失效，包括不改变文档或锚点的操作。 */
+  beginNavigation(): () => boolean {
+    const navigation = ++this.navigation;
+    const generation = this.generation;
+    return () => !this.closed && this.navigation === navigation && this.generation === generation;
+  }
+
+  /** 切到后台后再激活也不能恢复此前的试载。 */
+  cancelHit() {
+    this.navigation++;
+  }
 
   private port: MessagePort | null = null;
   private generation = 0;

@@ -1,23 +1,31 @@
 import { expect, test, type Page } from "@playwright/test";
-import { BOOKS, openToc, setup } from "./harness";
+import { BOOKS, MOD, openToc, setup } from "./harness";
 import { finish, prepareAgent, SIGNAL, waitForRun } from "./agentMock";
 
 // 独立进程，避免与 webkit-other 的其他文件累计到 macOS WebKit 的第 64 个上下文。
 test.use({ launchOptions: { timeout: 60_000 } });
 
-const citations = ["北港", "南港"].map((place, i) => ({
-  number: i + 1,
-  title: "航行手册",
-  section_path: [place, "航行手册"],
-  locator: {
-    book: SIGNAL, path: `/port-${i}/manual.htm`,
-    quote: { exact: `${place}水道的通行规则。${"涨潮前检查航标，按顺序通过船闸。".repeat(9)}` },
-  },
-}));
+const rows = '<tr><td bgcolor="white">沿岸记录</td><td>等候通行</td></tr>'.repeat(360);
+const records = "沿岸记录 等候通行 ".repeat(360);
+const citations = ["北港", "南港"].map((place, i) => {
+  const title = "航行手册";
+  const exact = `${place}水道的通行规则。${"涨潮前检查航标，按顺序通过船闸。".repeat(9)}`;
+  // 与 agent_cite 一致，折叠空白后按 Unicode 字符计算位置，保留两侧各 32 个字符。
+  const before = [...(title + " " + records)];
+  const after = [...(" " + records.trimEnd())];
+  return {
+    number: i + 1, title,
+    section_path: [place, title],
+    locator: {
+      book: SIGNAL, path: `/port-${i}/manual.htm`,
+      progress: Math.fround(before.length / (before.length + [...exact].length + after.length)),
+      quote: { prefix: before.slice(-32).join(""), exact, suffix: after.slice(0, 32).join("") },
+    },
+  };
+});
 
 const extra = BOOKS[0]!.extra;
 test.beforeEach(async ({ page }) => {
-  const rows = '<tr><td bgcolor="white">沿岸记录</td><td>等候通行</td></tr>'.repeat(360);
   for (const { title, locator } of citations) {
     extra[locator.path] = `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>
       <h1>${title}</h1><table>${rows}</table><p>${locator.quote.exact}</p><table>${rows}</table></body></html>`;
@@ -119,18 +127,69 @@ test("备用文档重连超时只重载目标，旧页仍可读", async ({ page 
   await checkPage(page, 0);
 });
 
-test("目标地址正确但正文为空，真实 bridge 握手不能替代定位成功", async ({ page }) => {
-  await card(page, 0).click();
-  await checkPage(page, 0);
-  extra[citations[1]!.locator.path] = "<html><head></head><body></body></html>";
-  await marker(page, 1).click();
-  await expect(page.getByText("无法打开这个页面。")).toBeVisible();
-  await checkPage(page, 0);
+for (const [kind, body] of [["为空", ""], ["不含引文", "<p>此页记录气象数据。</p>".repeat(240)]] as const) {
+  test(`目标地址正确但正文${kind}，进度兜底不能替代引文命中`, async ({ page }) => {
+    await card(page, 0).click();
+    await checkPage(page, 0);
+    extra[citations[1]!.locator.path] = `<html><head><meta charset="utf-8"></head><body>${body}</body></html>`;
+    let attempts = 0;
+    page.on("request", r => { if (r.url().endsWith("/port-1/manual.htm")) attempts++; });
+    await marker(page, 1).click();
+    await expect(page.getByText("无法打开这个页面。")).toBeVisible();
+    expect(attempts).toBe(2);
+    await checkPage(page, 0);
+  });
+}
+
+for (const missing of [false, true]) {
+  test(`旧引用迟到且${missing ? "定位失败" : "定位成功"}，保留新的同页定位和历史`, async ({ page }) => {
+    await marker(page, 0).click();
+    await checkPage(page, 0);
+    if (missing) extra[citations[1]!.locator.path] = "<html><head></head><body><p>Unrelated</p></body></html>";
+    let attempts = 0;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    await page.route("**/port-1/manual.htm", async route => {
+      attempts++;
+      await gate;
+      await route.fallback();
+    });
+    const loading = page.waitForRequest("**/port-1/manual.htm");
+    await card(page, 1).click();
+    try {
+      await loading;
+      await checkPage(page, 0);
+      await shown(page).contentFrame().locator("body").evaluate(() => window.scrollTo(0, 0));
+      await card(page, 0).click();
+      await checkPage(page, 0);
+    } finally {
+      release();
+    }
+    await expect(page.locator(".doc iframe")).toHaveCount(1);
+    await checkPage(page, 0);
+    expect(attempts).toBe(1);
+    await expect(page.getByText("无法打开这个页面。")).toHaveCount(0);
+    await page.getByRole("button", { name: "后退", exact: true }).click();
+    await expect(shown(page).contentFrame().locator("h1")).toHaveText("Signal Station");
+  });
+}
+
+test("同一阅读器的普通搜索仍可按结构路径定位", async ({ page }) => {
+  const original = extra["/many.htm"]!;
+  extra["/many.htm"] = original.replaceAll("brass shutter", "bronze panel");
+  try {
+    await page.getByRole("button", { name: "搜索", exact: true }).click();
+    await page.getByPlaceholder("搜索全文").fill("brass shutter");
+    await page.getByRole("button", { name: "Many shutters 第 2 处命中" }).click();
+    const hit = shown(page).contentFrame().locator("p[data-chimera-flash]");
+    await expect(hit).toContainText("second bronze panel");
+    await expect(hit).toBeInViewport();
+  } finally {
+    extra["/many.htm"] = original;
+  }
 });
 
-test("上一条引用的迟到响应不会覆盖更近的同页定位或污染历史", async ({ page }) => {
-  await marker(page, 0).click();
-  await checkPage(page, 0);
+async function holdSouth(page: Page) {
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/port-1/manual.htm", async route => {
@@ -139,17 +198,132 @@ test("上一条引用的迟到响应不会覆盖更近的同页定位或污染�
   });
   const loading = page.waitForRequest("**/port-1/manual.htm");
   await card(page, 1).click();
+  await loading;
+  return release;
+}
+
+test("目录重新打开无锚点的当前页时取消更早的跨页引用", async ({ page }) => {
+  await marker(page, 0).click();
+  await checkPage(page, 0);
+  const release = await holdSouth(page);
+  const heading = shown(page).contentFrame().locator("h1");
   try {
-    await loading;
-    await checkPage(page, 0);
-    await shown(page).contentFrame().locator("body").evaluate(() => window.scrollTo(0, 0));
-    await card(page, 0).click();
-    await checkPage(page, 0);
+    await openToc(page, null, "北港");
+    await expect(heading).toBeInViewport();
   } finally {
     release();
   }
   await expect(page.locator(".doc iframe")).toHaveCount(1);
-  await checkPage(page, 0);
+  await expect(heading).toBeInViewport();
   await page.getByRole("button", { name: "后退", exact: true }).click();
-  await expect(shown(page).contentFrame().locator("h1")).toHaveText("Signal Station");
+  await expect(heading).toHaveText("Signal Station");
+});
+
+async function twoTabs(page: Page) {
+  await openToc(page, "Signal Station", "Beacon", [MOD]);
+  await expect(shown(page).contentFrame().locator("h1")).toHaveText("Beacon");
+  await page.getByRole("tab", { name: /Signal Station/ }).click();
+  await card(page, 0).click();
+  await checkPage(page, 0);
+}
+
+function holdResolution(page: Page) {
+  return page.evaluateHandle(() => {
+    const invoke = window.chimeraInvoke!;
+    let release!: () => void, started = false;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    window.chimeraInvoke = async (command, args) => {
+      const result = await invoke(command, args);
+      if (command === "resolve_page_target") {
+        started = true;
+        await gate;
+      }
+      return result;
+    };
+    return { started: () => started, release };
+  });
+}
+
+test("引用目标解析期间切换标签，迟到的解析不会在后台打开空页", async ({ page }) => {
+  await twoTabs(page);
+  const held = await holdResolution(page);
+  let attempts = 0;
+  await page.route("**/port-1/manual.htm", route => {
+    attempts++;
+    return route.fulfill({ contentType: "text/html", body: "" });
+  });
+  await marker(page, 1).click();
+  try {
+    await expect.poll(() => held.evaluate(h => h.started())).toBe(true);
+    await page.getByRole("tab", { name: /Beacon/ }).click();
+    await expect(shown(page).contentFrame().locator("h1")).toHaveText("Beacon");
+  } finally {
+    await held.evaluate(h => h.release());
+    await held.dispose();
+  }
+  // 越过离页位置采集期限和普通无桥页面的 load 兜底。
+  await page.waitForTimeout(650);
+  await page.getByRole("tab", { name: /航行手册/ }).click();
+  expect(attempts).toBe(0);
+  await checkPage(page, 0);
+});
+
+test("试载时切走又切回，旧引用不会因来源重新激活而接管正文", async ({ page }) => {
+  await twoTabs(page);
+  const release = await holdSouth(page);
+  try {
+    await page.getByRole("tab", { name: /Beacon/ }).click();
+    await expect(shown(page).contentFrame().locator("h1")).toHaveText("Beacon");
+    await page.getByRole("tab", { name: /航行手册/ }).click();
+    await checkPage(page, 0);
+  } finally {
+    release();
+  }
+  await expect(page.locator(".doc iframe")).toHaveCount(2);
+  await checkPage(page, 0);
+});
+
+test("目标解析期间来源重载，同地址的新文档不接收旧引用", async ({ page }) => {
+  await marker(page, 0).click();
+  await checkPage(page, 0);
+  const held = await holdResolution(page);
+  let attempts = 0;
+  page.on("request", r => { if (r.url().endsWith("/port-1/manual.htm")) attempts++; });
+  await card(page, 1).click();
+  try {
+    await expect.poll(() => held.evaluate(h => h.started())).toBe(true);
+    const reload = page.waitForEvent("framenavigated", f => f.url().endsWith("/port-0/manual.htm"));
+    await shown(page).contentFrame().locator("body").evaluate(() => location.reload());
+    await reload;
+    // WebKit 重载可保留先前滚动位置，等新文档的配色回执生效。
+    await expect(shown(page).contentFrame().locator("td").first()).toHaveCSS("background-color", "rgb(0, 0, 0)");
+  } finally {
+    await held.evaluate(h => h.release());
+    await held.dispose();
+  }
+  await page.waitForTimeout(300);
+  expect(attempts).toBe(0);
+  await marker(page, 0).click();
+  await checkPage(page, 0);
+});
+
+test("同页书签取消试载中的引用，后退仍回到离开前的引文", async ({ page }) => {
+  await openToc(page, null, "北港");
+  await expect(shown(page).contentFrame().locator("h1")).toHaveText("航行手册");
+  await page.getByRole("button", { name: "添加书签", exact: true }).click();
+  await expect(page.getByRole("button", { name: "移除书签", exact: true })).toBeVisible();
+  await marker(page, 0).click();
+  await checkPage(page, 0);
+  const release = await holdSouth(page);
+  try {
+    await page.getByRole("button", { name: "书签", exact: true }).click();
+    await page.locator("li.bm").getByRole("button", { name: "航行手册" }).click();
+    await expect(shown(page).contentFrame().locator("h1")).toBeInViewport();
+  } finally {
+    release();
+  }
+  await expect(page.locator(".doc iframe")).toHaveCount(1);
+  await page.getByRole("button", { name: "后退", exact: true }).click();
+  await expect(shown(page).contentFrame().locator("p")).toBeInViewport();
+  await expect(shown(page).contentFrame().locator("p")).toHaveText(citations[0]!.locator.quote.exact);
 });
