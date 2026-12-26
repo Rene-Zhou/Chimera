@@ -13,15 +13,15 @@ const provider = { id, name: "Demo", baseUrl: "https://example.org/v1", host: "e
 const summary = { id: "chat", title, scope: { type: "book", book }, created_at: 10, updated_at: 11 } as const;
 
 export const agentWire = {
-  config: { schema_version: 1, enabled: true, confirmBeforeSend: false, activeProvider: id, providers: [provider] },
-  patch: { activeProvider: null, confirmBeforeSend: true },
+  config: { schema_version: 1, enabled: true, activeProvider: id, providers: [provider] },
+  patch: { activeProvider: null, enabled: false },
   search: { scope, job: "search" },
   check: { scope, books: [book] },
   grantOpen: { scope, books: [book], epoch: "generation" },
   grant: { grant: "round", allowed: [book] },
   list: { epoch: "generation", items: [summary] },
   create: { epoch: "generation", title, scope: summary.scope },
-  fetch: { grant: "round", books: [book], confirmation: "not_required", requestId, providerId: id, revision:provider.revision, endpoint: "messages", body: '{"model":"sample"}' },
+  fetch: { grant: "round", books: [book], requestId, providerId: id, revision:provider.revision, endpoint: "messages", body: '{"model":"sample"}' },
   head: { status: 200, headers: { "content-type": "text/event-stream" }, host: provider.host },
   chunk: { data: "5Lit", done: false },
   read: { scope, book, path, fragment: "intro", offset: 1, maxChars: 2 },
@@ -33,7 +33,7 @@ export const agentWire = {
     "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
     "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
     "request_too_large", "response_too_large", "request_expired", "provider_changed",
-    "confirmation_required", "credential_pending", "history_cleared", "not_delivered",
+    "credential_pending", "history_cleared", "not_delivered",
   ] as const).map(code => ({code})),
 } satisfies {
   config: AgentCommands["ai_config_get"]["result"];

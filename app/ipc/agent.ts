@@ -20,7 +20,7 @@ const agentErrorCodes = [
   "ai_disabled", "provider_not_configured", "endpoint_denied", "credential_missing",
   "credential_unavailable", "network_error", "tls_error", "timeout", "stream_error",
   "request_too_large", "response_too_large", "request_expired", "provider_changed",
-  "confirmation_required", "credential_pending", "history_cleared", "not_delivered",
+  "credential_pending", "history_cleared", "not_delivered",
 ] as const;
 export type AgentErrorCode = CommandErrorCode | typeof agentErrorCodes[number];
 export interface AgentCommandError { code: AgentErrorCode }
@@ -63,15 +63,13 @@ export interface AiConfig {
   /** 默认 false。为 false 时 ai_fetch_start 一律返回 ai_disabled。 */
   enabled: boolean;
   activeProvider: ProviderId | null;
-  /** 默认 false。 */
-  confirmBeforeSend: boolean;
   providers: Provider[];
 }
 
 export interface AiFetchStart {
   requestId: AiRequestId;
   providerId: ProviderId;
-  /** 用户确认去向时的 Provider.revision。Rust 在读取 Key 和联网前核对，不符返回 provider_changed。 */
+  /** 本轮提问开始时的 Provider.revision。Rust 在读取 Key 和联网前核对，不符返回 provider_changed。 */
   revision: string;
   /** 须与已保存配置一致，否则 endpoint_denied。 */
   endpoint: AiEndpoint;
@@ -81,11 +79,6 @@ export interface AiFetchStart {
   grant: AgentGrantId;
   /** body 中全部书籍原文的来源，含历史回答的来源。撤销任何一本都不得发送。 */
   books: BookId[];
-  /**
-   * confirmed：用户已在确认框中同意本次内容。none_new：没有新片段。not_required：有新片段，前端认为无需确认。
-   * Rust 发送前读取当前 confirmBeforeSend，开启时拒绝 not_required，返回 confirmation_required，不联网。
-   */
-  confirmation: "confirmed" | "none_new" | "not_required";
 }
 
 /** 不透明，只在当前进程内有效。 */
@@ -184,7 +177,7 @@ export interface AgentCommands {
   ai_config_get: { args: undefined; result: AiConfig };
   /** 至少一个字段。启用时不检查 Key，发送时再检查。 */
   ai_config_set: {
-    args: { patch: { enabled?: boolean; activeProvider?: ProviderId | null; confirmBeforeSend?: boolean } };
+    args: { patch: { enabled?: boolean; activeProvider?: ProviderId | null } };
     result: AiConfig;
   };
   /** 省略 id 为新建。更改 baseUrl 的 scheme、host 或 port 时，先删除已存 Key，再保存新配置。 */
@@ -213,7 +206,7 @@ export interface AgentCommands {
    * epoch 为提问开始时已知的历史代次，不符返回 history_cleared。清空历史使全部授权失效并取消活动请求。 */
   agent_grant_open: { args: { scope: AgentScope; books: BookId[]; epoch: HistoryEpoch }; result: AgentGrant };
   /** 全部书仍在范围内才成功，否则返回 not_found 或 session_closed。
-   * 只用于在弹出确认框前尽早失败，不能代替 ai_fetch_start 的复核。 */
+   * 用于尽早发现来源已失效，ai_fetch_start 仍会复核。 */
   agent_scope_check: { args: { scope: AgentScope; books: BookId[] }; result: null };
   agent_toc: { args: { scope: AgentScope; book: BookId }; result: Sitemap };
   agent_read: { args: { request: AgentReadInput }; result: AgentPage };

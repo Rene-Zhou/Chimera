@@ -184,14 +184,6 @@ export interface PageTarget {
   exists: boolean;
 }
 
-export interface ImportReport {
-  books: number;
-  bookmarks: number;
-  positions: number;
-  settings: boolean;
-  skipped: string[];
-}
-
 export type OpenRequest =
   | { type: "file"; path: string }
   | { type: "locator"; locator: Locator }
@@ -206,7 +198,7 @@ export interface ExternalConfirmation {
 
 export interface Commands {
   /** 仅桌面壳调用。窗口操作不接受 URL、脚本或目标窗口标识。 */
-  desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "agent" | "keys" | "close" | "import" }; result: null };
+  desktop_window: { args: { action: "drag" | "zoom" | "general" | "appearance" | "agent" | "keys" | "close" }; result: null };
   pick_book: { args: undefined; result: string | null };
   /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。
    * 按 ID 打开时传 expectedBook，位置失效回退默认页时也须保留。文件或 locator.book
@@ -260,8 +252,6 @@ export interface Commands {
   settings_get: { args: undefined; result: JsonObject };
   /** 按顶层键合并。macOS 主窗口和设置窗口对 reading.defaults 仅提交有改动的子字段。 */
   settings_merge: { args: { patch: JsonObject }; result: null };
-  /** 仅由主界面的用户操作触发。禁止把 bridge 消息映射到此命令。 */
-  import_v1: { args: { directory?: string }; result: ImportReport };
   /** 规范化来源标签请求的外链，并生成一次性凭证。 */
   prepare_external_link: { args: { session: SessionId; url: string }; result: ExternalConfirmation };
   /** 由原生对话框显示规范化地址。用户明确选择打开且凭证仍有效时才交给系统。 */

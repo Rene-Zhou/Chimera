@@ -2,7 +2,6 @@
   "config": {
     "schema_version": 1,
     "enabled": true,
-    "confirmBeforeSend": false,
     "activeProvider": "provider",
     "providers": [
       {
@@ -22,7 +21,7 @@
   },
   "patch": {
     "activeProvider": null,
-    "confirmBeforeSend": true
+    "enabled": false
   },
   "search": {
     "scope": {
@@ -84,7 +83,6 @@
     "books": [
       "0000000000000000000000000000000000000000000000000000000000000000"
     ],
-    "confirmation": "not_required",
     "requestId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
     "providerId": "provider",
     "revision": "version",
@@ -207,9 +205,6 @@
     },
     {
       "code": "provider_changed"
-    },
-    {
-      "code": "confirmation_required"
     },
     {
       "code": "credential_pending"
