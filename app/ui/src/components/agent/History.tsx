@@ -28,7 +28,6 @@ export function History() {
       <ul className="convs" aria-label={t("agent.history.title")}>
         {list.items.map((c) => <Row key={c.id} item={c} />)}
       </ul>
-      {list.items.length > 0 && <p className="hint">{t("agent.history.local")}</p>}
     </div>
   );
 }

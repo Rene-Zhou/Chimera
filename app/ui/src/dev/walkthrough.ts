@@ -6,7 +6,6 @@
  */
 import { entryPath } from "../lib/paths";
 import type { Locator } from "../../../bridge/protocol";
-import { closeV1Import } from "../reader/v1Import";
 import { openLocator } from "../state/openHit";
 import { invokeCommand } from "../ipc/client";
 import { registerReaderHooks } from "../state/readerHooks";
@@ -90,7 +89,6 @@ export async function runWalkthrough() {
   try {
     const t0 = performance.now();
     const tab0 = await until("first page ready", () => { const t = activeTab(); return t?.ready ? t : null; }, 60_000);
-    closeV1Import(); // 隔离的空状态目录会触发首次启动引导，走查不导入真实数据。
     log(`1 打开书：标签就绪 ${Math.round(performance.now() - t0)}ms，标题非空=${tab0.title.length > 0}`);
     const toc = await until("toc", () => { const d = useBooks.getState().data[tab0.bookId]?.toc; return d?.status === "ready" ? d.value : null; });
     log(`2 目录：${toc.nodes.length} 项，顶层 ${toc.roots.length} 项`);

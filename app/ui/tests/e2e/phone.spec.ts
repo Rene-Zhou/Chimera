@@ -1628,7 +1628,7 @@ test.describe("平台判断不按屏宽", () => {
   test("Android 手机空书库首次启动：不询问、不探测 v1 导入，设置中也没有入口", async ({ page }) => {
     await page.setViewportSize({ width: 412, height: 915 });
     await pretendAndroid(page);
-    const h = await setup(page, { open: false, emptyLibrary: true, v1: "ok" });
+    const h = await setup(page, { open: false, emptyLibrary: true });
     await onTop(page, "library");
     await expect(screen(page, "library").getByText("书库是空的")).toBeVisible();
     await page.waitForTimeout(300);
@@ -1643,7 +1643,7 @@ test.describe("平台判断不按屏宽", () => {
   test("iPad 宽屏外壳：不询问、不探测 v1 导入，设置中也没有入口", async ({ page }) => {
     await page.setViewportSize({ width: 1180, height: 820 });
     await pretendIpad(page);
-    const h = await setup(page, { open: false, emptyLibrary: true, v1: "ok" });
+    const h = await setup(page, { open: false, emptyLibrary: true });
     await expect(page.getByTestId("app")).toBeVisible();
     await page.waitForTimeout(300);
     await expect(page.getByTestId("v1-import")).toHaveCount(0);
@@ -1653,16 +1653,15 @@ test.describe("平台判断不按屏宽", () => {
     await expect(page.getByTestId("settings").getByText("从 Chimera v1 导入")).toHaveCount(0);
   });
 
-  test("窄桌面 macOS（640×480）仍是宽屏外壳并保留 v1 导入引导与设置入口", async ({ page }) => {
+  test("窄桌面 macOS（640×480）仍是宽屏外壳，没有 v1 导入引导与设置入口", async ({ page }) => {
     await page.setViewportSize({ width: 640, height: 480 });
     await pretendMac(page);
-    await setup(page, { open: false, emptyLibrary: true, v1: "ok" });
+    await setup(page, { open: false, emptyLibrary: true });
     await expect(page.getByTestId("app")).toBeVisible();
-    await expect(page.getByTestId("v1-import")).toBeVisible();
-    await page.getByTestId("v1-import").getByRole("button", { name: "暂不导入" }).click();
     await expect(page.getByTestId("v1-import")).toHaveCount(0);
     await page.getByRole("button", { name: "设置", exact: true }).click();
-    await expect(page.getByTestId("settings").getByText("从 Chimera v1 导入")).toBeVisible();
+    await expect(page.getByTestId("settings")).toBeVisible();
+    await expect(page.getByTestId("settings").getByText("从 Chimera v1 导入")).toHaveCount(0);
   });
 });
 

@@ -5,7 +5,7 @@
  * `appearance.mode`、`appearance.scheme`、`appearance.customSchemes`、`reading.pageScheme`、
  * `reading.defaults`（字体、字号、行高、行宽、优化排版；WP2.5 读取后经 `buildThemePayload()` 下发书页）、
  * `ui.language`、`toc.autoReveal`（C8 开关）、`layout.panels`、`reading.zoom`（书页缩放百分比）、
- * `session.tabs`（重启后恢复的标签，见 reader/restore.ts）、`onboarding.v1Import`（v1 导入引导的结果）、
+ * `session.tabs`（重启后恢复的标签，见 reader/restore.ts）、
  * `phone.recentPages`（手机外壳的最近页面记录，见 state/recent.ts）。
  * 读取时逐项校验，非法值回退默认值（设置库也可能含 v1 导入或旧版本写入的键）。
  *
@@ -65,8 +65,6 @@ export interface Settings {
   zoom: number;
   /** 上次关闭时打开的标签（重启后恢复）；null 表示没有记录。 */
   sessionTabs: SavedTabs | null;
-  /** v1 导入引导：`done` 已导入，`dismissed` 用户选择暂不导入，null 未询问。 */
-  v1Import: "done" | "dismissed" | null;
   /** 最近页面记录（手机外壳的“最近页面”，见 state/recent.ts）。 */
   recentPages: SavedRecentPage[];
 }
@@ -116,7 +114,6 @@ export const SETTING_KEYS = {
   panels: "layout.panels",
   zoom: "reading.zoom",
   sessionTabs: "session.tabs",
-  v1Import: "onboarding.v1Import",
   recentPages: "phone.recentPages",
 } as const satisfies Record<keyof Settings, string>;
 
@@ -133,7 +130,6 @@ export const defaultSettings: Settings = {
   panels: { leftOpen: true, leftWidth: 288, leftView: "toc", rightOpen: false, rightWidth: 360 },
   zoom: ZOOM_DEFAULT,
   sessionTabs: null,
-  v1Import: null,
   recentPages: [],
 };
 
@@ -231,8 +227,6 @@ export function parseSettings(raw: JsonObject): Settings {
   s.panels = parsePanels(raw[k.panels]);
   s.zoom = clampZoom(raw[k.zoom] ?? legacy.zoom);
   s.sessionTabs = parseSavedTabs(raw[k.sessionTabs]);
-  const v1 = raw[k.v1Import];
-  if (v1 === "done" || v1 === "dismissed") s.v1Import = v1;
   s.recentPages = parseRecentPages(raw[k.recentPages]);
   return s;
 }

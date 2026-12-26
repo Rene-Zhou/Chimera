@@ -318,9 +318,8 @@
   .phone .agent-scroll { padding: 0 calc(16px + var(--ph-safe-right)) 16px calc(16px + var(--ph-safe-left)); -webkit-overflow-scrolling: touch; }
   .phone .msg-u { margin: 14px 0 14px 40px; padding: 10px 14px; border: 0; border-radius: 18px 18px 6px 18px; background: var(--ch-accent); color: var(--ch-fg-on-accent); font-size: 16px; line-height: 1.55; }
   .phone .msg-u .c { font-size: 13px; color: inherit; opacity: .85; }
-  .phone .step, .phone .steps-more { font-size: 13px; }
+  .phone .step { font-size: 13px; }
   .phone .step .i { width: 14px; height: 14px; }
-  .phone .steps-more summary { min-height: 32px; }
   .phone .answer { font-size: 16px; }
   .phone .answer table { font-size: 15px; }
   .phone .cite-n { position: relative; min-width: 22px; height: 22px; padding: 0 5px; margin: 0 2px; border-radius: 5px; font-size: 12px; }
@@ -329,12 +328,6 @@
   .phone .card { padding: 12px 14px; border-radius: 14px; }
   .phone .card .h { font-size: 13px; }
   .phone .card .q { font-size: 15px; }
-  .phone .egress { font-size: 12px; }
-  .phone .egress button { min-height: 32px; margin: -7px 0; padding: 0 6px; }
-  .phone .egress-detail { font-size: 13px; border-radius: 14px; padding: 12px 14px; }
-  .phone .omitted, .phone .excerpts .fields { font-size: 12px; }
-  .phone .excerpts summary { padding: 8px 0; }
-  .phone .excerpts .x { font-size: 14px; }
   .phone .a-note { border-radius: 14px; padding: 12px 14px; font-size: 14px; }
   .phone .agent .btn { height: 40px; padding: 0 16px; border-radius: 12px; font-size: 15px; }
   .phone .agent .acts.quiet .btn { height: 36px; font-size: 14px; margin-left: -16px; }
@@ -356,7 +349,6 @@
   .phone .conv .ibtn { width: 44px; height: 44px; }
   .phone .conv .txt { height: 40px; font-size: 16px; }
   .phone .agent-empty h3 { font-size: 18px; }
-  .phone .agent-empty :is(p, li) { font-size: 15px; }
 
   .ph-chatback {
     position: absolute; z-index: 7; left: 50%; bottom: calc(var(--ph-safe-bottom) + var(--ph-bar-h) + 14px); transform: translateX(-50%);
@@ -368,8 +360,9 @@
   .ph-chatback[data-at-end="true"], .ph-reader[data-chrome="false"] .ph-chatback[data-at-end="true"] { bottom: calc(var(--ph-safe-bottom) + var(--ph-bar-h) + var(--ph-endnav-h) + 10px); }
   .phone[data-native] .ph-chatback { transition: none; }
 
-  /* 设置中的问答页与发送确认：触摸尺寸。 */
-  :root[data-shell="phone"] .dbody :is(.btn, .key-form .txt, .provider-form .txt), :root[data-shell="phone"] .send-confirm .btn { height: 44px; font-size: 16px; }
+  /* 设置中的问答页：触摸尺寸。 */
+  :root[data-shell="phone"] .dbody :is(.btn, .key-form .txt, .provider-form .txt) { height: 44px; font-size: 16px; }
+  :root[data-shell="phone"] .provider-form .seg button { height: 40px; font-size: 14px; }
   :root[data-shell="phone"] .dbody :is(.key-status, .provider) .btn { font-size: 15px; }
   :root[data-shell="phone"] .choices button { min-height: 48px; }
   :root[data-shell="phone"] .provider .ibtn { width: 44px; height: 44px; }

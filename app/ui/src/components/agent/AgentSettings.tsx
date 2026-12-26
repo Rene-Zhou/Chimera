@@ -1,5 +1,5 @@
 /**
- * 设置 › 问答与隐私（WP5.5，DESIGN §4.15）。主窗口对话框与 macOS 独立设置窗口共用，只调用
+ * 设置 › 问答（WP5.5，DESIGN §4.15）。主窗口对话框与 macOS 独立设置窗口共用，只调用
  * PREFERENCES_AGENT_COMMANDS 中的命令。
  */
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
@@ -8,7 +8,7 @@ import { ChevronLeft, ChevronRight, Plus, TriangleAlert } from "lucide-react";
 import type { AiEndpoint, Provider, ProviderInput } from "../../../../ipc/agent";
 import { clearConversations } from "../../state/agent";
 import { agentErrorCode, checkBaseUrl, isExposed, loadAiConfig, originChanged, patchAiConfig, removeProvider, saveProvider, useAiConfig } from "../../state/aiConfig";
-import { providerPresets, type ProviderPreset } from "../../state/agentRuntime";
+import { providerPresets } from "../../state/agentRuntime";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { Seg, Switch } from "../SettingsDialog";
@@ -19,7 +19,6 @@ import { destination } from "./parts";
 interface Draft {
   id?: string;
   input: ProviderInput;
-  preset?: ProviderPreset;
   before?: Provider;
 }
 
@@ -105,18 +104,9 @@ export function AgentSettings() {
             <span className="c">
               <Switch checked={config.enabled} label={t("agent.settings.enable")} onChange={(enabled) => void attempt(() => patchAiConfig({ enabled }))} />
             </span>
-            <span className="d">{t("agent.settings.enableHint")}</span>
-          </div>
-          <div className="set">
-            <span className="l">{t("agent.settings.confirm")}</span>
-            <span className="c">
-              <Switch checked={config.confirmBeforeSend} label={t("agent.settings.confirm")} onChange={(confirmBeforeSend) => void attempt(() => patchAiConfig({ confirmBeforeSend }))} />
-            </span>
-            <span className="d">{t("agent.settings.confirmHint")}</span>
           </div>
           <div className="set stack">
             <span className="l" id="ai-providers">{t("agent.settings.providers")}</span>
-            <span className="d">{t("agent.settings.providersHint")}</span>
             <div className="c">
               {error && !loadError && <p className="err" role="alert">{error}</p>}
               <ul className="providers" aria-labelledby="ai-providers">
@@ -162,7 +152,6 @@ function ClearConversations() {
           }}
         />
       </span>
-      <span className="d">{t("agent.settings.clearHint")}</span>
       {failed && <span className="d err" role="alert">{t("agent.settings.clearFailed")}</span>}
     </div>
   );
@@ -213,7 +202,7 @@ function Choose({ onBack, onPick }: { onBack: () => void; onPick: (draft: Draft)
       <ul className="choices">
         {providerPresets.map((p) => (
           <li key={p.id}>
-            <button onClick={() => onPick({ preset: p, input: { name: p.name, endpoint: p.endpoint, baseUrl: p.baseUrl, model: p.model, preset: p.id } })}>
+            <button onClick={() => onPick({ input: { name: p.name, endpoint: p.endpoint, baseUrl: p.baseUrl, model: p.model, preset: p.id } })}>
               <span className="t">{p.name}</span>
               <span className="p">{p.baseUrl}</span>
               <Icon icon={ChevronRight} size="sm" />
@@ -294,7 +283,7 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
   return (
     <form className="provider-form" onSubmit={(e) => void submit(e)} noValidate>
       <button type="button" className="ce-back" onClick={onBack}><Icon icon={ChevronLeft} size="sm" />{t("common.back")}</button>
-      <h3 ref={heading} tabIndex={-1}>{t(draft.id ? "agent.form.editTitle" : "agent.form.newTitle")}</h3>
+      <h3 ref={heading} tabIndex={-1}>{t(draft.id ? "agent.form.editTitle" : "agent.settings.add")}</h3>
       {field("name", 80)}
       <div className="pf">
         <span className="lb">{t("agent.form.endpoint")}</span>
@@ -310,8 +299,6 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
       {url === "public_http" && <p className="warn" role="status"><Icon icon={TriangleAlert} size="sm" />{t("agent.form.publicHttp")}</p>}
       {losesKey && <p className="warn" role="status" data-testid="loses-key"><Icon icon={TriangleAlert} size="sm" />{t("agent.form.losesKey")}</p>}
       {field("model", 200)}
-      {draft.preset?.keyUrl && <p className="hint">{t("agent.form.keyUrl")} <span className="url">{draft.preset.keyUrl}</span></p>}
-      {!draft.id && <p className="hint">{t("agent.form.next")}</p>}
       {error && <p className="err" role="alert">{error}</p>}
       <div className="ce-foot">
         <button type="button" className="btn" onClick={onBack}>{t("common.cancel")}</button>

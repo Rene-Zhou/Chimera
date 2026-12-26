@@ -19,7 +19,6 @@ import { restoreTabs, snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
 import { pageVarsFor, themePayloadFor } from "./theme";
 import { currentFragment, tocNodeFor } from "./tocSync";
-import { closeV1Import, maybePromptV1Import, runV1Import, useV1Import } from "./v1Import";
 import { clampZoom, stepZoom, zoomCss } from "./zoom";
 import { useLibrary } from "../state/library";
 
@@ -490,52 +489,6 @@ describe("旧设置迁移", () => {
     await flushSettings();
     const patch = ipc.calls.filter((c) => c.command === "settings_merge").pop()?.args as { patch: Record<string, unknown> };
     expect(patch.patch).toEqual({ "bookmarks.notes": { "3": "retry" }, "toc.expanded": null });
-  });
-});
-
-describe("v1 导入引导", () => {
-  it("刷新导入偏好后仍标记引导完成", async () => {
-    installIpc({
-      import_v1: () => ({ books: 0, bookmarks: 0, positions: 0, settings: true, skipped: [] }),
-      settings_get: () => ({ language: "en", fontSize: 19 }),
-      settings_merge: () => null,
-      library_list: () => ({ books: [] }),
-    });
-    await runV1Import();
-    expect(useSettings.getState()).toMatchObject({ v1Import: "done", language: "en", reading: { fontSize: 19 } });
-    expect(maybePromptV1Import(true)).toBe(false);
-  });
-  beforeEach(() => {
-    useSettings.setState({ v1Import: null });
-    useV1Import.setState({ open: false, phase: "ask", report: null, error: null, firstRun: false });
-    useLibrary.setState({ books: [], status: "ready" });
-  });
-  it("首次启动、书库为空且是 macOS 时询问；已决定或非 macOS 时不问", () => {
-    expect(maybePromptV1Import(false)).toBe(false);
-    expect(maybePromptV1Import(true)).toBe(true);
-    useV1Import.setState({ open: false });
-    useSettings.setState({ v1Import: "dismissed" });
-    expect(maybePromptV1Import(true)).toBe(false);
-  });
-  it("暂不导入记为 dismissed；导入成功记为 done 并刷新书库与书签；没有 v1 数据时说明", async () => {
-    const ipc = installIpc({
-      import_v1: () => ({ books: 1, bookmarks: 2, positions: 3, settings: false, skipped: [] }),
-      library_list: () => ({ schema_version: 1, books: [] }),
-      settings_merge: () => null,
-    });
-    maybePromptV1Import(true);
-    closeV1Import();
-    expect(useSettings.getState().v1Import).toBe("dismissed");
-    await runV1Import();
-    expect(useV1Import.getState()).toMatchObject({ phase: "done", report: { books: 1 } });
-    expect(useSettings.getState().v1Import).toBe("done");
-    expect(ipc.calls.map((c) => c.command)).toContain("library_list");
-    ipc.handlers.import_v1 = () => {
-      throw { code: "not_found" };
-    };
-    await runV1Import();
-    expect(useV1Import.getState().phase).toBe("missing");
-    await flush();
   });
 });
 

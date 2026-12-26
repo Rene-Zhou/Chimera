@@ -8,11 +8,11 @@
  * - 允许提问之前先取得 Rust 的历史代次，点击发送的同步时刻固定，此后授权与创建会话都用它，见 {@link prepareEpoch}。
  */
 import { create } from "zustand";
-import type { AgentRun, Answer, ContextItem, OutgoingRequest, StoredMessage } from "../agent/types";
+import type { AgentRun, Answer, ContextItem, StoredMessage } from "../agent/types";
 import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary, type HistoryEpoch } from "../../../ipc/agent";
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { agentErrorCode, activeProvider, confirmationNeeded, isExposed, loadAiConfig, refreshAiConfig, useAiConfig } from "./aiConfig";
+import { agentErrorCode, activeProvider, loadAiConfig, useAiConfig } from "./aiConfig";
 import { emptyAnswer, parseMessage, serializeMessage, unsavedAnswer } from "./agentAnswer";
 import { loadRuntime } from "./agentRuntime";
 import { openLibraryBook } from "./actions";
@@ -36,15 +36,6 @@ export interface ChatMessage {
   unsaved?: true;
 }
 
-export interface PendingConfirm {
-  request: OutgoingRequest;
-  /** 提问时的服务以明文 http 离开本机。 */
-  insecure: boolean;
-  answer(ok: boolean): void;
-}
-
-export type Confirmation = "confirmed" | "not_required" | "declined";
-
 interface AgentState {
   view: "chat" | "history";
   /** 已保存的会话。新对话在第一次提问时创建。 */
@@ -60,8 +51,7 @@ interface AgentState {
   /** 已移除的上下文胶囊：页面键与选中文字。 */
   dismissedPage: string | null;
   dismissedSelection: string | null;
-  running: { answerId: number; host: string; stopping: boolean } | null;
-  confirm: PendingConfirm | null;
+  running: { answerId: number; stopping: boolean } | null;
   /** 本次对话没有写入本机。 */
   unsaved: boolean;
   /** 本窗口持有的历史代次。为 null 时不能提问。只会偏旧，由 Rust 拒绝。 */
@@ -88,7 +78,6 @@ const initial = (): AgentState => ({
   dismissedPage: null,
   dismissedSelection: null,
   running: null,
-  confirm: null,
   unsaved: false,
   epoch: null,
   epochFailed: false,
@@ -533,7 +522,6 @@ interface Run {
   conversation: Conversation;
   handle: AgentRun | null;
   cancelled: boolean;
-  insecure: boolean;
   last: Answer;
 }
 
@@ -549,7 +537,6 @@ function show(r: Run, answer: Answer) {
 function cancelRun(r: Run) {
   if (r.cancelled) return;
   r.cancelled = true;
-  if (run === r) get().confirm?.answer(false);
   r.handle?.cancel();
 }
 
@@ -569,27 +556,7 @@ function detachRun() {
   // 对话可能保留下来（清空或删除失败），中断的回答不能当作已完成的一轮进入历史。
   show(r, { ...r.last, status: "cancelled" });
   run = null;
-  set({ running: null, confirm: null });
-}
-
-/** `required`：Rust 已因发送前确认拒绝过这次请求，本地配置一定过时，必须弹框。最终由 Rust 在发送时把关。 */
-function askConfirm(r: Run, request: OutgoingRequest, required: boolean): Promise<Confirmation> {
-  if (run !== r || r.cancelled) return Promise.resolve("declined");
-  if (required) void refreshAiConfig();
-  // 上次没有读到新配置，趁这次再试。
-  else if (useAiConfig.getState().error !== null) void loadAiConfig();
-  // 以当前设置为准，回答途中开启也立即生效。另一个窗口改过而尚未读到时也要确认。
-  if (!confirmationNeeded()) return Promise.resolve("not_required");
-  return new Promise((resolve) => {
-    let settled = false;
-    const answer = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      if (get().confirm?.request === request) set({ confirm: null });
-      resolve(ok ? "confirmed" : "declined");
-    };
-    set({ confirm: { request, insecure: r.insecure, answer } });
-  });
+  set({ running: null });
 }
 
 async function ask(question: string, context: ContextItem[], before: ChatMessage[], user: ChatMessage, isRetry: boolean): Promise<void> {
@@ -601,14 +568,14 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
   const previous = get();
   const answer = chat({ v: 1, role: "assistant", answer: emptyAnswer });
   const conversation = current ?? (current = { id: null, generation, epoch, scope: target.stored, tail: "none", chain: Promise.resolve(), dead: false, failed: false });
-  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, insecure: isExposed(provider), last: emptyAnswer };
+  const r: Run = { answerId: answer.id, conversation, handle: null, cancelled: false, last: emptyAnswer };
   run = r;
   chatScroll.pinned = true;
   set({
     view: "chat",
     messages: [...before, user, answer],
     bound: target.stored,
-    running: { answerId: answer.id, host: provider.host, stopping: false },
+    running: { answerId: answer.id, stopping: false },
     unavailable: false,
     ...(!isRetry && { draft: "", dismissedSelection: context.find((c) => c.kind === "selection")?.text ?? previous.dismissedSelection }),
   });
@@ -631,12 +598,9 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
           },
           {
             onUpdate: (next) => show(r, next),
-            confirm: (request, required) => askConfirm(r, request, required),
           },
         );
         final = await r.handle.done;
-        // 停止时等待确认的请求一并作罢，不能说成用户拒绝发送。
-        if (r.cancelled && final.status === "declined") final = { ...final, status: "cancelled" };
       } catch (e) {
         final = { ...r.last, status: "error", error: agentErrorCode(e) };
       }
@@ -662,7 +626,7 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
   save(conversation, { v: 1, role: "assistant", answer: final }, answer.id);
   if (run === r) {
     run = null;
-    set({ running: null, confirm: null });
+    set({ running: null });
   }
 }
 

@@ -6,7 +6,7 @@ import type { LucideIcon } from "lucide-react";
 import { ALargeSmall, ChevronLeft, Keyboard, MessageCircleQuestionMark, Settings, X } from "lucide-react";
 import { useSyncExternalStore } from "react";
 import type { ContentFont, ContentWidth, UiTheme } from "../design";
-import { formatShortcut, isDesktopMac } from "../lib/platform";
+import { formatShortcut } from "../lib/platform";
 import { resolvedMode, systemDark } from "../app/appearance";
 import { cancelDraft, deleteDraft, saveDraft, startEdit } from "../state/schemeDraft";
 import { MAX_CUSTOM_SCHEMES, useSettings, type Language } from "../state/settings";
@@ -17,7 +17,6 @@ import { PageSwatches, SchemeCards } from "./Appearance";
 import { AgentSettings } from "./agent/AgentSettings";
 import { Icon } from "./Icon";
 import { SchemeEditor } from "./SchemeEditor";
-import { openV1Import } from "../reader/v1Import";
 
 const NAV: [SettingsSection, LucideIcon][] = [
   ["general", Settings],
@@ -44,7 +43,7 @@ export function Seg<T extends string | number>({ value, options, label, onChange
   return (
     <div className="seg" role="group" aria-label={label}>
       {options.map(([v, n]) => (
-        <button key={String(v)} aria-pressed={value === v} onClick={() => onChange(v)}>
+        <button type="button" key={String(v)} aria-pressed={value === v} onClick={() => onChange(v)}>
           {n}
         </button>
       ))}
@@ -125,14 +124,6 @@ function General() {
           <Switch checked={settings.autoReveal} label={t("appearance.autoReveal")} onChange={(v) => settings.set("autoReveal", v)} />
         </span>
       </div>
-      {isDesktopMac() && <div className="set">
-        <span className="l">{t("settings.v1Import")}</span>
-        <span className="c">
-          <button className="btn" onClick={() => window.chimeraMacWindow === "preferences" ? void finishPreferences("import") : openV1Import()}>
-            {t("settings.v1ImportButton")}
-          </button>
-        </span>
-      </div>}
     </>
   );
 }

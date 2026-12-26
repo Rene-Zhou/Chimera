@@ -3,7 +3,7 @@
  * 全部内容为合成文字。API Key 不进入 IPC 记录：只记下长度与提交时的配置版本。
  */
 import { expect, type Page } from "@playwright/test";
-import type { Answer, AskHandlers, AskInput, Citation, OutgoingRequest, SentExcerpt, StoredMessage } from "../../src/agent/types";
+import type { Answer, AskInput, Citation, OutgoingRequest, SentExcerpt, StoredMessage } from "../../src/agent/types";
 import type { AiConfig, ConversationMessage, ConversationSummary, Provider, ProviderInput } from "../../../ipc/agent";
 import { BOOKS } from "./harness";
 
@@ -18,7 +18,7 @@ export function provider(patch: Partial<Pick<Provider, "id" | "name" | "endpoint
 }
 
 export const enabledConfig = (patch: Partial<AiConfig> = {}): AiConfig => ({
-  schema_version: 1, enabled: true, activeProvider: "p1", confirmBeforeSend: false, providers: [provider()], ...patch,
+  schema_version: 1, enabled: true, activeProvider: "p1", providers: [provider()], ...patch,
 });
 
 export interface AgentMockOptions {
@@ -136,7 +136,7 @@ export function ask(input, handlers) {
   let finish, ended = false, last = empty;
   const done = new Promise((r) => { finish = r; });
   const run = {
-    input: structuredClone(input), handlers, cancelled: false,
+    input: structuredClone(input), cancelled: false,
     update(answer) { if (!ended) { last = structuredClone(answer); handlers.onUpdate(last); } },
     end(answer) { if (!ended) { ended = true; finish(structuredClone(answer)); } },
   };
@@ -147,11 +147,10 @@ export function ask(input, handlers) {
 interface FakeRun {
   input: AskInput;
   cancelled: boolean;
-  handlers: Pick<AskHandlers, "confirm">;
   update(answer: Answer): void;
   end(answer: Answer): void;
 }
-type Win = { __asks?: FakeRun[]; __confirmed?: string[]; __keySets?: { id: string; revision: string; length: number }[] };
+type Win = { __asks?: FakeRun[]; __keySets?: { id: string; revision: string; length: number }[] };
 
 /** 在 setup 之前调用。 */
 export async function prepareAgent(page: Page, opts: AgentMockOptions = {}) {
@@ -174,13 +173,6 @@ export const update = (page: Page, answer: Partial<Answer>) =>
   page.evaluate((a) => (window as unknown as Win).__asks!.at(-1)!.update(a), makeAnswer(answer));
 export const finish = (page: Page, answer: Partial<Answer>) =>
   page.evaluate((a) => (window as unknown as Win).__asks!.at(-1)!.end(a), makeAnswer(answer));
-/** 发起一次发送前确认，结果依次记入 window.__confirmed。 */
-export const requestConfirm = (page: Page, request: OutgoingRequest, required = false) =>
-  page.evaluate(([r, required]) => {
-    const w = window as unknown as Win;
-    void w.__asks!.at(-1)!.handlers.confirm(r, required).then((result) => (w.__confirmed ??= []).push(result));
-  }, [request, required] as const);
-export const confirmed = (page: Page) => page.evaluate(() => (window as unknown as Win).__confirmed ?? []);
 export const makeAnswer = (patch: Partial<Answer> = {}): Answer => ({ text: "", steps: [], citations: [], requests: [], status: "complete", grounding: "uncited", ...patch });
 
 export const excerpt = (patch: Partial<SentExcerpt> = {}): SentExcerpt => ({

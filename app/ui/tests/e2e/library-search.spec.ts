@@ -87,7 +87,7 @@ for (const source of ["打开", "添加"]) {
 }
 
 test("独立添加、取消、错书与重新定位都不打开标签，打开文件仍可用", async ({ page }) => {
-  const h = await setup(page, { open: false, emptyLibrary: true, settings: { "onboarding.v1Import": "dismissed" } });
+  const h = await setup(page, { open: false, emptyLibrary: true });
   await expect.poll(async () => (await h.ipc()).some(c => c.command === "library_list")).toBe(true);
   await page.keyboard.press(`${MOD}+Shift+L`);
   const add = panel(page).getByRole("button", { name: "添加书籍…" });
@@ -199,7 +199,7 @@ test("移出后可继续阅读和派生标签，重启不重新登记，显式�
 });
 
 test("新书登记后的列表仍挂起，移出旧书后立即重启只恢复新书", async ({ page }) => {
-  const h = await setup(page, { emptyLibrary: true, settings: { "onboarding.v1Import": "dismissed" } });
+  const h = await setup(page, { emptyLibrary: true });
   await page.keyboard.press(`${MOD}+Shift+L`);
   await expect(panel(page).getByTitle(signal.file)).toBeVisible();
   await page.evaluate(() => { Object.assign(window, { __holdList: new Promise(() => {}) }); });
