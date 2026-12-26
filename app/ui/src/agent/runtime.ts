@@ -7,7 +7,8 @@ import type { AgentRuntime, Answer, Citation } from "./types";
 export const ask: AgentRuntime["ask"] = (input, handlers) => {
   const controller = new AbortController();
   const { signal } = controller;
-  const provider = { ...input.provider };
+  // 包括嵌套的 models，首次异步授权前就固定整轮配置。
+  const provider = structuredClone(input.provider);
   const scope = { ...input.scope };
   const issued: Citation[] = [];
   // 历史来源参与每次发送复核，但不扩大工具可直接读取的书目。
