@@ -38,6 +38,8 @@ impl Preferences {
                     | "ai_key_set"
                     | "ai_key_clear"
                     | "conversations_clear"
+                    | "ai_models_list"
+                    | "ai_model_test"
             )
             && valid_key(headers, &self.secret)
     }

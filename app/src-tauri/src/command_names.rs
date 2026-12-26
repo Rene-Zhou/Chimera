@@ -1,8 +1,15 @@
 // 统一 build.rs 的 ACL 清单与运行时的 handler 清单。
 macro_rules! production_commands {
+    // 发起联网的三个入口在 invoke_handler 同步固定代次，单独分派。
+    (handler $(, $extra:ident)*) => {
+        production_commands!(@emit handler, [], [$($extra),*])
+    };
     ($callback:ident $(, $extra:ident)*) => {
+        production_commands!(@emit $callback, [ai_fetch_start], [ai_models_list, ai_model_test $(, $extra)*])
+    };
+    (@emit $callback:ident, [$($first:ident),*], [$($extra:ident),*]) => {
         $callback!(
-            ai_fetch_start,
+            $($first,)*
             desktop_window,
             pick_book,
             open_book,

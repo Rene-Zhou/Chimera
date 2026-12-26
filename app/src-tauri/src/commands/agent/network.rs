@@ -5,8 +5,10 @@ use chimera_locator::BookId;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{OnceLock, Weak};
 mod body;
+mod diagnostics;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use body::CheckedBody;
+pub(crate) use diagnostics::ai_diagnostic;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr},
@@ -734,14 +736,32 @@ fn transport_error(err: reqwest::Error) -> ApiError {
 }
 
 fn policy(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<Provider> {
+    target(
+        state,
+        &req.request_id,
+        epoch,
+        &req.provider_id,
+        &req.revision,
+        true,
+    )
+}
+
+fn target(
+    state: &AppState,
+    request_id: &str,
+    epoch: Epoch,
+    id: &str,
+    revision: &str,
+    require_active: bool,
+) -> ApiResult<Provider> {
     let _gate = state.agent.lock()?;
-    state.sessions.network.verify(epoch, &req.request_id)?;
+    state.sessions.network.verify(epoch, request_id)?;
     let settings = state.store.ai_settings()?;
     if !settings.enabled {
         return Err(ApiError::AiDisabled);
     }
-    let p = provider_at_revision(state, &req.provider_id, &req.revision)?;
-    if settings.active_provider.as_deref() != Some(&req.provider_id) {
+    let p = provider_at_revision(state, id, revision)?;
+    if require_active && settings.active_provider.as_deref() != Some(id) {
         return Err(ApiError::ProviderChanged);
     }
     Ok(p)
@@ -760,18 +780,25 @@ fn prepare(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<(Provider, 
     let grant = state.sessions.network.grant(&req.grant)?;
     check_sources(state, req, &grant)?;
     // 结构体反序列化拒绝重名 model，额外要求外层对象，不能用位置数组。
-    if req.endpoint != p.input.endpoint
+    if p.input.model.trim().is_empty()
+        || req.endpoint != p.input.endpoint
         || !req.body.trim_start().starts_with('{')
         || !serde_json::from_str::<Model>(&req.body).is_ok_and(|m| m.model == p.input.model)
     {
         return Err(ApiError::EndpointDenied);
     }
-    let lease = state
-        .agent
-        .work
-        .reserve(format!("read:{}", req.request_id))?;
+    read_credential(state, &req.request_id, epoch, p)
+}
+
+fn read_credential(
+    state: &AppState,
+    request_id: &str,
+    epoch: Epoch,
+    p: Provider,
+) -> ApiResult<(Provider, Option<Secret>)> {
+    let lease = state.agent.work.reserve(format!("read:{request_id}"))?;
     let s = state.clone();
-    let id = req.request_id.clone();
+    let id = request_id.to_owned();
     let (p, secret) = vault_work::run(lease, move || {
         s.sessions.network.verify(epoch, &id)?;
         provider_at_revision(&s, &p.id, &p.revision)?;
@@ -812,8 +839,68 @@ async fn connect(
         Ok((Arc::new(req), p, key))
     })
     .await?;
-    let url = Url::parse(&format!("{}/{}", p.input.base_url, p.input.endpoint.path()))
+    let url = endpoint_url(&p, p.input.endpoint.path())?;
+    let verify = || {
+        let state = state.clone();
+        let req = req.clone();
+        blocking(move || {
+            policy(&state, &req, epoch)?;
+            state.sessions.network.grant(&req.grant)?;
+            Ok(())
+        })
+    };
+    let body = reqwest::Body::wrap(CheckedBody::new(
+        state.clone(),
+        req.clone(),
+        epoch,
+        slot.clone(),
+    ));
+    let send = request_builder(
+        state.clone(),
+        url,
+        p.input.endpoint,
+        key.as_ref(),
+        Some(body),
+        verify,
+    )
+    .await?;
+    let response = send_request(send).await;
+    // 与 poll_frame 的 set(Ok) 争用同一个一次性结果。提前响应先封死交付，
+    // 即使丢弃 Response 后 hyper 仍在拉取，也不可能再取到一帧。
+    (*slot.delivery.get_or_init(|| {
+        Err(response
+            .as_ref()
+            .err()
+            .copied()
+            .unwrap_or(ApiError::NotDelivered))
+    }))?;
+    let response = response?;
+    let headers = checked_headers(&response, key.as_ref())?;
+    let started = Started {
+        status: response.status().as_u16(),
+        headers,
+        host: p.host,
+    };
+    Ok((response, started, key))
+}
+
+fn endpoint_url(p: &Provider, path: &str) -> ApiResult<Url> {
+    let url = Url::parse(&format!("{}/{path}", p.input.base_url))
         .map_err(|_| ApiError::EndpointDenied)?;
+    if url.origin().ascii_serialization() != p.origin {
+        return Err(ApiError::EndpointDenied);
+    }
+    Ok(url)
+}
+
+async fn request_builder<F: Future<Output = ApiResult<()>>>(
+    state: AppState,
+    url: Url,
+    endpoint: Endpoint,
+    key: Option<&Secret>,
+    body: Option<reqwest::Body>,
+    verify: impl Fn() -> F,
+) -> ApiResult<reqwest::RequestBuilder> {
     // 五端只启用 ring，显式绑定，避免依赖进程级 provider。
     #[expect(
         deprecated,
@@ -833,15 +920,6 @@ async fn connect(
         .retry(reqwest::retry::never())
         .redirect(reqwest::redirect::Policy::none())
         .http1_only();
-    let verify = || {
-        let state = state.clone();
-        let req = req.clone();
-        blocking(move || {
-            policy(&state, &req, epoch)?;
-            state.sessions.network.grant(&req.grant)?;
-            Ok(())
-        })
-    };
     verify().await?;
     #[cfg(target_os = "android")]
     if needs_lan(&url) {
@@ -864,37 +942,35 @@ async fn connect(
         .connect_timeout(budget)
         .build()
         .map_err(transport_error)?;
-    let mut send = client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(reqwest::Body::wrap(CheckedBody::new(
-            state.clone(),
-            req.clone(),
-            epoch,
-            slot.clone(),
-        )));
-    if p.input.endpoint == Endpoint::Messages {
+    let mut send = match body {
+        Some(body) => client
+            .post(url)
+            .header("content-type", "application/json")
+            .body(body),
+        None => client.get(url),
+    };
+    if endpoint == Endpoint::Messages {
         send = send.header("anthropic-version", "2023-06-01");
     }
-    if let Some(value) = &key {
-        let (name, header) = authentication(p.input.endpoint, value)?;
+    if let Some(value) = key {
+        let (name, header) = authentication(endpoint, value)?;
         send = send.header(name, header);
     }
     verify().await?;
-    let response = timeout(FIRST, send.send())
+    Ok(send)
+}
+
+async fn send_request(send: reqwest::RequestBuilder) -> ApiResult<reqwest::Response> {
+    timeout(FIRST, send.send())
         .await
         .map_err(|_| ApiError::Timeout)
-        .and_then(|result| result.map_err(transport_error));
-    // 与 poll_frame 的 set(Ok) 争用同一个一次性结果。提前响应先封死交付，
-    // 即使丢弃 Response 后 hyper 仍在拉取，也不可能再取到一帧。
-    (*slot.delivery.get_or_init(|| {
-        Err(response
-            .as_ref()
-            .err()
-            .copied()
-            .unwrap_or(ApiError::NotDelivered))
-    }))?;
-    let response = response?;
+        .and_then(|result| result.map_err(transport_error))
+}
+
+fn checked_headers(
+    response: &reqwest::Response,
+    key: Option<&Secret>,
+) -> ApiResult<BTreeMap<String, String>> {
     if response.status().is_redirection() {
         return Err(ApiError::EndpointDenied);
     }
@@ -914,18 +990,13 @@ async fn connect(
         "openai-request-id",
     ] {
         if let Some(value) = response.headers().get(name).and_then(|v| v.to_str().ok()) {
-            if key.as_ref().is_some_and(|k| value.contains(k.as_str())) {
+            if key.is_some_and(|k| value.contains(k.as_str())) {
                 return Err(ApiError::StreamError);
             }
             headers.insert(name.into(), value.into());
         }
     }
-    let started = Started {
-        status: response.status().as_u16(),
-        headers,
-        host: p.host,
-    };
-    Ok((response, started, key))
+    Ok(headers)
 }
 
 async fn stream(

@@ -433,8 +433,7 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
     let script = desktop::identify(script, MAIN);
 
     macro_rules! handler {
-        // ai_fetch_start 在上游授权完成后同步固定代次，不交给异步命令宏。
-        (ai_fetch_start,$($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
+        ($($name:ident),*) => { tauri::generate_handler![$(commands::$name),*] };
     }
     let invoke: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = app_commands!(handler);
     let builder = tauri::Builder::default();
@@ -519,6 +518,13 @@ fn run_app(smoke: Option<Arc<Smoke>>) -> anyhow::Result<()> {
             }
             if request.message.command() == "ai_fetch_start" {
                 commands::ai_fetch_start(request);
+                return true;
+            }
+            if matches!(
+                request.message.command(),
+                "ai_models_list" | "ai_model_test"
+            ) {
+                commands::ai_diagnostic(request);
                 return true;
             }
             #[cfg(chimera_mobile_reader)]
