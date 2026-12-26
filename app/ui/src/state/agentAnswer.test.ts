@@ -1,46 +1,25 @@
 import { describe, expect, it } from "vitest";
 import type { Answer, OutgoingRequest, SentExcerpt } from "../agent/types";
 import i18n from "../i18n";
-import { charCount, egressOf, emptyAnswer, errorKeys, explainError, historyOf, isTrimmed, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel } from "./agentAnswer";
+import { emptyAnswer, errorKeys, explainError, isTrimmed, parseMessage, sentenceEnd, serializeMessage, speakable, stepLabel } from "./agentAnswer";
 
 const BOOK = "a".repeat(64);
 const ex = (text: string, patch: Partial<SentExcerpt> = {}): SentExcerpt => ({ book: BOOK, path: "/a.htm", title: "A", text, source: "read", ...patch });
 const req = (excerpts: SentExcerpt[], fresh = excerpts.map((_, i) => i), extra: object = {}): OutgoingRequest => ({ host: "api.example.com", model: "m", excerpts, fresh, chars: 0, ...extra });
 const answer = (patch: Partial<Answer>): Answer => ({ ...emptyAnswer, ...patch });
 
-describe("数据去向", () => {
-  it("各轮重复带上的片段只算一次，字数按 Unicode 字符", () => {
-    const requests = [req([]), req([ex("一二📚")]), req([ex("一二📚"), ex("四五")], [1])];
-    expect(egressOf(answer({ requests }))).toMatchObject({ hosts: ["api.example.com"], chars: 5, requests: 3, history: null });
-    expect(charCount("📚")).toBe(1);
+describe("历史兼容", () => {
+  it("旧版未发送的回答仍能读回", () => {
+    const a = answer({ status: "declined", requests: [req([ex("一"), ex("二")])] });
+    expect(parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }))).toMatchObject({ answer: a });
   });
 
-  it("已发记录由运行时判定，不按错误码增删", () => {
-    expect(egressOf(emptyAnswer)).toBeNull();
-    for (const error of ["provider_changed", "confirmation_required", "credential_pending", "invalid_input", "timeout"] as const) {
-      const a = answer({ status: "error", error, requests: [req([ex("一"), ex("二")])] });
-      expect(egressOf(a)).toMatchObject({ requests: 1, chars: 2 });
-      const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
-      expect(back?.role === "assistant" && egressOf(back.answer)).toEqual(egressOf(a));
-    }
-  });
-
-  it("可选的 history 字段：缺少、为零或畸形时忽略，多次请求不累加，存取后保留", () => {
+  it("请求中的历史字段保留有效值，忽略空值或畸形值", () => {
     const history = { messages: 4, chars: 120 };
-    expect(historyOf(req([]))).toBeNull();
-    expect(historyOf(req([], [], { history: { messages: 0, chars: 0 } }))).toBeNull();
-    expect(historyOf(req([], [], { history: "x" }))).toBeNull();
-    const a = answer({ requests: [req([], [], { history }), req([ex("a")], [0], { history })] });
-    expect(egressOf(a)?.history).toEqual(history);
-    const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
-    expect(back?.role === "assistant" && egressOf(back.answer)?.history).toEqual(history);
-  });
-
-  it("略去的旧对话轮数单独保留，没有重发历史时也保留", () => {
-    const a = answer({ requests: [req([ex("a")], [0], { history: { messages: 0, chars: 0, omitted: 2 } })] });
-    expect(egressOf(a)?.history).toEqual({ messages: 0, chars: 0, omitted: 2 });
-    const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: a }));
-    expect(back?.role === "assistant" && egressOf(back.answer)?.history?.omitted).toBe(2);
+    const omitted = { messages: 0, chars: 0, omitted: 2 };
+    const requests = [undefined, { messages: 0, chars: 0 }, "x", history, omitted].map((h) => req([], [], { history: h }));
+    const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: answer({ requests }) }));
+    expect(back?.role === "assistant" && back.answer.requests.map((r) => r.history)).toEqual([undefined, undefined, undefined, history, omitted]);
   });
 });
 
@@ -55,12 +34,12 @@ describe("存储", () => {
     for (const bad of [undefined, "x", [BOOK, "nope"], [1]]) expect(read(bad)).toBeUndefined();
   });
 
-  it("入库去重后，去向统计不变", () => {
+  it("入库去重后，每段只在首次出现时保留", () => {
     const a = answer({ text: "t", requests: [req([ex("one")]), req([ex("one"), ex("two")], [1])] });
     const content = serializeMessage({ v: 1, role: "assistant", answer: a });
     expect(content.split("one")).toHaveLength(2);
     const back = parseMessage(content);
-    expect(back?.role === "assistant" && egressOf(back.answer)).toEqual(egressOf(a));
+    expect(back?.role === "assistant" && back.answer.requests).toEqual([req([ex("one")]), req([ex("two")])]);
   });
 
   it("超过单条上限时只截短正文并注明，发送记录保持完整", () => {
@@ -84,21 +63,21 @@ describe("存储", () => {
       expect(text.startsWith(back.answer.text)).toBe(true);
       expect(back.answer.text).not.toMatch(/[\uD800-\uDBFF]$/);
       expect(isTrimmed(back.answer)).toBe(true);
-      expect(egressOf(back.answer)).toEqual(egressOf(a));
+      expect(back.answer.requests).toEqual(a.requests);
     }
     // 发送记录本身就放不下：不改动，由 Rust 拒绝。
     const huge = answer({ text: "短", requests: Array.from({ length: 200 }, (_, i) => req([ex(`${i}` + "书".repeat(8000))])) });
     expect(read(huge).answer.text).toBe("短");
-    expect(egressOf(read(huge).answer)).toEqual(egressOf(huge));
+    expect(read(huge).answer.requests).toEqual(huge.requests);
   });
 
   it("无法确定是否送达的请求读回后仍如实区分", () => {
     const sent = req([ex("one")]), lost = { ...req([ex("one"), ex("two")], [1]), uncertain: true as const };
     const read = (requests: OutgoingRequest[]) => {
       const back = parseMessage(serializeMessage({ v: 1, role: "assistant", answer: answer({ requests }) }));
-      return back?.role === "assistant" ? egressOf(back.answer)?.uncertain : undefined;
+      return back?.role === "assistant" ? back.answer.requests.map((r) => r.uncertain) : undefined;
     };
-    expect([read([sent]), read([sent, lost]), read([lost])]).toEqual([null, "some", "all"]);
+    expect([read([sent]), read([sent, lost]), read([lost])]).toEqual([[undefined], [undefined, true], [true]]);
   });
 
   it("上下文的书籍标识自相矛盾时整条不识别", () => {
@@ -145,7 +124,6 @@ describe("错误说明", () => {
     expect(explainError({ error: "network_error", httpStatus: 429 })).toMatchObject({ key: "http429", action: "retry" });
     expect(explainError({ error: "network_error", httpStatus: 503 })).toMatchObject({ key: "http5xx", status: 503 });
     expect(explainError({ error: "credential_missing" })).toMatchObject({ key: "keyMissing", action: "key" });
-    expect(explainError({ error: "confirmation_required" })).toMatchObject({ key: "confirmationRequired", action: "retry" });
     expect(explainError({ error: "credential_pending" })).toMatchObject({ key: "keyPending", action: "retry" });
     expect(explainError({})).toMatchObject({ key: "unknown" });
   });

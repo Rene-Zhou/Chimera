@@ -33,58 +33,66 @@ async function ask(page: Page, text = "第二个快门在哪里？", n = 1) {
 }
 
 test.describe("问答栏", () => {
-  test("默认停用：说明用途并通向设置，状态栏声明离线，不提供输入框", async ({ page }) => {
+  test("默认停用：只提供设置入口，不展示教程或发送选项", async ({ page }) => {
     await page.setViewportSize({ width: 1400, height: 820 });
     const h = await setup(page);
-    await expect(page.getByTestId("network-status")).toHaveText("离线，无网络请求");
+    await expect(page.getByTestId("network-status")).toHaveCount(0);
     await page.getByRole("button", { name: "问答栏" }).click();
     await expect(page.getByTestId("agent-setup")).toHaveAttribute("data-kind", "disabled");
     await expect(box(page)).toHaveCount(0);
-    await page.getByRole("button", { name: "配置 AI 服务" }).click();
+    await expect(page.getByTestId("agent-setup")).toHaveText("问答设置");
+    await page.getByRole("button", { name: "问答设置" }).click();
+    await expect(page.getByTestId("settings").getByRole("heading", { name: "问答", exact: true })).toBeVisible();
+    await expect(page.getByTestId("settings").getByRole("switch")).toHaveCount(1);
+    await expect(page.getByTestId("settings")).not.toContainText(/默认关闭|费用|发送前显示原文|联网/);
     await expect(page.getByTestId("settings").getByRole("switch", { name: "启用问答" })).not.toBeChecked();
     expect((await h.ipc()).filter((c) => c.command.startsWith("ai_fetch"))).toEqual([]);
   });
 
-  test("启用后状态栏不再声明离线，提问时说明通信对象", async ({ page }) => {
+  test("启用后不常驻显示联网状态、目的地或欢迎语", async ({ page }) => {
     await openPanel(page);
-    const status = page.getByTestId("network-status");
-    await expect(status).toHaveText("问答已启用，提问时发往 api.example.com");
-    await expect(page.getByTestId("agent-dest")).toHaveText("将发往 api.example.com");
+    await expect(box(page)).toBeVisible();
+    await expect(page.getByTestId("agent-panel")).not.toContainText("问这本书");
+    await expect(page.getByTestId("agent-dest")).toHaveCount(0);
     await ask(page);
-    await expect(status).toHaveText("正在与 api.example.com 通信");
+    await expect(answer(page).getByRole("status")).toContainText("正在等待回应");
+    await expect(page.getByTestId("network-status")).toHaveCount(0);
     await m.finish(page, { text: "好" });
-    await expect(status).toHaveText("问答已启用，提问时发往 api.example.com");
+    await expect(answer(page)).toHaveAttribute("data-status", "complete");
+    await expect(page.locator("body")).not.toContainText("api.example.com");
   });
 
-  test("流式回答：过程、正文、引用、数据去向，并写入本机", async ({ page }) => {
+  test("流式回答：只在运行期间显示进度，保留正文、引用，并写入本机", async ({ page }) => {
     const h = await openPanel(page);
     await ask(page);
     const { input } = (await m.runs(page))[0]!;
     expect(input).toMatchObject({ question: "第二个快门在哪里？", locale: "zh-CN", history: [], scope: { type: "session" }, context: [{ kind: "page", title: "Signal Station" }] });
     await m.update(page, { steps: [{ id: "s1", tool: "search", state: "running", label: "brass shutter" }] });
-    await expect(answer(page).locator('.step[data-state="running"]')).toContainText("brass shutter");
+    await expect(answer(page).locator(".step")).toContainText("brass shutter");
     await m.finish(page, m.citedAnswer);
     await expect(answer(page)).toHaveAttribute("data-status", "complete");
     await expect(answer(page).locator("strong")).toHaveText("黄铜快门");
     await expect(answer(page).locator("table tr")).toHaveCount(3);
     await expect(answer(page).locator(".card")).toHaveCount(2);
     await expect(page.getByTestId("agent-uncited")).toHaveCount(0);
-    await expect(page.getByTestId("agent-egress")).toContainText("已发往 api.example.com，含原文 2 段（80 字）");
-    await page.getByRole("button", { name: "查看", exact: true }).click();
-    await expect(page.locator(".egress-detail .excerpts > li")).toHaveCount(2);
+    await expect(answer(page).locator(".step, details")).toHaveCount(0);
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
+    await expect(answer(page)).not.toContainText(/已发往|原文 \d+ 段|次请求|不可信数据|查阅了/);
     await expect.poll(async () => (await h.ipc()).filter((c) => c.command === "conversation_append").length).toBe(2);
     await expect(page.getByTestId("agent-live")).toContainText("回答完成，2 条引用");
   });
 
-  test("随请求重发的历史对话计入数据去向与确认清单", async ({ page }) => {
-    await openPanel(page, { config: m.enabledConfig({ confirmBeforeSend: true }) });
-    await ask(page);
-    const request = { ...m.request([m.excerpt()]), history: { messages: 4, chars: 321 } };
-    await m.requestConfirm(page, request);
-    await expect(page.getByTestId("agent-confirm")).toContainText("共 48 字。另含历史对话 4 条（321 字）。");
-    await page.getByTestId("agent-confirm").getByRole("button", { name: "发送", exact: true }).click();
-    await m.finish(page, { text: "好", requests: [request] });
-    await expect(page.getByTestId("agent-egress")).toContainText("另含历史对话 4 条（321 字）");
+  test("旧版未发送的对话可打开和重试，不展示请求详情", async ({ page }) => {
+    const request = { ...m.request([m.excerpt({ text: "仅保存在旧记录中的片段" })]), history: { messages: 4, chars: 321, omitted: 2 } };
+    const legacy = m.answered({ status: "declined", requests: [request] });
+    await openPanel(page, { conversations: [m.conversation("c1", "旧对话", [m.asked("旧问题"), legacy])] });
+    await page.getByRole("button", { name: "历史对话" }).click();
+    await page.getByRole("button", { name: /^旧对话/ }).click();
+    await expect(answer(page)).toHaveAttribute("data-status", "declined");
+    await expect(answer(page)).toHaveText("未发送。重试");
+    await answer(page).getByRole("button", { name: "重试" }).click();
+    await m.waitForRun(page);
+    expect((await m.runs(page))[0]!.input.question).toBe("旧问题");
   });
 
   test("模型输出不产生 HTML、图片或链接，未核验的标记不显示", async ({ page }) => {
@@ -223,17 +231,18 @@ test.describe("问答栏", () => {
     });
   }
 
-  test("不能确定是否送达的请求写成可能已发往，未交付时不列出", async ({ page }) => {
+  test("超时和未交付时说明错误，不显示发送记录", async ({ page }) => {
     await openPanel(page);
     await ask(page);
     const lost = { ...m.request([m.excerpt()]), uncertain: true as const };
-    const line = page.getByTestId("agent-egress").last();
     await m.finish(page, { status: "error", error: "timeout", requests: [lost] });
-    await expect(line).toContainText("可能已发往 api.example.com，含原文 1 段");
+    await expect(answer(page).getByRole("alert")).toContainText("服务没有及时回应");
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
     await answer(page).getByRole("button", { name: "重试" }).click();
     await m.waitForRun(page, 2);
     await m.finish(page, { status: "error", error: "timeout", requests: [m.request([]), lost] });
-    await expect(line).toContainText("最后一次请求中断，不能确定是否送达");
+    await expect(answer(page).getByRole("alert")).toContainText("服务没有及时回应");
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
     await answer(page).getByRole("button", { name: "重试" }).click();
     await m.waitForRun(page, 3);
     await m.finish(page, { status: "error", error: "not_delivered" });
@@ -287,7 +296,7 @@ test.describe("问答栏", () => {
     await openPanel(page);
     await ask(page);
     await m.finish(page, { text: "不全", status: "step_limit" });
-    await expect(answer(page)).toContainText("查阅步数已达上限");
+    await expect(answer(page)).toContainText("查阅已达上限");
     await ask(page, "再问", 2);
     await m.finish(page, { text: "书中未找到", grounding: "not_found" });
     await expect(page.getByTestId("agent-not-found")).toBeVisible();
@@ -317,57 +326,28 @@ test.describe("问答栏", () => {
   });
 });
 
-test.describe("发送前确认", () => {
-  const config = m.enabledConfig({ confirmBeforeSend: true });
+test.describe("明文连接", () => {
+  const config = m.enabledConfig();
 
-  test("只列出首次发送的片段，后续轮次有新片段时再次确认，Esc 等于不发送", async ({ page }) => {
-    await openPanel(page, { config });
-    await ask(page);
-    const dialog = page.getByTestId("agent-confirm");
-    const first = m.excerpt({ title: "Beacon", text: "A brass shutter controls the hilltop beacon." });
-    await m.requestConfirm(page, m.request([first]));
-    await expect(dialog).toContainText("将发往 api.example.com（example-1）：1 段原文，共 44 字。");
-    await expect(dialog.locator(".x")).toBeVisible();
-    // 焦点在对话框容器上，打字中的 Enter 不会误确认。
-    await page.keyboard.press("Enter");
-    await expect(dialog).toBeVisible();
-    await dialog.getByRole("button", { name: "发送", exact: true }).click();
-    await expect.poll(() => m.confirmed(page)).toEqual(["confirmed"]);
-    await m.requestConfirm(page, m.request([first, m.excerpt()], [1]));
-    await expect(dialog.locator(".excerpts > li")).toHaveCount(1);
-    await expect(dialog).toContainText("之前已发送的 1 段");
-    await page.keyboard.press("Escape");
-    await expect.poll(() => m.confirmed(page)).toEqual(["confirmed", "declined"]);
-    await m.finish(page, { status: "declined", requests: [m.request([first])] });
-    await expect(answer(page)).toContainText("你没有同意发送");
-    await expect(page.getByTestId("agent-egress")).toContainText("1 段（44 字）");
-  });
-
-  test("明文 http 在输入区与确认清单中提示", async ({ page }) => {
+  test("局域网明文 http 在输入区提示，仍可直接发送", async ({ page }) => {
     const local = m.provider({ baseUrl: "http://192.168.1.8:11434/v1", keyStatus: "missing" });
     await openPanel(page, { config: { ...config, providers: [local] } });
     await expect(page.getByTestId("agent-dest")).toHaveText("将以明文发往 192.168.1.8:11434");
     await expect(page.getByTestId("agent-key-missing")).toHaveCount(0);
     await ask(page);
-    await m.requestConfirm(page, m.request([m.excerpt()]));
-    await expect(page.getByTestId("agent-confirm")).toContainText("明文 http");
+    await expect(page.getByTestId("agent-confirm")).toHaveCount(0);
+    await m.finish(page, m.citedAnswer);
+    await expect(answer(page)).toHaveAttribute("data-status", "complete");
   });
 
   test("回环地址注明本机，各处都不警告明文", async ({ page }) => {
     const local = m.provider({ baseUrl: "http://127.0.0.1:11434/v1", keyStatus: "missing" });
     await openPanel(page, { config: { ...config, providers: [local] } });
-    const dest = page.getByTestId("agent-dest");
-    await expect(dest).toHaveText("将发往 127.0.0.1:11434（本机）");
-    await expect(dest).not.toHaveAttribute("data-insecure");
-    await expect(page.getByTestId("network-status")).toHaveText("问答已启用，提问时发往 127.0.0.1:11434（本机）");
-    await ask(page);
-    await m.requestConfirm(page, { ...m.request([m.excerpt()]), host: local.host });
-    const dialog = page.getByTestId("agent-confirm");
-    await expect(dialog).toContainText("将发往 127.0.0.1:11434（本机）");
-    await expect(dialog).not.toContainText("明文");
-    await dialog.getByRole("button", { name: "不发送" }).click();
+    await expect(box(page)).toBeVisible();
+    await expect(page.getByTestId("agent-dest")).toHaveCount(0);
     await page.keyboard.press(`${MOD}+,`);
-    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await page.getByTestId("settings").getByRole("button", { name: "问答", exact: true }).click();
+    await expect(provider(page)).toContainText("127.0.0.1:11434（本机）");
     await provider(page).getByRole("button", { name: "录入 Key" }).click();
     await expect(provider(page)).toContainText("Key 只会发往 http://127.0.0.1:11434");
     await expect(provider(page)).not.toContainText("明文");
@@ -384,24 +364,6 @@ test.describe("安全复审", () => {
   const emit = (page: Page, name: string) => page.evaluate((name) => void window.dispatchEvent(new Event(name)), name);
   const setGlobals = (page: Page, values: object) => page.evaluate((v) => void Object.assign(window, v), values);
 
-  test("别处开启发送前确认：读到新配置之前就弹框，Rust 要求时也弹框", async ({ page }) => {
-    await asMain(page);
-    await openPanel(page);
-    await ask(page);
-    await m.requestConfirm(page, m.request([m.excerpt()]));
-    await expect.poll(() => m.confirmed(page)).toEqual(["not_required"]);
-    const dialog = page.getByTestId("agent-confirm");
-    // 本地配置仍是关闭，Rust 已经拒绝过一次。
-    await m.requestConfirm(page, m.request([m.excerpt()]), true);
-    await dialog.getByRole("button", { name: "不发送" }).click();
-    await setGlobals(page, { __failures: { ai_config_get: "storage" } });
-    await emit(page, "chimera-preferences");
-    await m.requestConfirm(page, m.request([m.excerpt()]));
-    await expect(dialog).toBeVisible();
-    await dialog.getByRole("button", { name: "不发送" }).click();
-    await expect.poll(() => m.confirmed(page)).toEqual(["not_required", "declined", "declined"]);
-  });
-
   test("设置窗口清空历史：取消回答，清空当前对话，不提示错误，之后可以继续提问", async ({ page }) => {
     await asMain(page);
     const h = await openPanel(page);
@@ -417,7 +379,7 @@ test.describe("安全复审", () => {
     await emit(page, "chimera-history-cleared");
     await expect(page.getByTestId("agent-answer")).toHaveCount(0);
     expect((await m.runs(page))[0]!.cancelled).toBe(true);
-    await expect(page.getByTestId("network-status")).toHaveText("问答已启用，提问时发往 api.example.com");
+    await expect(page.getByTestId("network-status")).toHaveCount(0);
     await page.waitForTimeout(600);
     await expect(page.locator(".agent [role=alert], .agent .a-note")).toHaveCount(0);
     expect((await h.ipc()).filter((c) => c.command === "conversation_append")).toEqual([]);
@@ -510,32 +472,12 @@ test.describe("安全复审", () => {
     await expect(answer(page).locator(".card")).toHaveCount(2);
   });
 
-  test("确认清单与已发内容可展开查看全部字段，说明略去的旧对话", async ({ page }) => {
-    await openPanel(page, { config: m.enabledConfig({ confirmBeforeSend: true }) });
-    await ask(page);
-    const request = { ...m.request([m.excerpt()]), history: { messages: 2, chars: 30, omitted: 3 } };
-    await m.requestConfirm(page, request);
-    const dialog = page.getByTestId("agent-confirm");
-    await expect(dialog.locator(".excerpts > li > details > summary")).toContainText("Signal StationMany shutters");
-    await expect(dialog.getByTestId("agent-omitted")).toHaveText("有 3 轮旧对话因书已移出，没有发送。");
-    await expect(dialog.getByText(m.SIGNAL)).toBeHidden();
-    await dialog.getByText("书籍标识、路径与标题").click();
-    await expect(dialog.locator(".fields dd")).toHaveText([m.SIGNAL, "/many.htm", "Many shutters"]);
-    await expect(dialog.locator(".x")).toHaveText(m.excerpt().text);
-    await dialog.getByRole("button", { name: "发送", exact: true }).click();
-    await m.finish(page, { text: "好", requests: [request] });
-    await expect(answer(page).getByTestId("agent-omitted")).toBeVisible();
-    await page.getByRole("button", { name: "查看", exact: true }).click();
-    await answer(page).locator(".excerpts > li > details > summary").click();
-    await expect(answer(page).locator(".fields dd")).toHaveText([m.SIGNAL, "/many.htm", "Many shutters"]);
-  });
-
   test("钥匙串尚未答复：不说没有保存，不能再次录入，定时重新读取，关闭设置后停止", async ({ page }) => {
     await m.prepareAgent(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) });
     const h = await setup(page);
     const reads = async () => (await h.ipc()).filter((c) => c.command === "ai_config_get").length;
     await page.keyboard.press(`${MOD}+,`);
-    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await page.getByTestId("settings").getByRole("button", { name: "问答", exact: true }).click();
     await setGlobals(page, { __keychainStuck: true });
     await password(page).fill("sk-test-" + "1".repeat(24));
     await password(page).press("Enter");
@@ -549,7 +491,7 @@ test.describe("安全复审", () => {
     await page.waitForTimeout(2500);
     expect(await reads()).toBe(closed);
     await page.keyboard.press(`${MOD}+,`);
-    await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+    await page.getByTestId("settings").getByRole("button", { name: "问答", exact: true }).click();
     await expect(provider(page)).toContainText("结果未定");
     await page.evaluate(() => (window as unknown as { __settleKeys(s: string): void }).__settleKeys("present"));
     await expect(provider(page)).toContainText("Key 已保存");
@@ -633,7 +575,7 @@ test.describe("历史对话", () => {
   });
 });
 
-test.describe("设置 › 问答与隐私", () => {
+test.describe("设置 › 问答", () => {
   const empty = m.enabledConfig({ enabled: false, activeProvider: null, providers: [] });
   const KEY = "sk-test-" + "0".repeat(24);
 
@@ -643,7 +585,7 @@ test.describe("设置 › 问答与隐私", () => {
     const h = await setup(page, { open: !native });
     if (!native) {
       await page.keyboard.press(`${MOD}+,`);
-      await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+      await page.getByTestId("settings").getByRole("button", { name: "问答", exact: true }).click();
     }
     await expect(page.getByRole("switch", { name: "启用问答" })).toBeVisible();
     return h;
@@ -679,6 +621,34 @@ test.describe("设置 › 问答与隐私", () => {
     });
   }
 
+  for (const edit of [false, true]) {
+    test(`${edit ? "编辑服务" : "从预设添加服务"}：切换接口类型只改草稿，提交才保存`, async ({ page }) => {
+      const h = await openAgentSettings(page, {}, edit);
+      if (edit) {
+        await provider(page).getByRole("button", { name: "编辑 Example AI" }).click();
+      } else {
+        await page.getByRole("button", { name: "添加服务" }).click();
+        await page.getByRole("button", { name: /^OpenAI https/ }).click();
+      }
+      await expect(page.getByRole("heading", { name: edit ? "编辑服务" : "添加服务", exact: true })).toBeVisible();
+      const fields = { 名称: "测试服务", 接口地址: "https://api.example.com/other", 模型: "example-2" };
+      for (const [name, value] of Object.entries(fields)) await page.getByRole("textbox", { name }).fill(value);
+      const writes = async () => (await h.ipc()).filter((c) => c.command === "ai_provider_save" || c.command === "ai_config_set");
+      for (const [name, key] of [["Responses", null], ["Messages", "Enter"], ["Chat Completions", "Space"], ["Responses", "Enter"]] as const) {
+        const button = page.getByRole("button", { name, exact: true });
+        if (key) await button.press(key);
+        else await button.click();
+        expect(await writes()).toEqual([]);
+        await expect(button).toHaveAttribute("aria-pressed", "true");
+        await expect(password(page)).toHaveCount(0);
+        for (const [name, value] of Object.entries(fields)) await expect(page.getByRole("textbox", { name })).toHaveValue(value);
+      }
+      await page.getByRole("button", { name: "保存", exact: true }).press("Enter");
+      await expect(provider(page)).toHaveCount(edit ? 1 : 2);
+      expect(await writes()).toMatchObject([{ command: "ai_provider_save", args: { ...(edit && { id: "p1" }), provider: { endpoint: "responses", name: fields.名称, baseUrl: fields.接口地址, model: fields.模型 } } }]);
+    });
+  }
+
   test("保存失败：清空、说明原因、不恢复原值；切换页面也清空", async ({ page }) => {
     await openAgentSettings(page, { config: m.enabledConfig({ providers: [m.provider({ keyStatus: "missing" })] }) }, false);
     await page.evaluate(() => Object.assign(window, { __failures: { ai_key_set: "credential_unavailable" } }));
@@ -694,13 +664,13 @@ test.describe("设置 › 问答与隐私", () => {
     await password(page).fill(KEY);
     const nav = page.getByTestId("settings");
     await nav.getByRole("button", { name: "通用" }).click();
-    await nav.getByRole("button", { name: "问答与隐私" }).click();
+    await nav.getByRole("button", { name: "问答", exact: true }).click();
     await expect(password(page)).toHaveValue("");
     await password(page).fill(KEY);
     await page.keyboard.press("Escape");
     await expect(nav).toHaveCount(0);
     await page.keyboard.press(`${MOD}+,`);
-    await nav.getByRole("button", { name: "问答与隐私" }).click();
+    await nav.getByRole("button", { name: "问答", exact: true }).click();
     await expect(password(page)).toHaveValue("");
     expect(await m.keySets(page)).toEqual([]);
   });
@@ -814,7 +784,7 @@ test.describe("设置 › 问答与隐私", () => {
       if (!native) {
         await expect(page.getByTestId("network-status")).toHaveCount(0);
         await page.keyboard.press(`${MOD}+,`);
-        await page.getByTestId("settings").getByRole("button", { name: "问答与隐私" }).click();
+        await page.getByTestId("settings").getByRole("button", { name: "问答", exact: true }).click();
       }
       const note = page.getByTestId("ai-config-error");
       await expect(note).toContainText("系统钥匙串不可用");
@@ -849,13 +819,37 @@ test.describe("命令与快捷键", () => {
     await expect(page.getByTestId("agent-answer")).toHaveCount(0);
     await expect(box(page)).toBeFocused();
     await page.keyboard.press(`${MOD}+k`);
-    await page.getByRole("option", { name: "问答：服务与隐私设置" }).click();
+    await page.getByRole("option", { name: "问答设置" }).click();
     await expect(page.getByRole("switch", { name: "启用问答" })).toBeVisible();
   });
 });
 
 test.describe("手机", () => {
   test.use({ viewport: { width: 393, height: 852 } });
+
+  test("英文手机问答设置：可切换接口类型，取消不写入", async ({ page }) => {
+    const h = await setup(page, { shell: "phone", settings: { "ui.language": "en" } });
+    await page.getByRole("button", { name: "Ask", exact: true }).click();
+    await page.getByRole("button", { name: "Ask settings" }).click();
+    const settings = page.getByTestId("settings");
+    await expect(settings.getByRole("button", { name: "Ask", exact: true })).toBeVisible();
+    await expect(settings.getByRole("heading", { name: "Ask", exact: true })).toBeVisible();
+    await expect(settings.getByRole("switch", { name: "Enable Ask" })).not.toBeChecked();
+    await expect(settings).not.toContainText(/privacy|excerpts|bills|by default/i);
+    await settings.getByRole("button", { name: "Add service" }).click();
+    await settings.getByRole("button", { name: /^OpenAI https/ }).click();
+    await expect(settings.getByRole("heading", { name: "Add service" })).toBeVisible();
+    const choices = settings.getByRole("group", { name: "API type" });
+    for (const name of ["Messages", "Chat Completions", "Responses"]) {
+      const button = choices.getByRole("button", { name });
+      await button.click();
+      await expect(button).toHaveAttribute("aria-pressed", "true");
+      await expect(button).toBeInViewport({ ratio: 1 });
+    }
+    await settings.getByRole("button", { name: "Cancel" }).click();
+    await expect(settings.getByRole("button", { name: /^OpenAI https/ })).toBeVisible();
+    expect((await h.ipc()).filter((c) => c.command === "ai_provider_save" || c.command === "ai_config_set")).toEqual([]);
+  });
 
   test("整页问答：引用打开阅读页，可返回对话；离开后对话保留", async ({ page }) => {
     await m.prepareAgent(page);
@@ -922,10 +916,12 @@ test.describe("真实运行时", () => {
     }, { streams, book: m.SIGNAL, exact: EXACT });
   }
 
-  async function open(page: Page, turns: Turn[], confirmBeforeSend: boolean) {
+  async function open(page: Page, turns: Turn[], legacy = false) {
     const scripts: string[] = [];
     page.on("request", (r) => r.resourceType() === "script" && scripts.push(new URL(r.url()).pathname));
-    await m.prepareAgent(page, { config: m.enabledConfig({ confirmBeforeSend }) });
+    // 模拟升级前保存的数据。当前配置契约不再声明旧选项。
+    if (legacy) await page.addInitScript((config) => sessionStorage.setItem("mock-ai", JSON.stringify({ ...config, confirmBeforeSend: true })), m.enabledConfig());
+    await m.prepareAgent(page);
     await page.unroute("**/assets/runtime-*.js");
     await mockBackend(page, turns);
     await page.setViewportSize({ width: 1400, height: 820 });
@@ -949,41 +945,39 @@ test.describe("真实运行时", () => {
   ];
 
   test("检索、阅读、核对引文到跳转；SDK 在首次提问时才加载", async ({ page }) => {
-    const { h, scripts } = await open(page, turns, false);
+    const { h, scripts } = await open(page, turns);
     await expect(answer(page)).toHaveAttribute("data-status", "complete");
     expect(scripts.some((s) => s.includes("/runtime-"))).toBe(true);
     expect(scripts.some((s) => s.includes("/sdk-"))).toBe(true);
     await expect(answer(page).locator(".answer")).toContainText("第二个快门在灯旁。");
     await expect(answer(page).locator(".answer .cite-n")).toHaveCount(1);
-    // 运行时给出的是内部路径，界面显示页面标题。
-    await expect(answer(page).locator(".step", { hasText: "阅读" })).toContainText("Many shutters");
-    await expect(page.getByTestId("agent-egress")).toContainText("已发往 api.example.com，含原文");
+    await expect(answer(page).locator(".step, details")).toHaveCount(0);
+    await expect(answer(page).locator(".card")).toContainText("Many shutters");
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
     await expect(page.getByTestId("agent-uncited")).toHaveCount(0);
     await answer(page).locator(".card").click();
     await expect(h.frame().locator("h1")).toHaveText("Many shutters");
   });
 
-  test("每轮新原文都先确认；拒绝后不再发出请求", async ({ page }) => {
-    await open(page, turns, true);
-    const dialog = page.getByTestId("agent-confirm");
-    const send = dialog.getByRole("button", { name: "发送", exact: true });
-    const bodies = () => page.evaluate(() => (window as unknown as { __bodies: string[] }).__bodies.length);
-    await expect(dialog).toContainText("段原文");
-    expect(await bodies()).toBe(1);
-    await send.click();
-    await expect(dialog).toContainText("The first brass shutter is in the cellar.");
-    await expect(dialog).toContainText("之前已发送的");
-    expect(await bodies()).toBe(2);
-    await dialog.getByRole("button", { name: "不发送" }).click();
-    await expect(answer(page)).toHaveAttribute("data-status", "declined");
-    expect(await bodies()).toBe(2);
+  test("旧配置曾开启确认时，点击一次发送即可完成多轮查书", async ({ page }) => {
+    const { h } = await open(page, turns, true);
+    await expect(answer(page)).toHaveAttribute("data-status", "complete");
+    await expect(page.getByTestId("agent-confirm")).toHaveCount(0);
+    await expect(page.getByTestId("agent-egress")).toHaveCount(0);
+    const calls = (await h.ipc()).filter((c) => c.command === "ai_fetch_start");
+    expect(calls).toHaveLength(turns.length);
+    for (const { args } of calls) expect(args).not.toHaveProperty("request.confirmation");
+    await expect(answer(page).locator(".card")).toHaveCount(1);
   });
 
-  test("等待确认时停止，显示为已停止", async ({ page }) => {
-    await open(page, turns, true);
-    await expect(page.getByTestId("agent-confirm")).toBeVisible();
-    await page.evaluate(() => (document.querySelector(".send.stop") as HTMLButtonElement).click());
+  test("请求进行中可以停止，之后不再继续查书", async ({ page }) => {
+    await page.addInitScript(() => Object.assign(window, { __delays: { ai_fetch_poll: 1000 } }));
+    const { h } = await open(page, turns);
+    const starts = async () => (await h.ipc()).filter((c) => c.command === "ai_fetch_start");
+    await expect.poll(starts).toHaveLength(1);
+    await page.getByRole("button", { name: "停止回答" }).click();
     await expect(answer(page)).toHaveAttribute("data-status", "cancelled");
-    await expect(page.getByTestId("agent-confirm")).toHaveCount(0);
+    await expect(answer(page).getByRole("button", { name: "重试" })).toBeVisible();
+    expect(await starts()).toHaveLength(1);
   });
 });

@@ -176,7 +176,6 @@ function mockIpc(data: {
   pick: string | null;
   initial: string | null;
   emptyLibrary: boolean;
-  v1: "ok" | "missing";
 }) {
   type Book = (typeof data.books)[number];
   const w = window as unknown as Record<string, unknown>;
@@ -301,7 +300,7 @@ function mockIpc(data: {
   };
   const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
     // 问答默认停用。需要问答的测试先用 agentMock.ts 登记完整的替身。
-    ...(!w.__agentHandlers && { ai_config_get: () => ({ schema_version: 1, enabled: false, activeProvider: null, confirmBeforeSend: false, providers: [] }) }),
+    ...(!w.__agentHandlers && { ai_config_get: () => ({ schema_version: 1, enabled: false, activeProvider: null, providers: [] }) }),
     settings_get: () => settings,
     settings_merge: (a) => {
       Object.assign(settings, a.patch);
@@ -458,10 +457,6 @@ function mockIpc(data: {
       if (!keywords.includes("Signals")) return { available: false, pages: [] };
       return { available: true, pages: [{ title: "Logbook entries", path: "/log.htm", fragment: null }, { title: "Logbook entries", path: "/log.htm", fragment: null }] };
     },
-    import_v1: () => {
-      if (data.v1 !== "ok") fail("not_found");
-      return { books: 2, bookmarks: 5, positions: 3, settings: true, skipped: ["/gone.chm"] };
-    },
     prepare_external_link: (a) => ({ url: a.url, token: "ext-token" }),
     open_external_link: () => ({ opened: true }),
     resolve_open_book: (a) => {
@@ -534,8 +529,6 @@ export interface SetupOptions {
   open?: boolean;
   /** 书库初始为空（首次启动）。 */
   emptyLibrary?: boolean;
-  /** v1 导入的模拟结果。 */
-  v1?: "ok" | "missing";
   /** 覆盖首本样本的目录与关键词。 */
   metadata?: Pick<BookDef, "toc" | "index">;
   /** 预置的设置（模拟上次运行留下的设置）。 */
@@ -607,7 +600,6 @@ export async function setup(page: Page, opts: SetupOptions = {}): Promise<Harnes
     pick: BOOKS[0]!.file,
     initial: opts.open === false ? null : BOOKS[0]!.file,
     emptyLibrary: opts.emptyLibrary ?? false,
-    v1: opts.v1 ?? "missing",
   });
   await page.goto("/");
   const h: Harness = {

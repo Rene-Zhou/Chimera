@@ -24,7 +24,7 @@ interface BookmarksState {
   setNote(id: number, book: string, note: string): Promise<boolean>;
   /** 修改名称（去掉首尾空白后不能为空，至多 1024 个字符）。成功时更新本地列表。 */
   rename(id: number, book: string, title: string): Promise<boolean>;
-  /** 清空缓存（v1 导入之后）。 */
+  /** 清空书签缓存和加载状态。 */
   reset(): void;
 }
 

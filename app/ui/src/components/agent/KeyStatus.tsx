@@ -10,7 +10,6 @@ import { KeyRound, LoaderCircle, TriangleAlert } from "lucide-react";
 import type { AgentErrorCode, Provider } from "../../../../ipc/agent";
 import { agentErrorCode, clearKey, isExposed, isLocalHost, keyMissing, loadAiConfig, saveKey, validKey } from "../../state/aiConfig";
 import { openSettings } from "../../app/desktop";
-import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { ConfirmButton } from "./ConfirmButton";
 
@@ -67,7 +66,6 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
     onError(null);
     try {
       await saveKey(provider.id, provider.revision, key);
-      toast(t("agent.key.savedToast"));
       onSaved();
     } catch (err) {
       // 结果未定，不能说成没有保存。状态已变为 pending，由外层说明。
@@ -153,8 +151,8 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
   };
   return (
     <div ref={root} tabIndex={-1} className="key-status" data-testid="key-status">
-      <span className="s" data-state={present ? "ok" : pending ? "pending" : unknown || !optional ? "missing" : "none"} role={pending ? "status" : undefined}>
-        {pending ? <LoaderCircle className="i spin" aria-hidden="true" /> : <Icon icon={KeyRound} size="sm" />}
+      <span className="s" role={pending ? "status" : undefined}>
+        {pending ? <LoaderCircle className="i spin" aria-hidden="true" /> : !present && !optional && <Icon icon={KeyRound} size="sm" />}
         {t(present ? "agent.key.saved" : pending ? "agent.key.pending" : unknown ? "agent.key.unknown" : optional ? "agent.key.optional" : "agent.key.none")}
       </span>
       {unknown && !form && <button className="btn" disabled={busy} onClick={() => void recheck()}>{t("agent.key.recheck")}</button>}

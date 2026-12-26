@@ -6,9 +6,9 @@ import {
   attachedContext, availableContext, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, prepareEpoch, removeConversation, renameConversation, resetAgent, resolveTarget, retryAnswer,
   sendQuestion, setAgentScope, stopAnswer, useAgent, watchAgentConfig, type Target,
 } from "./agent";
-import { egressOf, emptyAnswer, explainError, parseMessage } from "./agentAnswer";
+import { emptyAnswer, explainError, parseMessage } from "./agentAnswer";
 import { setRuntimeLoader } from "./agentRuntime";
-import { refreshAiConfig, resetAiConfig, useAiConfig } from "./aiConfig";
+import { resetAiConfig, useAiConfig } from "./aiConfig";
 import { treeFrom, useBooks, type OpenSession } from "./books";
 import { useLibrary } from "./library";
 import { makeTab, useTabs } from "./tabs";
@@ -17,7 +17,7 @@ const A = "a".repeat(64), B = "b".repeat(64);
 /** 合成的书页会话凭证，与 Rust 的长度相同。 */
 const CREDENTIAL = "Synthetic-credential_".padEnd(43, "0");
 const config: AiConfig = {
-  schema_version: 1, enabled: true, activeProvider: "p", confirmBeforeSend: false,
+  schema_version: 1, enabled: true, activeProvider: "p",
   providers: [{ id: "p", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: true, keyStatus: "present" }],
 };
 const session = (book: string) => ({ info: { book, title: `书 ${book[0]}` }, contentBase: `https://chm.test/${book}/${CREDENTIAL}/` }) as unknown as OpenSession;
@@ -98,7 +98,7 @@ describe("提问与保存", () => {
   it("提交范围、上下文与历史，完成后按顺序写入本机", async () => {
     await send("  第一问 ");
     expect(asks[0]!.input).toMatchObject({ question: "第一问", scope: { type: "session", session: "SA" }, history: [], context: [{ kind: "page", book: A, locator: { path: "/a.htm" } }] });
-    expect(state()).toMatchObject({ draft: "", running: { host: "api.example.com" } });
+    expect(state()).toMatchObject({ draft: "", running: { stopping: false } });
     asks[0]!.end({ text: "答", grounding: "cited" });
     await flush();
     expect(state()).toMatchObject({ running: null, conversation: { id: "c1", title: "第一问", scope: { type: "book", book: A } } });
@@ -158,95 +158,13 @@ describe("提问与保存", () => {
   });
 });
 
-describe("发送前确认", () => {
-  const confirm = (required = false) => asks[0]!.handlers.confirm(request, required);
-
-  it("关闭时直接放行，回答途中开启后立即生效", async () => {
+describe("回答期间更改配置", () => {
+  it("停用问答会取消当前回答", async () => {
     await send();
-    expect(await confirm()).toBe("not_required");
-    useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
-    const pending = confirm();
-    expect(state().confirm?.request).toEqual(request);
-    state().confirm!.answer(true);
-    expect(await pending).toBe("confirmed");
-    expect(state().confirm).toBeNull();
-  });
-
-  it("设置在别处改变后，读到新配置之前一律弹框，读取失败也保持", async () => {
-    ipc.handlers.ai_config_get = () => { throw { code: "storage" }; };
-    await send();
-    const refreshing = refreshAiConfig();
-    const first = confirm();
-    expect(state().confirm).not.toBeNull();
-    state().confirm!.answer(true);
-    expect(await first).toBe("confirmed");
-    await refreshing;
-    const second = confirm();
-    expect(state().confirm).not.toBeNull();
-    state().confirm!.answer(false);
-    expect(await second).toBe("declined");
-    ipc.handlers.ai_config_get = () => config;
-    await refreshAiConfig();
-    expect(await confirm()).toBe("not_required");
-  });
-
-  it("Rust 要求确认时必须弹框，不看本地配置，并重新读取配置", async () => {
-    ipc.handlers.ai_config_get = () => ({ ...config, confirmBeforeSend: true });
-    await send();
-    const pending = confirm(true);
-    expect(state().confirm?.request).toEqual(request);
-    await flush();
-    expect(useAiConfig.getState().config?.confirmBeforeSend).toBe(true);
-    expect(state().confirm).not.toBeNull();
-    state().confirm!.answer(true);
-    expect(await pending).toBe("confirmed");
-  });
-
-  it("首轮已发、次轮等待确认或被拒：已发记录由运行时判定，显示与读回一致", async () => {
-    useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
-    await send();
-    const pending = confirm(true);
-    // 待确认的请求与已发出的内容完全相同，也不能扣掉已发的一条。
-    asks[0]!.handlers.onUpdate({ ...emptyAnswer, requests: [structuredClone(request)] });
-    expect(lastAnswer()?.requests).toEqual([request]);
-    state().confirm!.answer(false);
-    expect(await pending).toBe("declined");
-    asks[0]!.end({ status: "declined", requests: [structuredClone(request)] });
-    await flush();
-    expect(lastAnswer()).toMatchObject({ status: "declined", requests: [request] });
-    void retryAnswer();
-    await flush();
-    asks[1]!.end({ status: "error", error: "provider_changed", requests: [structuredClone(request)] });
-    await flush();
-    const saved = stored.c1!.at(-1)!;
-    for (const m of [state().messages.at(-1)!.message, parseMessage(JSON.stringify(saved))]) {
-      expect(m?.role === "assistant" && egressOf(m.answer)).toMatchObject({ requests: 1, chars: 2 });
-    }
-  });
-
-  it("等待确认时停止算作停止，不说成拒绝", async () => {
-    useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
-    await send();
-    const pending = confirm();
-    // 真实运行时先收到拒绝，再处理取消，最终状态可能是 declined。
-    const { end } = asks[0]!;
-    asks[0]!.end = () => end({ status: "declined" });
-    stopAnswer();
-    expect(await pending).toBe("declined");
-    expect(state().confirm).toBeNull();
+    useAiConfig.setState({ config: { ...config, enabled: false } });
+    expect(asks[0]!.cancelled).toBe(true);
     await flush();
     expect(lastAnswer()?.status).toBe("cancelled");
-  });
-
-  it("确认期间停用问答会取消", async () => {
-    const off = watchAgentConfig();
-    useAiConfig.setState({ config: { ...config, confirmBeforeSend: true } });
-    await send();
-    const pending = confirm();
-    useAiConfig.setState({ config: { ...config, enabled: false } });
-    expect(await pending).toBe("declined");
-    expect(asks[0]!.cancelled).toBe(true);
-    off();
   });
 });
 
@@ -470,7 +388,8 @@ describe("对话切换", () => {
     await flush();
     expect(asks).toHaveLength(1);
     expect(useAiConfig.getState().config).toEqual(changed);
-    expect(lastAnswer()?.error).toBe("provider_changed");
+    expect(lastAnswer()).toMatchObject({ error: "provider_changed", requests: [request] });
+    expect(parseMessage(JSON.stringify(stored.c1!.at(-1)))).toMatchObject({ answer: { requests: [request] } });
     void retryAnswer();
     await flush();
     expect(asks[1]!.input.provider.revision).toBe("r2");

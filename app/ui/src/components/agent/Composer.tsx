@@ -1,4 +1,4 @@
-/** 输入区（DESIGN §4.13）：上下文胶囊、输入框、范围、“将发往 host”与发送或停止。 */
+/** 输入区（DESIGN §4.13）：上下文胶囊、输入框、范围与发送或停止。 */
 import { useEffect, useLayoutEffect, useMemo, useRef, type KeyboardEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { ArrowUp, FileText, Plus, Square, TextSelect, TriangleAlert, X } from "lucide-react";
@@ -12,10 +12,10 @@ import { useTabs } from "../../state/tabs";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { KeyBanner } from "./KeyStatus";
-import { destination, useAgentBookTitle } from "./parts";
+import { useAgentBookTitle } from "./parts";
 
 /** 当前提问范围，随标签、书库和会话变化。 */
-export function useTarget() {
+function useTarget() {
   const bound = useAgent((s) => s.bound);
   const scope = useAgent((s) => s.scope);
   const tabs = useTabs((s) => s.tabs);
@@ -184,10 +184,12 @@ export function Composer({ provider }: { provider: Provider }) {
             </button>
           ))}
         </div>
-        <span className="dest" data-testid="agent-dest" data-insecure={exposed || undefined} title={`${provider.name} · ${provider.model}`}>
-          {exposed && <Icon icon={TriangleAlert} size="sm" />}
-          <span>{t(exposed ? "agent.dest.insecure" : "agent.dest.host", { host: destination(provider.host, t) })}</span>
-        </span>
+        {exposed && (
+          <span className="dest" data-testid="agent-dest">
+            <Icon icon={TriangleAlert} size="sm" />
+            <span>{t("agent.dest.insecure", { host: provider.host })}</span>
+          </span>
+        )}
       </div>
     </div>
   );

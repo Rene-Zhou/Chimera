@@ -8,7 +8,6 @@ import { registerReaderHooks } from "../state/readerHooks";
 import { closeFind, openFind, useFind } from "../reader/find";
 import { neighbors, readingOrder } from "../reader/sequence";
 import { publishSurface } from "../reader/surface";
-import { useV1Import } from "../reader/v1Import";
 import { prepareFramesForRemount } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
@@ -167,7 +166,6 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
   beforeEach(() => {
     resetPhoneNav();
     useUi.setState({ settings: null, palette: false, klink: null, notice: null, toast: null, focusRequest: null });
-    useV1Import.setState({ open: false });
     useLayout.setState({ overlay: null, focus: false });
     useShell.setState({ shell: "phone", width: 390, height: 844 });
   });
@@ -535,10 +533,6 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
       useUi.setState({ settings: "general" });
       expect(handleKeydown(esc())).toBe(false);
       useUi.setState({ settings: null });
-      useV1Import.setState({ open: true });
-      expect(handleKeydown(esc())).toBe(false);
-      useV1Import.setState({ open: false });
-
       // 非空输入框优先
       const input = new FakeInput();
       input.value = "shutter";

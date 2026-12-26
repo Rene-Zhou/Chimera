@@ -17,9 +17,8 @@ export const useAiConfig = create<AiConfigState>(() => ({ status: "idle", config
 /** 读取与写入共用的序号：较早发出的读取不能覆盖后来的写入结果。 */
 let revision = 0;
 
-/** 已知的外部变更次数，以及当前配置反映到第几次。不相等时，本地的“无需确认”不可信。 */
+/** 写入期间收到外部变更通知时，写入完成后重新读取配置。 */
 let changes = 0;
-let seen = 0;
 
 export function agentErrorCode(error: unknown): AgentErrorCode {
   return typeof error === "object" && error !== null && "code" in error ? (error as AgentCommandError).code : "internal";
@@ -31,32 +30,24 @@ async function write(run: () => Promise<AiConfig>): Promise<void> {
   const config = await run();
   revision += 1;
   useAiConfig.setState({ status: "ready", config, error: null });
-  if (since === changes) seen = since;
-  else await loadAiConfig();
-}
-
-/** 有新片段时是否必须弹框。没有读到最新配置时一律确认，最终由 Rust 在发送时把关。 */
-export function confirmationNeeded(): boolean {
-  return seen !== changes || useAiConfig.getState().config?.confirmBeforeSend !== false;
+  if (since !== changes) await loadAiConfig();
 }
 
 /** 读取配置。失败时保留已有配置，没有配置时进入 error。 */
 export async function loadAiConfig(): Promise<void> {
   revision += 1;
   const mine = revision;
-  const since = changes;
   if (!useAiConfig.getState().config) useAiConfig.setState({ status: "loading", error: null });
   try {
     const config = await invokeAgent("ai_config_get");
     if (mine !== revision) return;
-    seen = since;
     useAiConfig.setState({ status: "ready", config, error: null });
   } catch (e) {
     if (mine === revision) useAiConfig.setState({ status: useAiConfig.getState().config ? "ready" : "error", error: agentErrorCode(e) });
   }
 }
 
-/** 本地配置已过时：另一个窗口改过，或 Rust 指出与它不符。读到新配置之前 {@link confirmationNeeded} 为真。尚未读取过时不必读取。 */
+/** 另一个窗口改过问答配置时，刷新已加载的配置。 */
 export async function refreshAiConfig(): Promise<void> {
   changes += 1;
   if (useAiConfig.getState().status !== "idle") await loadAiConfig();
@@ -178,6 +169,5 @@ export function checkBaseUrl(value: string): "ok" | "loopback" | "insecure" | "p
 /** 测试用。 */
 export function resetAiConfig() {
   revision += 1;
-  seen = changes;
   useAiConfig.setState({ status: "idle", config: null, error: null });
 }

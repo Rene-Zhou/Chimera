@@ -7,7 +7,6 @@ import { useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { CommandPalette } from "../components/CommandPalette";
 import { KlinkDialog } from "../components/KlinkDialog";
-import { ConfirmSend } from "../components/agent/ConfirmSend";
 import { SettingsDialog } from "../components/SettingsDialog";
 import { Toast } from "../components/Toast";
 import { applyLanguage } from "../i18n";
@@ -15,16 +14,14 @@ import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client"
 import { installNativeReader } from "../reader/native";
 import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from "../reader/surface";
 import { installReader, startReader } from "../reader";
-import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
-import { historyClearedElsewhere, useAgent, watchAgentConfig } from "../state/agent";
+import { historyClearedElsewhere, watchAgentConfig } from "../state/agent";
 import { loadAiConfig, refreshAiConfig } from "../state/aiConfig";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
 import { effectiveScheme, flushSettings, refreshPreferences, useSettings } from "../state/settings";
 import { handleKeydown } from "../state/shortcuts";
 import { flushTocExpansion } from "../state/toc";
-import { openV1Import } from "../reader/v1Import";
 import { cancelDraft } from "../state/schemeDraft";
 import { finishPreferences } from "./desktop";
 import { notify, useUi } from "../state/ui";
@@ -34,7 +31,6 @@ import { useOccluder } from "../components/ReadingSurface";
 import { prepareFramesForRemount } from "../state/actions";
 import { watchRecent } from "../state/recent";
 import { useShell, watchShell } from "../state/shell";
-import { useV1Import } from "../reader/v1Import";
 import { applyAppearance } from "./appearance";
 import { watchSystemBack } from "./back";
 
@@ -62,7 +58,7 @@ function useBootstrap() {
       const p = useSettings.getState().panels;
       useLayout.getState().patch({ leftOpen: p.leftOpen, leftWidth: p.leftWidth, leftView: p.leftView, rightOpen: p.rightOpen, rightWidth: p.rightWidth });
       await useLibrary.getState().refresh();
-      // 迁移旧设置、恢复上次的标签、首次启动的 v1 导入引导；完成后再处理系统打开请求。
+      // 迁移旧设置、恢复上次的标签；完成后再处理系统打开请求。
       await startReader(raw);
       const poll = async () => {
         try {
@@ -151,14 +147,10 @@ function useGlobalOccluders() {
   const palette = useUi((s) => s.palette);
   const klink = useUi((s) => s.klink !== null);
   const overlay = useLayout((s) => s.overlay);
-  const v1 = useV1Import((s) => s.open);
-  const confirm = useAgent((s) => s.confirm !== null);
   const shell = useShell((s) => s.shell);
   useOccluder("app.settings", settings ? "dialog" : null);
   useOccluder("app.palette", palette ? "palette" : null);
   useOccluder("app.klink", klink ? "dialog" : null);
-  useOccluder("app.v1import", v1 ? "dialog" : null);
-  useOccluder("app.agentConfirm", confirm ? "dialog" : null);
   useOccluder("wide.overlay", shell === "wide" && overlay ? "panel" : null);
 }
 
@@ -196,8 +188,6 @@ function ReaderApp() {
         <CommandPalette />
         <SettingsDialog />
         <KlinkDialog />
-        <V1ImportDialog />
-        <ConfirmSend />
       </>}
       <Toast />
     </>
@@ -251,12 +241,10 @@ export function App() {
     const cleared = (e: Event) => historyClearedElsewhere((e as CustomEvent<unknown>).detail);
     window.addEventListener("chimera-preferences", changed);
     if (!preferences) {
-      window.addEventListener("chimera-import", openV1Import);
       window.addEventListener("chimera-history-cleared", cleared);
     }
     return () => {
       window.removeEventListener("chimera-preferences", changed);
-      window.removeEventListener("chimera-import", openV1Import);
       window.removeEventListener("chimera-history-cleared", cleared);
     };
   }, [preferences]);

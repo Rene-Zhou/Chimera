@@ -22,7 +22,7 @@ export function AgentPanel({ overlay }: { overlay: boolean }) {
           <Icon icon={X} />
         </button>
       </div>
-      <AgentView cli />
+      <AgentView />
       {!overlay && (
         <ResizeHandle side="right" width={width} min={layoutLimits.right.min} max={layoutLimits.right.max} label={t("panel.resize")} onChange={(v) => useLayout.getState().patch({ rightWidth: v })} />
       )}

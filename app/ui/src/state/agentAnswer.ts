@@ -1,4 +1,4 @@
-/** 问答消息的纯函数：数据去向汇总、入库前精简、读回校验、错误说明与读屏播报。 */
+/** 问答消息的纯函数：入库前精简、读回校验、错误说明与读屏播报。 */
 import type { Answer, AnswerStatus, Citation, ContextItem, Grounding, OutgoingRequest, SentExcerpt, StoredMessage, ToolStep } from "../agent/types";
 import type { AgentErrorCode } from "../../../ipc/agent";
 import type { Locator } from "../../../bridge/protocol";
@@ -11,64 +11,15 @@ type SavedAnswer = Answer & { notSaved?: true; /** 正文过长，只保存了�
 /** 代替无法保存的回答写入，使问答仍然成对。状态为失败，不会作为历史重发。 */
 export const unsavedAnswer: SavedAnswer = { ...emptyAnswer, status: "error", notSaved: true };
 
-/** Unicode 字符数。 */
-export function charCount(text: string): number {
-  let n = 0;
-  for (const _ of text) n += 1;
-  return n;
-}
-
-// ───────────── 数据去向 ─────────────
-
 const excerptKey = (e: SentExcerpt) => JSON.stringify([e.book, e.path, e.title, e.text]);
 
-export interface Egress {
-  hosts: string[];
-  /** 去重后的片段，按首次发送的顺序。 */
-  excerpts: SentExcerpt[];
-  chars: number;
-  requests: number;
-  history: SentHistory | null;
-  /** 无法确定是否送达的请求：全部，或只是其中一部分。 */
-  uncertain: "all" | "some" | null;
-}
-
-/** 随请求重发的历史对话。 */
-export interface SentHistory {
-  messages: number;
-  chars: number;
-  /** 因来源书已不在范围内而没有发送的轮数，为零时省略。此时 messages 可以为零。 */
-  omitted?: number;
-}
-
 /** 读取可选的 `OutgoingRequest.history`。没有历史或消息来自旧版本时返回 null。 */
-export function historyOf(request: OutgoingRequest | Raw): SentHistory | null {
-  const h = (request as Raw).history;
+function historyOf(request: Raw): OutgoingRequest["history"] | null {
+  const h = request.history;
   if (!isObject(h)) return null;
   const messages = num(h.messages);
   const omitted = num(h.omitted);
   return messages > 0 || omitted > 0 ? { messages, chars: num(h.chars), ...(omitted > 0 && { omitted }) } : null;
-}
-
-/** 一条回答实际发送过的内容。没有发出请求时为 null。`requests` 由运行时唯一判定，这里不按状态或错误码增删。 */
-export function egressOf(answer: Answer): Egress | null {
-  const { requests } = answer;
-  if (!requests.length) return null;
-  const excerpts = new Map<string, SentExcerpt>();
-  for (const r of requests) for (const e of r.excerpts) if (!excerpts.has(excerptKey(e))) excerpts.set(excerptKey(e), e);
-  const list = [...excerpts.values()];
-  return {
-    hosts: [...new Set(requests.map((r) => r.host))],
-    excerpts: list,
-    chars: list.reduce((n, e) => n + charCount(e.text), 0),
-    requests: requests.length,
-    uncertain: requests.every((r) => r.uncertain) ? "all" : requests.some((r) => r.uncertain) ? "some" : null,
-    // 每次请求重发的是同一份历史，不累加。
-    history: requests.reduce<SentHistory | null>((most, r) => {
-      const h = historyOf(r);
-      return h && (!most || h.chars > most.chars) ? h : most;
-    }, null),
-  };
 }
 
 // ───────────── 存储 ─────────────
@@ -77,7 +28,7 @@ export function egressOf(answer: Answer): Egress | null {
 const MAX_BYTES = 1024 * 1024;
 const bytes = (text: string) => new TextEncoder().encode(text).length;
 
-/** 各轮请求都含前几轮的全部片段。入库时每段只在首次发送的那一轮保留，{@link egressOf} 的结果不变。 */
+/** 各轮请求都含前几轮的全部片段。入库时每段只在首次发送的那一轮保留。 */
 function dedupeRequests(requests: OutgoingRequest[]): OutgoingRequest[] {
   const seen = new Set<string>();
   return requests.map((r) => {
@@ -237,7 +188,6 @@ const BY_CODE: Partial<Record<AgentErrorCode, [string, ErrorAction]>> = {
   credential_missing: ["keyMissing", "key"],
   credential_unavailable: ["keyUnavailable", "retry"],
   credential_pending: ["keyPending", "retry"],
-  confirmation_required: ["confirmationRequired", "retry"],
   network_error: ["network", "retry"],
   tls_error: ["tls", "settings"],
   timeout: ["timeout", "retry"],

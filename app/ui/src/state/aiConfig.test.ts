@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AiConfig, Provider } from "../../../ipc/agent";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { activeProvider, checkBaseUrl, clearKey, confirmationNeeded, isExposed, isLocalHost, isLoopback, keyMissing, loadAiConfig, originChanged, patchAiConfig, refreshAiConfig, resetAiConfig, saveKey, saveProvider, useAiConfig, validKey } from "./aiConfig";
+import { activeProvider, checkBaseUrl, clearKey, isExposed, isLocalHost, isLoopback, keyMissing, loadAiConfig, originChanged, patchAiConfig, refreshAiConfig, resetAiConfig, saveKey, saveProvider, useAiConfig, validKey } from "./aiConfig";
 
 const provider = (patch: Partial<Provider> = {}): Provider => ({ id: "p1", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: false, keyStatus: "missing", ...patch });
-const config = (patch: Partial<AiConfig> = {}): AiConfig => ({ schema_version: 1, enabled: true, activeProvider: "p1", confirmBeforeSend: false, providers: [provider()], ...patch });
+const config = (patch: Partial<AiConfig> = {}): AiConfig => ({ schema_version: 1, enabled: true, activeProvider: "p1", providers: [provider()], ...patch });
 let ipc: IpcMock;
 beforeEach(() => {
   resetAiConfig();
@@ -65,22 +65,19 @@ describe("问答配置", () => {
     expect(JSON.stringify(useAiConfig.getState())).not.toContain(key);
   });
 
-  it("外部变更后到读到新配置之前都要确认，变更前发出的写入结果不算数", async () => {
+  it("写入期间外部变更配置，写入后重新读取最新设置", async () => {
     await loadAiConfig();
-    expect(confirmationNeeded()).toBe(false);
     let release = (_: AiConfig) => {};
     ipc.handlers.ai_config_set = () => new Promise<AiConfig>((r) => { release = r; });
     const writing = patchAiConfig({ activeProvider: "p1" });
     let read = (_: AiConfig) => {};
     ipc.handlers.ai_config_get = () => new Promise<AiConfig>((r) => { read = r; });
     void refreshAiConfig();
-    expect(confirmationNeeded()).toBe(true);
     release(config());
     await new Promise((r) => setTimeout(r));
-    expect(confirmationNeeded()).toBe(true);
-    read(config({ confirmBeforeSend: true }));
+    read(config({ enabled: false }));
     await writing;
-    expect(useAiConfig.getState().config?.confirmBeforeSend).toBe(true);
+    expect(useAiConfig.getState().config?.enabled).toBe(false);
   });
 
   it("钥匙串尚未答复时，即使重新读取失败也保持结果未定", async () => {

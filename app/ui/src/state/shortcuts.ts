@@ -5,9 +5,8 @@
 import { openSettings } from "../app/desktop";
 import type { ContentShortcut } from "../bridge/keys";
 import { matchShortcut, type Shortcut } from "../lib/platform";
-import { useV1Import } from "../reader/v1Import";
 import { closeTab, newHomeTab, switchToIndex } from "./actions";
-import { newConversation, requestAgentFocus, useAgent } from "./agent";
+import { newConversation, requestAgentFocus } from "./agent";
 import { toggleBookmark } from "./bookmarkActions";
 import { closeOverlayPanel, rightVisible, setFocus, showLeft, showRight, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
 import { handledByHooks } from "./readerHooks";
@@ -145,8 +144,8 @@ export function handleKeydown(e: KeyboardEvent): boolean {
   }
   if (e.key === "Escape") {
     const ui = useUi.getState();
-    // 对话框、命令面板与 v1 导入弹窗自己处理 Esc；输入框里有内容时 Esc 先清空输入。
-    if (ui.palette || ui.settings || ui.klink || useV1Import.getState().open || useAgent.getState().confirm) return false;
+    // 对话框与命令面板自己处理 Esc；输入框里有内容时 Esc 先清空输入。
+    if (ui.palette || ui.settings || ui.klink) return false;
     if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) && e.target.value) return false;
     if (runShortcut("escape")) return true;
     const layout = useLayout.getState();

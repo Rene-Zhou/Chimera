@@ -4,7 +4,6 @@ import { FrameConnection } from "../bridge/connection";
 import { errorCode, invokeCommand, type BookSearchHits } from "../ipc/client";
 import { flushPositions } from "../reader/positions";
 import { saveTabsNow } from "../reader/restore";
-import { closeV1Import, useV1Import } from "../reader/v1Import";
 import { connectionFor } from "../state/actions";
 import { tocModel } from "../state/books";
 import { showLeft } from "../state/layout";
@@ -164,8 +163,7 @@ async function removeWithTab(locator: Locator, control: string) {
 }
 
 async function prepare(root: string) {
-  await until("首次启动", () => useV1Import.getState().firstRun);
-  closeV1Import();
+  await until("加载书库", () => useLibrary.getState().status === "ready");
   check(!(await books()).length && !useTabs.getState().tabs.length, "需要全新测试状态");
   await report("添加、异书拒绝、重定位");
   const original = await invokeCommand("library_add", { path: root + "/p3-search.chm" });

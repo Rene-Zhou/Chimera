@@ -25,8 +25,8 @@ export async function openSettings(section: SettingsSection) {
   useUi.getState().set({ settings: section });
 }
 
-/** 红灯、快捷键和导入都先等待这个窗口提交完偏好。 */
-export async function finishPreferences(action: "close" | "import" = "close") {
+/** 关闭设置窗口前先提交偏好。 */
+export async function finishPreferences() {
   await flushSettings();
-  await invokeCommand("desktop_window", { action });
+  await invokeCommand("desktop_window", { action: "close" });
 }

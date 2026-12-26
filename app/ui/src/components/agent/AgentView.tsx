@@ -1,17 +1,16 @@
 /** 问答面板内容（DESIGN §4.13）。宽屏右栏与手机整页共用，外壳只提供标题栏与容器。 */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowDown, Copy, History as HistoryIcon, MessageCircleQuestionMark, SquarePen, TriangleAlert } from "lucide-react";
+import { ArrowDown, History as HistoryIcon, SquarePen, TriangleAlert } from "lucide-react";
 import type { StoredMessage } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
 import { chatScroll, loadOlderMessages, newConversation, retryAnswer, setAgentView, useAgent, type ChatMessage } from "../../state/agent";
 import { activeProvider, loadAiConfig, useAiConfig } from "../../state/aiConfig";
-import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { AnswerView } from "./AnswerView";
 import { Announcer } from "./Announcer";
 import { Boundary } from "./Boundary";
-import { Composer, useTarget } from "./Composer";
+import { Composer } from "./Composer";
 import { History } from "./History";
 import { PlainText } from "./Markdown";
 
@@ -32,7 +31,7 @@ export function AgentActions({ className }: { className: string }) {
   );
 }
 
-export function AgentView({ cli = false }: { cli?: boolean }) {
+export function AgentView() {
   const { t } = useTranslation();
   const view = useAgent((s) => s.view);
   return (
@@ -48,13 +47,13 @@ export function AgentView({ cli = false }: { cli?: boolean }) {
           </div>
         )}
       >
-        {view === "history" ? <History /> : <Chat cli={cli} />}
+        {view === "history" ? <History /> : <Chat />}
       </Boundary>
     </div>
   );
 }
 
-function Chat({ cli }: { cli: boolean }) {
+function Chat() {
   const { t } = useTranslation();
   const { status, config, error } = useAiConfig();
   const messages = useAgent((s) => s.messages);
@@ -82,7 +81,7 @@ function Chat({ cli }: { cli: boolean }) {
   const setup = !config.enabled ? "disabled" : !provider ? "unconfigured" : null;
   return (
     <>
-      {messages.length ? <Messages messages={messages} /> : setup ? <div className="agent-scroll"><Setup kind={setup} cli={cli} /></div> : <Welcome />}
+      {messages.length ? <Messages messages={messages} /> : <div className="agent-scroll">{setup && <Setup kind={setup} />}</div>}
       {unsaved && <p className="a-note bar" data-tone="warning" role="status"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unsaved")}</span></p>}
       {unavailable && <p className="a-note bar" data-tone="danger" role="alert"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unavailable")}</span></p>}
       {provider && !setup ? (
@@ -101,44 +100,12 @@ function Chat({ cli }: { cli: boolean }) {
   );
 }
 
-function Setup({ kind, cli }: { kind: "disabled" | "unconfigured"; cli: boolean }) {
+function Setup({ kind }: { kind: "disabled" | "unconfigured" }) {
   const { t } = useTranslation();
-  const command = t("agent.cli.command");
   return (
     <div className="agent-empty" data-testid="agent-setup" data-kind={kind}>
-      <span className="badge"><Icon icon={MessageCircleQuestionMark} size="lg" /></span>
-      <h3>{t(`agent.setup.${kind}`)}</h3>
-      <ul>
-        <li>{t("agent.setup.cited")}</li>
-        <li>{t("agent.setup.excerpts")}</li>
-        <li>{t("agent.setup.key")}</li>
-      </ul>
-      <div className="acts"><button className="btn primary" onClick={() => void openSettings("agent")}>{t("agent.setup.open")}</button></div>
-      {cli && (
-        <div className="cli">
-          <p>{t("agent.cli.title")}</p>
-          <div className="code">
-            {command}
-            <button className="ibtn" aria-label={t("agent.cli.copy")} onClick={() => void navigator.clipboard?.writeText(command).then(() => toast(t("agent.cli.copied")), () => {})}>
-              <Icon icon={Copy} size="sm" />
-            </button>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function Welcome() {
-  const { t } = useTranslation();
-  const target = useTarget();
-  const library = target.state === "ready" && target.stored.type === "library";
-  const none = target.state === "none";
-  return (
-    <div className="agent-scroll">
-      <div className="agent-empty">
-        <h3>{t(none ? "agent.welcome.none" : library ? "agent.welcome.library" : "agent.welcome.book")}</h3>
-        {!none && <p>{t("agent.welcome.hint")}</p>}
+      <div className="acts">
+        <button className="btn primary" onClick={() => void openSettings("agent")}>{t("agent.setup.open")}</button>
       </div>
     </div>
   );

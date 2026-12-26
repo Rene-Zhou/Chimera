@@ -249,14 +249,14 @@ test("中屏：左右栏改为浮层，同一时间最多一个", async ({ page 
   await expect(left).not.toHaveClass(/overlay/);
 });
 
-test("宽屏：问答栏在文档区 ≥ 560 时停靠，显示命令行入口", async ({ page }) => {
+test("宽屏：问答栏在文档区 ≥ 560 时停靠，提供问答设置入口", async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 800 });
   await setup(page);
   await page.getByRole("button", { name: "问答栏" }).click();
   const agent = page.getByTestId("agent-panel");
   await expect(agent).not.toHaveClass(/overlay/);
-  await expect(agent).toContainText("用命令行查书");
-  await expect(agent).toContainText("chimera search");
+  await expect(agent.getByRole("button", { name: "问答设置" })).toBeVisible();
+  await expect(agent).not.toContainText("chimera search");
   await page.setViewportSize({ width: 1100, height: 800 });
   await expect(agent).toHaveCount(0);
 });
