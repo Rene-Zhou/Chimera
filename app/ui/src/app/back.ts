@@ -32,8 +32,8 @@ export function systemBack(): boolean {
     ui.set({ settings: null });
     return true;
   }
-  if (currentShell() === "phone") return phoneBack();
   if (dismissPopup()) return true;
+  if (currentShell() === "phone") return phoneBack();
   const layout = useLayout.getState();
   if (layout.overlay) {
     closeOverlayPanel();

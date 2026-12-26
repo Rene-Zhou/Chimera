@@ -1,11 +1,12 @@
 /** 一条回答（DESIGN §4.13）：查阅进度、正文、引用卡片与提示。 */
-import { memo, useCallback, useState, type MouseEvent } from "react";
+import { memo, useCallback, useRef, useState, type MouseEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowUpRight, LoaderCircle, Search, TriangleAlert } from "lucide-react";
+import { ArrowUpRight, Copy, LoaderCircle, Search, TriangleAlert } from "lucide-react";
 import type { Answer, Citation } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
 import { explainError, isTrimmed, stepLabel } from "../../state/agentAnswer";
-import { newConversation, openCitation, retryAnswer } from "../../state/agent";
+import { hasModel, newConversation, openCitation, retryAnswer, useModelReady } from "../../state/agent";
+import { notify, toast } from "../../state/ui";
 import { activeProvider, isExposed, useAiConfig } from "../../state/aiConfig";
 import { Icon } from "../Icon";
 import { useLibrary } from "../../state/library";
@@ -64,20 +65,33 @@ function CitationCard({ citation, hot, onHot }: { citation: Citation; hot: boole
 function Resend() {
   const { t } = useTranslation();
   const provider = useAiConfig((s) => activeProvider(s.config));
-  if (!provider) return <button className="btn" onClick={() => void openSettings("agent")}>{t("agent.setup.open")}</button>;
+  const ready = useModelReady();
+  if (!hasModel(provider)) return <button className="btn" onClick={() => void openSettings("agent")}>{t("agent.setup.open")}</button>;
   return (
     <>
       <p className="new-dest" data-testid="agent-new-dest">
         {t(isExposed(provider) ? "agent.resend.insecure" : "agent.resend.dest", { origin: provider.origin, model: provider.model })}
       </p>
-      <button className="btn" onClick={() => void retryAnswer()}>{t("agent.resend.send")}</button>
+      <button className="btn" disabled={!ready} onClick={() => void retryAnswer()}>{t("agent.resend.send")}</button>
       <button className="btn ghost" onClick={() => void openSettings("agent")}>{t("agent.resend.check")}</button>
     </>
   );
 }
 
-function Outcome({ answer, last }: { answer: Answer; last: boolean }) {
+/** 最后一条提问可以沿用原上下文重试。 */
+export function Retry({ quiet = false }: { quiet?: boolean }) {
   const { t } = useTranslation();
+  const ready = useModelReady();
+  return <button className={quiet ? "btn ghost" : "btn"} disabled={!ready} onClick={() => void retryAnswer()}>{t("agent.retry")}</button>;
+}
+
+function Outcome({ answer, last, copy }: { answer: Answer; last: boolean; copy: (() => void) | null }) {
+  const { t } = useTranslation();
+  const copyButton = copy && (
+    <button className="ibtn" aria-label={t("agent.copyAnswer")} title={t("agent.copyAnswer")} onClick={copy}>
+      <Icon icon={Copy} size="sm" />
+    </button>
+  );
   if (answer.status === "error") {
     const view = explainError(answer);
     return (
@@ -91,9 +105,10 @@ function Outcome({ answer, last }: { answer: Answer; last: boolean }) {
                 <button className="btn" onClick={() => void openSettings("agent")}>{t(view.action === "key" ? "agent.key.goto" : "agent.setup.open")}</button>
               )}
               {view.action === "new" && <button className="btn" onClick={() => newConversation()}>{t("agent.new")}</button>}
-              {view.action === "resend" ? <Resend /> : <button className="btn" onClick={() => void retryAnswer()}>{t("agent.retry")}</button>}
+              {view.action === "resend" ? <Resend /> : <Retry />}
             </div>
           )}
+          {copyButton}
         </div>
       </div>
     );
@@ -102,9 +117,10 @@ function Outcome({ answer, last }: { answer: Answer; last: boolean }) {
   return (
     <>
       {text && <p className="a-note" data-tone="muted"><span>{text}</span></p>}
-      {last && (
+      {(last || copy) && (
         <div className="acts quiet">
-          <button className="btn ghost" onClick={() => void retryAnswer()}>{t("agent.retry")}</button>
+          {last && <Retry quiet />}
+          {copyButton}
         </div>
       )}
     </>
@@ -114,6 +130,16 @@ function Outcome({ answer, last }: { answer: Answer; last: boolean }) {
 export const AnswerView = memo(function AnswerView({ answer, running, last }: { answer: Answer; running: boolean; last: boolean }) {
   const { t } = useTranslation();
   const [hot, setHot] = useState<number | null>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const copy = async () => {
+    if (!body.current) return;
+    try {
+      await navigator.clipboard.writeText(body.current.innerText);
+      toast(t("agent.copied"));
+    } catch {
+      notify(t("agent.copyFailed"));
+    }
+  };
   const { citations } = answer;
   const cite = useCallback(
     (number: number, key: string) => {
@@ -155,7 +181,7 @@ export const AnswerView = memo(function AnswerView({ answer, running, last }: { 
           <span>{t("agent.notFound")}</span>
         </p>
       )}
-      {text && <div className="answer"><Markdown text={answer.text} cite={cite} /></div>}
+      {text && <div className="answer" ref={body}><Markdown text={answer.text} cite={cite} /></div>}
       {!running && isTrimmed(answer) && <p className="a-note" data-tone="muted" data-testid="agent-trimmed"><span>{t("agent.trimmed")}</span></p>}
       {citations.length > 0 && (
         <div className="cards" role="group" aria-label={t("agent.cite.list")}>
@@ -170,7 +196,7 @@ export const AnswerView = memo(function AnswerView({ answer, running, last }: { 
           <span className="hint">{suggested.title}</span>
         </div>
       )}
-      {!running && <Outcome answer={answer} last={last} />}
+      {!running && <Outcome answer={answer} last={last} copy={text ? copy : null} />}
     </div>
   );
 });

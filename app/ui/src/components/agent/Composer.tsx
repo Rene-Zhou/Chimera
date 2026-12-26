@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { ArrowUp, FileText, Plus, Square, TextSelect, TriangleAlert, X } from "lucide-react";
 import type { ContextItem } from "../../agent/types";
 import type { Provider } from "../../../../ipc/agent";
-import { attachedContext, availableContext, openConversationBook, pageKey, prepareEpoch, QUESTION_MAX, requestAgentFocus, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent } from "../../state/agent";
+import { attachedContext, availableContext, hasModel, openConversationBook, pageKey, prepareEpoch, QUESTION_MAX, requestAgentFocus, resolveTarget, sendQuestion, setAgentScope, stopAnswer, useAgent, useModelReady } from "../../state/agent";
 import { isExposed } from "../../state/aiConfig";
 import { useBooks } from "../../state/books";
 import { useLibrary } from "../../state/library";
@@ -12,10 +12,11 @@ import { useTabs } from "../../state/tabs";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { KeyBanner } from "./KeyStatus";
+import { ModelPicker } from "./ModelPicker";
 import { useAgentBookTitle } from "./parts";
 
 /** 当前提问范围，随标签、书库和会话变化。 */
-function useTarget() {
+export function useTarget() {
   const bound = useAgent((s) => s.bound);
   const scope = useAgent((s) => s.scope);
   const tabs = useTabs((s) => s.tabs);
@@ -46,13 +47,13 @@ const FOCUS_MS = 1000;
 /** 软键盘没有 Shift+Enter，触屏上 Enter 换行，由按钮发送。 */
 const touchInput = () => typeof matchMedia === "function" && matchMedia("(hover: none) and (pointer: coarse)").matches;
 
-export function Composer({ provider }: { provider: Provider }) {
+export function Composer({ provider }: { provider: Provider | null }) {
   const { t } = useTranslation();
   const draft = useAgent((s) => s.draft);
   const running = useAgent((s) => s.running);
   const scope = useAgent((s) => s.scope);
   const bound = useAgent((s) => s.bound);
-  const epochReady = useAgent((s) => s.epoch !== null);
+  const ready = useModelReady();
   const epochFailed = useAgent((s) => s.epochFailed);
   const focusAt = useAgent((s) => s.focusAt);
   const dismissedPage = useAgent((s) => s.dismissedPage);
@@ -89,7 +90,7 @@ export function Composer({ provider }: { provider: Provider }) {
     if (e.key !== "Enter" || e.nativeEvent.isComposing || e.keyCode === 229 || e.shiftKey || e.altKey) return;
     if (touchInput() && !e.metaKey && !e.ctrlKey) return;
     e.preventDefault();
-    send();
+    if (!e.repeat) send();
   };
 
   if (target.state === "missing" || target.state === "closed") {
@@ -118,10 +119,10 @@ export function Composer({ provider }: { provider: Provider }) {
   };
   const effective = target.state === "ready" ? target.stored.type : scope;
   const empty = !draft.trim();
-  const exposed = isExposed(provider);
+  const active = hasModel(provider) ? provider : null;
   return (
     <div className="composer" data-testid="agent-composer">
-      <KeyBanner provider={provider} />
+      {active && <KeyBanner provider={active} />}
       {epochFailed && (
         <div className="a-note" data-tone="danger" role="alert" data-testid="agent-epoch-failed">
           <Icon icon={TriangleAlert} size="sm" />
@@ -156,6 +157,7 @@ export function Composer({ provider }: { provider: Provider }) {
       )}
       <div className="cbox">
         <textarea
+          id="agent-question"
           ref={area}
           rows={2}
           value={draft}
@@ -171,11 +173,17 @@ export function Composer({ provider }: { provider: Provider }) {
             <Icon icon={Square} size="sm" />
           </button>
         ) : (
-          <button className="send" aria-label={t("agent.send")} disabled={empty || !epochReady || target.state !== "ready"} onClick={send}>
+          <button className="send" aria-label={t("agent.send")} disabled={empty || !ready || target.state !== "ready"} onClick={send}>
             <Icon icon={ArrowUp} />
           </button>
         )}
       </div>
+      {active && isExposed(active) && (
+        <span className="dest" data-testid="agent-dest">
+          <Icon icon={TriangleAlert} size="sm" />
+          <span>{t("agent.dest.insecure", { host: active.host })}</span>
+        </span>
+      )}
       <div className="cbar">
         <div className="scope" role="group" aria-label={t("agent.scope.label")}>
           {(["book", "library"] as const).map((v) => (
@@ -184,12 +192,7 @@ export function Composer({ provider }: { provider: Provider }) {
             </button>
           ))}
         </div>
-        {exposed && (
-          <span className="dest" data-testid="agent-dest">
-            <Icon icon={TriangleAlert} size="sm" />
-            <span>{t("agent.dest.insecure", { host: provider.host })}</span>
-          </span>
-        )}
+        <ModelPicker provider={provider} area={area} />
       </div>
     </div>
   );

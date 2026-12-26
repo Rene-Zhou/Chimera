@@ -3,7 +3,7 @@ import type { AiConfig, ConversationSummary } from "../../../ipc/agent";
 import type { AgentRuntime, Answer, AskHandlers, AskInput, OutgoingRequest, StoredMessage } from "../agent/types";
 import { installIpc, type IpcMock } from "../test/ipc";
 import {
-  attachedContext, availableContext, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, prepareEpoch, removeConversation, renameConversation, resetAgent, resolveTarget, retryAnswer,
+  attachedContext, availableContext, changeAgentModel, clearConversations, collapseRetries, historyClearedElsewhere, loadConversations, loadOlderMessages, conversationTitle, newConversation, openConversation, prepareEpoch, removeConversation, renameConversation, resetAgent, resolveTarget, retryAnswer,
   sendQuestion, setAgentScope, stopAnswer, useAgent, watchAgentConfig, type Target,
 } from "./agent";
 import { emptyAnswer, explainError, parseMessage } from "./agentAnswer";
@@ -159,6 +159,53 @@ describe("提问与保存", () => {
 });
 
 describe("回答期间更改配置", () => {
+  const selection = { id: "p", revision: "r1", model: "second" };
+  const changed = { ...config, providers: [{ ...config.providers[0]!, model: "second", revision: "r2" }] };
+
+  it("没有可用模型时不允许发送或重试，保留原来的问题与新草稿", async () => {
+    await send();
+    asks[0]!.end({ text: "答" });
+    await flush();
+    useAiConfig.setState({ config: { ...config, providers: [{ ...config.providers[0]!, model: "", models: [] }] } });
+    await send("留着");
+    await retryAnswer();
+    expect(asks).toHaveLength(1);
+    expect(state()).toMatchObject({ draft: "留着", running: null });
+    expect(lastAnswer()?.text).toBe("答");
+  });
+
+  it("选择与发送互斥，切换后重试使用新版本，不会自动重发", async () => {
+    let finish!: (value: AiConfig) => void;
+    ipc.handlers.ai_config_set = () => new Promise<AiConfig>((resolve) => { finish = resolve; });
+    await send();
+    expect(await changeAgentModel({ selection })).toBe(false);
+    asks[0]!.end({ text: "答" });
+    await flush();
+    const writing = changeAgentModel({ selection });
+    expect(state().savingModel).toBe(true);
+    expect(await changeAgentModel({ selection })).toBe(false);
+    await send("保留");
+    await retryAnswer();
+    expect(asks).toHaveLength(1);
+    finish(changed);
+    expect(await writing).toBe(true);
+    expect(state()).toMatchObject({ savingModel: false, draft: "保留", running: null });
+    expect(asks).toHaveLength(1);
+    void retryAnswer();
+    await flush();
+    expect(asks[1]!.input).toMatchObject({ provider: changed.providers[0], question: "问题", context: asks[0]!.input.context });
+    expect(state().draft).toBe("保留");
+  });
+
+  it("写入冲突时只刷新一次，不覆盖其他窗口的配置", async () => {
+    ipc.handlers.ai_config_set = () => { throw { code: "provider_changed" }; };
+    ipc.handlers.ai_config_get = () => changed;
+    expect(await changeAgentModel({ selection })).toBe(false);
+    expect(ipc.calls.filter((c) => c.command.startsWith("ai_config")).map((c) => c.command)).toEqual(["ai_config_set", "ai_config_get"]);
+    expect(useAiConfig.getState().config).toEqual(changed);
+    expect(state().savingModel).toBe(false);
+  });
+
   it("停用问答会取消当前回答", async () => {
     await send();
     useAiConfig.setState({ config: { ...config, enabled: false } });

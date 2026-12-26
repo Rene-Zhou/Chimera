@@ -283,6 +283,15 @@ export const en = {
       removeSelection: "Don’t attach the selection",
     },
     scope: { label: "Scope", book: "Book", library: "Library", hint: "Changing the scope starts a new chat", switched: "Started a new chat" },
+    picker: {
+      choose: "Choose model", search: "Search models or services", noMatch: "No matching models", pin: "Favorite", unpin: "Remove from favorites",
+      failed: "Couldn’t save model settings. Choose again.", effort: "Reasoning effort",
+      level: { default: "Default", off: "Off", on: "On", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" },
+    },
+    editQuestion: "Edit last question",
+    copyAnswer: "Copy answer",
+    copied: "Answer copied",
+    copyFailed: "Couldn’t copy the answer. Select the text and copy it.",
     dest: { insecure: "Sends unencrypted to {{host}}", loopback: "{{host}} (this device)" },
     book: {
       unknown: "This book",

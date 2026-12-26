@@ -274,6 +274,15 @@ export const zhCN = {
       removeSelection: "不附上选中文字",
     },
     scope: { label: "提问范围", book: "本书", library: "书库", hint: "切换范围会开始新对话", switched: "已开始新对话" },
+    picker: {
+      choose: "选择模型", search: "搜索模型或服务", noMatch: "没有匹配的模型", pin: "收藏", unpin: "取消收藏",
+      failed: "无法保存模型设置，请重新选择。", effort: "思考强度",
+      level: { default: "默认", off: "关闭", on: "开启", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" },
+    },
+    editQuestion: "编辑上一条问题",
+    copyAnswer: "复制回答",
+    copied: "已复制回答",
+    copyFailed: "无法复制回答，请选中文字后复制。",
     dest: { insecure: "将以明文发往 {{host}}", loopback: "{{host}}（本机）" },
     book: {
       unknown: "这本书",

@@ -9,10 +9,10 @@
  */
 import { create } from "zustand";
 import type { AgentRun, Answer, ContextItem, StoredMessage } from "../agent/types";
-import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary, type HistoryEpoch } from "../../../ipc/agent";
+import { invokeAgent, type AgentScope, type ConversationScope, type ConversationSummary, type HistoryEpoch, type Provider } from "../../../ipc/agent";
 import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
-import { agentErrorCode, activeProvider, loadAiConfig, useAiConfig } from "./aiConfig";
+import { agentErrorCode, activeProvider, loadAiConfig, patchAiConfig, useAiConfig } from "./aiConfig";
 import { emptyAnswer, parseMessage, serializeMessage, unsavedAnswer } from "./agentAnswer";
 import { loadRuntime } from "./agentRuntime";
 import { openLibraryBook } from "./actions";
@@ -48,6 +48,8 @@ interface AgentState {
   /** 新对话的范围。 */
   scope: "book" | "library";
   draft: string;
+  /** 修改模型或收藏时，在主窗口内串行写入，期间不能沿用旧配置提问。 */
+  savingModel: boolean;
   /** 已移除的上下文胶囊：页面键与选中文字。 */
   dismissedPage: string | null;
   dismissedSelection: string | null;
@@ -75,6 +77,7 @@ const initial = (): AgentState => ({
   bound: null,
   scope: "book",
   draft: "",
+  savingModel: false,
   dismissedPage: null,
   dismissedSelection: null,
   running: null,
@@ -630,10 +633,39 @@ async function ask(question: string, context: ContextItem[], before: ChatMessage
   }
 }
 
-/** 能否提问：已启用、已选择服务、已持有历史代次，且没有进行中的回答。 */
+/** 旧配置只有 model，已配置多模型的服务也可以暂时没有模型。 */
+export function hasModel(provider: Provider | null): provider is Provider {
+  return !!provider?.model?.trim() && (!provider.models || provider.models.some((m) => m.id === provider.model));
+}
+
+type Patch = Parameters<typeof patchAiConfig>[0];
+
+/** 只提交用户点选的那个版本。冲突后刷新列表，不能改用新版本自动重放用户的选择。 */
+export async function changeAgentModel(patch: { selection: NonNullable<Patch["selection"]> } | { favorite: NonNullable<Patch["favorite"]> }): Promise<boolean> {
+  if (run || get().savingModel || !useAiConfig.getState().config?.enabled) return false;
+  set({ savingModel: true });
+  try {
+    await patchAiConfig(patch);
+    return true;
+  } catch {
+    await loadAiConfig();
+    notify(i18n.t("agent.picker.failed"));
+    return false;
+  } finally {
+    set({ savingModel: false });
+  }
+}
+
+/** 重试与发送共用配置门控，实际提交时再同步复核。 */
+export function useModelReady(): boolean {
+  const configured = useAiConfig(({ config }) => !!config?.enabled && hasModel(activeProvider(config)));
+  const idle = useAgent((s) => !s.savingModel && !s.running && s.epoch !== null);
+  return configured && idle;
+}
+
 function ready(): boolean {
   const config = useAiConfig.getState().config;
-  return !run && !clearing && get().epoch !== null && Boolean(config?.enabled) && activeProvider(config) !== null && currentTarget().state === "ready";
+  return !run && !clearing && !get().savingModel && get().epoch !== null && Boolean(config?.enabled) && hasModel(activeProvider(config)) && currentTarget().state === "ready";
 }
 
 /** 发送输入框中的问题。 */

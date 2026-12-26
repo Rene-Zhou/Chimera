@@ -341,7 +341,14 @@
   .phone .cbox textarea { font-size: 16px; line-height: 24px; min-height: 36px; max-height: 144px; padding: 6px 0; }
   .phone .send { width: 36px; height: 36px; }
   .phone .cbar { font-size: 13px; }
-  .phone .cbar .scope button { height: 34px; padding: 0 12px; border-radius: 17px; }
+  .phone .cbar .scope button { height: 36px; padding: 0 7px; border-radius: 17px; }
+  .phone .picker-trigger { height: 36px; min-width: 36px; }
+  .phone .model-popup { font-size: 15px; max-height: min(420px, 100dvh - 130px - var(--ph-safe-top) - var(--ph-safe-bottom)); }
+  .phone .model-filter input { font-size: 16px; }
+  .phone .model-results [role=row] { grid-template-columns: minmax(0,1fr) 44px; }
+  .phone .model-filter, .phone .model-settings, .phone .model-popup [role=menuitemradio] { min-height: 44px; }
+  .phone .agent .acts.quiet .ibtn { width: 40px; height: 40px; }
+  .phone .msg-u .edit-question { color: inherit; width: 36px; height: 36px; margin: -6px -8px 0 4px; }
   .phone .conv { min-height: 56px; }
   .phone .conv .o { padding: 10px 6px; }
   .phone .conv .t { font-size: 16px; }

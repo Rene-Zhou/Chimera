@@ -1,16 +1,16 @@
 /** 问答面板内容（DESIGN §4.13）。宽屏右栏与手机整页共用，外壳只提供标题栏与容器。 */
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
-import { ArrowDown, History as HistoryIcon, SquarePen, TriangleAlert } from "lucide-react";
+import { ArrowDown, History as HistoryIcon, Pencil, SquarePen, TriangleAlert } from "lucide-react";
 import type { StoredMessage } from "../../agent/types";
 import { openSettings } from "../../app/desktop";
-import { chatScroll, loadOlderMessages, newConversation, retryAnswer, setAgentView, useAgent, type ChatMessage } from "../../state/agent";
+import { chatScroll, loadOlderMessages, newConversation, setAgentView, useAgent, type ChatMessage } from "../../state/agent";
 import { activeProvider, loadAiConfig, useAiConfig } from "../../state/aiConfig";
 import { Icon } from "../Icon";
-import { AnswerView } from "./AnswerView";
+import { AnswerView, Retry } from "./AnswerView";
 import { Announcer } from "./Announcer";
 import { Boundary } from "./Boundary";
-import { Composer } from "./Composer";
+import { Composer, useTarget } from "./Composer";
 import { History } from "./History";
 import { PlainText } from "./Markdown";
 
@@ -78,13 +78,13 @@ function Chat() {
       </div>
     );
   }
-  const setup = !config.enabled ? "disabled" : !provider ? "unconfigured" : null;
+  const setup = !config.enabled ? "disabled" : !config.providers.length ? "unconfigured" : null;
   return (
     <>
-      {messages.length ? <Messages messages={messages} /> : <div className="agent-scroll">{setup && <Setup kind={setup} />}</div>}
+      {messages.length ? <Messages messages={messages} canEdit={!setup} /> : <div className="agent-scroll">{setup && <Setup kind={setup} />}</div>}
       {unsaved && <p className="a-note bar" data-tone="warning" role="status"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unsaved")}</span></p>}
       {unavailable && <p className="a-note bar" data-tone="danger" role="alert"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unavailable")}</span></p>}
-      {provider && !setup ? (
+      {!setup ? (
         <Composer provider={provider} />
       ) : messages.length > 0 && (
         <div className="composer">
@@ -111,11 +111,31 @@ function Setup({ kind }: { kind: "disabled" | "unconfigured" }) {
   );
 }
 
-function UserMessage({ message }: { message: Extract<StoredMessage, { role: "user" }> }) {
+function EditQuestion({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const disabled = useAgent((s) => !!s.draft || !!s.running);
+  const target = useTarget();
+  if (target.state !== "ready") return null;
+  const edit = () => {
+    const input = document.getElementById("agent-question");
+    const { draft, running } = useAgent.getState();
+    if (!(input instanceof HTMLTextAreaElement) || input.disabled || draft || running) return;
+    useAgent.setState({ draft: text });
+    input.focus({ preventScroll: true });
+  };
+  return (
+    <button className="ibtn edit-question" aria-label={t("agent.editQuestion")} title={t("agent.editQuestion")} disabled={disabled} onClick={edit}>
+      <Icon icon={Pencil} size="sm" />
+    </button>
+  );
+}
+
+function UserMessage({ message, editable }: { message: Extract<StoredMessage, { role: "user" }>; editable: boolean }) {
   const { t } = useTranslation();
   return (
     <div className="msg-u">
       <span className="sr">{t("agent.you")}</span>
+      {editable && <EditQuestion text={message.text} />}
       <div className="x">{message.text}</div>
       {message.context.map((c, i) => (
         <div key={i} className="c">
@@ -140,7 +160,7 @@ function BrokenMessage({ message }: { message: StoredMessage }) {
 const NEAR_BOTTOM = 40;
 const NEAR_TOP = 80;
 
-function Messages({ messages }: { messages: ChatMessage[] }) {
+function Messages({ messages, canEdit }: { messages: ChatMessage[]; canEdit: boolean }) {
   const { t } = useTranslation();
   const running = useAgent((s) => s.running);
   const older = useAgent((s) => s.older);
@@ -193,11 +213,12 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
     return () => observer.disconnect();
   }, []);
 
+  const lastQuestion = last?.message?.role === "user" ? last : messages.at(-2);
   const body: ReactNode = messages.map((m, i) => {
     if (!m.message) return <p key={m.id} className="a-note" data-tone="muted">{t("agent.unreadable")}</p>;
     return (
       <Boundary key={m.id} resetKey={m.message} fallback={<BrokenMessage message={m.message} />}>
-        {m.message.role === "user" ? <UserMessage message={m.message} /> : <AnswerView answer={m.message.answer} running={running?.answerId === m.id} last={i === messages.length - 1} />}
+        {m.message.role === "user" ? <UserMessage message={m.message} editable={canEdit && m === lastQuestion} /> : <AnswerView answer={m.message.answer} running={running?.answerId === m.id} last={i === messages.length - 1} />}
         {m.unsaved && <p className="a-note" data-tone="warning" data-testid="agent-unsaved-round"><Icon icon={TriangleAlert} size="sm" /><span>{t("agent.unsavedRound")}</span></p>}
       </Boundary>
     );
@@ -235,7 +256,7 @@ function Messages({ messages }: { messages: ChatMessage[] }) {
           <div className="a-note" data-tone="muted">
             <div>
               <p>{t("agent.noAnswer")}</p>
-              <div className="acts"><button className="btn" onClick={() => void retryAnswer()}>{t("agent.retry")}</button></div>
+              <div className="acts"><Retry /></div>
             </div>
           </div>
         )}
