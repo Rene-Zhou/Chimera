@@ -17,7 +17,7 @@ import { publishSurface } from "./surface";
 import { recentItems, resetRecent, watchRecent } from "../state/recent";
 import { restoreTabs, snapshotTabs } from "./restore";
 import { SWIPE_THRESHOLD, swipeDirection, swipeProgress, updateSwipe, useSwipe, wheelSwipe } from "./swipe";
-import { pageVarsFor, themePayloadFor } from "./theme";
+import { currentTheme, pageVarsFor, themePayloadFor } from "./theme";
 import { currentFragment, tocNodeFor } from "./tocSync";
 import { clampZoom, stepZoom, zoomCss } from "./zoom";
 import { useLibrary } from "../state/library";
@@ -172,6 +172,18 @@ describe("缩放", () => {
 
 describe("书页主题下发（U3）", () => {
   const state = { ...defaultSettings, draft: null };
+  it("仅 macOS 主窗口在当前命中存在期间独立合成正文，不依赖短暂的闪烁标记", () => {
+    const normal = currentTheme(140);
+    vi.stubGlobal("window", { chimeraMacWindow: "main" });
+    try {
+      const mac = currentTheme(140);
+      expect(mac.css).toContain(':where(body:has(mark[data-chimera-hit="current"])){transform:translateZ(0)}');
+      expect(normal.css).not.toContain("translateZ(0)");
+      expect(mac.remap).toEqual(normal.remap);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it("跟随界面：与 buildThemePayload 一致，缩放追加在 css 末尾", () => {
     const p = themePayloadFor(state, false);
     expect(p.remap).not.toBeNull();
