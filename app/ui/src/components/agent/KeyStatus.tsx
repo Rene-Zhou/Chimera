@@ -111,7 +111,7 @@ function KeyForm({ provider, autoFocus, error, onError, onSaved, onCancel }: {
 }
 
 /** 一项服务的 Key 状态与操作。`fresh`：刚新建或刚更改地址，直接聚焦密码框。 */
-export function KeyStatus({ provider, fresh = false }: { provider: Provider; fresh?: boolean }) {
+export function KeyStatus({ provider, fresh = false, onChange }: { provider: Provider; fresh?: boolean; onChange?: () => void }) {
   const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -142,6 +142,7 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
     setError(null);
     try {
       await clearKey(provider.id);
+      onChange?.();
       setEditing(false);
     } catch (e) {
       if (agentErrorCode(e) !== "credential_pending") setError(t("agent.key.clearFailed"));
@@ -168,6 +169,7 @@ export function KeyStatus({ provider, fresh = false }: { provider: Provider; fre
           error={error}
           onError={setError}
           onSaved={() => {
+            onChange?.();
             setEditing(false);
             // 密码框随即消失，焦点留在这一项的操作上。
             setTimeout(() => (root.current?.querySelector("button") ?? root.current)?.focus());

@@ -365,6 +365,10 @@
   :root[data-shell="phone"] .provider-form .seg button { height: 40px; font-size: 14px; }
   :root[data-shell="phone"] .dbody :is(.key-status, .provider) .btn { font-size: 15px; }
   :root[data-shell="phone"] .choices button { min-height: 48px; }
+  :root[data-shell="phone"] .dialog .dclose { top: calc(var(--ph-safe-top) + 10px); }
+  :root[data-shell="phone"] .model-list label { min-height: 44px; }
+  :root[data-shell="phone"] .model-editor .ibtn { width: 44px; height: 44px; }
+  :root[data-shell="phone"] .model-discovery .txt { height: 44px; font-size: 16px; }
   :root[data-shell="phone"] .provider .ibtn { width: 44px; height: 44px; }
   :root[data-shell="phone"] .provider .pick { min-height: 44px; }
 

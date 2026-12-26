@@ -3,7 +3,7 @@
  * 因此只能调用 PREFERENCES_AGENT_COMMANDS 中的命令。API Key 只写不读：这里不保存它，状态中只有条目是否存在（`keyStatus`）。
  */
 import { create } from "zustand";
-import { invokeAgent, type AgentCommandError, type AgentCommands, type AgentErrorCode, type AiConfig, type Provider, type ProviderInput } from "../../../ipc/agent";
+import { invokeAgent, type AgentCommandError, type AgentCommands, type AgentErrorCode, type AiConfig, type AiModel, type Provider, type ProviderInput } from "../../../ipc/agent";
 
 interface AiConfigState {
   status: "idle" | "loading" | "ready" | "error";
@@ -57,9 +57,19 @@ export async function patchAiConfig(patch: AgentCommands["ai_config_set"]["args"
   await write(() => invokeAgent("ai_config_set", { patch }));
 }
 
-/** 新建（省略 id）或修改提供方。没有当前服务时把新建的设为当前。 */
-export async function saveProvider(provider: ProviderInput, id?: string): Promise<Provider> {
-  const saved = await invokeAgent("ai_provider_save", { ...(id !== undefined && { id }), provider });
+/** 旧配置没有 models，按单个已选模型处理。 */
+export function providerModels(provider: ProviderInput): AiModel[] {
+  return provider.models ?? (provider.model ? [{ id: provider.model }] : []);
+}
+
+/** 编辑时仅复制可写字段，保留原模型的收藏与思考档位。 */
+export function providerInput({ name, endpoint, baseUrl, model, models, preset }: Provider): ProviderInput {
+  return { name, endpoint, baseUrl, model, ...(models && { models }), ...(preset !== undefined && { preset }) };
+}
+
+/** 新建（省略 id）或修改提供方。编辑须传入打开表单时的版本。没有当前服务时把新建的设为当前。 */
+export async function saveProvider(provider: ProviderInput, id?: string, originalRevision?: string): Promise<Provider> {
+  const saved = await invokeAgent("ai_provider_save", { ...(id !== undefined && { id }), ...(originalRevision !== undefined && { revision: originalRevision }), provider });
   if (id === undefined && !useAiConfig.getState().config?.activeProvider) {
     try {
       await patchAiConfig({ activeProvider: saved.id });

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AiConfig, Provider } from "../../../ipc/agent";
 import { installIpc, type IpcMock } from "../test/ipc";
-import { activeProvider, checkBaseUrl, clearKey, isExposed, isLocalHost, isLoopback, keyMissing, loadAiConfig, originChanged, patchAiConfig, refreshAiConfig, resetAiConfig, saveKey, saveProvider, useAiConfig, validKey } from "./aiConfig";
+import { activeProvider, checkBaseUrl, clearKey, isExposed, isLocalHost, isLoopback, keyMissing, loadAiConfig, originChanged, patchAiConfig, providerInput, providerModels, refreshAiConfig, resetAiConfig, saveKey, saveProvider, useAiConfig, validKey } from "./aiConfig";
 
 const provider = (patch: Partial<Provider> = {}): Provider => ({ id: "p1", name: "P", endpoint: "chat", baseUrl: "https://api.example.com/v1", model: "m", revision: "r1", host: "api.example.com", origin: "https://api.example.com", insecure: false, hasKey: false, keyStatus: "missing", ...patch });
 const config = (patch: Partial<AiConfig> = {}): AiConfig => ({ schema_version: 1, enabled: true, activeProvider: "p1", providers: [provider()], ...patch });
@@ -12,6 +12,25 @@ beforeEach(() => {
 });
 
 describe("问答配置", () => {
+  it("已激活服务可以暂时没有模型，也能读取旧版单模型", () => {
+    const empty = provider({ model: "", models: [] });
+    expect(activeProvider(config({ providers: [empty] }))).toBe(empty);
+    expect(providerModels(empty)).toEqual([]);
+    expect(providerModels(provider())).toEqual([{ id: "m" }]);
+  });
+
+  it("编辑提交打开表单时的版本，保留模型选项且不提交只读字段", async () => {
+    const models = [{ id: "m", favorite: true, effort: "high" as const }];
+    const before = provider({ models, preset: "example" });
+    const input = providerInput(before);
+    expect(input).toEqual({ name: "P", endpoint: "chat", baseUrl: before.baseUrl, model: "m", models, preset: "example" });
+    ipc.handlers.ai_config_get = () => config({ providers: [provider({ revision: "r2" })] });
+    await loadAiConfig();
+    ipc.handlers.ai_provider_save = () => { throw { code: "provider_changed" }; };
+    await expect(saveProvider(input, before.id, before.revision)).rejects.toEqual({ code: "provider_changed" });
+    expect(ipc.calls.at(-1)).toEqual({ command: "ai_provider_save", args: { id: "p1", revision: "r1", provider: input } });
+  });
+
   it("较早发出的读取不覆盖后来的写入", async () => {
     let release = (_: AiConfig) => {};
     ipc.handlers.ai_config_get = () => new Promise<AiConfig>((r) => { release = r; });
