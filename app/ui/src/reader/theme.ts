@@ -92,7 +92,13 @@ let lastKey = "";
 /** 当前主题。 */
 export function currentTheme(zoom?: number | null): ThemePayload {
   const state = useSettings.getState();
-  return themePayloadFor(zoom == null ? state : { ...state, zoom }, systemDark());
+  const payload = themePayloadFor(zoom == null ? state : { ...state, zoom }, systemDark());
+  if (typeof window !== "undefined" && window.chimeraMacWindow === "main") {
+    // macOS WebKit 在试载页滚到深处后，首次局部重绘可能只留下文档顶部的图块。
+    // 命中期间让正文独立合成，轮廓淡出后仍保留。零优先级让书页自身的 transform 优先。
+    payload.css += '\n:where(body:has(mark[data-chimera-hit="current"])){transform:translateZ(0)}';
+  }
+  return payload;
 }
 
 /** 给一个标签下发主题（ready 之后）。 */
