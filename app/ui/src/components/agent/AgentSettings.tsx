@@ -4,22 +4,24 @@
  */
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronLeft, ChevronRight, Plus, TriangleAlert } from "lucide-react";
-import type { AiEndpoint, Provider, ProviderInput } from "../../../../ipc/agent";
+import { ChevronLeft, ChevronRight, Plus, TriangleAlert, X } from "lucide-react";
+import type { AgentErrorCode, AiEndpoint, Provider, ProviderInput } from "../../../../ipc/agent";
 import { clearConversations } from "../../state/agent";
-import { agentErrorCode, checkBaseUrl, isExposed, loadAiConfig, originChanged, patchAiConfig, removeProvider, saveProvider, useAiConfig } from "../../state/aiConfig";
+import { agentErrorCode, checkBaseUrl, isExposed, loadAiConfig, originChanged, patchAiConfig, providerInput, providerModels, removeProvider, saveProvider, useAiConfig } from "../../state/aiConfig";
 import { providerPresets } from "../../state/agentRuntime";
 import { toast } from "../../state/ui";
 import { Icon } from "../Icon";
 import { Seg, Switch } from "../SettingsDialog";
 import { ConfirmButton } from "./ConfirmButton";
 import { KeyStatus } from "./KeyStatus";
+import { MODEL_LIMIT, ModelSettings, validModelId } from "./ModelSettings";
 import { destination } from "./parts";
 
 interface Draft {
   id?: string;
   input: ProviderInput;
   before?: Provider;
+  append?: boolean;
 }
 
 type Page = { kind: "main" } | { kind: "choose" } | { kind: "edit"; draft: Draft };
@@ -118,10 +120,7 @@ export function AgentSettings() {
                     fresh={saved?.id === p.id}
                     rekey={saved?.id === p.id && saved.rekey && p.keyStatus === "missing"}
                     onActivate={() => void attempt(() => patchAiConfig({ activeProvider: p.id }))}
-                    onEdit={() => {
-                      const { name, endpoint, baseUrl, model, preset } = p;
-                      setPage({ kind: "edit", draft: { id: p.id, before: p, input: { name, endpoint, baseUrl, model, ...(preset !== undefined && { preset }) } } });
-                    }}
+                    onEdit={(append = false) => setPage({ kind: "edit", draft: { id: p.id, before: p, input: providerInput(p), append } })}
                     onRemove={() => void attempt(() => removeProvider(p.id))}
                   />
                 ))}
@@ -163,26 +162,28 @@ function ProviderRow({ provider, active, fresh, rekey, onActivate, onEdit, onRem
   fresh: boolean;
   rekey: boolean;
   onActivate: () => void;
-  onEdit: () => void;
+  onEdit: (append?: boolean) => void;
   onRemove: () => void;
 }) {
   const { t } = useTranslation();
+  const [keyVersion, setKeyVersion] = useState(0);
   return (
     <li className="provider" data-active={active || undefined} data-testid="provider">
       <label className="pick">
         <input type="radio" name="ai-provider" checked={active} onChange={onActivate} />
         <span className="tx">
           <span className="t">{provider.name}</span>
-          <span className="p">{destination(provider.host, t)} · {provider.model} · {t(`agent.endpoint.${provider.endpoint}`)}</span>
+          <span className="p">{destination(provider.host, t)} · {t(`agent.endpoint.${provider.endpoint}`)}</span>
         </span>
       </label>
       <div className="acts">
-        <button className="btn ghost" aria-label={t("agent.settings.editNamed", { name: provider.name })} onClick={onEdit}>{t("agent.settings.edit")}</button>
+        <button className="btn ghost" aria-label={t("agent.settings.editNamed", { name: provider.name })} onClick={() => onEdit()}>{t("agent.settings.edit")}</button>
         <ConfirmButton icon label={t("agent.settings.removeNamed", { name: provider.name })} confirm={t("agent.settings.removeConfirm")} onConfirm={onRemove} />
       </div>
       {isExposed(provider) && <p className="warn"><Icon icon={TriangleAlert} size="sm" />{t("agent.settings.insecure")}</p>}
       {rekey && <p className="warn" role="status"><Icon icon={TriangleAlert} size="sm" />{t("agent.key.rekey")}</p>}
-      <KeyStatus provider={provider} fresh={fresh} />
+      <KeyStatus provider={provider} fresh={fresh} onChange={() => setKeyVersion((v) => v + 1)} />
+      <ModelSettings provider={provider} keyVersion={keyVersion} onAdd={() => onEdit(true)} />
     </li>
   );
 }
@@ -232,9 +233,31 @@ function useFocusHeading() {
   return ref;
 }
 
+const SAVE_ERROR: Partial<Record<AgentErrorCode, string>> = {
+  provider_changed: "agent.form.changed",
+  invalid_input: "agent.form.badUrl",
+  endpoint_denied: "agent.form.badUrl",
+  not_found: "agent.form.gone",
+  provider_not_configured: "agent.form.gone",
+  credential_unavailable: "agent.form.keychain",
+  credential_pending: "agent.settings.pending",
+};
+
 function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => void; onSaved: (provider: Provider) => void }) {
   const { t } = useTranslation();
   const [input, setInput] = useState(draft.input);
+  const original = providerModels(draft.input);
+  const [rows, setRows] = useState(() => {
+    const ids = original.map((m) => m.id);
+    if (draft.append || !ids.length) ids.push("");
+    return ids;
+  });
+  const [selected, setSelected] = useState(() => Math.max(0, rows.indexOf(input.model)));
+  const editor = useRef<HTMLDivElement>(null);
+  const focusRow = (index: number) => requestAnimationFrame(() => editor.current?.querySelectorAll<HTMLInputElement>(".txt")[index]?.focus());
+  useEffect(() => {
+    if (draft.append) focusRow(original.length);
+  }, [draft.append, original.length]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const heading = useFocusHeading();
@@ -246,21 +269,27 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy) return;
-    const clean = { ...input, name: input.name.trim(), baseUrl: input.baseUrl.trim(), model: input.model.trim() };
-    if (!clean.name || !clean.model) return setError(t("agent.form.required"));
+    const ids = rows.map((v) => v.trim()).filter(Boolean);
+    const saved = new Map(original.map((m) => [m.id, m]));
+    const models = ids.map((id) => saved.get(id) ?? { id });
+    const model = rows[selected]?.trim() || ids[0] || "";
+    const clean = { ...input, name: input.name.trim(), baseUrl: input.baseUrl.trim(), model, models };
+    if (!clean.name) return setError(t("agent.form.required"));
+    if (!ids.every(validModelId)) return setError(t("agent.form.invalidModel"));
+    if (new Set(ids).size !== ids.length) return setError(t("agent.form.duplicate"));
     if (url === "invalid") return setError(t("agent.form.badUrl"));
     setBusy(true);
     setError(null);
     try {
-      onSaved(await saveProvider(clean, draft.id));
+      onSaved(await saveProvider(clean, draft.id, draft.before?.revision));
     } catch (err) {
       const code = agentErrorCode(err);
-      if (code === "credential_pending") void loadAiConfig();
-      setError(t(code === "invalid_input" || code === "endpoint_denied" ? "agent.form.badUrl" : code === "not_found" || code === "provider_not_configured" ? "agent.form.gone" : code === "credential_unavailable" ? "agent.form.keychain" : code === "credential_pending" ? "agent.settings.pending" : "agent.settings.saveFailed"));
+      if (code === "credential_pending" || code === "provider_changed") void loadAiConfig();
+      setError(t(SAVE_ERROR[code] ?? "agent.settings.saveFailed"));
       setBusy(false);
     }
   };
-  const field = (key: "name" | "baseUrl" | "model", max: number, hint?: string) => (
+  const field = (key: "name" | "baseUrl", max: number, hint?: string) => (
     <div className="pf">
       <label htmlFor={`${id}-${key}`}>{t(`agent.form.${key}`)}</label>
       <input
@@ -282,7 +311,7 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
   );
   return (
     <form className="provider-form" onSubmit={(e) => void submit(e)} noValidate>
-      <button type="button" className="ce-back" onClick={onBack}><Icon icon={ChevronLeft} size="sm" />{t("common.back")}</button>
+      <button type="button" className="ce-back" disabled={busy} onClick={onBack}><Icon icon={ChevronLeft} size="sm" />{t("common.back")}</button>
       <h3 ref={heading} tabIndex={-1}>{t(draft.id ? "agent.form.editTitle" : "agent.settings.add")}</h3>
       {field("name", 80)}
       <div className="pf">
@@ -298,10 +327,40 @@ function ProviderForm({ draft, onBack, onSaved }: { draft: Draft; onBack: () => 
       {url === "insecure" && <p className="warn" role="status"><Icon icon={TriangleAlert} size="sm" />{t("agent.settings.insecure")}</p>}
       {url === "public_http" && <p className="warn" role="status"><Icon icon={TriangleAlert} size="sm" />{t("agent.form.publicHttp")}</p>}
       {losesKey && <p className="warn" role="status" data-testid="loses-key"><Icon icon={TriangleAlert} size="sm" />{t("agent.form.losesKey")}</p>}
-      {field("model", 200)}
+      <div className="model-editor" ref={editor} role="group" aria-labelledby={`${id}-models`}>
+        <span className="lb" id={`${id}-models`}>{t("agent.form.model")}</span>
+        <div className="model-list">
+          {rows.map((value, index) => (
+            <div className="model-edit-row" key={index}>
+              <input type="radio" name={`${id}-selected`} checked={selected === index}
+                aria-label={t("agent.form.select", { model: value || index + 1 })}
+                onChange={() => setSelected(index)} />
+              <input className="txt" value={value} autoComplete="off" autoCapitalize="off" autoCorrect="off" spellCheck={false}
+                aria-label={rows.length === 1 ? t("agent.form.model") : t("agent.form.numbered", { index: index + 1 })}
+                onChange={(e) => setRows(rows.map((v, i) => i === index ? e.target.value : v))} />
+              <button className="ibtn" type="button" aria-label={t("agent.form.remove", { model: value || index + 1 })}
+                onClick={() => {
+                  setRows(rows.length === 1 ? [""] : rows.filter((_, i) => i !== index));
+                  setSelected(selected === index ? 0 : selected > index ? selected - 1 : selected);
+                  focusRow(Math.max(0, index - 1));
+                }}>
+                <Icon icon={X} size="sm" />
+              </button>
+            </div>
+          ))}
+        </div>
+        {rows.length < MODEL_LIMIT ? (
+          <button className="btn" type="button" onClick={() => {
+            const empty = rows.findIndex((v) => !v.trim());
+            if (empty === -1) setRows([...rows, ""]);
+            focusRow(empty === -1 ? rows.length : empty);
+          }}><Icon icon={Plus} size="sm" />{t("agent.form.add")}</button>
+        ) : <p className="hint">{t("agent.form.limit")}</p>}
+        {!draft.id && <p className="hint">{t("agent.form.optional")}</p>}
+      </div>
       {error && <p className="err" role="alert">{error}</p>}
       <div className="ce-foot">
-        <button type="button" className="btn" onClick={onBack}>{t("common.cancel")}</button>
+        <button type="button" className="btn" disabled={busy} onClick={onBack}>{t("common.cancel")}</button>
         <button type="submit" className="btn primary" disabled={busy}>{t("common.save")}</button>
       </div>
     </form>

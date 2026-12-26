@@ -645,7 +645,7 @@ test.describe("设置 › 问答", () => {
       }
       await page.getByRole("button", { name: "保存", exact: true }).press("Enter");
       await expect(provider(page)).toHaveCount(edit ? 1 : 2);
-      expect(await writes()).toMatchObject([{ command: "ai_provider_save", args: { ...(edit && { id: "p1" }), provider: { endpoint: "responses", name: fields.名称, baseUrl: fields.接口地址, model: fields.模型 } } }]);
+      expect(await writes()).toMatchObject([{ command: "ai_provider_save", args: { ...(edit && { id: "p1", revision: "r1" }), provider: { endpoint: "responses", name: fields.名称, baseUrl: fields.接口地址, model: fields.模型 } } }]);
     });
   }
 
@@ -759,7 +759,7 @@ test.describe("设置 › 问答", () => {
     await page.getByRole("button", { name: "添加服务" }).click();
     await page.getByRole("button", { name: "Anthropic 兼容接口" }).click();
     await page.getByRole("button", { name: "保存", exact: true }).click();
-    await expect(page.getByRole("alert")).toContainText("请填写名称和模型");
+    await expect(page.getByRole("alert")).toContainText("请填写名称");
     await page.getByRole("textbox", { name: "名称" }).fill("自建");
     await page.getByRole("textbox", { name: "接口地址" }).fill("http://localhost:8080/v1");
     await page.getByRole("textbox", { name: "模型" }).fill("local-1");
