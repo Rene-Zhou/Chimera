@@ -232,3 +232,136 @@ fn interrupted_cleanup_resumes_after_reopening_with_an_old_reader() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+#[test]
+fn version_nine_keeps_single_model_identity_and_settings_through_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    drop(Store::open(&path).unwrap());
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "DROP TABLE ai_provider_models;
+         PRAGMA user_version=9;
+         INSERT INTO ai_providers(id,name,endpoint,base_url,model,preset,revision)
+           VALUES ('p','demo','chat','https://example.test/v1','route/a,b; c','preset','v9');
+         UPDATE ai_settings SET enabled=1, active_provider='p';
+         INSERT INTO ai_pending_cleanup(account) VALUES ('pending');",
+    )
+    .unwrap();
+    let check = |store: &Store| {
+        let (settings, mut providers) = store.ai_config_snapshot().unwrap();
+        assert_eq!(
+            settings,
+            Settings {
+                enabled: true,
+                active_provider: Some("p".into())
+            }
+        );
+        assert_eq!(providers.len(), 1);
+        let row = providers.pop().unwrap();
+        assert_eq!(row.provider.model, "route/a,b; c");
+        assert_eq!(row.provider.base_url, "https://example.test/v1");
+        assert_eq!(row.provider.preset.as_deref(), Some("preset"));
+        assert_eq!(row.models, AiModel::single("route/a,b; c"));
+        assert_eq!(row.revision, "v9");
+        assert_eq!(store.pending_credentials().unwrap(), ["pending"]);
+        row.provider
+    };
+    check(&Store::open_read_only(&path).unwrap());
+    assert!(!db.table_exists(None, "ai_provider_models").unwrap());
+    let store = Store::open(&path).unwrap();
+    let mut p = check(&store);
+    assert!(
+        Connection::open(&path)
+            .unwrap()
+            .table_exists(None, "ai_provider_models")
+            .unwrap()
+    );
+    assert_eq!(store.save_ai_provider_revision(&p).unwrap(), "v9");
+    p.model = "replacement".into();
+    store.save_ai_provider(&p).unwrap();
+    drop(store);
+    let row = Store::open(&path)
+        .unwrap()
+        .ai_provider_snapshot("p")
+        .unwrap()
+        .unwrap();
+    assert_ne!(row.revision, "v9");
+    assert_eq!(row.models, AiModel::single("replacement"));
+}
+
+#[test]
+fn model_edits_compare_revisions_across_connections_and_roll_back_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("library.sqlite");
+    let store = Store::open(&path).unwrap();
+    let peer = Store::open(&path).unwrap();
+    let mut p = Provider {
+        id: "p".into(),
+        name: "Demo".into(),
+        endpoint: "chat".into(),
+        base_url: "https://example.test/v1".into(),
+        model: String::new(),
+        preset: None,
+    };
+    let empty = store
+        .save_ai_provider_models(&p, &[], None, false)
+        .unwrap()
+        .unwrap();
+    assert!(
+        peer.ai_provider_snapshot("p")
+            .unwrap()
+            .unwrap()
+            .models
+            .is_empty()
+    );
+    p.model = "model".into();
+    let mut models = AiModel::single("model");
+    let current = peer
+        .save_ai_provider_models(&p, &models, Some(&empty), false)
+        .unwrap()
+        .unwrap();
+    models[0].favorite = true;
+    models[0].effort = AiEffort::Xhigh;
+    assert_eq!(
+        store
+            .save_ai_provider_models(&p, &models, Some(&empty), true)
+            .unwrap(),
+        None
+    );
+    let db = Connection::open(&path).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_activation BEFORE UPDATE ON ai_settings
+        BEGIN SELECT RAISE(ABORT, 'stop'); END;",
+    )
+    .unwrap();
+    assert!(
+        store
+            .save_ai_provider_models(&p, &models, Some(&current), true)
+            .is_err()
+    );
+    let (settings, rows) = peer.ai_config_snapshot().unwrap();
+    assert_eq!(settings, Settings::default());
+    assert_eq!(rows[0].revision, current);
+    assert_eq!(rows[0].models, AiModel::single("model"));
+    db.execute_batch("DROP TRIGGER reject_activation").unwrap();
+    let latest = store
+        .save_ai_provider_models(&p, &models, Some(&current), true)
+        .unwrap()
+        .unwrap();
+    assert_ne!(latest, current);
+    peer.remove_ai_provider("p").unwrap();
+    assert_eq!(
+        store
+            .save_ai_provider_models(&p, &models, Some(&latest), true)
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.ai_settings().unwrap(), Settings::default());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM ai_provider_models", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
