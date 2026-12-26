@@ -181,6 +181,15 @@ M4、M5、L1 与发布门控已修复。H4-A、H4-B、M1、M3、M6 的主要路�
 - 逐次交替时，`99ae588` 与首版修复 `f57091d` 都通过 48/48。间隔 0–145 ms 四连点时，最后一次点击落点正确的组数分别为 20/24 与 24/24。基线中 4 次超时仍有正文。实书未复现整页空白。
 - 合成对照一。目标页清空且无握手，基线 4/4 次出现空白，`f57091d` 4/4 次保留可读原页。
 - 合成对照二。目标页握手成功但正文为空，引用同时有 `quote` 和 `progress`。`f57091d` 在 Chromium、WebKit 中都把进度回退当成成功，导致空页替换原页。此时目录已切换，与录屏的目录状态有差异。
+- `47cd950` 要求同标签跨文档的问答引用实际命中引文，不能凭 `progress` 切页。在解析地址前绑定当前连接和导航代次，切换标签、源页重载、同页目录导航或书签跳转均使过期请求失效。新增时序和空页用例在修复前有 10 项失败，修复后 `citations.spec.ts` 在 Chromium、WebKit 各通过 15/15。普通搜索仍可按结构定位。
+- 同一 macOS 环境在 `99ae588` 合入 `47cd950` 后复跑。实书共点击 144 次，交替点击 48/48、四连点最终落点 24/24 正确，72 个落点都有正文、高亮完整、首处命中在视口内且目录同步。另用相同完整 Locator 复测空页对照，4/4 次在两次进度回退后保留原页和高亮，恢复原文后再点引用能正常定位。未重现录屏中偶发空白的原始触发条件。
+
+### 合并后复验（2026-12-27，`eff83e7`）
+
+- `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings` 通过。打包与测试并行时文档测试曾找不到 Tauri 依赖。单独重跑 `cargo test --workspace`，42 组共 650 项通过、5 项忽略、0 失败。
+- `pnpm lint`、`pnpm typecheck`、三份 IPC 契约类型检查通过，IPC 测试 12/12。`pnpm test` 单元测试 467 项通过（UI 460、bridge 7），浏览器测试 652 项通过（UI 588、bridge 64），6 项截图按配置跳过，0 失败。引用专项 30 项包含在浏览器测试总数中。
+- `pnpm build` 后按[书页网络验收](../tools/mobile-reader-host/README.md#完整应用的书页网络验收)运行 `cargo run -p chimera-app --features reader-network-smoke` 和 `python3 tools/mobile-reader-host/check-network.py desktop`。问答启用和停用两轮均通过，TCP、UDP 均为 0。
+- 按[调试包构建步骤](RELEASE_V2.md#macos-本机打包和启动)构建 macOS 应用。标识为 `io.github.rene.chimera.debug`，无文档类型、UTI 或 URL 协议声明。使用临时状态目录启动，打开合成书 1/1，问答默认关闭。此轮未连接真实模型服务，未复跑移动端原生应用。
 
 ## 9. 验收
 
