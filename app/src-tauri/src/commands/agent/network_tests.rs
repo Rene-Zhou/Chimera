@@ -45,12 +45,16 @@ impl Vault for Memory {
         Ok(())
     }
 }
+fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult<Provider> {
+    save_checked(state, id, None, input)
+}
 fn input(url: &str, endpoint: Endpoint) -> ProviderInput {
     ProviderInput {
         name: "test".into(),
         endpoint,
         base_url: url.into(),
         model: "demo".into(),
+        models: None,
         preset: None,
     }
 }
@@ -84,6 +88,7 @@ fn setup(url: &str, endpoint: Endpoint, key: Option<&str>) -> (AppState, Provide
         Patch {
             enabled: Some(true),
             active_provider: Some(Some(provider.id.clone())),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -577,7 +582,7 @@ fn review_stale_input_after_scheme_change_and_aba() {
     let update = |input| save(&state, Some(p.id.clone()), input).unwrap();
     let mut renamed = input("https://127.0.0.1/v1", Endpoint::Chat);
     renamed.name = "renamed".into();
-    assert_eq!(update(renamed).revision, revision);
+    assert_ne!(update(renamed).revision, revision);
     let http = update(input("http://127.0.0.1/v1", Endpoint::Chat));
     assert_eq!(p.host, http.host);
     let err = store_key(&state, &p.id, &revision, Secret::new("synthetic".into())).err();

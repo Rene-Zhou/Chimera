@@ -15,13 +15,41 @@
         "endpoint": "messages",
         "model": "sample",
         "insecure": false,
-        "hasKey": true
+        "hasKey": true,
+        "models": [
+          {
+            "id": "sample",
+            "effort": "high",
+            "favorite": true
+          },
+          {
+            "id": "other",
+            "effort": "default",
+            "favorite": false
+          }
+        ]
       }
     ]
   },
   "patch": {
     "activeProvider": null,
     "enabled": false
+  },
+  "selection": {
+    "selection": {
+      "id": "provider",
+      "revision": "version",
+      "model": "other",
+      "effort": "xhigh"
+    }
+  },
+  "favorite": {
+    "favorite": {
+      "id": "provider",
+      "revision": "version",
+      "model": "other",
+      "favorite": true
+    }
   },
   "search": {
     "scope": {

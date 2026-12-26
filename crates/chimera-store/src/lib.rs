@@ -35,6 +35,7 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (7, include_str!("migrations/007_index_cleanup.sql")),
     (8, include_str!("migrations/008_library_changes.sql")),
     (9, include_str!("migrations/009_agent.sql")),
+    (10, include_str!("migrations/010_agent_models.sql")),
 ];
 
 /// 书库中的一本书。

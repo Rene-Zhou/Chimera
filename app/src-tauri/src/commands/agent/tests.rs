@@ -105,6 +105,9 @@ fn wire_matches_typescript() {
             name: "Demo".into(),
             base_url: "https://example.org/v1".into(),
             model: "sample".into(),
+            models: Some(
+                serde_json::from_value(wire["config"]["providers"][0]["models"].clone()).unwrap(),
+            ),
             endpoint: Endpoint::Messages,
             preset: None,
         },

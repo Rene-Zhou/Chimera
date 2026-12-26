@@ -1,4 +1,4 @@
-import type { AgentCommands, AgentCommandError } from "./agent";
+import type { AgentCommands, AgentCommandError, AiModel } from "./agent";
 
 const book = "00".repeat(32);
 const path = "/sample.htm";
@@ -10,11 +10,17 @@ const section_path = [title];
 const provider = { id, name: "Demo", baseUrl: "https://example.org/v1", host: "example.org",
   origin:"https://example.org", revision:"version", keyStatus:"present",
   endpoint: "messages", model: "sample", insecure: false, hasKey: true } as const;
+const models = [
+  { id: "sample", effort: "high", favorite: true },
+  { id: "other", effort: "default", favorite: false },
+] satisfies AiModel[];
 const summary = { id: "chat", title, scope: { type: "book", book }, created_at: 10, updated_at: 11 } as const;
 
 export const agentWire = {
-  config: { schema_version: 1, enabled: true, activeProvider: id, providers: [provider] },
+  config: { schema_version: 1, enabled: true, activeProvider: id, providers: [{ ...provider, models }] },
   patch: { activeProvider: null, enabled: false },
+  selection: { selection: { id, revision: provider.revision, model: "other", effort: "xhigh" } },
+  favorite: { favorite: { id, revision: provider.revision, model: "other", favorite: true } },
   search: { scope, job: "search" },
   check: { scope, books: [book] },
   grantOpen: { scope, books: [book], epoch: "generation" },
@@ -38,6 +44,8 @@ export const agentWire = {
 } satisfies {
   config: AgentCommands["ai_config_get"]["result"];
   patch: AgentCommands["ai_config_set"]["args"]["patch"];
+  selection: AgentCommands["ai_config_set"]["args"]["patch"];
+  favorite: AgentCommands["ai_config_set"]["args"]["patch"];
   search: AgentCommands["agent_search_status"]["args"];
   check: AgentCommands["agent_scope_check"]["args"];
   grantOpen: AgentCommands["agent_grant_open"]["args"];

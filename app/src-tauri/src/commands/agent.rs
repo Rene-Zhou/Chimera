@@ -80,11 +80,12 @@ impl Endpoint {
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct ProviderInput {
+pub(crate) struct ProviderInput<M = Option<Vec<db::AiModel>>> {
     name: String,
     endpoint: Endpoint,
     base_url: String,
     model: String,
+    models: M,
     #[serde(skip_serializing_if = "Option::is_none")]
     preset: Option<String>,
 }
@@ -96,7 +97,7 @@ pub(crate) struct Provider {
     key_status: KeyStatus,
     id: String,
     #[serde(flatten)]
-    input: ProviderInput,
+    input: ProviderInput<Vec<db::AiModel>>,
     host: String,
     insecure: bool,
     has_key: bool,
@@ -120,8 +121,6 @@ impl Provider {
         let invalid = ApiError::InvalidInput;
         if input.name.trim().is_empty()
             || input.name.chars().count() > 80
-            || input.model.trim().is_empty()
-            || input.model.chars().count() > 200
             || input
                 .preset
                 .as_ref()
@@ -156,7 +155,16 @@ impl Provider {
             origin: url.origin().ascii_serialization(),
             key_status: KeyStatus::Unavailable,
             id,
-            input,
+            input: ProviderInput {
+                name: input.name,
+                endpoint: input.endpoint,
+                base_url: input.base_url,
+                models: input
+                    .models
+                    .unwrap_or_else(|| db::AiModel::single(&input.model)),
+                model: input.model,
+                preset: input.preset,
+            },
             host,
             insecure,
             has_key: false,
@@ -171,7 +179,12 @@ impl Provider {
             URL_SAFE_NO_PAD.encode(Sha256::digest(self.origin.as_bytes()))
         ))
     }
-    fn load((p, revision): (db::Provider, String)) -> ApiResult<Self> {
+    fn load(row: db::ProviderSnapshot) -> ApiResult<Self> {
+        let db::ProviderSnapshot {
+            provider: p,
+            models,
+            revision,
+        } = row;
         let endpoint = match p.endpoint.as_str() {
             "chat" => Endpoint::Chat,
             "responses" => Endpoint::Responses,
@@ -185,6 +198,7 @@ impl Provider {
                 endpoint,
                 base_url: p.base_url,
                 model: p.model,
+                models: Some(models),
                 preset: p.preset,
             },
         )?;
@@ -197,9 +211,7 @@ fn provider(state: &AppState, id: &str) -> ApiResult<Provider> {
     Provider::load(
         state
             .store
-            .ai_provider_snapshots()?
-            .into_iter()
-            .find(|(p, _)| p.id == id)
+            .ai_provider_snapshot(id)?
             .ok_or(ApiError::ProviderNotConfigured)?,
     )
 }
@@ -213,15 +225,16 @@ pub(crate) struct Config {
 }
 
 fn snapshot(state: &AppState) -> ApiResult<Config> {
-    let mut providers = Vec::new();
-    for row in state.store.ai_provider_snapshots()? {
+    let (settings, rows) = state.store.ai_config_snapshot()?;
+    let mut providers = Vec::with_capacity(rows.len());
+    for row in rows {
         let mut p = Provider::load(row)?;
         p.status(state.agent.work.cached(&p.account()?));
         providers.push(p);
     }
     Ok(Config {
         schema_version: SCHEMA_VERSION,
-        settings: state.store.ai_settings()?,
+        settings,
         providers,
     })
 }
@@ -257,6 +270,26 @@ pub(crate) struct Patch {
     enabled: Option<bool>,
     #[serde(default, deserialize_with = "super::present_note")]
     active_provider: Option<Option<String>>,
+    selection: Option<Selection>,
+    favorite: Option<Favorite>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: String,
+    revision: String,
+    model: String,
+    effort: Option<db::AiEffort>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Favorite {
+    id: String,
+    revision: String,
+    model: String,
+    favorite: bool,
 }
 fn boolean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     bool::deserialize(d).map(Some)
@@ -264,6 +297,35 @@ fn boolean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Er
 
 fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
     let _lock = state.agent.lock()?;
+    if patch.selection.is_some() || patch.favorite.is_some() {
+        if patch.enabled.is_some() || patch.active_provider.is_some() {
+            return Err(ApiError::InvalidInput);
+        }
+        let (id, revision, model, effort, favorite) = match (patch.selection, patch.favorite) {
+            (Some(s), None) => (s.id, s.revision, s.model, s.effort, None),
+            (None, Some(f)) => (f.id, f.revision, f.model, None, Some(f.favorite)),
+            _ => return Err(ApiError::InvalidInput),
+        };
+        // 与换地址、写 Key 使用同一服务的占用，避免在清理旧凭据期间改变版本。
+        let _lease = state.agent.work.reserve(id.clone())?;
+        let mut p = provider_at_revision(state, &id, &revision)?;
+        let item = p
+            .input
+            .models
+            .iter_mut()
+            .find(|m| m.id == model)
+            .ok_or(ApiError::InvalidInput)?;
+        if let Some(value) = favorite {
+            item.favorite = value;
+        } else {
+            p.input.model = model;
+            if let Some(effort) = effort {
+                item.effort = effort;
+            }
+        }
+        commit_provider(state, &mut p, Some(&revision), favorite.is_none())?;
+        return snapshot(state);
+    }
     if patch.enabled.is_none() && patch.active_provider.is_none() {
         return Err(ApiError::InvalidInput);
     }
@@ -287,10 +349,41 @@ fn configure(state: &AppState, patch: Patch) -> ApiResult<Config> {
     Ok(result)
 }
 
-fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult<Provider> {
+fn save_checked(
+    state: &AppState,
+    id: Option<String>,
+    revision: Option<String>,
+    mut input: ProviderInput,
+) -> ApiResult<Provider> {
+    if id.is_none() && revision.is_some() {
+        return Err(ApiError::InvalidInput);
+    }
+    fn normalize(value: &mut String) -> ApiResult<()> {
+        if value.chars().any(char::is_control) {
+            return Err(ApiError::InvalidInput);
+        }
+        *value = value.trim().to_owned();
+        Ok(())
+    }
+    normalize(&mut input.model)?;
+    if let Some(models) = &mut input.models {
+        if models.len() > 256 {
+            return Err(ApiError::InvalidInput);
+        }
+        for m in models {
+            normalize(&mut m.id)?;
+        }
+    }
     let mut p = Provider::new(id.clone().unwrap_or_else(new_id), input)?;
+    if !db::AiModel::valid_list(&p.input.models, &p.input.model) {
+        return Err(ApiError::InvalidInput);
+    }
     let lease = state.agent.work.reserve(p.id.clone())?;
     let old = id.as_deref().map(|id| provider(state, id)).transpose()?;
+    let expected = old.as_ref().map(|p| p.revision.as_str());
+    if revision.is_some() && revision.as_deref() != expected {
+        return Err(ApiError::ProviderChanged);
+    }
     let account = p.account()?;
     if let Some(old) = old.as_ref().filter(|old| old.origin != p.origin) {
         let previous = old.account()?;
@@ -299,43 +392,43 @@ fn save(state: &AppState, id: Option<String>, input: ProviderInput) -> ApiResult
         vault_work::mutate(lease.clone(), previous, KeyStatus::Missing, move |name| {
             vault.clear(name)
         })?;
-        let _lock = state.agent.lock()?;
-        provider_at_revision(state, &p.id, &old.revision)?;
         p.status(KeyStatus::Missing);
-        return commit_provider(state, p, account);
-    }
-    let _lock = state.agent.lock()?;
-    if let Some(old) = old {
-        provider_at_revision(state, &p.id, &old.revision)?;
+    } else if old.is_some() {
         p.status(state.agent.work.cached(&account));
     } else {
-        if state.store.ai_provider_snapshots()?.len() >= 50 {
-            return Err(ApiError::InvalidInput);
-        }
         p.status(KeyStatus::Missing);
     }
-    commit_provider(state, p, account)
-}
-
-fn commit_provider(state: &AppState, mut p: Provider, account: String) -> ApiResult<Provider> {
-    let ProviderInput {
-        name,
-        endpoint,
-        base_url,
-        model,
-        preset,
-    } = &p.input;
-    p.revision = state.store.save_ai_provider_revision(&db::Provider {
-        id: p.id.clone(),
-        name: name.clone(),
-        endpoint: endpoint.name().into(),
-        base_url: base_url.clone(),
-        model: model.clone(),
-        preset: preset.clone(),
-    })?;
-    state.sessions.network.changed();
+    let _lock = state.agent.lock()?;
+    commit_provider(state, &mut p, expected, false)?;
     state.agent.work.remember(account, p.key_status);
     Ok(p)
+}
+
+fn commit_provider(
+    state: &AppState,
+    p: &mut Provider,
+    expected: Option<&str>,
+    activate: bool,
+) -> ApiResult<()> {
+    let input = &p.input;
+    let row = db::Provider {
+        id: p.id.clone(),
+        name: input.name.clone(),
+        endpoint: input.endpoint.name().into(),
+        base_url: input.base_url.clone(),
+        model: input.model.clone(),
+        preset: input.preset.clone(),
+    };
+    p.revision = state
+        .store
+        .save_ai_provider_models(&row, &input.models, expected, activate)
+        .map_err(|e| match e {
+            chimera_store::StoreError::Format(_) => ApiError::InvalidInput,
+            _ => ApiError::Storage,
+        })?
+        .ok_or(ApiError::ProviderChanged)?;
+    state.sessions.network.changed();
+    Ok(())
 }
 
 fn remove(state: &AppState, id: &str) -> ApiResult<Config> {
@@ -413,9 +506,13 @@ pub(crate) async fn ai_provider_save(
     window: WebviewWindow,
     state: State<'_, AppState>,
     id: Option<String>,
+    revision: Option<String>,
     provider: ProviderInput,
 ) -> ApiResult<Provider> {
-    credential_change(window, &state, id.clone(), move |s| save(s, id, provider)).await
+    credential_change(window, &state, id.clone(), move |s| {
+        save_checked(s, id, revision, provider)
+    })
+    .await
 }
 #[tauri::command]
 pub(crate) async fn ai_provider_remove(

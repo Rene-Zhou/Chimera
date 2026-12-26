@@ -9,7 +9,7 @@ fn old_readers_see_empty_ai_without_upgrading() {
     let path = dir.path().join("db");
     drop(Store::open(&path).unwrap());
     let sql = Connection::open(&path).unwrap();
-    sql.execute_batch("DROP TABLE ai_pending_cleanup; DROP TABLE ai_settings; DROP TABLE ai_providers; PRAGMA user_version=8;").unwrap();
+    sql.execute_batch("DROP TABLE ai_provider_models; DROP TABLE ai_pending_cleanup; DROP TABLE ai_settings; DROP TABLE ai_providers; PRAGMA user_version=8;").unwrap();
     let old = Store::open_read_only(&path).unwrap();
     assert_eq!(old.ai_settings().unwrap(), Settings::default());
     assert!(old.ai_providers().unwrap().is_empty());
@@ -25,7 +25,7 @@ fn old_readers_see_empty_ai_without_upgrading() {
     };
     assert_eq!(version(), 8);
     let upgraded = Store::open(&path).unwrap();
-    assert_eq!(version(), 9);
+    assert_eq!(version(), 10);
     upgraded
         .merge_settings(&json!({"enabled":true,"ai_settings":{"enabled":true}}))
         .unwrap();

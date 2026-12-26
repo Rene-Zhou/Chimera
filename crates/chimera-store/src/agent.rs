@@ -23,6 +23,7 @@ pub struct Settings {
 }
 
 /// 提供方公开配置。不含凭据或鉴权头。
+#[derive(PartialEq, Eq)]
 pub struct Provider {
     /// 本机唯一编号。
     pub id: String,
@@ -36,6 +37,140 @@ pub struct Provider {
     pub model: String,
     /// 界面预设标记。
     pub preset: Option<String>,
+}
+
+/// 每个模型单独记忆的思考档位。
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AiEffort {
+    /// 沿用服务默认行为。
+    #[default]
+    Default,
+    /// 关闭思考。
+    Off,
+    /// 开启思考。
+    On,
+    /// 最低。
+    Minimal,
+    /// 低。
+    Low,
+    /// 中。
+    Medium,
+    /// 高。
+    High,
+    /// 更高。
+    Xhigh,
+    /// 最高。
+    Max,
+}
+
+/// 同一提供方下有序、互不重复的模型配置。
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiModel {
+    /// 服务识别的完整模型 ID。
+    pub id: String,
+    /// 思考档位。
+    #[serde(default)]
+    pub effort: AiEffort,
+    /// 是否收藏。
+    #[serde(default)]
+    pub favorite: bool,
+}
+
+impl AiModel {
+    /// 旧版的单模型是一个完整 ID，不按任何分隔符拆分。
+    pub fn single(id: &str) -> Vec<Self> {
+        vec![Self {
+            id: id.into(),
+            ..Default::default()
+        }]
+    }
+
+    /// 检查规范化后的模型列表及选中项。空列表仅用于尚未选定模型的服务。
+    pub fn valid_list(models: &[Self], selected: &str) -> bool {
+        if models.is_empty() {
+            return selected.is_empty();
+        }
+        let mut ids = std::collections::HashSet::new();
+        models.len() <= 256
+            && models.iter().all(|model| {
+                let id = model.id.as_str();
+                !id.is_empty()
+                    && id.trim() == id
+                    && id.chars().count() <= 200
+                    && !id.chars().any(char::is_control)
+                    && ids.insert(id)
+            })
+            && ids.contains(selected)
+    }
+}
+
+/// 同一读事务中的提供方、模型列表和版本。
+pub struct ProviderSnapshot {
+    /// 提供方与选中项。
+    pub provider: Provider,
+    /// 按配置顺序排列的模型。
+    pub models: Vec<AiModel>,
+    /// 配置改变时换新，不复用。
+    pub revision: String,
+}
+
+fn read_providers(db: &Connection, id: Option<&str>) -> Result<Vec<ProviderSnapshot>> {
+    // 只读打开 009 时不建表。单项查询用于发送前复核，不加载其他服务的模型。
+    let sql = if check_supported_version(db)? >= 10 {
+        "SELECT p.id,name,endpoint,base_url,model,preset,revision,m.models
+         FROM ai_providers p LEFT JOIN ai_provider_models m ON m.provider=p.id"
+    } else {
+        "SELECT p.id,name,endpoint,base_url,model,preset,revision,NULL FROM ai_providers p"
+    };
+    let suffix = if id.is_some() {
+        " WHERE p.id=?1"
+    } else {
+        " ORDER BY p.rowid"
+    };
+    let mut statement = db
+        .prepare(&format!("{sql}{suffix}"))
+        .map_err(database_error)?;
+    let mut rows = statement
+        .query(rusqlite::params_from_iter(id))
+        .map_err(database_error)?;
+    let mut result = Vec::new();
+    while let Some(r) = rows.next().map_err(database_error)? {
+        let provider = Provider {
+            id: r.get(0).map_err(database_error)?,
+            name: r.get(1).map_err(database_error)?,
+            endpoint: r.get(2).map_err(database_error)?,
+            base_url: r.get(3).map_err(database_error)?,
+            model: r.get(4).map_err(database_error)?,
+            preset: r.get(5).map_err(database_error)?,
+        };
+        let models = match r.get::<_, Option<String>>(7).map_err(database_error)? {
+            Some(text) => serde_json::from_str(&text)
+                .map_err(|_| StoreError::Format("模型列表无效".into()))?,
+            None => AiModel::single(&provider.model),
+        };
+        result.push(ProviderSnapshot {
+            provider,
+            models,
+            revision: r.get(6).map_err(database_error)?,
+        });
+    }
+    Ok(result)
+}
+
+fn read_settings(db: &Connection) -> Result<Settings> {
+    db.query_row(
+        "SELECT enabled,active_provider FROM ai_settings WHERE singleton=1",
+        [],
+        |row| {
+            Ok(Settings {
+                enabled: row.get(0)?,
+                active_provider: row.get(1)?,
+            })
+        },
+    )
+    .map_err(database_error)
 }
 
 /// 历史记录中的范围，不授予书籍读取权限。
@@ -185,19 +320,17 @@ impl Store {
 
     /// 读取问答设置。
     pub fn ai_settings(&self) -> Result<Settings> {
-        self.read_agent(|db| {
-            db.query_row(
-                "SELECT enabled,active_provider FROM ai_settings WHERE singleton=1",
-                [],
-                |row| {
-                    Ok(Settings {
-                        enabled: row.get(0)?,
-                        active_provider: row.get(1)?,
-                    })
-                },
-            )
-            .map_err(database_error)
-        })
+        self.read_agent(read_settings)
+    }
+
+    /// 在同一事务中读取设置、提供方及各自的有序模型列表。
+    pub fn ai_config_snapshot(&self) -> Result<(Settings, Vec<ProviderSnapshot>)> {
+        self.read_agent(|db| Ok((read_settings(db)?, read_providers(db, None)?)))
+    }
+
+    /// 按编号读取单个提供方的完整配置。
+    pub fn ai_provider_snapshot(&self, id: &str) -> Result<Option<ProviderSnapshot>> {
+        self.read_agent(|db| Ok(read_providers(db, Some(id))?.pop()))
     }
 
     /// 保存问答设置。活动编号须对应现有提供方。
@@ -224,29 +357,10 @@ impl Store {
     /// 返回提供方和同一快照中的不可复用版本号。
     pub fn ai_provider_snapshots(&self) -> Result<Vec<(Provider, String)>> {
         self.read_agent(|db| {
-            let mut statement = db
-                .prepare(
-                    "SELECT id,name,endpoint,base_url,model,preset,revision
-                 FROM ai_providers ORDER BY rowid",
-                )
-                .map_err(database_error)?;
-            statement
-                .query_map([], |r| {
-                    Ok((
-                        Provider {
-                            id: r.get(0)?,
-                            name: r.get(1)?,
-                            endpoint: r.get(2)?,
-                            base_url: r.get(3)?,
-                            model: r.get(4)?,
-                            preset: r.get(5)?,
-                        },
-                        r.get(6)?,
-                    ))
-                })
-                .map_err(database_error)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(database_error)
+            Ok(read_providers(db, None)?
+                .into_iter()
+                .map(|row| (row.provider, row.revision))
+                .collect())
         })
     }
 
@@ -255,37 +369,77 @@ impl Store {
         self.save_ai_provider_revision(p).map(drop)
     }
 
-    /// 原子限制提供方数目，目标改变时重新生成版本，返回提交后的版本。
+    /// 兼容旧的单模型调用，返回提交后的版本。
     pub fn save_ai_provider_revision(&self, p: &Provider) -> Result<String> {
+        self.save_ai_provider_models(p, &AiModel::single(&p.model), None, false)?
+            .ok_or_else(|| StoreError::Database("提供方版本不符".into()))
+    }
+
+    /// 在一个写事务内复核版本、保存配置并按需激活。版本不符或目标已删除时返回 None。
+    pub fn save_ai_provider_models(
+        &self,
+        p: &Provider,
+        models: &[AiModel],
+        expected: Option<&str>,
+        activate: bool,
+    ) -> Result<Option<String>> {
         if p.preset
             .as_ref()
             .is_some_and(|v| v.len() > 64 || !v.is_ascii())
+            || !AiModel::valid_list(models, &p.model)
+            || (activate && models.is_empty())
         {
-            return Err(StoreError::Format("预设无效".into()));
+            return Err(StoreError::Format("提供方配置无效".into()));
         }
         self.write(|tx| {
-            if tx
-                .query_row(
-                    "SELECT count(*)>=50 FROM ai_providers WHERE id<>?",
-                    [&p.id],
-                    |r| r.get::<_, bool>(0),
-                )
-                .map_err(database_error)?
+            let old = read_providers(tx, Some(&p.id))?.pop();
+            if let Some(revision) = expected
+                && old.as_ref().is_none_or(|row| row.revision != revision)
+            {
+                return Ok(None);
+            }
+            if old.is_none()
+                && tx
+                    .query_row("SELECT count(*)>=50 FROM ai_providers", [], |r| {
+                        r.get::<_, bool>(0)
+                    })
+                    .map_err(database_error)?
             {
                 return Err(StoreError::Format("提供方已满".into()));
             }
-            tx.query_row(
-                "INSERT INTO ai_providers(id,name,endpoint,base_url,model,preset)
-                 VALUES (?1,?2,?3,?4,?5,?6)
-                 ON CONFLICT(id) DO UPDATE SET name=?2,endpoint=?3,
-                 base_url=?4,model=?5,preset=?6,
-                 revision=CASE WHEN endpoint<>?3 OR base_url<>?4 OR model<>?5
-                               THEN lower(hex(randomblob(16))) ELSE revision END
-                 RETURNING revision",
-                params![p.id, p.name, p.endpoint, p.base_url, p.model, p.preset],
-                |row| row.get(0),
-            )
-            .map_err(database_error)
+            let revision =
+                if let Some(row) = old.filter(|row| row.provider == *p && row.models == models) {
+                    row.revision
+                } else {
+                    let revision = tx
+                        .query_row(
+                            "INSERT INTO ai_providers(id,name,endpoint,base_url,model,preset)
+                     VALUES (?1,?2,?3,?4,?5,?6)
+                     ON CONFLICT(id) DO UPDATE SET name=?2,endpoint=?3,
+                     base_url=?4,model=?5,preset=?6,revision=excluded.revision
+                     RETURNING revision",
+                            params![p.id, p.name, p.endpoint, p.base_url, p.model, p.preset],
+                            |row| row.get(0),
+                        )
+                        .map_err(database_error)?;
+                    let encoded = serde_json::to_string(models)
+                        .map_err(|_| StoreError::Format("模型列表无效".into()))?;
+                    tx.execute(
+                        "INSERT INTO ai_provider_models(provider,models) VALUES (?1,?2)
+                     ON CONFLICT(provider) DO UPDATE SET models=?2",
+                        params![p.id, encoded],
+                    )
+                    .map_err(database_error)?;
+                    revision
+                };
+            if activate {
+                tx.execute(
+                    "UPDATE ai_settings SET active_provider=? WHERE singleton=1",
+                    [&p.id],
+                )
+                .map_err(database_error)?;
+            }
+            Ok(Some(revision))
         })
     }
 
