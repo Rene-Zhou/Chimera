@@ -80,14 +80,21 @@ test("跨服务搜索与收藏同名模型，快捷键选择、档位和收藏�
 test("生成和保存期间互斥，切换后重试与下一问沿用对话、选区和范围", async ({ page }) => {
   const h = await open(page);
   await page.getByRole("group", { name: "提问范围" }).getByRole("button", { name: "书库" }).click();
+  // 书页异步上报选区。必须先确认选中文字已附加，再移走书页焦点。当前页也叫 Signal Station。
+  const selection = page.getByRole("group", { name: "随提问发送的内容" }).locator(".ctx-chip").filter({ has: button(page, "不附上选中文字") });
   await h.frame().locator("h1").selectText();
+  await expect(selection).toContainText("Signal Station");
   await button(page, "不附上当前页").click();
   await input(page).fill("问题");
   await picker(page).click();
   await search(page).fill("Beta pro");
   await search(page).press("Enter");
+  await expect(picker(page)).toHaveAccessibleName(/Beta$/);
+  await expect(selection).toContainText("Signal Station");
   await effort(page).click();
   await page.getByRole("menuitemradio", { name: "高", exact: true }).click();
+  await expect(effort(page)).toHaveText("高");
+  await expect(selection).toContainText("Signal Station");
   await button(page, "发送").click();
   await m.waitForRun(page);
   await expect(picker(page)).toBeDisabled();
@@ -184,7 +191,7 @@ test("只复制可见回答，编辑上一问不覆盖草稿也不重发", async
 test("英文手机 300px 显示长模型、思考档位、范围与发送，返回键先收起菜单", async ({ page }) => {
   await page.setViewportSize({ width: 300, height: 640 });
   const long = "gpt-6.3-astra-2026-12-27";
-  await m.prepareAgent(page, { config: m.enabledConfig({ providers: [m.provider({ models: [{ id: long, effort: "xhigh" }, { id: "x".repeat(200) }] })] }) });
+  await m.prepareAgent(page, { config: m.enabledConfig({ providers: [m.provider({ endpoint: "responses", models: [{ id: long, effort: "xhigh" }, { id: "x".repeat(200) }] })] }) });
   await setup(page, { shell: "phone", settings: { "ui.language": "en" } });
   await button(page, "Ask").click();
   const trigger = page.getByRole("button", { name: /^Choose model/ });
