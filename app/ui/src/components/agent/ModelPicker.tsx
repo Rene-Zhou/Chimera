@@ -62,7 +62,7 @@ function Models({ rows, current, close }: { rows: Choice[]; current: string | nu
   };
 
   return (
-    <div className="model-list" onKeyDown={navigate}>
+    <div className="ask-picker-list" onKeyDown={navigate}>
       <label className="model-filter">
         <Icon icon={Search} size="sm" />
         <input ref={input} type="text" role="combobox" aria-haspopup="grid" aria-controls={id} aria-expanded="true"
@@ -99,7 +99,7 @@ function Models({ rows, current, close }: { rows: Choice[]; current: string | nu
         })}
       </div>
       {!matches.length && <p role="status">{t("agent.picker.noMatch")}</p>}
-      <button className="model-settings" onClick={() => { close(); void openSettings("agent"); }}>
+      <button className="ask-picker-settings" onClick={() => { close(); void openSettings("agent"); }}>
         <Icon icon={Settings} size="sm" />{t("agent.setup.open")}
       </button>
     </div>
