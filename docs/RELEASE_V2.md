@@ -79,6 +79,7 @@ ls -lh target/release/bundle/dmg/*.dmg
 
 ## macOS 升级验收
 
+- 首次读写打开书库会升级到数据库版本 010。应用与 CLI 应一起更新，最高支持 009 的旧版无法再打开升级后的库。用测试库检查既有问答服务、模型和 Key 关联原样保留，无需重新录入。
 - 升级 Cask 后，v2 在空书库首次启动时直接显示打开文件入口，不探测 v1 目录，设置中没有旧版导入入口。
 - 检查已有 v2 书签、阅读位置、目录展开状态和偏好仍可用，包括先前已导入的数据。v1 的 JSON 文件保持原样。
 - 正式版使用 `~/Library/Application Support/io.github.rene.chimera/`，调试版使用 `~/Library/Application Support/io.github.rene.chimera.debug/`。

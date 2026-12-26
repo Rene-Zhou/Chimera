@@ -188,7 +188,8 @@ SQLite（rusqlite）加迁移脚本。表：`books`（哈希、路径、标题�
   - **Key 只写不读**：各 provider 都配置自定义 `fetch`（WP5.1 技术验证已确认三类接口可行），由它调用 Tauri commands `ai_fetch_start`、`ai_fetch_poll`、`ai_fetch_cancel`。Rust 侧的代理负责：①从钥匙串取出 Key 并注入请求头；②只允许请求用户已配置的提供方端点；③由前端轮询取回流式响应（应用禁用 Tauri Channel）。前端只持有 provider ID 和一个占位 Key，Key 在设置页的密码框录入，经只写命令 `ai_key_set` 存入钥匙串，保存后无法读回。契约见 [WP5_AGENT.md](WP5_AGENT.md)。
   - **工具**：`search`、`read`、`toc`、`cite`、`open` 都是对 Tauri commands 或界面操作的薄封装，全部只读；运行时在模型输入中标记并隔离书中内容。该标记仅用于模型输入。
   - **发送**。用户提问时固定提供方版本、提问范围和历史代次。工具循环直接继续，Rust 在每次交付正文前复核授权。来源和交付状态供内部校验，不在对话中展示。
-  - **提供方配置**：只有两类，`openai-compatible`（base URL、Key、模型，可选 Chat Completions 或 Responses 接口）和 `anthropic-compatible`（base URL、Key、模型）；预设只是预填好的这两类配置（PRD AI-3）。
+  - **提供方与模型**。服务保存地址、接口和一个钥匙串账号。模型按服务分组，分别保存思考档位和收藏。一次事务更新当前服务、模型和所选档位，两个窗口读同一份配置。提问时按实际主机、接口和模型确定可用参数，无法识别时沿用服务默认行为。见 [WP5 §3](WP5_AGENT.md#3-提供方配置与-key)。
+  - **获取列表与测试模型**。两项操作由用户在设置中触发。Rust 根据已保存的服务构造请求，只向界面返回候选模型或测试结果。两者都不需要书籍授权，不能携带自定义请求体或调用查书工具。
   - **Key 存储**：桌面用系统钥匙串，移动端用 Keychain 与 Keystore，不可用时报错，不回退到明文。
   - **CLI 不内置 agent**：外部 agent 通过 CLI、Skill 或 MCP 使用 Chimera 即可。
 
