@@ -79,6 +79,6 @@ ls -lh target/release/bundle/dmg/*.dmg
 
 ## macOS 升级验收
 
-- 升级 Cask 后，v2 首次启动直接进入书库，不探测 v1 目录，设置中没有旧版导入入口。
+- 升级 Cask 后，v2 在空书库首次启动时直接显示打开文件入口，不探测 v1 目录，设置中没有旧版导入入口。
 - 检查已有 v2 书签、阅读位置、目录展开状态和偏好仍可用，包括先前已导入的数据。v1 的 JSON 文件保持原样。
 - 正式版使用 `~/Library/Application Support/io.github.rene.chimera/`，调试版使用 `~/Library/Application Support/io.github.rene.chimera.debug/`。
