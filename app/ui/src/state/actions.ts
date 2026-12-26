@@ -11,7 +11,7 @@
  * - 书页发起的请求返回时来源已转到后台：新标签在后台打开，不抢占前台，也不弹出窗口。
  */
 import type { HostToContent, Locator, PageLocator } from "../../../bridge/protocol";
-import { type ContentConnection, requestId, type FrameBinding } from "../bridge/connection";
+import { type ContentConnection, FrameConnection, StagedHit, requestId, type FrameBinding } from "../bridge/connection";
 import { isBookPath } from "../bridge/validate";
 import { errorCode, invokeCommand, type LibraryBook, type OpenedBook } from "../ipc/client";
 import { documentUrl, entryPath, fileName, isDocumentQuery, pageUrl, queryContainsSession } from "../lib/paths";
@@ -476,6 +476,8 @@ export type OpenTarget = PageAddress & {
   /** 打开后定位（C10 搜索命中、书签、引用）。 */
   reveal?: { locator: PageLocator; highlight: boolean } | null;
   newTab?: boolean;
+  /** 宽屏阅读器点击引用或搜索结果，跨文档时先在独立 iframe 中确认定位。 */
+  prepareHit?: boolean;
   /** 搜索命中仍属于本次查询和来源标签。 */
   valid?: () => boolean;
   /** 书页发起的请求：异步步骤完成后据此重新核对。 */
@@ -546,7 +548,7 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   // 先记录真正离开的历史项，避免把同路径、不同查询串的旧位置写入目标项。
   await (leaving ?? capturePosition(tab));
   if (!navigationCurrent()) return null;
-  callHooks("beforeNavigate", tab, {
+  const beforeNavigate = () => callHooks("beforeNavigate", tab, {
     path,
     fragment,
     query: resolved.query,
@@ -556,34 +558,60 @@ export async function openPage(tabId: string, target: OpenTarget): Promise<Tab |
   const conn = connections.get(tab.id);
   const doc = documentUrl(url);
   if (tab.kind === "page" && tab.ready && conn?.isReady && doc === tab.docUrl) {
+    beforeNavigate();
     if (target.reveal || fragment) revealInTab(tab.id, { ...locator, path }, highlight);
     else revealInTab(tab.id, { path, progress: 0 }, false);
     lastRecorded.delete(tab.id);
     useTabs.getState().update(tab.id, { fragment, position: null, historyNavigation: Boolean(target.historyDirection) });
+    // 重复点击同一引文可能没有滚动事件，仍要拿到本次定位后的位置。
+    if (target.prepareHit && highlight && conn instanceof FrameConnection) conn.send({ type: "requestPosition", payload: {} });
     return tabById(tab.id);
   }
-  lastRecorded.delete(tab.id);
-  // 同步递增加载代次：旧文档此后的消息与以旧代次为绑定的异步结果立即失效（不等 ContentFrame 设置 src）。
-  connections.get(tab.id)?.invalidate();
-  useTabs.getState().update(tab.id, (t) => ({
-    kind: "page",
-    url,
-    docUrl: doc,
-    nav: t.nav + 1,
-    historyNavigation: Boolean(target.historyDirection),
-    ready: false,
-    path,
-    fragment,
-    headings: [],
-    position: null,
-    selection: null,
-    scroll: null,
-    error: null,
-    revealing: false,
-    revealSettledAt: 0,
-    pendingReveal: target.reveal || fragment ? { path, locator, highlight } : null,
-  }));
-  return tabById(tab.id);
+  const commit = (located: boolean) => {
+    beforeNavigate();
+    lastRecorded.delete(tab.id);
+    // 同步递增加载代次：旧文档此后的消息与以旧代次为绑定的异步结果立即失效（不等 ContentFrame 设置 src）。
+    connections.get(tab.id)?.invalidate();
+    useTabs.getState().update(tab.id, (t) => ({
+      kind: "page",
+      url,
+      docUrl: doc,
+      nav: t.nav + 1,
+      historyNavigation: Boolean(target.historyDirection),
+      ready: false,
+      path,
+      fragment,
+      headings: [],
+      position: null,
+      selection: null,
+      scroll: null,
+      error: null,
+      revealing: false,
+      revealSettledAt: 0,
+      hitPrepared: located,
+      pendingReveal: !located && (target.reveal || fragment) ? { path, locator, highlight } : null,
+    }));
+    return tabById(tab.id);
+  };
+  // 跨页引用在原连接存活期间试载。失败不写入历史，来源导航或重新加载后拒绝迟到的结果。
+  if (target.prepareHit && exact && highlight && locator.quote && conn instanceof FrameConnection && conn.stageHit) {
+    const generation = conn.currentGeneration;
+    const stage = conn.stageHit;
+    return new Promise(resolve => {
+      stage(new StagedHit(url, locator, (found) => {
+        const valid = navigationCurrent() && connections.get(tab.id) === conn &&
+          !conn.isClosed && conn.currentGeneration === generation;
+        if (!found || !valid) {
+          if (valid && found === false) notify(i18n.t("errors.page.default"));
+          resolve(null);
+          return false;
+        }
+        resolve(commit(true));
+        return true;
+      }));
+    });
+  }
+  return commit(false);
 }
 
 /** 在当前激活标签打开（没有标签时什么也不做）。 */
@@ -676,6 +704,7 @@ export function openDefaultPage(tabId: string) {
   useTabs.getState().update(tab.id, (t) => ({
     kind: "page",
     url: s.url,
+    hitPrepared: false,
     docUrl: documentUrl(s.url),
     nav: t.nav + 1,
     ready: false,
