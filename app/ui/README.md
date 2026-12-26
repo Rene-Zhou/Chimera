@@ -107,9 +107,8 @@ pnpm --filter @chimera/ui typecheck
 | `find.ts`、`FindBar.tsx` | F6 支持 ⌘F、Enter/Shift+Enter、⌘G/⌘⇧G 与 Esc。普通换页后重新查找。跳到书签、搜索命中、历史位置或锚点时保留查找词，等用户再次查找才滚动。切换标签或换书立即撤销查询和待发请求 |
 | `ReadingPopover.tsx` | Aa 弹层（DESIGN §4.12）：书页配色、字号、行距、字体、行宽、优化排版，“界面配色方案 ›”打开设置 |
 | `migrate.ts` | 旧设置键 `bookmarks.notes` → `bookmark_update`，`toc.expanded` → `toc_expansion_set`，成功后清空 |
-| `v1Import.ts`、`V1ImportDialog.tsx` | 首次启动（macOS、书库为空、未询问过）先询问，确认后才调用 `import_v1`；设置“通用”可再次打开 |
 
-v1 导入保留原设置键。`state/v1Settings.ts` 在缺少 v2 对应偏好时读取外观、界面语言、字号、行高和缩放。
+启动和设置页面不提供 v1 导入。为兼容已写入 v2 的旧设置，`state/v1Settings.ts` 在缺少 v2 对应偏好时读取外观、界面语言、字号、行高和缩放。
 字体按衬线与无衬线归类，行宽按原字号换算到最接近的档位。首次打开导入的书时，Rust 将目录索引路径换算成先序序号。
 
 契约接入：目录展开 `toc_expansion_get/set`（`state/toc.ts`，C8 自动展开不写回）；书签备注 `bookmark_update`（`state/bookmarks.ts`，

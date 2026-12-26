@@ -6,7 +6,7 @@
 
 - [ ] 首要用户日常使用一周，确认 [F1–F12 和 C1–C10](PRD.md) 验收结果。
 - [ ] 确认最低系统版本、WebView2 引导方式、Apple 签名与公证、Windows 签名及 beta 渠道，按决定配置凭证并批准三平台打包演练。
-- [ ] 在 macOS、Windows、Linux 真机安装并启动演练包，验证文件关联、基准书和深链接。另测 Windows 覆盖安装、Linux 各包格式、macOS 从 v1 Cask 升级与重复导入。
+- [ ] 在 macOS、Windows、Linux 真机安装并启动演练包，验证文件关联、基准书和深链接。另测 Windows 覆盖安装、Linux 各包格式、macOS 从 v1 Cask 覆盖升级。
 - [ ] 核对候选版本的校验和与签名状态，验收 Release 草稿后公开，再核对对应的 Homebrew 渠道。
 
 ## 安装包
@@ -77,34 +77,8 @@ ls -lh target/release/bundle/dmg/*.dmg
 
 调试包可在 `app/src-tauri` 用 `pnpm dlx @tauri-apps/cli@2.13.0 build --debug --bundles app --config '{"bundle":{"active":true}}' -- --locked` 构建，检查 `target/debug/bundle/macos/Chimera.app/Contents/Info.plist`。应为 `io.github.rene.chimera.debug`，且没有 `CFBundleDocumentTypes`、`UTImportedTypeDeclarations`、`UTExportedTypeDeclarations` 和 `CFBundleURLTypes`。Tauri CLI 会将清单中的 Tauri 依赖改写为等效的内联表，提交时保留原清单写法。
 
-## v1 数据导入验收
+## macOS 升级验收
 
-v1 Cask 与 v2 Cask 都安装到应用目录。应用以同一 macOS 用户权限运行，v1 数据保存在 `~/Library/Application Support/Chimera/`，v2 默认写入 `~/Library/Application Support/io.github.rene.chimera/store.sqlite`。正式 DMG 采用 Developer ID 分发时使用 Hardened Runtime，App Sandbox 未开启。主窗口可由用户触发 `import_v1`。省略 `directory` 使用上述 v1 路径，传入绝对路径可指定模拟数据。迁移保留页级位置并重建 v2 索引。
-
-在任意本地账号先执行已有的存储测试，测试会自行创建临时目录并使用可入库的 v1 JSON 夹具验证书库、书签、阅读位置、设置及重复导入。
-
-```sh
-cargo test -p chimera-store --test store v1_import_uses_swift_formats_and_can_be_repeated
-```
-
-在独立 macOS 测试账号或虚拟机验收默认路径与 Cask 替换。可先用 v1 打开下例复制出的 A 层样本，添加书签、翻页和调整设置，退出后升级稳定 Cask。也可在测试账号从仓库根目录用以下命令准备小型模拟数据，由当前用户将其临时放到测试账号默认路径。
-
-```sh
-scratch="$(mktemp -d)"
-legacy="$scratch/home/Library/Application Support/Chimera"
-mkdir -p "$legacy"
-cp fixtures/chm-built/chmcmd/anchors.chm "$scratch/anchors.chm"
-cp crates/chimera-store/tests/fixtures/v1/Settings.json "$legacy/Settings.json"
-node -e 'const path = process.argv[1]; process.stdout.write(JSON.stringify({recents: [path], books: {[path]: {lastPath: "/index.htm", scrollPositions: {}}}}))' \
-  "$scratch/anchors.chm" > "$legacy/ReadingState.json"
-# 在独立测试账号执行。若默认位置已存在，请使用另一测试账号。
-test ! -e "$HOME/Library/Application Support/Chimera" &&
-  cp -R "$legacy" "$HOME/Library/Application Support/Chimera"
-```
-
-以该账号启动 v2 并在引导中确认导入。检查以下结果。
-
-- 模拟数据应显示英文界面、深色外观、正文 19 px。已有的 v2 偏好优先。
-- 用 v1 实际生成数据时还应核对书签、页级阅读位置和首次打开书后的目录展开状态。
-- 修改 v2 字号，收起目录分支，保留一个已收藏页面。在设置中再次导入。确认字号和展开状态保持不变，页面工具栏仍显示“移除书签”，书签数量没有增加。
-- 新 SQLite 数据写入 v2 目录，v1 JSON 保留。调试包的状态目录为 `~/Library/Application Support/io.github.rene.chimera.debug/`。
+- 升级 Cask 后，v2 首次启动直接进入书库，不探测 v1 目录，设置中没有旧版导入入口。
+- 检查已有 v2 书签、阅读位置、目录展开状态和偏好仍可用，包括先前已导入的数据。v1 的 JSON 文件保持原样。
+- 正式版使用 `~/Library/Application Support/io.github.rene.chimera/`，调试版使用 `~/Library/Application Support/io.github.rene.chimera.debug/`。

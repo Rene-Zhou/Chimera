@@ -24,7 +24,7 @@ node tools/agent-eval/server.mjs 39461
 ```
 
 1. 使用独立模拟器和完整调试应用，只加载上面同一份合成书。移动端忽略 CHIMERA_STATE_DIR，请隔离书库与历史。iOS 模拟器须有读取自己钥匙串的应用标识。Android 模拟器使用 `adb -s "$SERIAL" reverse tcp:39461 tcp:39461`，结束后用 `adb -s "$SERIAL" reverse --remove tcp:39461` 移除。
-2. 选择 Qwen 新加坡，地址为 `http://127.0.0.1:39461/compatible-mode/v1`，无需 Key。打开 Signal Station 默认页，问答选本书并附上当前页，使用默认的发送确认设置。
-3. 发送 `What controls the beacon?`。应显示阅读、核对引文、前半句，约 4 秒后出现完整回答和 Beacon 引用 1。若另行启用了发送确认，每轮按实际提示确认。
+2. 选择 Qwen 新加坡，地址为 `http://127.0.0.1:39461/compatible-mode/v1`，无需 Key。打开 Signal Station 默认页，问答选本书并附上当前页。
+3. 发送 `What controls the beacon?`。应直接开始回答，约 4 秒后出现完整回答和 Beacon 引用 1。点击引用后核对阅读区中的高亮原文。
 4. 在同一会话发送 `Stop this answer`，看到前半句后点停止。核对界面显示已停止，服务输出「客户端已断流」。本测试不覆盖真实云服务、模型可用性或凭据写入。
 5. 书页隔离单独使用 [network.sh](../mobile-reader-host/README.md#完整应用的书页网络验收) 构建及计量。不要用问答服务请求数代替书页探针的 TCP 和 UDP 计数。

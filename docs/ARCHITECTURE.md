@@ -39,7 +39,7 @@ crates/
   chimera-content/         # 路径解析、HTML 改写、桥接注入、HTML Help 控件降级
   chimera-locator/         # Locator 类型与序列化（Rust 与 TS 共用的 schema）
   chimera-index/           # 检索：tantivy、CJK 分词、繁简转换、片段与 Locator
-  chimera-store/           # SQLite：书库、书签、位置、设置、v1 导入
+  chimera-store/           # SQLite：书库、书签、位置、设置、问答
   chimera-cli/             # 二进制 `chimera`；子命令 `mcp`（rmcp，stdio）
   chimera-testkit/         # 测试集加载、预期结果比对、差分测试（只作开发依赖）
 app/
@@ -159,7 +159,7 @@ pub struct Locator {
 
 SQLite（rusqlite）加迁移脚本。表：`books`（哈希、路径、标题、最后打开时间）、`bookmarks`、`positions`（Locator）、`toc_expansion`、`settings`（JSON）、`recents`、`conversations`（v2.x）。
 
-v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.json`、`ReadingState.json`、`Bookmarks/<digest>.json`、`TOCExpansion/<digest>.json`。v1 的摘要键是 `path|size` 的哈希，需要按最近打开列表反查书路径，再计算 v2 的内容哈希。`Caches/Chimera/*.idx` 不迁移。
+应用只使用 v2 状态目录，不再读取 v1 文件或提供导入命令。保留 SQLite 既有迁移和已写入 v2 的旧版偏好、目录展开状态等数据。
 
 ## 6. 前端（app/ui）
 
@@ -186,7 +186,8 @@ v1 导入：读取 `~/Library/Application Support/Chimera/` 下的 `Settings.jso
     - 运行在 WebView 中，因此桌面和移动端都能用，不依赖 Node。
     - rig 仍处于 0.x 版本，一年内从 0.36 升到 0.47，API 拆分变动频繁，更适合作为备选。
   - **Key 只写不读**：各 provider 都配置自定义 `fetch`（WP5.1 技术验证已确认三类接口可行），由它调用 Tauri commands `ai_fetch_start`、`ai_fetch_poll`、`ai_fetch_cancel`。Rust 侧的代理负责：①从钥匙串取出 Key 并注入请求头；②只允许请求用户已配置的提供方端点；③由前端轮询取回流式响应（应用禁用 Tauri Channel）。前端只持有 provider ID 和一个占位 Key，Key 在设置页的密码框录入，经只写命令 `ai_key_set` 存入钥匙串，保存后无法读回。契约见 [WP5_AGENT.md](WP5_AGENT.md)。
-  - **工具**：`search`、`read`、`toc`、`cite`、`open` 都是对 Tauri commands 或界面操作的薄封装，全部只读；工具返回的书中内容统一包裹在明确的"不可信数据"标记中。
+  - **工具**：`search`、`read`、`toc`、`cite`、`open` 都是对 Tauri commands 或界面操作的薄封装，全部只读；运行时在模型输入中标记并隔离书中内容。该标记仅用于模型输入。
+  - **发送**。用户提问时固定提供方版本、提问范围和历史代次。工具循环直接继续，Rust 在每次交付正文前复核授权。来源和交付状态供内部校验，不在对话中展示。
   - **提供方配置**：只有两类，`openai-compatible`（base URL、Key、模型，可选 Chat Completions 或 Responses 接口）和 `anthropic-compatible`（base URL、Key、模型）；预设只是预填好的这两类配置（PRD AI-3）。
   - **Key 存储**：桌面用系统钥匙串，移动端用 Keychain 与 Keystore，不可用时报错，不回退到明文。
   - **CLI 不内置 agent**：外部 agent 通过 CLI、Skill 或 MCP 使用 Chimera 即可。
