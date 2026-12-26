@@ -128,7 +128,7 @@ async fn run(state: &AppState, req: Diagnostic, epoch: Epoch) -> ApiResult<Repor
         for page in 1..=MAX_PAGES {
             reject_token(state, url.as_str())?;
             let send = request_builder(
-                state,
+                state.clone(),
                 url,
                 endpoint,
                 key.as_ref(),

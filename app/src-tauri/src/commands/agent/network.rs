@@ -856,7 +856,7 @@ async fn connect(
         slot.clone(),
     ));
     let send = request_builder(
-        &state,
+        state.clone(),
         url,
         p.input.endpoint,
         key.as_ref(),
@@ -894,7 +894,7 @@ fn endpoint_url(p: &Provider, path: &str) -> ApiResult<Url> {
 }
 
 async fn request_builder<F: Future<Output = ApiResult<()>>>(
-    state: &AppState,
+    state: AppState,
     url: Url,
     endpoint: Endpoint,
     key: Option<&Secret>,
@@ -929,7 +929,7 @@ async fn request_builder<F: Future<Output = ApiResult<()>>>(
     let budget = if must_pin(&url, key.is_some()) {
         // 校验全部候选地址，再把不可变副本交给本次连接器，绝不回退 DNS 或系统代理。
         let until = Instant::now() + CONNECT;
-        let pinned = resolve_before(until, destination(&url, state)).await?;
+        let pinned = resolve_before(until, destination(&url, &state)).await?;
         let left = until
             .checked_duration_since(Instant::now())
             .ok_or(ApiError::Timeout)?;

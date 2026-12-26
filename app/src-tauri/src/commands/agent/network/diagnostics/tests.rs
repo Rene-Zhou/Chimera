@@ -306,3 +306,182 @@ async fn redirects_echoes_and_malformed_lists_fail_closed() {
         assert_eq!(result, Err(error));
     }
 }
+
+#[test]
+fn wire_rejects_extra_fields_missing_model_and_positional_arguments() {
+    let list = json!({"id":"service","revision":"rev"});
+    let test = json!({"id":"service","revision":"rev","model":"demo"});
+    assert!(parse("ai_models_list", &list).is_ok());
+    assert!(parse("ai_model_test", &test).is_ok());
+    assert!(parse("ai_models_list", &test).is_err());
+    assert!(parse("ai_model_test", &list).is_err());
+    for name in ["ai_models_list", "ai_model_test"] {
+        assert!(parse(name, &json!(["service", "rev", "demo"])).is_err());
+        assert!(parse(name, &json!({"id":"service","revision":"rev","model":null})).is_err());
+        for field in [
+            "baseUrl", "endpoint", "body", "headers", "grant", "books", "key",
+        ] {
+            let mut req = if name == "ai_model_test" {
+                test.clone()
+            } else {
+                list.clone()
+            };
+            req[field] = json!("injected");
+            assert!(parse(name, &req).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn another_saved_model_uses_the_same_key_without_changing_selection() {
+    let (state, p, listener) = setup(Endpoint::Chat, "first").await;
+    let mut data = input(&p.input.base_url, Endpoint::Chat, "first");
+    data.models = Some(serde_json::from_value(json!([{"id":"first"},{"id":"second"}])).unwrap());
+    let p = save_checked(&state, Some(p.id), Some(p.revision), data).unwrap();
+    let mut req = operation(&p, true);
+    req.model = Some("second".to_string());
+    let response = r#"{"choices":[{"message":{"role":"assistant","content":"OK"}}]}"#;
+    let (result, (head, sent)) = tokio::join!(
+        run(&state, req, state.sessions.network.epoch().unwrap()),
+        reply(&listener, "200 OK", response)
+    );
+    assert_eq!(json!(result.unwrap()), json!({"ok":true,"status":200}));
+    assert!(head.contains("authorization: Bearer synthetic-secret"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&sent).unwrap()["model"],
+        "second"
+    );
+    assert_eq!(
+        provider_at_revision(&state, &p.id, &p.revision)
+            .unwrap()
+            .input
+            .model,
+        "first"
+    );
+    assert!(state.store.ai_settings().unwrap().active_provider.is_none());
+}
+
+#[tokio::test]
+async fn empty_service_can_list_but_cannot_call_any_endpoint() {
+    let (state, p, listener) = setup(Endpoint::Chat, "demo").await;
+    let mut data = input(&p.input.base_url, Endpoint::Chat, "");
+    data.models = Some(vec![]);
+    let p = save_checked(&state, Some(p.id), Some(p.revision), data).unwrap();
+    configure(
+        &state,
+        Patch {
+            active_provider: Some(Some(p.id.clone())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (result, _) = tokio::join!(
+        call(&state, &p, false),
+        reply(&listener, "200 OK", r#"{"data":[{"id":"remote"}]}"#)
+    );
+    assert_eq!(
+        result.unwrap(),
+        json!({"status":200,"models":["remote"],"truncated":false})
+    );
+    assert_eq!(call(&state, &p, true).await, Err(ApiError::EndpointDenied));
+    let req = Fetch {
+        request_id: new_id(),
+        provider_id: p.id,
+        revision: p.revision,
+        endpoint: Endpoint::Chat,
+        body: r#"{"model":""}"#.into(),
+        grant: open_grant(
+            &state,
+            AgentScope::Library,
+            vec![],
+            &list(&state.history).unwrap().epoch,
+        )
+        .unwrap()
+        .grant,
+        books: vec![],
+    };
+    assert!(matches!(
+        start(&state, req).await,
+        Err(ApiError::EndpointDenied)
+    ));
+}
+
+#[tokio::test]
+async fn rejects_a_session_token_even_in_saved_configuration() {
+    let (state, p, _listener) = setup(Endpoint::Chat, "demo").await;
+    let session = state
+        .sessions
+        .open(crate::tests::sample("anchors.chm"), 0, None)
+        .unwrap();
+    let mut data = input(&p.input.base_url, Endpoint::Chat, &session.token);
+    let p = save_checked(&state, Some(p.id), Some(p.revision), data).unwrap();
+    assert_eq!(call(&state, &p, true).await, Err(ApiError::InvalidInput));
+    data = input(
+        &format!("{}/{}", p.input.base_url, session.token),
+        Endpoint::Chat,
+        "demo",
+    );
+    let p = save_checked(&state, Some(p.id), Some(p.revision), data).unwrap();
+    assert_eq!(call(&state, &p, false).await, Err(ApiError::InvalidInput));
+}
+
+#[tokio::test]
+async fn shared_slots_cancel_inflight_and_reject_overload() {
+    let (state, p, listener) = setup(Endpoint::Chat, "demo").await;
+    let network = &state.sessions.network;
+    let (slot, _) = network
+        .register(&new_id(), network.epoch().unwrap(), &[])
+        .unwrap();
+    let check = async {
+        let (_socket, _, _) = receive(&listener).await;
+        assert_eq!(call(&state, &p, false).await, Err(ApiError::Busy));
+        configure(
+            &state,
+            Patch {
+                enabled: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    };
+    let (result, _) = tokio::join!(call(&state, &p, true), check);
+    assert_eq!(result, Err(ApiError::Cancelled));
+    assert_eq!(slot.stopped().await, ApiError::Cancelled);
+    assert!(network.0.lock().unwrap().active.is_empty());
+}
+
+#[tokio::test]
+async fn stale_revision_during_dns_denies_connection() {
+    let (state, p, listener) = setup(Endpoint::Chat, "demo").await;
+    let s = state.clone();
+    let id = p.id.clone();
+    let url = p.input.base_url.clone();
+    *state.agent.resolving.lock().unwrap() = Some(Box::new(move || {
+        save_checked(&s, Some(id), None, input(&url, Endpoint::Chat, "changed")).unwrap();
+    }));
+    tokio::select! {
+        _ = listener.accept()=>panic!("不应连接旧配置"),
+        result = call(&state,&p,true)=>assert_eq!(result,Err(ApiError::ProviderChanged)),
+    }
+}
+
+#[test]
+fn reasoning_limits_need_evidence_and_failed_responses_are_rejected() {
+    let mut reply = json!({"status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"}});
+    assert!(!usable(Endpoint::Responses, &reply));
+    reply["usage"] = json!({"output_tokens_details":{"reasoning_tokens":16}});
+    assert!(usable(Endpoint::Responses, &reply));
+    reply["incomplete_details"]["reason"] = json!("content_filter");
+    assert!(!usable(Endpoint::Responses, &reply));
+    for value in [
+        json!({"status":"completed","output":[]}),
+        json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[]}]}),
+        json!({"type":"error","error":{"type":"failed"}}),
+        json!({"type":"message","role":"assistant","content":[{"type":"text","text":""}]}),
+        json!({"type":"message","role":"assistant","stop_reason":"refusal","content":[{"type":"text","text":"no"}]}),
+    ] {
+        for ep in [Endpoint::Messages, Endpoint::Responses, Endpoint::Chat] {
+            assert!(!usable(ep, &value));
+        }
+    }
+}
