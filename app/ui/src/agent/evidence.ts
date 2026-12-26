@@ -73,7 +73,7 @@ export class Evidence {
   private sent = new Set<string>();
   private remaining = 60_000;
 
-  /** SDK 和每轮请求预览共用同一份裁剪后的正文。 */
+  /** SDK 和每轮请求记录共用同一份裁剪后的正文。 */
   readonly history;
 
   constructor(turns: ReturnType<typeof historyCandidates>["turns"], allowed: string[]) {
@@ -116,7 +116,7 @@ export class Evidence {
 
   get exhausted() { return this.remaining < 150; }
 
-  // 在最终序列化之后复核。SDK 如丢弃或改写原文，拒绝发送，避免预览与实发不符。
+  // 在最终序列化之后复核。SDK 如丢弃或改写原文，拒绝发送，避免记录与实发不符。
   outgoing(body: string, { host, model }: Provider): OutgoingRequest {
     const request: OutgoingRequest = {
       host, model, excerpts: [], fresh: [], chars: 0,
@@ -139,7 +139,7 @@ export class Evidence {
     return request;
   }
 
-  /** 只有 start 成功后，后续请求才可免去这些片段的确认。 */
+  /** 只有 start 成功后，才将这些片段计入已发送集合。 */
   markSent(request: OutgoingRequest) {
     for (const excerpt of request.excerpts) this.sent.add(excerptKey(excerpt));
   }

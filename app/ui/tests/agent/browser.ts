@@ -59,25 +59,25 @@ export async function run(page: Page, turns: Turn[], mode: Mode = "normal", atta
   expect(out.grantEpoch).toBe("epoch-at-click");
   expect(out.result.sources).toBeDefined();
   for (const attempt of out.attempts) {
-    expect(attempt.grant).toBe("current-grant");
+    expect(Object.keys(attempt).sort()).toEqual([
+      "body", "books", "endpoint", "grant", "providerId", "requestId", "revision",
+    ]);
+    expect(attempt).toMatchObject({
+      providerId: provider.id, endpoint: provider.endpoint, revision: provider.revision, grant: "current-grant",
+    });
+    expect(attempt.body).not.toMatch(/never-send-session|CHIMERA_PLACEHOLDER|<system>/);
     expect(attempt.body).not.toContain(attempt.grant);
     expect(attempt.body).not.toContain(out.fields.contextTitle);
     expect(attempt.body).not.toContain("/dynamic-path");
   }
   expect(out.starts).toHaveLength(out.result.requests.length);
   for (const [i, start] of out.starts.entries()) {
-    expect(Object.keys(start).sort()).toEqual([
-      "body", "books", "confirmation", "endpoint", "grant", "providerId", "requestId", "revision",
-    ]);
-    expect(start.revision).toBe(provider.revision);
-    expect(start.body).not.toMatch(/never-send-session|CHIMERA_PLACEHOLDER|<system>/);
     const body = JSON.parse(start.body);
     expect(body.model).toBe(provider.model);
     expect(body.stream).toBe(true);
     if (preset.endpoint === "responses") expect(body.store).toBe(false);
     expect(JSON.stringify(body.tools)).not.toContain('"scope"');
     const request = out.result.requests[i]!;
-    expect(start.confirmation).toBe(mode === "stream_error" ? "not_required" : request.fresh.length ? "confirmed" : "none_new");
     expect(request.chars).toBe(request.excerpts.reduce((sum, e) => sum + Array.from(e.text).length, 0));
     for (const e of request.excerpts) {
       expect(start.body).toContain(JSON.stringify(e.text.replaceAll("<", "\\u003c")).slice(1, -1));
