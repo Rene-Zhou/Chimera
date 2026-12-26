@@ -300,6 +300,18 @@ async fn redirects_echoes_and_malformed_lists_fail_closed() {
             r#"{"data":["demo"],"error":"failed"}"#,
             ApiError::StreamError,
         ),
+        (
+            false,
+            "200 OK",
+            r#"{"data":["synthetic-%73ecret"]}"#,
+            ApiError::StreamError,
+        ),
+        (
+            false,
+            "200 OK",
+            r#"{"data":["demo"],"code":403}"#,
+            ApiError::StreamError,
+        ),
         (false, "200 OK", "<html>", ApiError::StreamError),
     ] {
         let (result, _) = tokio::join!(call(&state, &p, test), reply(&listener, status, body));
@@ -484,4 +496,46 @@ fn reasoning_limits_need_evidence_and_failed_responses_are_rejected() {
             assert!(!usable(ep, &value));
         }
     }
+}
+
+#[test]
+fn model_id_filter_distinguishes_key_prefixes_from_real_names() {
+    assert_eq!(model_id(&json!("task-model")), Some("task-model"));
+    for id in [
+        "sk-test",
+        "sk%2Dtest",
+        "org/sk-project-key",
+        "Bearer secret",
+        "X-Api-Key: secret",
+    ] {
+        assert!(model_id(&json!(id)).is_none());
+    }
+}
+
+#[tokio::test]
+async fn page_and_body_limits_apply_even_without_a_content_length() {
+    let (state, p, listener) = setup(Endpoint::Chat, "demo").await;
+    let pages = async {
+        for i in 0..MAX_PAGES {
+            let body = json!({"data":[{"id":format!("name-{i}")}],"has_more":true,"last_id":format!("id-{i}")});
+            reply(&listener, "200 OK", &body.to_string()).await;
+        }
+    };
+    let (result, _) = tokio::join!(call(&state, &p, false), pages);
+    let result = result.unwrap();
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["models"].as_array().unwrap().len(), MAX_PAGES);
+    let oversized = async {
+        let (mut socket, _, _) = receive(&listener).await;
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        socket
+            .write_all(&vec![b' '; PROBE_BYTES + 1])
+            .await
+            .unwrap();
+    };
+    let (result, _) = tokio::join!(call(&state, &p, true), oversized);
+    assert_eq!(result, Err(ApiError::ResponseTooLarge));
 }

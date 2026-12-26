@@ -50,7 +50,10 @@ pub(crate) fn ai_diagnostic(invoke: tauri::ipc::Invoke) {
         .state::<AppState>()
         .inner()
         .clone();
-    let epoch = state.sessions.network.epoch();
+    let epoch = match state.sessions.network.epoch() {
+        Ok(epoch) => epoch,
+        Err(error) => return invoke.resolver.reject(error),
+    };
     let InvokeBody::Json(body) = invoke.message.payload() else {
         invoke.resolver.reject(ApiError::InvalidInput);
         return;
@@ -60,8 +63,7 @@ pub(crate) fn ai_diagnostic(invoke: tauri::ipc::Invoke) {
         return;
     };
     tauri::async_runtime::spawn(async move {
-        let result = async { run(&state, req, epoch?).await }.await;
-        match result {
+        match run(&state, req, epoch).await {
             Ok(report) => invoke.resolver.resolve(report),
             Err(error) => invoke.resolver.reject(error),
         }
@@ -266,7 +268,13 @@ async fn read_json(
 
 fn echoes(value: &Value, key: &str) -> bool {
     match value {
-        Value::String(s) => s.contains(key),
+        Value::String(s) => {
+            s.contains(key)
+                || (s.contains('%')
+                    && percent_encoding::percent_decode_str(s)
+                        .decode_utf8_lossy()
+                        .contains(key))
+        }
         Value::Array(a) => a.iter().any(|v| echoes(v, key)),
         Value::Object(o) => o
             .iter()
@@ -281,9 +289,17 @@ fn no_error(value: &Value) -> bool {
         && value["type"] != "error"
         && value["success"] != false
         && value["ok"] != false
+        && value["error_code"].is_null()
+        && !["code", "status", "status_code"].iter().any(|name| {
+            let field = &value[*name];
+            field
+                .as_u64()
+                .or_else(|| field.as_str()?.parse().ok())
+                .is_some_and(|n| n >= 400)
+        })
         && !matches!(
             value["status"].as_str(),
-            Some("failed" | "error" | "cancelled")
+            Some("failed" | "error" | "cancelled" | "canceled" | "queued" | "in_progress")
         )
 }
 
@@ -303,11 +319,17 @@ fn safe_id(id: &str) -> bool {
     if id.trim().is_empty() || id.chars().any(char::is_control) || id.chars().count() > 200 {
         return false;
     }
-    let lower = id.to_ascii_lowercase();
+    let lower = percent_encoding::percent_decode_str(id)
+        .decode_utf8_lossy()
+        .to_ascii_lowercase();
+    // 常见密钥前缀只匹配词首，避免误删 task-model 一类合法名称。
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_'))
+        .any(|word| word.starts_with("sk-") || word.starts_with("sk_") || word.starts_with("aiza"))
+    {
+        return false;
+    }
     ![
-        "sk-",
-        "sk_",
-        "aiza",
         "bearer ",
         "authorization:",
         "x-api-key",
@@ -380,10 +402,8 @@ fn usable(endpoint: Endpoint, value: &Value) -> bool {
             no_error(choice)
                 && no_error(msg)
                 && msg["role"] == "assistant"
-                && matches!(
-                    choice["finish_reason"].as_str(),
-                    None | Some("stop" | "length")
-                )
+                && (choice["finish_reason"].is_null()
+                    || matches!(choice["finish_reason"].as_str(), Some("stop" | "length")))
                 && (text(&msg["content"])
                     || (choice["finish_reason"] == "length"
                         && (text(&msg["reasoning_content"])
@@ -416,10 +436,11 @@ fn usable(endpoint: Endpoint, value: &Value) -> bool {
         Endpoint::Messages => {
             value["type"] == "message"
                 && value["role"] == "assistant"
-                && matches!(
-                    value["stop_reason"].as_str(),
-                    None | Some("end_turn" | "max_tokens" | "stop_sequence")
-                )
+                && (value["stop_reason"].is_null()
+                    || matches!(
+                        value["stop_reason"].as_str(),
+                        Some("end_turn" | "max_tokens" | "stop_sequence")
+                    ))
                 && value["content"].as_array().is_some_and(|blocks| {
                     blocks
                         .iter()
