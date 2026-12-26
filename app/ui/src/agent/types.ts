@@ -57,6 +57,7 @@ export interface Citation extends AgentCitation {
   number: number;
 }
 
+/** declined 仅用于读取旧版历史记录。 */
 export type AnswerStatus = "complete" | "step_limit" | "length" | "cancelled" | "declined" | "error";
 /** cited：至少一条已核验引用。not_found：模型用固定标记声明未找到依据。uncited：两者皆无，界面须警示。 */
 export type Grounding = "cited" | "not_found" | "uncited";
@@ -98,11 +99,6 @@ export interface AskInput {
 export interface AskHandlers {
   /** 每次有变化时给出完整的不可变快照，按动画帧合并。 */
   onUpdate(answer: Answer): void;
-  /**
-   * fresh 非空时调用。declined 则不发送，回答以 declined 结束。
-   * required 为 true 表示 Rust 以 confirmation_required 拒绝过本次请求，必须弹出确认框，不得返回 not_required。
-   */
-  confirm(request: OutgoingRequest, required: boolean): Promise<"confirmed" | "not_required" | "declined">;
 }
 
 export interface AgentRun {
