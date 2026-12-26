@@ -56,6 +56,8 @@
     "allow-conversation-append",
     "allow-conversation-rename",
     "allow-conversation-remove",
-    "allow-conversations-clear"
+    "allow-conversations-clear",
+    "allow-ai-models-list",
+    "allow-ai-model-test"
   ]
 }

@@ -76,7 +76,9 @@ fn application_capability_is_local_and_matches_all_commands() {
             "allow-ai-provider-remove",
             "allow-ai-key-set",
             "allow-ai-key-clear",
-            "allow-conversations-clear"
+            "allow-conversations-clear",
+            "allow-ai-models-list",
+            "allow-ai-model-test"
         ])
     );
     assert_eq!(capability["identifier"], "main");

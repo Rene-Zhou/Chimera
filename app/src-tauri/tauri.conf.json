@@ -31,7 +31,8 @@
           "allow-desktop-window", "allow-settings-get", "allow-settings-merge",
           "allow-ai-config-get", "allow-ai-config-set",
           "allow-ai-provider-save", "allow-ai-provider-remove",
-          "allow-ai-key-set", "allow-ai-key-clear", "allow-conversations-clear"
+          "allow-ai-key-set", "allow-ai-key-clear", "allow-conversations-clear",
+          "allow-ai-models-list", "allow-ai-model-test"
         ]
       }],
       "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; script-src 'self'; style-src 'self'; frame-src chm: http://chm.localhost; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"

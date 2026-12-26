@@ -9,14 +9,25 @@ test("agent Rust wire samples satisfy the typed contract", () => {
   assert.deepEqual(agentWire, load("./agent-samples.json"));
 });
 
-test("only the seven preferences commands are shared, with no key reader", () => {
+test("only the nine preferences commands are shared, with no key reader", () => {
   const main = load("../src-tauri/capabilities/main.json");
   const prefs = load("../src-tauri/tauri.conf.json").app.security.capabilities[1];
   const commands = cap => cap.permissions.filter(s => /^allow-(ai|agent|conversations?)-/.test(s))
     .map(s => s.slice(6).replaceAll("-", "_"));
   assert.deepEqual(commands(prefs), PREFERENCES_AGENT_COMMANDS);
-  assert.equal(commands(prefs).length, 7);
-  assert.equal(commands(main).length, 22);
+  const shared = [
+    "ai_config_get", "ai_config_set", "ai_provider_save", "ai_provider_remove",
+    "ai_key_set", "ai_key_clear", "conversations_clear", "ai_models_list", "ai_model_test",
+  ];
+  assert.deepEqual(commands(prefs), shared);
+  assert.deepEqual(commands(main).filter(name => shared.includes(name)), shared);
+  assert.equal(commands(main).length, 24);
+  assert.equal(new Set(commands(main)).size, 24);
+  assert.deepEqual(prefs.platforms, ["macOS"]);
+  for (const cap of [main, prefs]) {
+    assert.equal(cap.local, true);
+    assert.ok(!("windows" in cap || "remote" in cap));
+  }
   assert.deepEqual(commands(main).filter(s => s.startsWith("ai_key_")), ["ai_key_set", "ai_key_clear"]);
   assert.deepEqual(main.webviews, ["main"]);
   assert.deepEqual(prefs.webviews, ["preferences"]);
