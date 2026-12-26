@@ -4,7 +4,7 @@ import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
 import { wrapLanguageModel, type LanguageModelMiddleware, type ToolLoopAgentSettings } from "ai";
 import { z } from "zod";
 import type { AiEffort, Provider } from "../../../ipc/agent";
-import { isBailian, selectedEffort } from "./effort";
+import { effortOptions, isBailian, selectedEffort } from "./effort";
 
 type Options = NonNullable<ToolLoopAgentSettings["providerOptions"]>;
 
@@ -97,21 +97,24 @@ function continuation(responses: boolean) {
       }
     }
   }
-  return { middleware, restore };
+  return { middleware, restore, hasBlocks: () => rounds.some(round => round.length > 0) };
 }
 
-/** 每次提问只创建一次模型和选项，工具轮次复用。默认路径不改写 SDK 的请求。 */
+/** 每次提问只创建一次模型和选项，工具轮次复用。默认不写入任何档位参数。 */
 export function modelSettings(provider: Provider, fetch: typeof globalThis.fetch) {
   const { endpoint, model, host } = provider;
   const effort = selectedEffort(provider);
-  const customResponses = endpoint === "responses" && effort !== "default"
+  const customResponses = endpoint === "responses"
     && (host === "api.deepseek.com" || host === "openrouter.ai" || isBailian(host));
-  const carry = effort !== "default" && effort !== "off" && (customResponses || host === "openrouter.ai")
+  const override = customResponses && effort !== "default";
+  // 服务可能默认开启思考。只在实际收到续传块后补回，不改变首轮或没有思考块的请求。
+  const carry = effort !== "off" && (customResponses || host === "openrouter.ai") && effortOptions(provider).length > 1
     ? continuation(customResponses) : undefined;
-  const send: typeof fetch = customResponses || carry ? (url, init) => {
+  const send: typeof fetch = override || carry ? (url, init) => {
+    if (!override && !carry?.hasBlocks()) return fetch(url, init);
     if (typeof init?.body !== "string") throw Error();
     const body = JSON.parse(init.body);
-    if (customResponses) body.reasoning = { effort: effort === "off" ? "none" : effort };
+    if (override) body.reasoning = { effort: effort === "off" ? "none" : effort };
     carry?.restore(body);
     return fetch(url, { ...init, body: JSON.stringify(body) });
   } : fetch;

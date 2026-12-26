@@ -16,7 +16,8 @@ export default defineConfig({
     { name: "webkit-other", testIgnore: /\/(phone|reader|shell|sessions|agent)\.spec\.ts/, use: { browserName: "webkit" } },
     // 独立进程运行正式 CSP 下的问答测试，避免与阅读器累积 WebKit 上下文。
     { name: "agent-chromium", testDir: "tests/agent", use: { browserName: "chromium" } },
-    { name: "agent-webkit", testDir: "tests/agent", testIgnore: /\/security\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "agent-webkit", testDir: "tests/agent", testIgnore: /\/(security|effort)\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "agent-webkit-effort", testDir: "tests/agent", testMatch: /\/effort\.spec\.ts/, use: { browserName: "webkit" } },
     { name: "agent-webkit-security", testDir: "tests/agent", testMatch: /\/security\.spec\.ts/, use: { browserName: "webkit" } },
   ],
   use: { viewport: { width: 1360, height: 820 }, baseURL: `http://127.0.0.1:${port}`, locale: "zh-CN" },

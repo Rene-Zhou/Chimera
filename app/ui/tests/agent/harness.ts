@@ -2,7 +2,7 @@ import type { AiFetchStart, Provider } from "../../../ipc/agent";
 import type { AgentRun, Answer, StoredMessage } from "../../src/agent/types";
 import { attack, book, exact, path, target } from "./fixtures";
 
-export type Mode = "normal" | "early" | "poll" | "429" | "search" | "long" | "live" | "pending"
+export type Mode = "normal" | "thinking" | "early" | "poll" | "400" | "429" | "search" | "long" | "live" | "pending"
   | "cleared" | "clearAtStart" | "clearAtPoll" | "stream_error" | "not_delivered"
   | "grantDenied" | "disabled" | "network_error" | "timeout" | "history"
   | "changed" | "closed" | "removed" | "revoked" | "revokedLater" | "fields";
@@ -128,11 +128,13 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
           if (mode === "clearAtStart") throw { code: "history_cleared" };
           if (mode === "stream_error" || mode === "network_error" || mode === "timeout") throw { code: mode };
           if (mode === "early") cancel();
+          const status = mode === "400" || mode === "429" ? Number(mode) : 200;
           const response = mode === "live" ? await window.live(request.body)
-            : mode === "429" ? '{"error":{"message":"SECRET"}}' : streams[starts.length - 1];
+            : status === 400 ? '{"error":{"code":"unsupported_value","param":"reasoning_effort","message":"SECRET"}}'
+            : status === 429 ? '{"error":{"message":"SECRET"}}' : streams[starts.length - 1];
           data = new TextEncoder().encode(response);
-          return { host: provider.host, status: mode === "429" ? 429 : 200,
-            headers: { "content-type": mode === "429" ? "application/json" : "text/event-stream" } };
+          return { host: provider.host, status,
+            headers: { "content-type": status >= 400 ? "application/json" : "text/event-stream" } };
         }
         case "ai_fetch_cancel": return null;
         case "ai_fetch_poll": {
@@ -162,6 +164,11 @@ async function runAgent(provider: Provider, streams: string[], mode: Mode, attac
     onUpdate: state => updates.push(state),
     ...legacy,
   });
+  if (mode === "thinking") {
+    // 点击后，异步授权、按需加载和工具执行期间都不能再读到调用者的变更。
+    for (const item of provider.models ?? []) item.effort = "default";
+    provider.model = "switched";
+  }
   const result = await run.done;
   await new Promise(resolve => setTimeout(resolve, 20));
   Evidence.prototype.markSent = markSent;
