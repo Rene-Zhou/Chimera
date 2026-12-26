@@ -59,16 +59,16 @@ async fn no_body(socket: &mut TcpStream) {
     }
 }
 
-async fn early_response(response: &[u8], switch: bool) {
+async fn early_response(response: &[u8], clear_provider: bool) {
     let (listener, state, p) = local().await;
     let req = request(&state, &p);
     let id = req.request_id.clone();
     let (mut socket, task, resume) = held(&listener, &state, req).await;
-    if switch {
+    if clear_provider {
         configure(
             &state,
             Patch {
-                confirm_before_send: Some(true),
+                active_provider: Some(None),
                 ..Default::default()
             },
         )
@@ -177,7 +177,7 @@ async fn reading(listener: &TcpListener, state: &AppState, req: Fetch) -> TcpStr
 
 #[tokio::test]
 async fn replacement_cancels_active_response() {
-    for action in ["import", "relocate", "register"] {
+    for action in ["relocate", "register"] {
         let (listener, state, p) = local().await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -198,19 +198,8 @@ async fn replacement_cancels_active_response() {
         } else {
             std::fs::remove_file(&path).unwrap();
             std::fs::copy(&crate::tests::sample("basic-utf8.chm").file, &path).unwrap();
-            if action == "import" {
-                std::fs::write(
-                    root.join("ReadingState.json"),
-                    serde_json::to_vec(&serde_json::json!({"recents":[&path]})).unwrap(),
-                )
-                .unwrap();
-                super::super::super::import_v1_from(&state, Some(root))
-                    .await
-                    .unwrap();
-            } else {
-                let other = crate::book::Book::open(&path).unwrap();
-                state.library.register(other.saved(false).unwrap()).unwrap();
-            }
+            let other = crate::book::Book::open(&path).unwrap();
+            state.library.register(other.saved(false).unwrap()).unwrap();
             assert_eq!(
                 state.store.book_location(&book.id).unwrap(),
                 chimera_store::BookLocation::Hidden

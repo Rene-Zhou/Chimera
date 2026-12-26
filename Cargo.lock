@@ -665,6 +665,7 @@ dependencies = [
  "memchr",
  "percent-encoding",
  "reqwest",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

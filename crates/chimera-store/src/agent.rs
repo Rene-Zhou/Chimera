@@ -20,8 +20,6 @@ pub struct Settings {
     pub enabled: bool,
     /// 当前提供方编号。
     pub active_provider: Option<String>,
-    /// 发送新原文前询问。
-    pub confirm_before_send: bool,
 }
 
 /// 提供方公开配置。不含凭据或鉴权头。
@@ -189,14 +187,12 @@ impl Store {
     pub fn ai_settings(&self) -> Result<Settings> {
         self.read_agent(|db| {
             db.query_row(
-                "SELECT enabled,active_provider,confirm_before_send
-                 FROM ai_settings WHERE singleton=1",
+                "SELECT enabled,active_provider FROM ai_settings WHERE singleton=1",
                 [],
                 |row| {
                     Ok(Settings {
                         enabled: row.get(0)?,
                         active_provider: row.get(1)?,
-                        confirm_before_send: row.get(2)?,
                     })
                 },
             )
@@ -208,9 +204,8 @@ impl Store {
     pub fn set_ai_settings(&self, s: &Settings) -> Result<()> {
         self.write(|tx| {
             tx.execute(
-                "UPDATE ai_settings SET enabled=?1, active_provider=?2,
-                 confirm_before_send=?3 WHERE singleton=1",
-                params![s.enabled, s.active_provider, s.confirm_before_send],
+                "UPDATE ai_settings SET enabled=?1, active_provider=?2 WHERE singleton=1",
+                params![s.enabled, s.active_provider],
             )
             .map_err(database_error)?;
             Ok(())

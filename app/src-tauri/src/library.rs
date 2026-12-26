@@ -369,12 +369,6 @@ impl Library {
             .map_err(|_| ApiError::Internal)
     }
 
-    // 导入可能恢复因重复归属暂时隐藏的书。哈希后只占用该 ID，直到整批提交或回滚。
-    pub fn importing(&self, id: &BookId) -> ApiResult<IndexUse> {
-        let mut activity = self.wait_for_cleanup(id)?;
-        Ok(self.reserve(&mut activity, vec![id.clone()]))
-    }
-
     fn reserve(&self, activity: &mut Activity, books: Vec<BookId>) -> IndexUse {
         for id in &books {
             *activity.users.entry(id.clone()).or_default() += 1;

@@ -376,17 +376,35 @@ fn legacy_paths_allow_parallel_identity_opens_and_converge_on_the_canonical_path
     assert_eq!(books[0].added_at, 10);
 }
 
-fn import_recent(state: &AppState, dir: &Path, file: &Path) -> chimera_store::V1ImportReport {
-    fs::write(
-        dir.join("ReadingState.json"),
-        serde_json::to_vec(&serde_json::json!({"recents": [file]})).unwrap(),
-    )
-    .unwrap();
-    tauri::async_runtime::block_on(import_v1_from(state, Some(dir.to_owned()))).unwrap()
+#[test]
+fn opening_a_previously_imported_book_keeps_settings_and_converts_saved_toc_once() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let book = sample("basic-utf8.chm");
+    let settings = serde_json::json!({"fontSize": 20, "reading.defaults": {"lineHeight": 1.75}});
+    {
+        let state = restart(root);
+        add_file(&state, &book.file, None).unwrap();
+        state.store.merge_settings(&settings).unwrap();
+        rusqlite::Connection::open(root.join("library.db"))
+            .unwrap()
+            .execute(
+                "INSERT INTO v1_toc_expansion(book_id, node_ids) VALUES (?1, ?2)",
+                [book.id.as_str(), r#"["0"]"#],
+            )
+            .unwrap();
+    }
+    let state = restart(root);
+    open_file(&state, &book.file, Some(&book.id), None, 0).unwrap();
+    assert_eq!(state.store.settings().unwrap(), settings);
+    assert_eq!(state.store.toc_expansion(&book.id).unwrap(), [0]);
+    state.store.set_toc_expansion(&book.id, &[]).unwrap();
+    open_file(&state, &book.file, Some(&book.id), None, 0).unwrap();
+    assert!(state.store.toc_expansion(&book.id).unwrap().is_empty());
 }
 
 #[test]
-fn host_import_wins_against_already_hashed_open_add_and_relocation() {
+fn replacement_wins_against_already_hashed_open_add_and_relocation() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let state = restart(&root);
@@ -401,8 +419,7 @@ fn host_import_wins_against_already_hashed_open_add_and_relocation() {
     let replacement = root.join("b.chm");
     fs::copy(&b.file, &replacement).unwrap();
     fs::rename(replacement, &p).unwrap();
-    let report = import_recent(&state, &root, &p);
-    assert_eq!(report.books, 1);
+    assert_eq!(add_file(&state, &p, None).unwrap().book, b.id);
     assert_eq!(
         state.store.book_location(&b.id).unwrap(),
         chimera_store::BookLocation::Visible(p.clone())
@@ -540,7 +557,7 @@ fn parallel_tabs_accept_every_mix_of_path_and_id_for_the_same_registration() {
 }
 
 #[test]
-fn host_import_uses_canonical_ownership_and_does_not_restore_hidden_books_on_retry() {
+fn replacing_via_alias_uses_canonical_ownership_and_removal_survives_restart() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let a = sample("basic-utf8.chm");
@@ -555,7 +572,7 @@ fn host_import_uses_canonical_ownership_and_does_not_restore_hidden_books_on_ret
     let next = root.join("replacement.chm");
     fs::copy(&b.file, &next).unwrap();
     fs::rename(&next, &path).unwrap();
-    assert_eq!(import_recent(&state, root, &alias).books, 1);
+    assert_eq!(add_file(&state, &alias, None).unwrap().book, b.id);
     assert_rejected(&state, &a.id, open);
     let saved = state.store.books().unwrap();
     assert_eq!(saved.len(), 1);
@@ -568,7 +585,6 @@ fn host_import_uses_canonical_ownership_and_does_not_restore_hidden_books_on_ret
     state.library.remove(&b.id).unwrap();
     drop(state);
     let state = restart(root);
-    assert_eq!(import_recent(&state, root, &alias).books, 0);
     assert!(state.store.books().unwrap().is_empty());
     assert_rejected(&state, &b.id, || {
         open_file(&state, &path, Some(&b.id), None, 0)
@@ -698,7 +714,7 @@ fn another_connection_upserting_an_alias_invalidates_the_pending_session() {
 }
 
 #[test]
-fn importing_a_replacement_and_the_displaced_book_preserves_both_positions_in_either_order() {
+fn registering_a_replacement_and_the_displaced_book_preserves_both_positions_in_either_order() {
     let a = sample("basic-utf8.chm");
     let b = sample("anchors.chm");
     for reverse in [false, true] {
@@ -707,30 +723,21 @@ fn importing_a_replacement_and_the_displaced_book_preserves_both_positions_in_ei
         let state = restart(&root);
         let p = root.join("book.chm");
         let q = root.join("moved.chm");
-        fs::copy(&a.file, &p).unwrap();
-        add_file(&state, &p, None).unwrap();
+        let other = root.join("other.chm");
+        for (book, path, page) in [(&a, &p, "/first.htm"), (&b, &other, "/second.htm")] {
+            fs::copy(&book.file, path).unwrap();
+            add_file(&state, path, None).unwrap();
+            state
+                .store
+                .set_position(&Locator::page(book.id.clone(), page))
+                .unwrap();
+        }
         fs::rename(&p, &q).unwrap();
-        fs::copy(&b.file, &p).unwrap();
+        fs::rename(&other, &p).unwrap();
         let paths = if reverse { [&q, &p] } else { [&p, &q] };
-        fs::write(
-            root.join("ReadingState.json"),
-            serde_json::to_vec(&serde_json::json!({
-                "recents": paths,
-                "books": {
-                    (p.to_str().unwrap()): {"lastPath":"/second.htm"},
-                    (q.to_str().unwrap()): {"lastPath":"/first.htm"}
-                }
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let import =
-            || tauri::async_runtime::block_on(import_v1_from(&state, Some(root.clone()))).unwrap();
-        let report = import();
-        assert_eq!(
-            (report.books, report.positions, report.skipped.len()),
-            (1, 2, 0)
-        );
+        for path in paths {
+            add_file(&state, path, None).unwrap();
+        }
         for (id, path, page) in [(&a.id, &q, "/first.htm"), (&b.id, &p, "/second.htm")] {
             assert_eq!(
                 state.store.book_location(id).unwrap(),
@@ -742,13 +749,12 @@ fn importing_a_replacement_and_the_displaced_book_preserves_both_positions_in_ei
             );
         }
         assert!(state.store.pending_index_cleanup().unwrap().is_empty());
-        assert_eq!(import(), chimera_store::V1ImportReport::default());
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn repaired_alias_allows_identity_open_and_host_import_after_cleanup() {
+fn repaired_alias_allows_identity_open_and_readding_moved_book_after_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let p = root.join("book.chm");
@@ -778,13 +784,7 @@ fn repaired_alias_allows_identity_open_and_host_import_after_cleanup() {
     );
     state.store.finish_index_cleanup(&a.id).unwrap();
     let first = open_file(&state, &p, Some(&b.id), None, 0).unwrap();
-    fs::write(
-        root.join("ReadingState.json"),
-        serde_json::json!({"recents":[p,q]}).to_string(),
-    )
-    .unwrap();
-    let report = tauri::async_runtime::block_on(import_v1_from(&state, Some(root))).unwrap();
-    assert_eq!(report, chimera_store::V1ImportReport::default());
+    assert_eq!(add_file(&state, &q, None).unwrap().book, a.id);
     for (id, path) in [(&a.id, &q), (&b.id, &p)] {
         let opened = open_file(&state, path, Some(id), None, 0).unwrap();
         assert_eq!(&opened.info.book, id);

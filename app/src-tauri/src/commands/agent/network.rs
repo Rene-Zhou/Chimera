@@ -70,14 +70,6 @@ pub(crate) struct Fetch {
     pub(super) grant: String,
     #[serde(deserialize_with = "read_books")]
     pub(super) books: Vec<BookId>,
-    pub(super) confirmation: Confirmation,
-}
-#[derive(Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Confirmation {
-    Confirmed,
-    NoneNew,
-    NotRequired,
 }
 
 #[derive(Serialize)]
@@ -748,12 +740,9 @@ fn policy(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<Provider> {
     if !settings.enabled {
         return Err(ApiError::AiDisabled);
     }
-    let p = confirmed(state, &req.provider_id, &req.revision)?;
+    let p = provider_at_revision(state, &req.provider_id, &req.revision)?;
     if settings.active_provider.as_deref() != Some(&req.provider_id) {
         return Err(ApiError::ProviderChanged);
-    }
-    if settings.confirm_before_send && req.confirmation == Confirmation::NotRequired {
-        return Err(ApiError::ConfirmationRequired);
     }
     Ok(p)
 }
@@ -785,7 +774,7 @@ fn prepare(state: &AppState, req: &Fetch, epoch: Epoch) -> ApiResult<(Provider, 
     let id = req.request_id.clone();
     let (p, secret) = vault_work::run(lease, move || {
         s.sessions.network.verify(epoch, &id)?;
-        confirmed(&s, &p.id, &p.revision)?;
+        provider_at_revision(&s, &p.id, &p.revision)?;
         let secret = s.agent.vault.get(&p.account()?)?;
         Ok((p, secret))
     })?;

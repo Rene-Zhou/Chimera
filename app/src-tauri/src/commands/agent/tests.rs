@@ -93,7 +93,7 @@ fn wire_matches_typescript() {
         serde_json::from_str(include_str!("../../../../ipc/agent-samples.json")).unwrap();
     let patch: Patch = serde_json::from_value(wire["patch"].clone()).unwrap();
     assert_eq!(patch.active_provider, Some(None));
-    assert_eq!(patch.confirm_before_send, Some(true));
+    assert_eq!(patch.enabled, Some(false));
     let fetch: Fetch = serde_json::from_value(wire["fetch"].clone()).unwrap();
     assert!(fetch.endpoint == Endpoint::Messages);
     assert_eq!(fetch.provider_id, "provider");
@@ -162,8 +162,7 @@ fn wire_matches_typescript() {
             allowed: fetch.books
         })
     );
-    assert!(fetch.confirmation == Confirmation::NotRequired);
-    for required in ["books", "confirmation", "grant"] {
+    for required in ["books", "grant", "revision"] {
         let mut payload = wire["fetch"].clone();
         payload.as_object_mut().unwrap().remove(required);
         assert!(serde_json::from_value::<Fetch>(payload).is_err());
@@ -197,7 +196,6 @@ fn wire_matches_typescript() {
             settings: db::Settings {
                 enabled: true,
                 active_provider: Some(p.id.clone()),
-                confirm_before_send: false
             },
             providers: vec![p]
         })
@@ -233,7 +231,6 @@ fn wire_matches_typescript() {
             ResponseTooLarge,
             RequestExpired,
             ProviderChanged,
-            ConfirmationRequired,
             CredentialPending,
             HistoryCleared,
             NotDelivered

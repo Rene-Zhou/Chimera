@@ -132,13 +132,6 @@ pub(crate) fn action(window: &WebviewWindow, action: &str) -> ApiResult<()> {
             }
         }
         "close" if window.label() == PREFS => window.destroy().map_err(fail),
-        "import" if window.label() == PREFS => {
-            let main = window.get_webview_window(MAIN).ok_or(ApiError::Forbidden)?;
-            main.eval("window.dispatchEvent(new Event('chimera-import'))")
-                .map_err(fail)?;
-            main.set_focus().map_err(fail)?;
-            window.destroy().map_err(fail)
-        }
         "general" | "appearance" | "agent" | "keys" if window.label() == MAIN => {
             if let Some(existing) = window.get_webview_window(PREFS) {
                 existing.unminimize().map_err(fail)?;
@@ -198,7 +191,7 @@ mod tests {
         assert!(!prefs.authorized(MAIN, "settings_get", &headers));
         assert!(!prefs.authorized(PREFS, "agent_grant_open", &headers));
         assert!(!prefs.authorized(PREFS, "open_book", &headers));
-        assert!(!prefs.authorized(PREFS, "import_v1", &headers));
+        assert!(!prefs.authorized(PREFS, "library_add", &headers));
         let acl: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let allowed = acl["app"]["security"]["capabilities"][1]["permissions"]
