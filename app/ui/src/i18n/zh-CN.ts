@@ -363,6 +363,7 @@ export const zhCN = {
       error: {
         empty: "请输入 Key。",
         format: "Key 只能包含英文字母、数字和符号，中间不能有空格。请重新输入。",
+        revised: "服务设置已变更，请重新输入 Key。",
         changed: "服务地址已被修改，Key 没有保存。请核对新的地址后重新输入。",
         gone: "这项服务已被删除，Key 没有保存。",
         unavailable: "系统钥匙串不可用，Key 没有保存。请解锁钥匙串后重新输入。",
@@ -416,7 +417,7 @@ export const zhCN = {
       baseUrlHint: "包含版本前缀，不含具体接口路径。",
       model: "模型",
       required: "请填写名称。",
-      optional: "模型可留空，保存服务后可获取模型列表。",
+      optional: "可留空，保存后获取列表",
       add: "添加模型",
       select: "选用模型 {{model}}",
       remove: "移除模型 {{model}}",

@@ -554,7 +554,7 @@
   .keys td:last-child { text-align: right; white-space: nowrap; }
   /* 设置通过 Portal 挂载到 body，不在 app 容器内。 */
   @media (max-width: 599px) {
-    .dialog[data-testid="settings"] { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+    .dialog:not(.small) { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
     .dialog:not(.native) .dnav { margin-right: 44px; }
     .dnav { grid-auto-flow: column; grid-auto-columns: max-content; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--ch-border); padding: 8px; }
     .dnav h2 { display: none; }

@@ -16,7 +16,7 @@
   /* 提示条在手机上位于底部工具栏之上。 */
   :root[data-shell="phone"] .toast { bottom: calc(var(--ph-safe-bottom) + var(--ph-bar-h) + 20px); font-size: 14px; padding: 10px 16px; border-radius: 14px; }
   /* 设置对话框在手机上铺满屏幕。 */
-  :root[data-shell="phone"] .dialog[data-testid="settings"] { inset: 0; transform: none; width: 100%; height: 100%; border-radius: 0; padding-top: var(--ph-safe-top); padding-bottom: var(--ph-safe-bottom); }
+  :root[data-shell="phone"] .dialog:not(.small) { inset: 0; transform: none; width: 100%; height: 100%; border-radius: 0; padding-top: var(--ph-safe-top); padding-bottom: var(--ph-safe-bottom); }
 
   .phone {
     position: fixed; inset: 0; overflow: hidden; isolation: isolate;

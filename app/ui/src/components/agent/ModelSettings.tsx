@@ -184,7 +184,7 @@ export function ModelSettings({ provider, onAdd, keyVersion }: { provider: Provi
   const list = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = list.current;
-    const row = el?.querySelector<HTMLElement>(".model-item:has(input:checked)");
+    const row = el?.querySelector("input:checked")?.closest<HTMLElement>(".model-item");
     if (!el || !row) return;
     if (row.offsetTop < el.scrollTop || row.offsetTop + row.offsetHeight > el.scrollTop + el.clientHeight) {
       el.scrollTop = row.offsetTop - (el.clientHeight - row.offsetHeight) / 2;

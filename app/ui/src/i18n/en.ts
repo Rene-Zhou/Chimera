@@ -372,6 +372,7 @@ export const en = {
       error: {
         empty: "Enter a key.",
         format: "A key can only contain English letters, digits and symbols, with no spaces inside. Enter it again.",
+        revised: "Service settings changed. Enter the key again.",
         changed: "This service’s address was changed, so the key wasn’t saved. Check the new address and enter the key again.",
         gone: "This service was removed, so the key wasn’t saved.",
         unavailable: "The system keychain isn’t available, so the key wasn’t saved. Unlock it and enter the key again.",
@@ -425,7 +426,7 @@ export const en = {
       baseUrlHint: "Include the version prefix, but not the endpoint path.",
       model: "Model",
       required: "Enter a name.",
-      optional: "Leave this blank to fetch models after saving the service.",
+      optional: "Optional, fetch after saving",
       add: "Add model",
       select: "Use model {{model}}",
       remove: "Remove model {{model}}",
