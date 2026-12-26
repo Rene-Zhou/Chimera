@@ -4,15 +4,15 @@
  */
 import { expect, type Page } from "@playwright/test";
 import type { Answer, AskInput, Citation, OutgoingRequest, SentExcerpt, StoredMessage } from "../../src/agent/types";
-import type { AiConfig, ConversationMessage, ConversationSummary, Provider, ProviderInput } from "../../../ipc/agent";
+import type { AgentCommands, AiConfig, AiModel, ConversationMessage, ConversationSummary, Provider, ProviderInput } from "../../../ipc/agent";
 import { BOOKS } from "./harness";
 
 export const SIGNAL = BOOKS[0]!.id;
 export const ANCHORS = BOOKS[1]!.id;
 
 /** origin、host、insecure 与 hasKey 由 baseUrl 和 keyStatus 得出，与 Rust 一致。 */
-export function provider(patch: Partial<Pick<Provider, "id" | "name" | "endpoint" | "baseUrl" | "model" | "keyStatus" | "revision">> = {}): Provider {
-  const input = { id: "p1", name: "Example AI", endpoint: "chat" as const, baseUrl: "https://api.example.com/v1", model: "example-1", keyStatus: "present" as const, revision: "r1", ...patch };
+export function provider(patch: Partial<Pick<Provider, "id" | "name" | "endpoint" | "baseUrl" | "model" | "models" | "keyStatus" | "revision">> = {}): Provider {
+  const input = { id: "p1", name: "Example AI", endpoint: "chat" as const, baseUrl: "https://api.example.com/v1", model: patch.models ? patch.models[0]?.id ?? "" : "example-1", keyStatus: "present" as const, revision: "r1", ...patch };
   const url = new URL(input.baseUrl);
   return { ...input, host: url.host, origin: url.origin, insecure: url.protocol === "http:", hasKey: input.keyStatus === "present" };
 }
@@ -59,20 +59,59 @@ function mockAgent(data: { config: AiConfig; pageSize: number; conversations: { 
     for (const p of config.providers) if (p.keyStatus === "pending") setKey(p.id, keyStatus);
   };
   const find = (id: unknown) => config.providers.find((p) => p.id === id) ?? fail("not_found");
+  const current = (id: unknown, revision: unknown) => {
+    const p = find(id);
+    return p.revision === revision ? p : fail("provider_changed");
+  };
+  const modelsOf = (p: ProviderInput): AiModel[] => p.models ?? (p.model ? [{ id: p.model }] : []);
+  const online = (a: Record<string, unknown>) => {
+    if (!config.enabled) return fail("ai_disabled");
+    return current(a.id, a.revision);
+  };
   const conversation = (id: unknown) => conversations.find((c) => c.summary.id === id) ?? fail("not_found");
   const handlers: Record<string, (a: Record<string, unknown>) => unknown> = {
     ai_config_get: () => config,
-    ai_config_set: (a) => (config = { ...config, ...(a.patch as Partial<AiConfig>) }),
+    ai_config_set: (a) => {
+      const { selection, favorite, ...patch } = a.patch as AgentCommands["ai_config_set"]["args"]["patch"];
+      const change = selection ?? favorite;
+      if (!change) return (config = { ...config, ...patch });
+      const old = current(change.id, change.revision);
+      const models = modelsOf(old);
+      if (!models.some((m) => m.id === change.model)) return fail("invalid_input");
+      const next = {
+        ...old,
+        revision: crypto.randomUUID(),
+        model: selection?.model ?? old.model,
+        models: models.map((m) => m.id !== change.model ? m : {
+          ...m,
+          ...(selection?.effort && { effort: selection.effort }),
+          ...(favorite && { favorite: favorite.favorite }),
+        }),
+      };
+      return (config = {
+        ...config,
+        activeProvider: selection?.id ?? config.activeProvider,
+        providers: config.providers.map((p) => p.id === next.id ? next : p),
+      });
+    },
+    ai_models_list: (a) => ({ status: 200, models: modelsOf(online(a)).map((m) => m.id), truncated: false }),
+    ai_model_test: (a) => {
+      if (!modelsOf(online(a)).some((m) => m.id === a.model)) return fail("invalid_input");
+      return { status: 200, ok: true };
+    },
     ai_provider_save: (a) => {
       const input = a.provider as ProviderInput;
       const url = new URL(input.baseUrl);
       const old = a.id === undefined ? null : find(a.id);
+      if (old && a.revision !== undefined && old.revision !== a.revision) return fail("provider_changed");
+      const models = modelsOf(input);
+      if (models.length > 256 || new Set(models.map((m) => m.id)).size !== models.length ||
+          (models.length ? !models.some((m) => m.id === input.model) : input.model !== "")) return fail("invalid_input");
       const keyStatus = old && old.origin === url.origin ? old.keyStatus : "missing";
-      const same = old && old.baseUrl === input.baseUrl && old.endpoint === input.endpoint && old.model === input.model;
       const saved: Provider = {
         ...input,
         id: old?.id ?? `new-${config.providers.length + 1}`,
-        revision: same ? old.revision : crypto.randomUUID(),
+        revision: crypto.randomUUID(),
         host: url.host,
         origin: url.origin,
         insecure: url.protocol === "http:",
