@@ -5,6 +5,7 @@ use chimera_locator::BookId;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{OnceLock, Weak};
 mod body;
+mod decoded;
 mod diagnostics;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use body::CheckedBody;
@@ -571,13 +572,14 @@ async fn begin(state: &AppState, request: Fetch, epoch: ApiResult<Epoch>) -> Api
     let end = Instant::now() + TOTAL;
     tokio::spawn(async move {
         let run = async {
+            let endpoint = request.endpoint;
             let (mut response, started, key) =
                 connect(state, request, epoch, worker.clone()).await?;
             worker
                 .deadline
                 .send_replace(Some(Instant::now() + UNPOLLED));
             head.send(started).map_err(|_| ApiError::Cancelled)?;
-            stream(&mut response, key, tx).await?;
+            stream(&mut response, endpoint, key, tx).await?;
             // EOF 也要等最后一次领取，始终保留弃读和总时限。
             std::future::pending::<ApiResult<()>>().await
         };
@@ -1001,11 +1003,13 @@ fn checked_headers(
 
 async fn stream(
     response: &mut reqwest::Response,
+    endpoint: Endpoint,
     key: Option<Secret>,
     tx: mpsc::Sender<Vec<u8>>,
 ) -> ApiResult<()> {
     let mut total = 0;
     let mut filter = EchoFilter::new(key.as_ref());
+    let mut decoded = decoded::Decoded::default();
     while let Some(bytes) = timeout(IDLE, response.chunk())
         .await
         .map_err(|_| ApiError::Timeout)?
@@ -1016,20 +1020,29 @@ async fn stream(
         }
         total += bytes.len();
         for chunk in bytes.chunks(CHUNK) {
-            let safe = filter.filter(chunk)?;
-            for part in safe.chunks(CHUNK) {
-                tx.send(part.to_vec())
-                    .await
-                    .map_err(|_| ApiError::Cancelled)?;
+            if key.is_some() {
+                let raw = filter.filter(chunk)?;
+                let safe = decoded.push(&filter, endpoint, &raw, false)?;
+                publish(&tx, &safe).await?;
+            } else {
+                publish(&tx, chunk).await?;
             }
         }
     }
-    if filter.matched != 0 {
-        tx.send(filter.key[..filter.matched].to_vec())
+    if key.is_some() {
+        let tail = decoded.push(&filter, endpoint, &filter.key[..filter.matched], true)?;
+        publish(&tx, &tail).await?;
+    }
+    tx.send(Vec::new()).await.map_err(|_| ApiError::Cancelled)
+}
+
+async fn publish(tx: &mpsc::Sender<Vec<u8>>, bytes: &[u8]) -> ApiResult<()> {
+    for part in bytes.chunks(CHUNK) {
+        tx.send(part.to_vec())
             .await
             .map_err(|_| ApiError::Cancelled)?;
     }
-    tx.send(Vec::new()).await.map_err(|_| ApiError::Cancelled)
+    Ok(())
 }
 
 // 上游异常回显凭据时整流失败。只扣留跨块的潜在前缀，不延迟其余 SSE 字节。
@@ -1061,17 +1074,23 @@ impl<'a> EchoFilter<'a> {
         }
         let mut safe = self.key[..self.matched].to_vec();
         safe.extend_from_slice(bytes);
+        self.matched = self.scan(self.matched, bytes)?;
+        safe.truncate(safe.len() - self.matched);
+        Ok(safe)
+    }
+
+    // 所有增量共享同一张前缀表，分别保存已匹配长度。
+    fn scan(&self, mut matched: usize, bytes: &[u8]) -> ApiResult<usize> {
         for &b in bytes {
-            while self.matched > 0 && self.key[self.matched] != b {
-                self.matched = self.fallback[self.matched - 1];
+            while matched > 0 && self.key[matched] != b {
+                matched = self.fallback[matched - 1];
             }
-            self.matched += usize::from(self.key[self.matched] == b);
-            if self.matched == self.key.len() {
+            matched += usize::from(self.key[matched] == b);
+            if matched == self.key.len() {
                 return Err(ApiError::StreamError);
             }
         }
-        safe.truncate(safe.len() - self.matched);
-        Ok(safe)
+        Ok(matched)
     }
 }
 
