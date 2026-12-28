@@ -1,6 +1,6 @@
 /** 由 tools/desktop-walkthrough/phase3.py 构建和启动。只操作脚本复制的 A 层样本。 */
 import type { Locator, PageLocator } from "../../../bridge/protocol";
-import { FrameConnection } from "../bridge/connection";
+import { FrameConnection, type ContentConnection } from "../bridge/connection";
 import { errorCode, invokeCommand, type BookSearchHits } from "../ipc/client";
 import { flushPositions } from "../reader/positions";
 import { saveTabsNow } from "../reader/restore";
@@ -11,7 +11,7 @@ import { libraryFile, useLibrary } from "../state/library";
 import { registerReaderHooks } from "../state/readerHooks";
 import { useSearch, type SearchScope } from "../state/search";
 import { flushSettings, parseSettings } from "../state/settings";
-import { activeTab, useTabs } from "../state/tabs";
+import { activeTab, useTabs, type Tab } from "../state/tabs";
 import { until } from "./walkthrough";
 
 const STATUS = "dev.phase3.status";
@@ -68,24 +68,44 @@ async function jump(book: string, n: 4 | 20) {
     const buttons = page.querySelectorAll<HTMLButtonElement>("button.match");
     return buttons.length === 20 && buttons[n - 1];
   });
-  const isTarget = (locator: PageLocator) => locator.path === NOISE && locator.quote?.prefix === quote.prefix
+  const isTarget = (locator: PageLocator) => locator.path === NOISE && locator.fragment === match.locator.fragment
+    && locator.css === match.locator.css && locator.progress === match.locator.progress && locator.quote?.prefix === quote.prefix
     && locator.quote?.exact === quote.exact && locator.quote?.suffix === quote.suffix;
-  let target: string | undefined;
-  let request: number | undefined;
-  let sent = false;
-  let resolved: boolean | undefined;
+  const source = activeTab();
+  const { ran } = useSearch.getState();
+  if (n === 4) {
+    check(!source && ran?.session === null && ran.book === null, "全库跳转应从无标签开始");
+  } else {
+    check(source?.ready && source.bookId === book && source.path === "/log.htm"
+      && ran?.book === book && ran.session === source.session, "书内跳转来源会话错误");
+  }
+  // 全库跳转从新标签的待定位状态取目标。同书跳转沿用来源会话，在下一代文档提交前就已发出定位。
+  let target = source;
   const off = useTabs.subscribe(() => {
+    if (target) return;
     const tab = activeTab();
     const pending = tab?.pendingReveal;
-    if (tab?.bookId === book && pending?.highlight && isTarget(pending.locator)) target = tab.id;
+    if (tab?.bookId === book && pending?.highlight && isTarget(pending.locator)) target = tab;
   });
+  // 候选帧可能重试。只在 ready 和回执时按已接管标签的连接及加载代次认领真实发送记录。
+  const sent = new WeakMap<ContentConnection, { generation: number; request: number; ready: boolean; resolved?: boolean }>();
+  function current(tab: Tab | null) {
+    if (!target || !tab?.ready || tab.id !== target.id || tab.session !== target.session || tab.bookId !== book
+      || tab.path !== NOISE || tab.nav !== target.nav + (source ? 1 : 0) || !!tab.hitPrepared !== !!source) return;
+    const conn = connectionFor(tab.id);
+    if (!conn?.isReady) return;
+    const record = sent.get(conn);
+    return record?.generation === conn.currentGeneration ? record : undefined;
+  }
   const unhook = registerReaderHooks({
     onReady(tab, payload, revealSent) {
-      if (tab.id === target && payload.path === NOISE) sent = revealSent;
+      const record = current(tab);
+      if (record) record.ready = payload.path === NOISE && revealSent;
     },
     onRevealResult(tab, result) {
-      if (sent && tab.id === target && tab.path === NOISE && result.requestId === request) {
-        resolved = result.found && result.resolvedBy === "quote";
+      const record = current(tab);
+      if (record?.ready && result.requestId === record.request && record.resolved === undefined) {
+        record.resolved = result.found && result.resolvedBy === "quote";
       }
     },
   });
@@ -94,14 +114,20 @@ async function jump(book: string, n: 4 | 20) {
   try {
     FrameConnection.prototype.send = function (message) {
       const ok = send.call(this, message);
-      if (ok && request === undefined && target && this === connectionFor(target)
-        && message.type === "reveal" && message.payload.highlight && isTarget(message.payload.locator)) {
-        request = message.payload.requestId;
+      if (ok && target && message.type === "reveal" && message.payload.highlight && isTarget(message.payload.locator)) {
+        const tab = activeTab();
+        if (tab?.id === target.id && tab.session === target.session && tab.nav === target.nav
+          && (source ? this !== connectionFor(tab.id) : this === connectionFor(tab.id))) {
+          sent.set(this, { generation: this.currentGeneration, request: message.payload.requestId, ready: false });
+        }
       }
       return ok;
     };
     button.click();
-    await until("第 " + n + " 处引用定位", () => resolved !== undefined && activeTab()?.id === target && activeTab()?.ready);
+    const { resolved, request } = await until("第 " + n + " 处引用定位", () => {
+      const record = current(activeTab());
+      return record?.resolved !== undefined && record;
+    });
     check(resolved && request !== undefined, "第 " + n + " 处未按引用定位");
     return { locator: match.locator, request };
   } finally {
