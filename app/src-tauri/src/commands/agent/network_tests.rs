@@ -1680,3 +1680,80 @@ async fn poll_without_a_key_forwards_partial_data_immediately() {
     socket.shutdown().await.unwrap();
     assert!(state.sessions.network.poll(&id).await.unwrap().done);
 }
+
+fn chat_tool_event(call: serde_json::Value) -> String {
+    let frame = serde_json::json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+    format!("data: {frame}\r\n\r\n")
+}
+
+#[tokio::test]
+async fn poll_rejects_tool_echo_when_chat_continuations_omit_the_index() {
+    use serde_json::json;
+    for (first, other, last) in [
+        (
+            r#"{"query":"sk-sam"#,
+            r#"{"query":"other"#,
+            json!({"id":"a","function":{"arguments":r#"ple-123"}"#}}),
+        ),
+        (
+            r#"{"query":"sk-sam\u00"#,
+            r#"{"query":"other"#,
+            json!({"id":"a","function":{"arguments":r#"70le-123"}"#}}),
+        ),
+        (
+            r#"{"query":"sk-sam"#,
+            r#"{"query":"other"}"#,
+            json!({"function":{"arguments":r#"ple-123"}"#}}),
+        ),
+    ] {
+        let (state, id, mut socket) = echo_stream(
+            Endpoint::Chat,
+            Some(SYNTHETIC),
+            "200 OK",
+            "text/event-stream",
+        )
+        .await;
+        let prefix = chat_tool_event(
+            json!({"index":7,"id":"a","function":{"name":"search","arguments":first}}),
+        ) + &chat_tool_event(
+            json!({"index":0,"id":"b","function":{"name":"search","arguments":other}}),
+        );
+        socket.write_all(prefix.as_bytes()).await.unwrap();
+        receive_until(&state, &id, prefix.as_bytes()).await;
+        // 在最后一个事件交付前拒绝，SDK 不能组装出完整的 search 参数作为步骤标签。
+        socket
+            .write_all(chat_tool_event(last).as_bytes())
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+        assert!(matches!(
+            state.sessions.network.poll(&id).await,
+            Err(ApiError::StreamError)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn poll_preserves_chat_tools_with_independent_ids_and_a_single_unfinished_call() {
+    use serde_json::json;
+    let (state, id, mut socket) = echo_stream(
+        Endpoint::Chat,
+        Some(SYNTHETIC),
+        "200 OK",
+        "text/event-stream",
+    )
+    .await;
+    for call in [
+        json!({"index":0,"id":"a","function":{"name":"search","arguments":r#"{"query":"sk-sam"#}}),
+        json!({"index":7,"id":"b","function":{"arguments":""}}),
+        json!({"index":7,"function":{"name":"search","arguments":r#"{"query":"文}字"#}}),
+        json!({"id":"b","function":{"arguments":r#"ple-123"}"#}}),
+        json!({"function":{"arguments":r#"ple-124"}"#}}),
+    ] {
+        let frame = chat_tool_event(call);
+        socket.write_all(frame.as_bytes()).await.unwrap();
+        receive_until(&state, &id, frame.as_bytes()).await;
+    }
+    socket.shutdown().await.unwrap();
+    assert!(state.sessions.network.poll(&id).await.unwrap().done);
+}
