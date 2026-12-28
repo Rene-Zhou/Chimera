@@ -2,23 +2,24 @@
 import re
 import sys
 
+# Windows CI 重定向标准流时可能使用 cp1252，所有诊断和摘要均使用 ASCII。
 platform = sys.argv[1]
 if platform not in ("desktop", "ios", "android"):
-    sys.exit("用法：check-network.py desktop|ios|android < 本次回环报告")
+    sys.exit("Usage: check-network.py desktop|ios|android < report")
 lines = [line.strip() for line in sys.stdin if line.startswith(("CHIMERA_NETWORK", "ai="))]
 if len(lines) != 3 or lines[0] != "CHIMERA_NETWORK PASS":
-    sys.exit("回环探针失败或未完成，须有唯一的成功报告和两轮计量")
+    sys.exit("Expected one PASS header and two loopback rounds")
 for line, enabled in zip(lines[1:], ("false", "true")):
     match = re.fullmatch(
         rf"ai={enabled} verified=true control=1/1 tcp=0 udp=0 checks=([a-z,]+)", line)
     if not match:
-        sys.exit("问答状态、阳性对照或收包计数不符")
+        sys.exit("Unexpected AI state, positive control or packet count")
     checks = match[1].split(",")
     if (len(checks) != 11 or set(checks) - {"closed", "denied", "silent"}
             or checks[0] != "closed" or checks[4] != "closed"
             or checks[5] not in {"denied", "silent"}
             or (platform == "desktop" and checks[6] != "closed")
             or (platform == "android" and checks[7] != "closed")):
-        sys.exit("正文或子框架回执异常")
+        sys.exit("Unexpected page or subframe check result")
     print(line)
-print(f"{platform} 回环通过 2/2")
+print(f"{platform} loopback passed 2/2")
