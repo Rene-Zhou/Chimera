@@ -8,9 +8,10 @@ import type { Evidence } from "./evidence";
 const book = z.string().min(1).max(64);
 const page = { book, path: z.string().startsWith("/").max(4096) };
 const offset = z.int().nonnegative().optional();
+const searchLimit = 8;
 
 async function search(scope: AgentScope, query: string, signal: AbortSignal) {
-  const job = await invokeCommand("search_start", { request: { scope, query, exact: false, limit: 8 } });
+  const job = await invokeCommand("search_start", { request: { scope, query, exact: false, limit: searchLimit } });
   const cancel = () => { void invokeCommand("search_cancel", { job }).catch(() => {}); };
   signal.addEventListener("abort", cancel, { once: true });
   try {
@@ -20,11 +21,17 @@ async function search(scope: AgentScope, query: string, signal: AbortSignal) {
       const result = await invokeAgent("agent_search_status", { scope, job });
       if (result.state === "finished") {
         const excerpts: SentExcerpt[] = [];
-        for (const group of result.result.groups) {
-          for (const { book, path, title, snippet } of group.hits) {
+        // 宿主保留书内排名，按同一名次逐书交给模型，并兼容每书单独截断的结果。
+        for (let rank = 0; rank < searchLimit; rank++) {
+          const before = excerpts.length;
+          for (const group of result.result.groups) {
+            const hit = group.hits[rank];
+            if (!hit) continue;
+            const { book, path, title, snippet } = hit;
             excerpts.push({ source: "search", book, path, title, text: snippet.text });
-            if (excerpts.length === 8) return excerpts;
+            if (excerpts.length === searchLimit) return excerpts;
           }
+          if (excerpts.length === before) break;
         }
         return excerpts;
       }
@@ -69,9 +76,11 @@ export function bookTools(
       inputSchema: z.strictObject({ query: z.string().trim().min(1).max(512) }),
       execute: ({ query }) => run("search", query, async step => {
         const hits = await search(scope, query, signal);
-        for (const hit of hits) books.add(hit.book);
-        step.count = hits.length;
-        return evidence.tool(hits);
+        step.count = 0;
+        return evidence.tool(hits, included => {
+          for (const hit of included) books.add(hit.book);
+          step.count = included.length;
+        });
       }),
     }),
     read: tool({

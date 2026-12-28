@@ -91,7 +91,8 @@ export class Evidence {
     return encoded;
   }
 
-  tool(value: ToolOutput) {
+  /** 仅在整包片段通过字符预算检查后通知调用方。 */
+  tool(value: ToolOutput, onIncluded?: (excerpts: readonly SentExcerpt[]) => void) {
     const excerpts: SentExcerpt[] = [];
     function entry({ source, book, path, title, text, offset, next_offset, level }: BookData) {
       const excerpt = { source, book, path, title, text };
@@ -110,7 +111,10 @@ export class Evidence {
       excerpts.length = 0;
     }
     this.remaining -= size;
-    if (excerpts.length) this.packets.push({ encoded, excerpts });
+    if (excerpts.length) {
+      this.packets.push({ encoded, excerpts });
+      onIncluded?.(excerpts);
+    }
     return encoded;
   }
 
