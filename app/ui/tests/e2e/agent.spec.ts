@@ -830,8 +830,12 @@ test.describe("手机", () => {
   test("英文手机问答设置：可切换接口类型，取消不写入", async ({ page }) => {
     const h = await setup(page, { shell: "phone", settings: { "ui.language": "en" } });
     await page.getByRole("button", { name: "Ask", exact: true }).click();
-    await page.getByRole("button", { name: "Ask settings" }).click();
+    // 问答页在屏外就已挂载，等整页滑入后再点，避免 Playwright 滚动外壳去点击移动中的按钮。
+    const screen = page.getByTestId("phone-agent");
+    await expect(screen).toBeInViewport({ ratio: 1 });
+    await screen.getByRole("button", { name: "Ask settings", exact: true }).click();
     const settings = page.getByTestId("settings");
+    await expect(settings).toBeFocused();
     await expect(settings.getByRole("button", { name: "Ask", exact: true })).toBeVisible();
     await expect(settings.getByRole("heading", { name: "Ask", exact: true })).toBeVisible();
     await expect(settings.getByRole("switch", { name: "Enable Ask" })).not.toBeChecked();
