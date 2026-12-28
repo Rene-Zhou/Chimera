@@ -3,7 +3,7 @@ use super::{ApiError, ApiResult, EchoFilter, Endpoint};
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 
-// 只按活跃的参数片段计数，不能按上游提供的 index 分配数组。
+// 限制参数状态和关联标识数量，不能按上游提供的 index 分配数组。
 const MAX_PENDING_TOOLS: usize = 256;
 
 #[derive(Default)]
@@ -55,6 +55,10 @@ impl Decoded {
             // 非 SSE 的 JSON 错误体和没有最后一个空行的事件也必须先检查。
             if !self.event.is_empty() {
                 self.dispatch(filter, endpoint, &mut ready)?;
+            }
+            // 未收到名称的索引增量会在 SDK flush 时重新关联，不能交付正常 EOF。
+            if self.deltas.chat.has_pending_name() {
+                return Err(ApiError::StreamError);
             }
             for (_, mut bytes) in self.held.drain(..) {
                 ready.append(&mut bytes);
@@ -130,28 +134,159 @@ struct JsonStrings {
 
 impl JsonStrings {
     fn check(&mut self, filter: &EchoFilter<'_>, fragment: &str) -> ApiResult<()> {
-        for byte in fragment.bytes() {
-            if self.token.is_empty() {
-                if byte == b'"' {
-                    self.token.push(byte);
-                }
-                continue;
+        fragment.bytes().try_for_each(|b| self.byte(filter, b))
+    }
+
+    fn byte(&mut self, filter: &EchoFilter<'_>, byte: u8) -> ApiResult<()> {
+        if self.token.is_empty() {
+            if byte == b'"' {
+                self.token.push(byte);
             }
-            self.token.push(byte);
-            if self.escaped {
-                self.escaped = false;
-            } else if byte == b'\\' {
-                self.escaped = true;
-            } else if byte == b'"' {
-                if self.token.contains(&b'\\') {
-                    let text: String =
-                        serde_json::from_slice(&self.token).map_err(|_| ApiError::StreamError)?;
-                    filter.scan(0, text.as_bytes())?;
-                }
-                self.token.clear();
+            return Ok(());
+        }
+        self.token.push(byte);
+        if self.escaped {
+            self.escaped = false;
+        } else if byte == b'\\' {
+            self.escaped = true;
+        } else if byte == b'"' {
+            if self.token.contains(&b'\\') {
+                let text: String =
+                    serde_json::from_slice(&self.token).map_err(|_| ApiError::StreamError)?;
+                filter.scan(0, text.as_bytes())?;
             }
+            self.token.clear();
         }
         Ok(())
+    }
+}
+
+// OpenAI Compatible 先按 index 暂存尚未命名的调用，再交给 SDK 按 ID 或
+// index 关联。已命名的调用必须保留到本次请求结束，即使当前没有部分匹配。
+#[derive(Default)]
+struct ChatTools {
+    calls: Vec<ChatCall>,
+    ids: HashMap<String, usize>,
+}
+
+#[derive(Default)]
+struct ChatCall {
+    index: Option<u64>,
+    name: Option<String>,
+    matched: usize,
+    strings: JsonStrings,
+    closing: Vec<u8>,
+    complete: bool,
+}
+
+impl ChatCall {
+    fn append(&mut self, filter: &EchoFilter<'_>, text: &str) -> ApiResult<()> {
+        self.matched = filter.scan(self.matched, text.as_bytes())?;
+        for byte in text.bytes() {
+            // 与 SDK 一样只看结构是否闭合。字符串里的括号不结束调用。
+            if !self.complete && self.strings.token.is_empty() {
+                match byte {
+                    b'{' => self.closing.push(b'}'),
+                    b'[' => self.closing.push(b']'),
+                    b'}' | b']' => {
+                        if self.closing.pop() != Some(byte) {
+                            return Err(ApiError::StreamError);
+                        }
+                        self.complete = self.closing.is_empty();
+                    }
+                    _ => {}
+                }
+            }
+            self.strings.byte(filter, byte)?;
+        }
+        Ok(())
+    }
+}
+
+impl ChatTools {
+    fn has_pending_name(&self) -> bool {
+        self.calls.iter().any(|c| c.name.is_none())
+    }
+
+    fn unlabelled(&self) -> ApiResult<usize> {
+        // SDK 在 flush 时才最终关闭调用。只有一项时仍可接收尾部空白；
+        // 并行时则必须恰好有一份尚未闭合的结构化参数。
+        let active = self
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.name.is_some());
+        let only = active.clone().take(2).count() == 1;
+        let mut candidates = active.filter(|(_, c)| only || !c.complete);
+        match (candidates.next(), candidates.next()) {
+            (Some((slot, _)), None) => Ok(slot),
+            _ => Err(ApiError::StreamError),
+        }
+    }
+
+    fn check(&mut self, filter: &EchoFilter<'_>, call: &Value) -> ApiResult<()> {
+        let index = match &call["index"] {
+            Value::Null => None,
+            n => Some(
+                n.as_u64()
+                    .filter(|&i| i < 1 << 53)
+                    .ok_or(ApiError::StreamError)?,
+            ),
+        };
+        let id = call["id"].as_str().filter(|s| !s.trim().is_empty());
+        let function = &call["function"];
+        let name = function["name"].as_str().filter(|s| !s.trim().is_empty());
+        let text = function["arguments"].as_str().unwrap_or_default();
+        let by_id = id.and_then(|id| self.ids.get(id).copied());
+        let by_index = index.and_then(|i| self.calls.iter().position(|c| c.index == Some(i)));
+        let slot = match (by_id, by_index) {
+            (Some(i), _) if index.is_some() && by_index != Some(i) => {
+                return Err(ApiError::StreamError);
+            }
+            (Some(i), _) | (_, Some(i)) => i,
+            _ if index.is_none() && id.is_none() && name.is_none() => self.unlabelled()?,
+            _ => {
+                if self.calls.len() >= MAX_PENDING_TOOLS || (index.is_none() && name.is_none()) {
+                    return Err(ApiError::StreamError);
+                }
+                self.calls.push(ChatCall {
+                    index,
+                    ..Default::default()
+                });
+                self.calls.len() - 1
+            }
+        };
+        let target = &mut self.calls[slot];
+        let new_id = id.is_some() && by_id.is_none();
+        if let Some(previous) = &target.name {
+            // 索引复用时，SDK 可能新建调用。不能把新调用的参数拼到旧前缀上。
+            let structured = text.trim_start().starts_with(['{', '[']);
+            if name.is_some_and(|n| {
+                n != previous
+                    || (structured && (target.complete || new_id))
+                    || (target.complete && new_id && text.trim().is_empty())
+            }) {
+                return Err(ApiError::StreamError);
+            }
+        } else {
+            // 暂存阶段 SDK 只保留第一个 ID，不能把后来冲突的 ID 登记成别名。
+            if (function["name"].is_string() && name.is_none())
+                || (by_id.is_some() && index.is_none())
+                || (new_id && self.ids.values().any(|&i| i == slot))
+            {
+                return Err(ApiError::StreamError);
+            }
+            target.name = name.map(str::to_owned);
+        }
+        if let Some(id) = id
+            && by_id.is_none()
+        {
+            if self.ids.len() >= MAX_PENDING_TOOLS {
+                return Err(ApiError::StreamError);
+            }
+            self.ids.insert(id.to_owned(), slot);
+        }
+        target.append(filter, text)
     }
 }
 
@@ -160,6 +295,7 @@ struct Deltas {
     written: usize,
     matched: usize,
     reasoning: usize,
+    chat: ChatTools,
     tools: HashMap<u64, (usize, JsonStrings)>,
 }
 
@@ -235,7 +371,7 @@ impl Deltas {
                 self.text(filter, &delta["refusal"])?;
                 if let Some(calls) = delta["tool_calls"].as_array() {
                     for call in calls {
-                        self.tool(filter, &call["index"], &call["function"]["arguments"])?;
+                        self.chat.check(filter, call)?;
                     }
                 }
             }
@@ -287,6 +423,67 @@ impl Deltas {
 mod tests {
     use super::*;
     use crate::commands::agent::Secret;
+    use serde_json::json;
+
+    #[test]
+    fn chat_tool_correlations_fail_closed_on_conflict_ambiguity_or_overflow() {
+        let secret = Secret::new("sk-demo".into());
+        let filter = EchoFilter::new(Some(&secret));
+        let mut tools = ChatTools::default();
+        for index in 0..MAX_PENDING_TOOLS {
+            let call = json!({"index":index,"id":index.to_string(),"function":{"name":"search","arguments":"{"}});
+            tools.check(&filter, &call).unwrap();
+        }
+        for delta in [
+            json!({"function":{"arguments":"}"}}),
+            json!({"index":1,"id":"0","function":{"arguments":"}"}}),
+            json!({"index":MAX_PENDING_TOOLS,"function":{"name":"search"}}),
+            json!({"index":1,"id":"another","function":{"arguments":"}"}}),
+        ] {
+            assert_eq!(tools.check(&filter, &delta), Err(ApiError::StreamError));
+        }
+    }
+
+    #[test]
+    fn chat_unresolved_index_cannot_be_reassigned_during_sdk_flush() {
+        let secret = Secret::new("sk-demo".into());
+        let filter = EchoFilter::new(Some(&secret));
+        let mut stream = Decoded::default();
+        for call in [
+            json!({"index":7,"function":{"name":"search","arguments":r#"{"query":"sk-"#}}),
+            json!({"index":9,"function":{"arguments":r#"demo"}"#}}),
+        ] {
+            let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            stream
+                .push(
+                    &filter,
+                    Endpoint::Chat,
+                    format!("data: {frame}\n\n").as_bytes(),
+                    false,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            stream.push(&filter, Endpoint::Chat, &[], true),
+            Err(ApiError::StreamError)
+        );
+    }
+
+    #[test]
+    fn chat_tool_late_id_tracks_an_existing_index_through_a_split_escape() {
+        let secret = Secret::new("sk-demo".into());
+        let filter = EchoFilter::new(Some(&secret));
+        let mut tools = ChatTools::default();
+        for call in [
+            json!({"index":5,"function":{"name":"search","arguments":r#"{"query":"sk-\u"#}}),
+            json!({"index":5,"id":"later","function":{"arguments":"00"}}),
+            json!({"index":0,"function":{"name":"search","arguments":"{}"}}),
+        ] {
+            tools.check(&filter, &call).unwrap();
+        }
+        let end = json!({"id":"later","function":{"arguments":r#"64emo"}"#}});
+        assert_eq!(tools.check(&filter, &end), Err(ApiError::StreamError));
+    }
 
     #[test]
     fn every_split_preserves_multiline_sse_and_blocks_overlap() {
