@@ -4,11 +4,13 @@
 
 默认配置是调试包 `io.github.rene.chimera.debug`。在本目录运行 `cargo tauri dev` 时，[开发配置](tauri.conf.json)会构建 bridge 并启动 Vite。`tauri.release.conf.json` 仅用于[正式打包](../../docs/RELEASE_V2.md)，使用 `io.github.rene.chimera` 并声明 CHM 文件关联与 `chimera://` 协议。
 
+macOS 验收包在仓库根目录用 `pnpm build:macos:debug` 构建。更新时复用同一台 Mac 上的调试签名，详见[钥匙串升级验收](../../docs/RELEASE_V2.md#macos-升级验收)。
+
 正式版复用 CLI 所在平台的 `store.sqlite` 与 `indexes/<BookId>`。调试版有独立的默认目录。可用 `CHIMERA_STATE_DIR` 和 `CHIMERA_CACHE_DIR` 指定状态与缓存目录。
 
 ## IPC 与交接
 
-[commands.ts](../ipc/commands.ts) 定义主界面的调用入口和数据类型，Rust 对应实现见 [commands.rs](src/commands.rs)。打开书返回与 CLI 共用字段的 `info` 元数据、会话和正文 URL。查询目录或关键词表返回按先序编号的节点，保留可选的 `image_number`。成功打开书后，后台线程按队列预建全文索引。同书检索复用构建进度，不同书的前台检索可独立运行。全文搜索支持书内、目录子树和书库范围，用 `search_status` 读取索引进度和按书分组的结果，用 `search_cancel` 取消后台任务。书库、书签、阅读位置、设置和 v1 导入沿用 SQLite 实现。移出书库会隐藏条目，并保留书签、阅读位置和目录展开状态。重新加入同一 BookId 后恢复。
+[commands.ts](../ipc/commands.ts) 定义主界面的调用入口和数据类型，Rust 对应实现见 [commands.rs](src/commands.rs)。打开书返回与 CLI 共用字段的 `info` 元数据、会话和正文 URL。查询目录或关键词表返回按先序编号的节点，保留可选的 `image_number`。成功打开书后，后台线程按队列预建全文索引。同书检索复用构建进度，不同书的前台检索可独立运行。全文搜索支持书内、目录子树和书库范围，用 `search_status` 读取索引进度和按书分组的结果，用 `search_cancel` 取消后台任务。书库、书签、阅读位置和设置保存在 SQLite 中。移出书库会隐藏条目，并保留书签、阅读位置和目录展开状态。重新加入同一 BookId 后恢复。
 
 应用搜索每页返回至多 20 处匹配，包含原文摘要、UTF-16 高亮区间及带上下文的 Locator，`matches_total` 记录全页总数。数据库迁移 006 为书签增加可空的 `document_query` 列，保存原始查询并区分空串与无查询。写入前检查地址长度和活动会话凭证。书签备注可随添加写入，也可通过 `bookmark_update` 和标题一起编辑。目录展开状态由 `toc_expansion_get` 与 `toc_expansion_set` 保存。
 

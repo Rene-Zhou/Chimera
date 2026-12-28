@@ -7,14 +7,25 @@ import { useLibrary } from "./library";
 import { activeTab, useTabs } from "./tabs";
 import { closeOverlay } from "../components/panelUtil";
 
-export async function openLocator(locator: Locator, opts: { newTab: boolean; highlight: boolean; query?: string | null; valid?: () => boolean }): Promise<void> {
+/** 在阅读器中打开定位。问答跨页引用可要求桥接脚本确认实际引文命中。 */
+export async function openLocator(locator: Locator, opts: {
+  newTab: boolean;
+  highlight: boolean;
+  requireQuote?: boolean;
+  query?: string | null;
+  valid?: () => boolean;
+}): Promise<void> {
   const { book: _book, ...page } = locator;
   const reveal = { locator: page, highlight: opts.highlight };
   const target = { path: locator.path, fragment: locator.fragment ?? null, query: opts.query ?? null, reveal, ...(opts.valid && { valid: opts.valid }) };
   const tab = activeTab();
   closeOverlay();
   if (tab && tab.bookId === locator.book) {
-    await openPage(tab.id, { ...target, newTab: opts.newTab });
+    await openPage(tab.id, {
+      ...target, newTab: opts.newTab,
+      prepareHit: !opts.newTab && opts.highlight,
+      requireQuote: opts.requireQuote === true,
+    });
     return;
   }
   // 另一本已打开的书：从它的标签 fork 一个新会话，在新标签中打开（凭证不复用）。

@@ -1,6 +1,6 @@
 /**
  * 后端访问的唯一入口：转出 app/ipc/commands.ts 的 `invokeCommand` 与类型（契约，不在此修改）。
- * 只在主界面文档中使用；任何内容消息都不得映射到 open_book、library_add、import_v1、pick_book。
+ * 只在主界面文档中使用；任何内容消息都不得映射到 open_book、library_add、pick_book。
  */
 export { invokeCommand } from "../../../ipc/commands";
 export type {
@@ -13,7 +13,6 @@ export type {
   CommandError,
   CommandErrorCode,
   ExternalConfirmation,
-  ImportReport,
   JsonObject,
   Json,
   Library,

@@ -4,6 +4,7 @@
 //! **实现归属：WP1.5**（书库扩展在 WP3.1，会话在 WP5.x）。实现使用 rusqlite（bundled），
 //! 迁移脚本按版本号顺序执行且可重复执行。CLI 以只读方式打开（[`Store::open_read_only`]），避免与 App 冲突。
 
+pub mod agent;
 mod registration;
 mod v1;
 
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chimera_locator::{BookId, Locator};
@@ -33,6 +34,8 @@ const MIGRATIONS: &[(u32, &str)] = &[
     (6, include_str!("migrations/006_bookmark_query.sql")),
     (7, include_str!("migrations/007_index_cleanup.sql")),
     (8, include_str!("migrations/008_library_changes.sql")),
+    (9, include_str!("migrations/009_agent.sql")),
+    (10, include_str!("migrations/010_agent_models.sql")),
 ];
 
 /// 书库中的一本书。
@@ -136,7 +139,8 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// 每个写方法在持锁期间完成一个事务。
 #[derive(Debug)]
 pub struct Store {
-    connection: Option<Mutex<Connection>>,
+    connection: Option<Arc<Mutex<Connection>>>,
+    history_cleanup: Arc<agent::HistoryCleanup>,
     read_only: bool,
 }
 
@@ -162,7 +166,8 @@ impl Store {
         }
         migrate(&mut connection)?;
         let store = Self {
-            connection: Some(Mutex::new(connection)),
+            connection: Some(Mutex::new(connection).into()),
+            history_cleanup: Default::default(),
             read_only: false,
         };
         store.read_library(|_| Ok(()))?;
@@ -183,7 +188,7 @@ impl Store {
                     connection
                         .pragma_update(None, "foreign_keys", true)
                         .map_err(database_error)?;
-                    Some(Mutex::new(connection))
+                    Some(Mutex::new(connection).into())
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -191,6 +196,7 @@ impl Store {
         };
         Ok(Self {
             connection,
+            history_cleanup: Default::default(),
             read_only: true,
         })
     }
@@ -654,6 +660,17 @@ impl Store {
         v1_dir: &Path,
         hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
     ) -> Result<V1ImportReport> {
+        self.import_v1_with_revocations(revision, v1_dir, hash_book)
+            .map(|(report, _)| report)
+    }
+
+    /// 按捕获的版本导入，同时返回此事务中被隐藏或迁址的书，以便宿主撤销活动请求。
+    pub fn import_v1_with_revocations(
+        &self,
+        revision: LibraryRevision,
+        v1_dir: &Path,
+        hash_book: &dyn Fn(&Path) -> std::io::Result<BookId>,
+    ) -> Result<(V1ImportReport, BTreeSet<BookId>)> {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
@@ -738,6 +755,11 @@ fn migrate(connection: &mut Connection) -> Result<()> {
     // 008 尚未发布。为已试用过早期 008 的库补齐兼容旧连接的触发器，保留原有版本记录。
     if version == 8 {
         tx.execute_batch(include_str!("migrations/008_library_changes.sql"))
+            .map_err(database_error)?;
+    } else if version >= 9 {
+        // 008 的初始化同时安排启动时的路径复核。即使不再重建旧触发器，
+        // 也必须发现上次退出以后才可解析、指向同一文件的别名。
+        tx.execute("INSERT OR IGNORE INTO library_recheck VALUES (1)", [])
             .map_err(database_error)?;
     }
     tx.commit().map_err(database_error)?;

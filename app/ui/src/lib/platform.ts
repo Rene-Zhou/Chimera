@@ -27,13 +27,13 @@ export function runtimePlatform(nav: NavigatorLike | undefined = globalThis.navi
   return "other";
 }
 
-/** iOS、iPadOS 与 Android：没有桌面版 v1 数据，也没有桌面专属的窗口与文件入口。 */
+/** iOS、iPadOS 与 Android：没有桌面专属的窗口与文件入口。 */
 export function isMobilePlatform(nav?: NavigatorLike): boolean {
   const p = runtimePlatform(nav);
   return p === "ios" || p === "android";
 }
 
-/** 桌面 macOS（v1 只有 macOS 桌面版）。 */
+/** 桌面 macOS。 */
 export function isDesktopMac(nav?: NavigatorLike): boolean {
   return runtimePlatform(nav) === "mac";
 }

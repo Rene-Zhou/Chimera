@@ -1,0 +1,5 @@
+{
+  "default_topic": "/index.htm",
+  "pages": ["/index.htm", "/child.htm"],
+  "loopback": { "tcp": 0, "udp": 0, "control_tcp": 1, "control_udp": 1 }
+}

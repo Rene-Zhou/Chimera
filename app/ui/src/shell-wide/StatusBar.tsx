@@ -1,4 +1,4 @@
-/** 仅显示当前任务进度及文档信息。 */
+/** 当前任务进度与文档信息（DESIGN §4.16）。 */
 import { useTranslation } from "react-i18next";
 import { LoaderCircle } from "lucide-react";
 import { useBooks } from "../state/books";

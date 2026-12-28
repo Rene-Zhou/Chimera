@@ -9,7 +9,16 @@ export default defineConfig({
   testMatch: "**/*.spec.ts",
   projects: [
     { name: "chromium", use: { browserName: "chromium" } },
-    { name: "webkit", use: { browserName: "webkit" } },
+    // macOS WebKit 单进程跑到第 64 个用例时会卡在 page.goto。不同项目不共用进程，每组须少于 60 项。
+    { name: "webkit-phone", testMatch: /\/phone\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "webkit-reader", testMatch: /\/(reader|shell|sessions)\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "webkit-agent", testMatch: /\/agent\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "webkit-other", testIgnore: /\/(phone|reader|shell|sessions|agent)\.spec\.ts/, use: { browserName: "webkit" } },
+    // 独立进程运行正式 CSP 下的问答测试，避免与阅读器累积 WebKit 上下文。
+    { name: "agent-chromium", testDir: "tests/agent", use: { browserName: "chromium" } },
+    { name: "agent-webkit", testDir: "tests/agent", testIgnore: /\/(security|effort)\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "agent-webkit-effort", testDir: "tests/agent", testMatch: /\/effort\.spec\.ts/, use: { browserName: "webkit" } },
+    { name: "agent-webkit-security", testDir: "tests/agent", testMatch: /\/security\.spec\.ts/, use: { browserName: "webkit" } },
   ],
   use: { viewport: { width: 1360, height: 820 }, baseURL: `http://127.0.0.1:${port}`, locale: "zh-CN" },
   webServer: {
@@ -19,7 +28,6 @@ export default defineConfig({
     reuseExistingServer: false,
     timeout: 30_000,
   },
-  // macOS WebKit 单进程累计超过 ~60 个上下文后易在 page.goto 卡住；用 3 个 worker 将每进程分摊到 ~35 个用例。
-  workers: process.platform === "darwin" ? 3 : 2,
+  workers: process.platform === "darwin" ? 5 : 2,
   reporter: "list",
 });

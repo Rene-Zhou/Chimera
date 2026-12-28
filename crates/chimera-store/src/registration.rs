@@ -15,7 +15,7 @@ use super::{
 };
 
 /// 在当前书库排队或读取文件之前取得的版本，只能用于同一数据库。
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LibraryRevision(i64);
 
 /// 登记来源。只有主动添加和主动按路径打开能重新加入隐藏书或替换路径所有者。
@@ -206,6 +206,28 @@ impl Store {
             return Err(StoreError::ReadOnly);
         }
         self.read_library(latest_revision).map(LibraryRevision)
+    }
+
+    /// 在同一快照读取登记版本和可见 ID。兼容打开不会使旧版本过期，
+    /// 因此还需要这份集合来排除签发授权之后才首次打开的书。
+    pub fn library_membership(
+        &self,
+    ) -> Result<(LibraryRevision, std::collections::HashSet<BookId>)> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        self.read_library(|db| {
+            let mut stmt = db
+                .prepare("SELECT id FROM books WHERE in_library=1")
+                .map_err(database_error)?;
+            let mut rows = stmt.query([]).map_err(database_error)?;
+            let mut members = std::collections::HashSet::new();
+            while let Some(row) = rows.next().map_err(database_error)? {
+                let id: String = row.get(0).map_err(database_error)?;
+                members.insert(id.parse().map_err(format_error)?);
+            }
+            Ok((LibraryRevision(latest_revision(db)?), members))
+        })
     }
 
     /// 创建临时会话前按已核实的规范路径快速预检。写入时须调用 `register_book_since` 复核。

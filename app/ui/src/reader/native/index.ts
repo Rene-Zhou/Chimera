@@ -2,6 +2,7 @@ import type { ReaderChange, ReaderId, ReaderLayout, ReaderPage, ReaderUnload } f
 import { parsePageLocator } from "../../bridge/validate";
 import { errorCode, invokeCommand } from "../../ipc/client";
 import { recordPosition, setReaderRelease } from "../../state/actions";
+import { savedLocator } from "../../state/credentials";
 import { flushRecent } from "../../state/recent";
 import { flushSettings } from "../../state/settings";
 import { activeTab, isPreviewTab, tabById, useTabs, type Tab } from "../../state/tabs";
@@ -429,7 +430,8 @@ class ReaderWindow {
     const locator = result.position === "captured" && parsePageLocator(result.locator);
     if (!current || !samePage(tab, current) || !locator || current.path !== locator.path || !current.ready) return;
     recordPosition(tab.id, locator);
-    const full = { ...locator, book: tab.bookId };
+    const full = savedLocator({ ...locator, book: tab.bookId });
+    if (!full) return;
     if (isPreviewTab(current)) return updateFirstReadPosition(tab.session, full);
     rememberPosition(full);
     void flushPositions();
@@ -489,9 +491,9 @@ class ReaderWindow {
       const pos = await doc.requestPosition(200);
       const tab = tabById(doc.tab.id);
       if (pos && tab && !doc.isClosed && samePage(doc.tab, tab)) {
-        const full = { ...pos, book: tab.bookId };
-        if (isPreviewTab(tab)) updateFirstReadPosition(tab.session, full);
-        else rememberPosition(full);
+        const full = savedLocator({ ...pos, book: tab.bookId });
+        if (full && isPreviewTab(tab)) updateFirstReadPosition(tab.session, full);
+        else if (full) rememberPosition(full);
       }
     }
     if (this.stopped) return false;

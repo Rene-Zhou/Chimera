@@ -40,7 +40,6 @@ export function PageBar({ tab }: { tab: Tab }) {
   const bookmarks = useBookmarks((s) => s.byBook[tab.bookId]);
   const bookmarkStatus = useBookmarks((s) => s.status[tab.bookId]);
   useEffect(() => {
-    // 手动导入清空缓存时，当前标签的 BookId 不会改变。
     if (!bookmarkStatus) void useBookmarks.getState().load(tab.bookId);
   }, [tab.bookId, bookmarkStatus]);
   useReaderSignal((s) => s.version);

@@ -13,6 +13,7 @@ import type { Locator } from "../../../bridge/protocol";
 import i18n from "../i18n";
 import { documentQuery, queryContainsSession } from "../lib/paths";
 import { restoreBookTab } from "../state/actions";
+import { savedLocator } from "../state/credentials";
 import { libraryFile, useLibrary } from "../state/library";
 import { useRecent } from "../state/recent";
 import { MAX_SAVED_TABS, useSettings, type SavedTab, type SavedTabs } from "../state/settings";
@@ -84,6 +85,7 @@ export function snapshotTabs(): SavedTabs {
       if (pos && pos.book === tab.bookId && pos.path === tab.path) locator = pos;
       else if (target?.path === tab.path) locator = { book: tab.bookId, ...target };
       else locator = { book: tab.bookId, path: tab.path, ...(tab.fragment ? { fragment: tab.fragment } : {}) };
+      locator = savedLocator(locator);
     }
     const saved: SavedTab = { file, book: tab.bookId, kind: tab.kind, locator };
     const query = documentQuery(tab.docUrl);

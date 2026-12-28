@@ -249,14 +249,14 @@ test("中屏：左右栏改为浮层，同一时间最多一个", async ({ page 
   await expect(left).not.toHaveClass(/overlay/);
 });
 
-test("宽屏：问答栏在文档区 ≥ 560 时停靠，显示命令行入口", async ({ page }) => {
+test("宽屏：问答栏在文档区 ≥ 560 时停靠，提供问答设置入口", async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 800 });
   await setup(page);
   await page.getByRole("button", { name: "问答栏" }).click();
   const agent = page.getByTestId("agent-panel");
   await expect(agent).not.toHaveClass(/overlay/);
-  await expect(agent).toContainText("命令行查书");
-  await expect(agent).toContainText("chimera search");
+  await expect(agent.getByRole("button", { name: "问答设置" })).toBeVisible();
+  await expect(agent).not.toContainText("chimera search");
   await page.setViewportSize({ width: 1100, height: 800 });
   await expect(agent).toHaveCount(0);
 });
@@ -268,7 +268,7 @@ test("macOS 原生设置窗口只加载偏好，不启动阅读器，书页配�
   const dialog = page.getByTestId("settings");
   await expect(dialog).toHaveClass(/native/);
   await expect(dialog.locator(".dclose")).toHaveCount(0);
-  await expect(dialog.locator(".dnav button")).toHaveCount(3);
+  await expect(dialog.locator(".dnav button")).toHaveCount(4);
   const swatches = dialog.locator(".swatches .sw");
   await expect(swatches).toHaveCount(6);
   expect(await swatches.evaluateAll((nodes) => new Set(nodes.map((node) => node.getBoundingClientRect().top)).size)).toBe(1);

@@ -14,14 +14,14 @@ import { backendAvailable, invokeCommand, type JsonObject } from "../ipc/client"
 import { installNativeReader } from "../reader/native";
 import { nativeReader, readerUnavailable, useCanCover, useReadingSurface } from "../reader/surface";
 import { installReader, startReader } from "../reader";
-import { V1ImportDialog } from "../reader/V1ImportDialog";
 import { handleOpenRequests } from "../state/actions";
+import { historyClearedElsewhere, watchAgentConfig } from "../state/agent";
+import { loadAiConfig, refreshAiConfig } from "../state/aiConfig";
 import { useLayout } from "../state/layout";
 import { useLibrary } from "../state/library";
 import { effectiveScheme, flushSettings, refreshPreferences, useSettings } from "../state/settings";
 import { handleKeydown } from "../state/shortcuts";
 import { flushTocExpansion } from "../state/toc";
-import { openV1Import } from "../reader/v1Import";
 import { cancelDraft } from "../state/schemeDraft";
 import { finishPreferences } from "./desktop";
 import { notify, useUi } from "../state/ui";
@@ -31,7 +31,6 @@ import { useOccluder } from "../components/ReadingSurface";
 import { prepareFramesForRemount } from "../state/actions";
 import { watchRecent } from "../state/recent";
 import { useShell, watchShell } from "../state/shell";
-import { useV1Import } from "../reader/v1Import";
 import { applyAppearance } from "./appearance";
 import { watchSystemBack } from "./back";
 
@@ -44,6 +43,8 @@ function useBootstrap() {
       notify(t("errors.noBackend"), "info");
       return;
     }
+    // 问答配置独立读取。失败时只影响问答，不影响阅读。
+    void loadAiConfig();
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     (async () => {
@@ -57,7 +58,7 @@ function useBootstrap() {
       const p = useSettings.getState().panels;
       useLayout.getState().patch({ leftOpen: p.leftOpen, leftWidth: p.leftWidth, leftView: p.leftView, rightOpen: p.rightOpen, rightWidth: p.rightWidth });
       await useLibrary.getState().refresh();
-      // 迁移旧设置、恢复上次的标签、首次启动的 v1 导入引导；完成后再处理系统打开请求。
+      // 迁移旧设置、恢复上次的标签；完成后再处理系统打开请求。
       await startReader(raw);
       const poll = async () => {
         try {
@@ -146,12 +147,10 @@ function useGlobalOccluders() {
   const palette = useUi((s) => s.palette);
   const klink = useUi((s) => s.klink !== null);
   const overlay = useLayout((s) => s.overlay);
-  const v1 = useV1Import((s) => s.open);
   const shell = useShell((s) => s.shell);
   useOccluder("app.settings", settings ? "dialog" : null);
   useOccluder("app.palette", palette ? "palette" : null);
   useOccluder("app.klink", klink ? "dialog" : null);
-  useOccluder("app.v1import", v1 ? "dialog" : null);
   useOccluder("wide.overlay", shell === "wide" && overlay ? "panel" : null);
 }
 
@@ -164,6 +163,7 @@ function ReaderApp() {
   useGlobalOccluders();
   const shell = useShellSelection();
   useEffect(installNativeReader, []);
+  useEffect(() => watchAgentConfig(), []);
   const canCover = useCanCover();
   // 阅读区域可见时由阅读容器在正文位置提示，这里只在书库、主页等界面保留入口。
   const surfaceVisible = useReadingSurface((s) => s.visible);
@@ -188,7 +188,6 @@ function ReaderApp() {
         <CommandPalette />
         <SettingsDialog />
         <KlinkDialog />
-        <V1ImportDialog />
       </>}
       <Toast />
     </>
@@ -199,7 +198,7 @@ function PreferencesApp() {
   const loaded = useSettings((s) => s.loaded);
   useEffect(() => {
     const choose = (section: unknown) => {
-      if (section === "general" || section === "appearance" || section === "keys") {
+      if (section === "general" || section === "appearance" || section === "agent" || section === "keys") {
         if (section !== "appearance" && useSettings.getState().draft) cancelDraft();
         useUi.getState().set({ settings: section });
       }
@@ -234,11 +233,19 @@ export function App() {
   const preferences = window.chimeraMacWindow === "preferences";
   useEffect(() => {
     if (!window.chimeraMacWindow) return;
-    window.addEventListener("chimera-preferences", refreshPreferences);
-    if (!preferences) window.addEventListener("chimera-import", openV1Import);
+    // 另一个窗口改了设置或问答配置。
+    const changed = () => {
+      void refreshPreferences();
+      void refreshAiConfig();
+    };
+    const cleared = (e: Event) => historyClearedElsewhere((e as CustomEvent<unknown>).detail);
+    window.addEventListener("chimera-preferences", changed);
+    if (!preferences) {
+      window.addEventListener("chimera-history-cleared", cleared);
+    }
     return () => {
-      window.removeEventListener("chimera-preferences", refreshPreferences);
-      window.removeEventListener("chimera-import", openV1Import);
+      window.removeEventListener("chimera-preferences", changed);
+      window.removeEventListener("chimera-history-cleared", cleared);
     };
   }, [preferences]);
   return preferences ? <PreferencesApp /> : <ReaderApp />;

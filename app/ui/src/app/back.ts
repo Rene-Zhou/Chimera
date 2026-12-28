@@ -8,7 +8,6 @@
 import { dismissPopup } from "../reader/surface";
 import { goHistory } from "../reader";
 import { closeFind, useFind } from "../reader/find";
-import { closeV1Import, useV1Import } from "../reader/v1Import";
 import { closeOverlayPanel, setFocus, useLayout } from "../state/layout";
 import { hooksCanGo } from "../state/readerHooks";
 import { cancelDraft } from "../state/schemeDraft";
@@ -33,12 +32,8 @@ export function systemBack(): boolean {
     ui.set({ settings: null });
     return true;
   }
-  if (useV1Import.getState().open) {
-    closeV1Import();
-    return true;
-  }
-  if (currentShell() === "phone") return phoneBack();
   if (dismissPopup()) return true;
+  if (currentShell() === "phone") return phoneBack();
   const layout = useLayout.getState();
   if (layout.overlay) {
     closeOverlayPanel();

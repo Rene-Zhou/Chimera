@@ -307,6 +307,14 @@ impl Library {
                 .retain(|(session, _)| session.strong_count() > 0);
             activity.previews.push((session, request.revision));
         }
+        // 主动添加和按新路径打开也会替换同一 ID 的登记。兼容打开不撤销同书同址的请求。
+        let rebound = matches!(kind, RegistrationKind::Add | RegistrationKind::Open(None));
+        sessions.network.cancel_books(
+            registration
+                .replaced
+                .iter()
+                .chain(rebound.then_some(&registration.book.id)),
+        );
         if !registration.replaced.is_empty() {
             self.retry();
         }
@@ -343,6 +351,7 @@ impl Library {
     pub fn remove(&self, book: &BookId) -> ApiResult<()> {
         let _activity = self.shared.lock()?;
         self.shared.store.remove_from_library(book)?;
+        self.shared.sessions.network.cancel_book(book);
         #[cfg(any(target_os = "android", all(test, unix)))]
         if let Some(files) = &self.files {
             files.collect();
@@ -360,12 +369,6 @@ impl Library {
             .map_err(|_| ApiError::Internal)
     }
 
-    // 导入可能恢复因重复归属暂时隐藏的书。哈希后只占用该 ID，直到整批提交或回滚。
-    pub fn importing(&self, id: &BookId) -> ApiResult<IndexUse> {
-        let mut activity = self.wait_for_cleanup(id)?;
-        Ok(self.reserve(&mut activity, vec![id.clone()]))
-    }
-
     fn reserve(&self, activity: &mut Activity, books: Vec<BookId>) -> IndexUse {
         for id in &books {
             *activity.users.entry(id.clone()).or_default() += 1;
@@ -376,6 +379,10 @@ impl Library {
             #[cfg(any(target_os = "android", all(test, unix)))]
             sources: None,
         }
+    }
+
+    pub(crate) fn search_revision(&self) -> ApiResult<LibraryRevision> {
+        Ok(self.shared.store.library_revision()?)
     }
 
     pub fn snapshot(&self) -> ApiResult<(Vec<Book>, IndexUse)> {

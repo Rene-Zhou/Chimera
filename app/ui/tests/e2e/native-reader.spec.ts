@@ -538,7 +538,11 @@ test("原生视图意外关闭（渲染进程退出或系统回收）：沉浸�
     return reader.getAttribute("data-chrome");
   }, { intervals: [150] }).toBe("false");
   await expect.poll(async () => {
-    await page.evaluate(() => window.reader.content({ type: "position", payload: { locator: { path: "/index.htm", progress: 0.61 } } }));
+    await page.evaluate(() => {
+      // 布局变化后外壳会再次询问位置，模拟书页须以同一进度回答。
+      window.reader.progress = 0.61;
+      window.reader.content({ type: "position", payload: { locator: { path: "/index.htm", progress: 0.61 } } });
+    });
     return page.locator(".ph-rfoot .p").textContent();
   }, { intervals: [150] }).toBe("61%");
   await page.evaluate(() => {

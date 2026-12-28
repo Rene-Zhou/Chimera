@@ -4,7 +4,7 @@
  * - F8 历史与横滑翻页（history.ts、swipe.ts）；缩放（zoom.ts）；
  * - U3 书页配色与排版下发（theme.ts）；C8 目录同步（tocSync.ts）；
  * - F11/C9 阅读位置与标签恢复（positions.ts、restore.ts）；F6 页内查找（find.ts）；
- * - 启动：旧设置迁移（migrate.ts）、v1 导入引导（v1Import.ts）。
+ * - 启动：旧设置迁移（migrate.ts）。
  */
 import type { ContentShortcut } from "../bridge/keys";
 import { documentQuery } from "../lib/paths";
@@ -25,7 +25,6 @@ import { restoreTabs, saveTabsNow, watchTabsForRestore } from "./restore";
 import { overrideSwipe, updateSwipe, wheelSwipe } from "./swipe";
 import { sendTheme, watchTheme } from "./theme";
 import { watchTocSync } from "./tocSync";
-import { maybePromptV1Import } from "./v1Import";
 import { stepZoom, ZOOM_DEFAULT } from "./zoom";
 
 function hasMatchingPosition(tab: Tab): tab is Tab & { position: NonNullable<Tab["position"]> } {
@@ -235,7 +234,7 @@ export function installReader(): () => void {
 }
 
 /**
- * 启动步骤（设置已读取之后、开始处理系统打开请求之前）：迁移旧设置、恢复上次的标签、必要时弹出 v1 导入引导。
+ * 启动步骤（设置已读取之后、开始处理系统打开请求之前）：迁移旧设置、恢复上次的标签。
  */
 let started = false;
 
@@ -248,9 +247,5 @@ export async function startReader(raw: JsonObject): Promise<void> {
   } catch {
     // 迁移失败不影响启动。
   }
-  const restored = await restoreTabs();
-  if (restored === 0) {
-    await useLibrary.getState().refresh();
-    maybePromptV1Import();
-  }
+  await restoreTabs();
 }

@@ -30,10 +30,27 @@ const MAX_HEADINGS: usize = 8192;
 /// 从已解码为 UTF-8 的 HTML 中提取文本。对任意输入都不得 panic。
 /// 只扫描前 16 MiB（截到字符边界），解析预算耗尽时返回已取得的文本，最多保留 8192 条小标题。
 pub fn extract_text(html: &str) -> PageText {
-    extract_chunks([&html.as_bytes()[..html.floor_char_boundary(MAX_HTML)]])
+    extract_text_at(html, None).0
 }
 
+/// 与 `extract_text` 共用一次解析，另返回指定可见 id 或旧式 a[name] 后首个正文字符的位置。
+/// 位置以 Unicode 标量计，页尾锚点返回全文长度。未指定锚点或找不到时位置为空。
+pub fn extract_text_at(html: &str, fragment: Option<&str>) -> (PageText, Option<usize>) {
+    extract(
+        [&html.as_bytes()[..html.floor_char_boundary(MAX_HTML)]],
+        fragment,
+    )
+}
+
+#[cfg(test)]
 fn extract_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> PageText {
+    extract(chunks, None).0
+}
+
+fn extract<'a>(
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    fragment: Option<&str>,
+) -> (PageText, Option<usize>) {
     let state = Rc::new(RefCell::new(Extractor::default()));
     let settings = Settings::new()
         .with_strict(false)
@@ -109,6 +126,19 @@ fn extract_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> PageText {
                 }
                 return Ok(());
             }
+            if let Some(target) = fragment
+                && s.anchor.is_none()
+                && !s.in_title
+                && !title
+            {
+                let matches = |attr: &str| {
+                    el.get_attribute(attr)
+                        .is_some_and(|v| html_escape::decode_html_entities(&v) == target)
+                };
+                if matches("id") || (name == "a" && matches("name")) {
+                    s.anchor = Some(s.body.value.len());
+                }
+            }
             if block {
                 s.body.space();
             }
@@ -166,7 +196,11 @@ fn extract_chunks<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> PageText {
     s.finish_heading();
     s.finish_title();
     s.page.text = std::mem::take(&mut s.body.value);
-    std::mem::take(&mut s.page)
+    let position = s.anchor.map(|byte| {
+        let text = &s.page.text;
+        text[..byte].chars().count() + usize::from(text[byte..].starts_with(' '))
+    });
+    (std::mem::take(&mut s.page), position)
 }
 
 // 只识别内联的显式隐藏声明，不运行脚本、不加载样式表。
@@ -184,6 +218,7 @@ fn hidden_style(style: &str) -> bool {
 
 #[derive(Default)]
 struct Extractor {
+    anchor: Option<usize>,
     page: PageText,
     body: Words,
     title: Words,

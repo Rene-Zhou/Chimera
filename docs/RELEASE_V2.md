@@ -6,7 +6,7 @@
 
 - [ ] 首要用户日常使用一周，确认 [F1–F12 和 C1–C10](PRD.md) 验收结果。
 - [ ] 确认最低系统版本、WebView2 引导方式、Apple 签名与公证、Windows 签名及 beta 渠道，按决定配置凭证并批准三平台打包演练。
-- [ ] 在 macOS、Windows、Linux 真机安装并启动演练包，验证文件关联、基准书和深链接。另测 Windows 覆盖安装、Linux 各包格式、macOS 从 v1 Cask 升级与重复导入。
+- [ ] 在 macOS、Windows、Linux 真机安装并启动演练包，验证文件关联、基准书和深链接。另测 Windows 覆盖安装、Linux 各包格式、macOS 从 v1 Cask 覆盖升级。
 - [ ] 核对候选版本的校验和与签名状态，验收 Release 草稿后公开，再核对对应的 Homebrew 渠道。
 
 ## 安装包
@@ -75,36 +75,21 @@ ls -lh target/release/bundle/dmg/*.dmg
 
 检查 `CFBundleIdentifier=io.github.rene.chimera`、`LSMinimumSystemVersion=14.0`、`CFBundleDocumentTypes` 的 `chm` 及 `CFBundleURLTypes` 的 `chimera`。启动冒烟可直接运行包内二进制，给 `CHIMERA_STATE_DIR` 和 `CHIMERA_CACHE_DIR` 指定临时目录，并传入仓库的 A 层 CHM 样本。避免在常用桌面会话把本地验收包注册为正式文档处理程序。
 
-调试包可在 `app/src-tauri` 用 `pnpm dlx @tauri-apps/cli@2.13.0 build --debug --bundles app --config '{"bundle":{"active":true}}' -- --locked` 构建，检查 `target/debug/bundle/macos/Chimera.app/Contents/Info.plist`。应为 `io.github.rene.chimera.debug`，且没有 `CFBundleDocumentTypes`、`UTImportedTypeDeclarations`、`UTExportedTypeDeclarations` 和 `CFBundleURLTypes`。Tauri CLI 会将清单中的 Tauri 依赖改写为等效的内联表，提交时保留原清单写法。
-
-## v1 数据导入验收
-
-v1 Cask 与 v2 Cask 都安装到应用目录。应用以同一 macOS 用户权限运行，v1 数据保存在 `~/Library/Application Support/Chimera/`，v2 默认写入 `~/Library/Application Support/io.github.rene.chimera/store.sqlite`。正式 DMG 采用 Developer ID 分发时使用 Hardened Runtime，App Sandbox 未开启。主窗口可由用户触发 `import_v1`。省略 `directory` 使用上述 v1 路径，传入绝对路径可指定模拟数据。迁移保留页级位置并重建 v2 索引。
-
-在任意本地账号先执行已有的存储测试，测试会自行创建临时目录并使用可入库的 v1 JSON 夹具验证书库、书签、阅读位置、设置及重复导入。
+本机调试包从仓库根目录构建。
 
 ```sh
-cargo test -p chimera-store --test store v1_import_uses_swift_formats_and_can_be_repeated
+pnpm build:macos:debug
 ```
 
-在独立 macOS 测试账号或虚拟机验收默认路径与 Cask 替换。可先用 v1 打开下例复制出的 A 层样本，添加书签、翻页和调整设置，退出后升级稳定 Cask。也可在测试账号从仓库根目录用以下命令准备小型模拟数据，由当前用户将其临时放到测试账号默认路径。
+默认产物为 `target/debug/bundle/macos/Chimera.app`。设置 `CARGO_TARGET_DIR` 可更换输出根目录。打包时复用本机调试签名，校验签名和标识 `io.github.rene.chimera.debug`，拒绝声明文档类型、UTI 或 URL 协议的调试包。只将本机身份用于开发，正式分发使用上文的 Developer ID 流程。
 
-```sh
-scratch="$(mktemp -d)"
-legacy="$scratch/home/Library/Application Support/Chimera"
-mkdir -p "$legacy"
-cp fixtures/chm-built/chmcmd/anchors.chm "$scratch/anchors.chm"
-cp crates/chimera-store/tests/fixtures/v1/Settings.json "$legacy/Settings.json"
-node -e 'const path = process.argv[1]; process.stdout.write(JSON.stringify({recents: [path], books: {[path]: {lastPath: "/index.htm", scrollPositions: {}}}}))' \
-  "$scratch/anchors.chm" > "$legacy/ReadingState.json"
-# 在独立测试账号执行。若默认位置已存在，请使用另一测试账号。
-test ! -e "$HOME/Library/Application Support/Chimera" &&
-  cp -R "$legacy" "$HOME/Library/Application Support/Chimera"
-```
+第一次构建会在 `~/Library/Application Support/Chimera Debug Signing/` 创建该用户专用的签名材料。后续构建，包括其他 worktree 和切换输出目录时，均复用此目录。不要将它随构建缓存清理、提交或分发。材料不完整或证书指纹不符时，构建会停止，需恢复原目录。测试使用 `CHIMERA_DEBUG_SIGNING_DIR` 指向隔离的临时目录。
 
-以该账号启动 v2 并在引导中确认导入。检查以下结果。
+## macOS 升级验收
 
-- 模拟数据应显示英文界面、深色外观、正文 19 px。已有的 v2 偏好优先。
-- 用 v1 实际生成数据时还应核对书签、页级阅读位置和首次打开书后的目录展开状态。
-- 修改 v2 字号，收起目录分支，保留一个已收藏页面。在设置中再次导入。确认字号和展开状态保持不变，页面工具栏仍显示“移除书签”，书签数量没有增加。
-- 新 SQLite 数据写入 v2 目录，v1 JSON 保留。调试包的状态目录为 `~/Library/Application Support/io.github.rene.chimera.debug/`。
+- 在同一台 Mac 上用 `pnpm build:macos:debug` 更新。临时签名的身份绑定单次构建，重新编译就可能触发钥匙串授权。首次切换到固定签名后，先前由其他身份保存的条目仍受原授权保护，macOS 可能要求重新授权。应用保留原条目和账号。参见 Apple [代码签名要求](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements)和[钥匙串如何识别应用](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/AboutCS/AboutCS.html)。
+- 运行 `tools/macos-keychain-test/run.sh --adhoc-only` 复现旧签名行为，再运行 `tools/macos-keychain-test/run.sh` 验证修复。两次都应看到不同的 A、B 构建哈希。前者的 B 命中同一条目但读取被拒，后者的 B 应在无交互时读回完全相同的凭据。
+- 首次读写打开书库会升级到数据库版本 010。应用与 CLI 应一起更新，最高支持 009 的旧版无法再打开升级后的库。用测试库检查既有问答服务、模型和 Key 关联原样保留，无需重新录入。
+- 升级 Cask 后，v2 在空书库首次启动时直接显示打开文件入口，不探测 v1 目录，设置中没有旧版导入入口。
+- 检查已有 v2 书签、阅读位置、目录展开状态和偏好仍可用，包括先前已导入的数据。v1 的 JSON 文件保持原样。
+- 正式版使用 `~/Library/Application Support/io.github.rene.chimera/`，调试版使用 `~/Library/Application Support/io.github.rene.chimera.debug/`。

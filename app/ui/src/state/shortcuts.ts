@@ -5,10 +5,10 @@
 import { openSettings } from "../app/desktop";
 import type { ContentShortcut } from "../bridge/keys";
 import { matchShortcut, type Shortcut } from "../lib/platform";
-import { useV1Import } from "../reader/v1Import";
 import { closeTab, newHomeTab, switchToIndex } from "./actions";
+import { newConversation, requestAgentFocus } from "./agent";
 import { toggleBookmark } from "./bookmarkActions";
-import { closeOverlayPanel, setFocus, showLeft, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
+import { closeOverlayPanel, rightVisible, setFocus, showLeft, showRight, toggleLeft, toggleRight, useLayout, type LeftView } from "./layout";
 import { handledByHooks } from "./readerHooks";
 import { activeTab, useTabs } from "./tabs";
 import { useSearch } from "./search";
@@ -20,6 +20,7 @@ export type ShellAction =
   | "escape"
   | "sidebar.toggle"
   | "agent.toggle"
+  | "agent.new"
   | "focus.toggle"
   | "view.toc"
   | "view.search"
@@ -33,6 +34,7 @@ export const SHORTCUTS: { action: ShellAction; keys: Shortcut[] }[] = [
   { action: "palette.open", keys: [{ mod: true, key: "k" }] },
   { action: "sidebar.toggle", keys: [{ mod: true, key: "b" }] },
   { action: "agent.toggle", keys: [{ mod: true, alt: true, key: "b" }] },
+  { action: "agent.new", keys: [{ mod: true, alt: true, key: "n" }] },
   { action: "focus.toggle", keys: [{ mod: true, shift: true, key: "Enter" }] },
   { action: "view.toc", keys: [{ mod: true, shift: true, key: "e" }] },
   { action: "view.search", keys: [{ mod: true, shift: true, key: "f" }] },
@@ -95,7 +97,11 @@ export function runShortcut(action: ShellAction): boolean {
       toggleLeft();
       return true;
     case "agent.toggle":
-      toggleRight();
+      toggleAgent();
+      return true;
+    case "agent.new":
+      showRight();
+      newConversation();
       return true;
     case "focus.toggle":
       setFocus(!useLayout.getState().focus);
@@ -120,6 +126,12 @@ export function runShortcut(action: ShellAction): boolean {
   }
 }
 
+/** 打开或收起问答栏。打开时焦点进入输入框。 */
+export function toggleAgent(trigger?: HTMLElement | null) {
+  toggleRight(trigger);
+  if (rightVisible(useLayout.getState())) requestAgentFocus();
+}
+
 /** 主窗口 keydown：返回 true 表示已处理（调用方 preventDefault）。 */
 export function handleKeydown(e: KeyboardEvent): boolean {
   if (e.isComposing || (e.target instanceof Element && e.target.closest(".scope-picker"))) return false;
@@ -132,8 +144,8 @@ export function handleKeydown(e: KeyboardEvent): boolean {
   }
   if (e.key === "Escape") {
     const ui = useUi.getState();
-    // 对话框、命令面板与 v1 导入弹窗自己处理 Esc；输入框里有内容时 Esc 先清空输入。
-    if (ui.palette || ui.settings || ui.klink || useV1Import.getState().open) return false;
+    // 对话框与命令面板自己处理 Esc；输入框里有内容时 Esc 先清空输入。
+    if (ui.palette || ui.settings || ui.klink) return false;
     if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) && e.target.value) return false;
     if (runShortcut("escape")) return true;
     const layout = useLayout.getState();

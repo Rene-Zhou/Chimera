@@ -28,7 +28,18 @@ impl Preferences {
         label == PREFS
             && matches!(
                 command,
-                "settings_get" | "settings_merge" | "desktop_window"
+                "settings_get"
+                    | "settings_merge"
+                    | "desktop_window"
+                    | "ai_config_get"
+                    | "ai_config_set"
+                    | "ai_provider_save"
+                    | "ai_provider_remove"
+                    | "ai_key_set"
+                    | "ai_key_clear"
+                    | "conversations_clear"
+                    | "ai_models_list"
+                    | "ai_model_test"
             )
             && valid_key(headers, &self.secret)
     }
@@ -85,6 +96,25 @@ pub(crate) fn merge_preferences(
     Ok(store.merge_settings(&patch)?)
 }
 
+/// 附带新代次，另一窗口已经读到它时不再重复清空。
+pub(crate) fn notify_history_cleared(window: &WebviewWindow, epoch: &str) {
+    let other = if window.label() == MAIN { PREFS } else { MAIN };
+    if let Some(peer) = window.get_webview_window(other) {
+        let detail = serde_json::Value::from(epoch);
+        let _ = peer.eval(format!(
+            "window.dispatchEvent(new CustomEvent('chimera-history-cleared',{{detail:{detail}}}))"
+        ));
+    }
+}
+
+pub(crate) fn notify_credentials(app: &tauri::AppHandle) {
+    for label in [MAIN, PREFS] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.eval("window.dispatchEvent(new Event('chimera-preferences'))");
+        }
+    }
+}
+
 pub(crate) fn notify_change(window: &WebviewWindow) {
     let other = if window.label() == MAIN { PREFS } else { MAIN };
     if let Some(peer) = window.get_webview_window(other) {
@@ -104,14 +134,7 @@ pub(crate) fn action(window: &WebviewWindow, action: &str) -> ApiResult<()> {
             }
         }
         "close" if window.label() == PREFS => window.destroy().map_err(fail),
-        "import" if window.label() == PREFS => {
-            let main = window.get_webview_window(MAIN).ok_or(ApiError::Forbidden)?;
-            main.eval("window.dispatchEvent(new Event('chimera-import'))")
-                .map_err(fail)?;
-            main.set_focus().map_err(fail)?;
-            window.destroy().map_err(fail)
-        }
-        "general" | "appearance" | "keys" if window.label() == MAIN => {
+        "general" | "appearance" | "agent" | "keys" if window.label() == MAIN => {
             if let Some(existing) = window.get_webview_window(PREFS) {
                 existing.unminimize().map_err(fail)?;
                 existing.show().map_err(fail)?;
@@ -168,8 +191,28 @@ mod tests {
         headers.insert(crate::IPC_HEADER, prefs.secret.parse().unwrap());
         assert!(prefs.authorized(PREFS, "settings_get", &headers));
         assert!(!prefs.authorized(MAIN, "settings_get", &headers));
+        assert!(!prefs.authorized(PREFS, "agent_grant_open", &headers));
         assert!(!prefs.authorized(PREFS, "open_book", &headers));
-        assert!(!prefs.authorized(PREFS, "import_v1", &headers));
+        assert!(!prefs.authorized(PREFS, "library_add", &headers));
+        let acl: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let allowed = acl["app"]["security"]["capabilities"][1]["permissions"]
+            .as_array()
+            .unwrap();
+        let main: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
+        for permission in main["permissions"].as_array().unwrap() {
+            let command = permission
+                .as_str()
+                .unwrap()
+                .trim_start_matches("allow-")
+                .replace('-', "_");
+            assert_eq!(
+                prefs.authorized(PREFS, &command, &headers),
+                allowed.contains(permission),
+                "{command}"
+            );
+        }
         assert!(!crate::ipc_authorized(MAIN, &headers, "main-key"));
         headers.insert(crate::IPC_HEADER, "main-key".parse().unwrap());
         assert!(!prefs.authorized(PREFS, "settings_merge", &headers));

@@ -4,7 +4,7 @@
  * - 每次 iframe 的 `load` 后：加载代次 +1，关闭旧端口，新建 MessageChannel，把 port2 以 `"*"` 发给
  *   **刚触发 load 的那次加载**的 `contentWindow`（sandbox 不透明 origin 无法指定目标；主界面 CSP 以
  *   `frame-src` 把 iframe 限定为内容 origin）。hello 的 `session` 是新的随机值，与地址凭证、IPC 授权值无关。
- * - 前台历史恢复只向未重载的同一 iframe 发送携带旧握手编号的全新 hello，不沿用旧端口。
+ * - 前台历史恢复和引用跳转只向未重载的同一 iframe 发送携带旧握手编号的全新 hello，不沿用旧端口。
  * - 端口绑定到（iframe 元素、加载代次、BookId、会话凭证）。每条消息先经 {@link parseContentMessage}
  *   结构校验，再连同绑定交给处理函数；处理函数仍须按授权规则逐条判断。
  * - 主界面发起的跨文档导航：先关闭旧端口再设置 `src`（调用方负责在此之前用 `requestPosition` 取回位置，
@@ -22,6 +22,8 @@ export type ContentConnection = Pick<FrameConnection,
 export interface FrameBinding {
   /** 原生父页负责初始定位。自行重载时不重复定位或查找。 */
   readonly native?: { initialReveal: boolean; reload: boolean };
+  /** 仅用于已在候选页成功定位的首次 ready。 */
+  readonly located?: boolean;
   readonly tabId: string;
   readonly bookId: string;
   readonly session: string;
@@ -45,7 +47,48 @@ export function requestId(): number {
   return nextRequestId;
 }
 
+/** 同标签跨页高亮。候选页不能处理书页动作，定位成功才接管标签。 */
+export class StagedHit {
+  constructor(
+    readonly url: string,
+    readonly locator: PageLocator,
+    private complete: ((found: boolean | null) => boolean) | null,
+    readonly requireQuote = false,
+    private valid: (() => boolean) | null = () => true,
+  ) {}
+
+  /** 来源标签和点击仍有效时才允许重试或提交。 */
+  get current(): boolean {
+    return this.valid?.() ?? false;
+  }
+
+  /** null 表示取消。一次性结算并释放来源连接，避免跨页持有已卸载的 iframe。 */
+  finish(found: boolean | null): boolean {
+    const done = this.complete;
+    const result = found !== null && this.current ? found : null;
+    this.complete = this.valid = null;
+    return done?.(result) ?? false;
+  }
+}
+
 export class FrameConnection {
+  /** 由可见书页提供，使用同一标签的独立 sandbox 试载目标。 */
+  stageHit?: (hit: StagedHit) => void;
+
+  private navigation = 0;
+
+  /** 每次标签内导航都让此前的试载失效，包括不改变文档或锚点的操作。 */
+  beginNavigation(): () => boolean {
+    const navigation = ++this.navigation;
+    const generation = this.generation;
+    return () => !this.closed && this.navigation === navigation && this.generation === generation;
+  }
+
+  /** 切到后台后再激活也不能恢复此前的试载。 */
+  cancelHit() {
+    this.navigation++;
+  }
+
   private port: MessagePort | null = null;
   private generation = 0;
   private closed = false;

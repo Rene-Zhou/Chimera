@@ -1,6 +1,6 @@
 /**
  * 阅读功能（WP2.5）：历史与横滑、缩放、Aa 书页配色与重映射、目录同步、位置与标签恢复、页内查找、
- * 逐处命中、书签备注、ALink、v1 导入引导。书页是 A 层样本，经真实 bridge.js 握手。
+ * 逐处命中、书签备注、ALink。书页是 A 层样本，经真实 bridge.js 握手。
  */
 import { expect, test, type Page } from "@playwright/test";
 import { presetSchemes, readingSchemes } from "../../src/design/schemes";
@@ -458,7 +458,7 @@ test("ALink：有关联主题数据时用 alink_lookup，不可用时退回关�
   expect((await h.ipc()).some((c) => c.command === "book_index")).toBe(true);
 });
 
-/** 让 isMac() 为真：v1 只有 macOS 版，首次启动引导只在 macOS 出现。 */
+/** 模拟 macOS 桌面。 */
 async function pretendMac(page: Page) {
   await page.addInitScript(() => {
     Object.defineProperty(Navigator.prototype, "platform", { get: () => "MacIntel" });
@@ -483,59 +483,27 @@ test("同名页面的书籍首页切换，读取新书位置失败也不显示�
   expect((await h.ipc()).some((c) => c.command === "resolve_page_target")).toBe(false);
 });
 
-test("当前页已收藏，手动导入 v1 后按钮仍显示移除书签", async ({ page }) => {
+test("macOS 首次启动直接进入阅读器，设置中没有旧版导入", async ({ page }) => {
   await pretendMac(page);
-  const h = await setup(page, { v1: "ok" });
-  await page.getByRole("button", { name: "添加书签", exact: true }).click();
-  const remove = page.getByRole("button", { name: "移除书签", exact: true });
-  await expect(remove).toBeVisible();
-  await page.getByRole("button", { name: "设置", exact: true }).click();
-  await page.getByRole("button", { name: "导入…" }).click();
-  const dialog = page.getByTestId("v1-import");
-  await dialog.getByRole("button", { name: "导入", exact: true }).click();
-  await expect(page.getByTestId("v1-import-report")).toBeVisible();
-  await dialog.getByRole("button", { name: "关闭" }).last().click();
-  await page.keyboard.press("Escape");
-  await expect(remove).toBeEnabled();
-  expect((await h.ipc()).some((c) => c.command === "bookmark_remove")).toBe(false);
-});
-
-test("v1 导入引导：首次启动询问，确认后导入并显示结果；之后不再询问", async ({ page }) => {
-  await pretendMac(page);
-  const h = await setup(page, { open: false, emptyLibrary: true, v1: "ok" });
-  const dialog = page.getByTestId("v1-import");
-  await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("书签");
-  await expect(dialog).toContainText("阅读位置");
-  await dialog.getByRole("button", { name: "导入", exact: true }).click();
-  await expect(page.getByTestId("v1-import-report")).toContainText("2 本书");
-  await expect(page.getByTestId("v1-import-report")).toContainText("5 个书签");
-  await expect(page.getByTestId("v1-import-report")).toContainText("3 个阅读位置");
-  await expect(dialog).toContainText("1 项没有导入");
-  expect((await h.ipc()).filter((c) => c.command === "import_v1")).toHaveLength(1);
-  await dialog.getByRole("button", { name: "关闭" }).last().click();
-  await expect(dialog).toHaveCount(0);
-  await expect.poll(async () => (await h.ipc()).some((c) => c.command === "settings_merge" && JSON.stringify(c.args).includes('"onboarding.v1Import":"done"'))).toBe(true);
-  await page.reload();
+  const h = await setup(page, { open: false, emptyLibrary: true });
   await expect(page.getByRole("heading", { name: "打开一本 CHM 开始阅读" })).toBeVisible();
-  await page.waitForTimeout(300);
-  await expect(dialog).toHaveCount(0);
+  await page.keyboard.press("Meta+Comma");
+  await expect(page.getByTestId("settings")).toBeVisible();
+  await expect(page.getByTestId("settings")).not.toContainText("Chimera v1");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect((await h.ipc()).some((c) => c.command === "import_v1" || JSON.stringify(c.args)?.includes("onboarding.v1Import"))).toBe(false);
 });
 
-test("v1 导入引导：暂不导入后可在设置中再次打开；没有 v1 数据时说明", async ({ page }) => {
+test("旧版导入标记不影响已存偏好或当前页书签", async ({ page }) => {
   await pretendMac(page);
-  const h = await setup(page, { open: false, emptyLibrary: true, v1: "missing" });
-  const dialog = page.getByTestId("v1-import");
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "暂不导入" }).click();
-  await expect(dialog).toHaveCount(0);
-  expect((await h.ipc()).some((c) => c.command === "import_v1")).toBe(false);
-  // pretendMac 固定了浏览器平台，Linux runner 上也应使用 macOS 快捷键。
-  await page.keyboard.press("Meta+Comma");
-  await page.getByRole("button", { name: "导入…" }).click();
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "导入", exact: true }).click();
-  await expect(dialog).toContainText("没有找到 Chimera v1 的数据");
+  await page.addInitScript((book) => {
+    sessionStorage.setItem("mock-bookmarks", JSON.stringify([{ id: 1, locator: { book, path: "/index.htm" }, title: "Signal Station", created_at: 1 }]));
+  }, BOOKS[0]!.id);
+  const h = await setup(page, { settings: { "onboarding.v1Import": "done", language: "en", fontSize: 19 } });
+  await expect(page.getByRole("button", { name: "Remove bookmark", exact: true })).toBeEnabled();
+  await expect(page.getByTestId("v1-import")).toHaveCount(0);
+  expect((await h.ipc()).some((c) => c.command === "bookmark_remove" || c.command === "import_v1")).toBe(false);
 });
 
 test("慢页后退时保留不可交互的旧页，前进可中断尚未完成的切换", async ({ page }) => {

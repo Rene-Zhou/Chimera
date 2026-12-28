@@ -8,7 +8,6 @@ import { registerReaderHooks } from "../state/readerHooks";
 import { closeFind, openFind, useFind } from "../reader/find";
 import { neighbors, readingOrder } from "../reader/sequence";
 import { publishSurface } from "../reader/surface";
-import { useV1Import } from "../reader/v1Import";
 import { prepareFramesForRemount } from "../state/actions";
 import { useBooks } from "../state/books";
 import { useLayout } from "../state/layout";
@@ -167,7 +166,6 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
   beforeEach(() => {
     resetPhoneNav();
     useUi.setState({ settings: null, palette: false, klink: null, notice: null, toast: null, focusRequest: null });
-    useV1Import.setState({ open: false });
     useLayout.setState({ overlay: null, focus: false });
     useShell.setState({ shell: "phone", width: 390, height: 844 });
   });
@@ -182,6 +180,10 @@ describe("手机导航栈与返回规则（DESIGN §5.3）", () => {
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, false)).toBe("history");
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, true, false)).toBe("trail");
     expect(backDecision({ stack: withReader, sheet: null, trail: [] }, false, false, false)).toBe("pop");
+    // 刚从问答点引用进来：页内查找之后、阅读历史之前，先回到对话
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, true, true)).toBe("find");
+    expect(backDecision({ stack: withReader, sheet: null, trail: [] }, true, true, false, true)).toBe("chat");
+    expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true, false, true)).toBe("pop");
     // 盖在阅读页上的整页直接回上一层，不绕过顶层关底下的页内查找
     expect(backDecision({ stack: overReader, sheet: null, trail: [] }, true, true, true)).toBe("pop");
     // 书库首页交给系统
@@ -531,10 +533,6 @@ describe("手机核心回归（跨书、上下文同步、异步代次、重挂�
       useUi.setState({ settings: "general" });
       expect(handleKeydown(esc())).toBe(false);
       useUi.setState({ settings: null });
-      useV1Import.setState({ open: true });
-      expect(handleKeydown(esc())).toBe(false);
-      useV1Import.setState({ open: false });
-
       // 非空输入框优先
       const input = new FakeInput();
       input.value = "shutter";

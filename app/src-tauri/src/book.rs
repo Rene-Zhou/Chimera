@@ -580,6 +580,7 @@ fn seconds(time: SystemTime) -> i64 {
     }
 }
 
+#[cfg(any(target_os = "ios", all(test, unix)))]
 pub(crate) fn hash_book(file: &Path) -> io::Result<BookId> {
     let source = FileSource::open(&local_file(file)?)?;
     hash_source(&source)

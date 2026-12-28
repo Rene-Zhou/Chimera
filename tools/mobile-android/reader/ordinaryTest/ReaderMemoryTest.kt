@@ -22,7 +22,7 @@ import org.robolectric.annotation.Implementation
 import org.robolectric.annotation.Implements
 import org.robolectric.shadow.api.Shadow
 
-/** 只替换 JNI，保留实际的端口状态和内存压力分级。 */
+/** 替换 JNI 和 Robolectric 不提供的 WebView 文档开始/代理 API，保留实际的端口状态和内存压力分级。 */
 @Implements(AndroidPort::class, isInAndroidSdk = false)
 class TrimShadow {
     val owners = mutableListOf<Long>()
@@ -32,6 +32,7 @@ class TrimShadow {
     @Implementation fun focus(owner: Long, focused: Boolean) = Unit
     @Implementation fun save(owner: Long) = Unit
     @Implementation fun clock(owner: Long) = Unit
+    @Implementation fun secure(reader: WebView, offline: String, ready: Runnable) = ready.run()
 }
 
 class MemoryApplication : Application() {
@@ -108,7 +109,9 @@ class ReaderMemoryTest {
             flow.start()
             val port = flow.port
             val key = longArrayOf(owner, 1, instance, 1, 1)
-            assertTrue(deliver.invoke(port, key, init) as Boolean)
+            assertFalse(deliver.invoke(port, key, init) as Boolean)
+            val secured = org.json.JSONObject(init).put("offline", "void 0").toString()
+            assertTrue(deliver.invoke(port, key, secured) as Boolean)
             old?.activityDestroyed()
             assertEquals(initial + 1, host.childCount)
             assertTrue(Shadow.extract<TrimShadow>(port).destroyed.isEmpty())

@@ -9,6 +9,7 @@ import { documentQuery, isDocumentQuery, queryContainsSession } from "../lib/pat
 import i18n from "../i18n";
 import { bookmarkForPage, useBookmarks } from "./bookmarks";
 import { connectionFor, recordPosition } from "./actions";
+import { savedTitle } from "./credentials";
 import { activeTab, tabById, type Tab } from "./tabs";
 import { notify, toast } from "./ui";
 
@@ -58,7 +59,7 @@ async function addFor(src: PageSource): Promise<void> {
   if (!latest) return;
   const position = latest.position;
   const locator = position && position.book === src.bookId && position.path === src.path ? position : { book: src.bookId, path: src.path };
-  const id = await useBookmarks.getState().add(locator, latest.title || src.path, src.query);
+  const id = await useBookmarks.getState().add(locator, savedTitle(latest) || src.path, src.query);
   if (!stillCurrent(src) || activeTab()?.id !== src.tabId) return;
   if (id !== null) toast(i18n.t("bookmarks.added"));
   else notify(i18n.t("bookmarks.addFailed"));

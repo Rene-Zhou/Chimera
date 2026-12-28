@@ -15,6 +15,27 @@ fn main() {
         ))
         && !cfg!(any(feature = "smoke", feature = "mobile-reader-test-host"));
     check_debug_bundle();
+    if target == "macos" {
+        let source = "src/protocol/offline.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("chimera_reader_rules");
+        println!("cargo:rustc-link-lib=framework=WebKit");
+    }
+    if matches!(target.as_str(), "macos" | "ios") {
+        let source = "src/commands/agent/credentials/apple.m";
+        println!("cargo:rerun-if-changed={source}");
+        cc::Build::new()
+            .file(source)
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .compile("chimera_credentials");
+        println!("cargo:rustc-link-lib=framework=Security");
+        println!("cargo:rustc-link-lib=framework=LocalAuthentication");
+    }
     let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let bridge = "../bridge/dist/_chimera/bridge.js";
     println!("cargo:rerun-if-changed=../bridge/dist");

@@ -150,6 +150,17 @@ export function toggleRight(trigger?: HTMLElement | null) {
   }
 }
 
+/** 确保问答栏可见（停靠或浮层）。 */
+export function showRight(trigger?: HTMLElement | null) {
+  const s = useLayout.getState();
+  if (rightVisible(s)) return;
+  if (docking({ ...s, focus: false }).rightDock) s.patch({ rightOpen: true, focus: false });
+  else {
+    if (!s.overlay) rememberFocus(trigger);
+    s.patch({ overlay: "right", focus: false });
+  }
+}
+
 export function setFocus(on: boolean) {
   useLayout.getState().patch({ focus: on, overlay: null });
 }

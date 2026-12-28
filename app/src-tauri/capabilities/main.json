@@ -6,6 +6,7 @@
     "main"
   ],
   "permissions": [
+    "allow-ai-fetch-start",
     "allow-desktop-window",
     "allow-pick-book",
     "allow-open-book",
@@ -30,11 +31,33 @@
     "allow-position-set",
     "allow-settings-get",
     "allow-settings-merge",
-    "allow-import-v1",
     "allow-prepare-external-link",
     "allow-open-external-link",
     "allow-resolve-open-book",
     "allow-resolve-page-target",
-    "allow-take-open-requests"
+    "allow-take-open-requests",
+    "allow-ai-config-get",
+    "allow-ai-config-set",
+    "allow-ai-provider-save",
+    "allow-ai-provider-remove",
+    "allow-ai-key-set",
+    "allow-ai-key-clear",
+    "allow-ai-fetch-poll",
+    "allow-ai-fetch-cancel",
+    "allow-agent-search-status",
+    "allow-agent-grant-open",
+    "allow-agent-scope-check",
+    "allow-agent-toc",
+    "allow-agent-read",
+    "allow-agent-cite",
+    "allow-conversations-list",
+    "allow-conversation-create",
+    "allow-conversation-get",
+    "allow-conversation-append",
+    "allow-conversation-rename",
+    "allow-conversation-remove",
+    "allow-conversations-clear",
+    "allow-ai-models-list",
+    "allow-ai-model-test"
   ]
 }

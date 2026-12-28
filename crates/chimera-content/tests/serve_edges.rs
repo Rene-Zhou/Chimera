@@ -848,3 +848,26 @@ fn css_deep_base_resolution_is_budgeted() {
         );
     }
 }
+
+#[test]
+fn strip_network_hints_before_the_preload_scanner() {
+    let html = r#"<link rel="preconnect" href="a">
+        <link rel="dns&#x2d;prefetch" href="b">
+        <link rel="Prefetch" href="c">
+        <link rel="prerender" href="d">
+        <link rel="stylesheet PRECONNECT" href="keep.css">
+        <meta http-equiv="x-dns-prefetch-control" content="on">
+        <a href="a" ping="log">go</a>
+        <script type="speculationrules">{"prefetch":[]}</script>
+        <script>eval("1")</script><iframe src="child.htm"></iframe>"#;
+    let response = Book::new(&["/x.htm", "/keep.css", "/child.htm"], html)
+        .service()
+        .serve("x.htm", None, None);
+    let text = String::from_utf8(response.body).unwrap();
+    assert_eq!(text.matches("<link").count(), 1);
+    assert!(text.contains("rel=\"stylesheet\"") && text.contains("keep.css"));
+    assert!(
+        !text.contains("prefetch") && !text.contains("ping=") && !text.contains("speculationrules")
+    );
+    assert!(text.contains("eval(\"1\")") && text.contains("child.htm"));
+}

@@ -77,3 +77,15 @@ python3 tools/mobile-ci/check-tests.py jvm \
   retry_gradle ./gradlew --no-watch-fs -PchimeraDistribution=true \
     :app:processArm64ReleaseMainManifest :app:processArm64DebugMainManifest :app:compileArm64ReleaseKotlin
 )
+merged=app/src-tauri/gen/android/app/build/intermediates/merged_manifest
+python3 tools/mobile-android/reader/check-manifest.py ordinary \
+  "$merged/arm64Debug/processArm64DebugMainManifest/AndroidManifest.xml"
+python3 tools/mobile-android/reader/check-manifest.py distribution \
+  "$merged/arm64Release/processArm64ReleaseMainManifest/AndroidManifest.xml"
+# 回环验收仍用完整包和普通网络权限，检查真实 DEX 及 ARM64 库中的探针。
+(
+  cd app
+  retry_gradle pnpm dlx @tauri-apps/cli@2.13.0 android build --debug --target aarch64 --apk \
+    --features reader-network-smoke
+)
+bash tools/mobile-android/reader/check-apk.sh network

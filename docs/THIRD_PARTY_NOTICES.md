@@ -2,6 +2,23 @@
 
 > **v1 / v2 说明**:下述 chmlib 仅存在于 v1(Swift)发布物中。v2 使用纯 Rust 自研 CHM 解析器(LZX 解压基于 `lzxd`,MIT/Apache-2.0),**v2 发布物不包含 chmlib**;v2 开发期仅在测试工具 `chimera-testkit` 中编译 vendored chmlib 作差分参照,不随产品分发。v2 的第三方依赖清单将在首个发布前由 `cargo about`/前端许可扫描生成并补入本文件。
 
+## v2 内置问答后端
+
+直接依赖和 TLS 实现按 Cargo.lock 固定版本。发布时随附对应的许可文本及版权声明。
+
+| 组件 | 用途 | 许可 |
+| --- | --- | --- |
+| reqwest 0.13.5 | HTTP 客户端 | MIT 或 Apache-2.0 |
+| rustls 0.23.48 | TLS 1.2 与 1.3 | Apache-2.0、ISC 或 MIT |
+| ring 0.17.14 | rustls 密码实现 | Apache-2.0 及 ISC |
+| webpki-roots 1.0.10 | TLS 信任根 | CDLA-Permissive-2.0，分发数据时附上[许可全文](https://github.com/rustls/webpki-roots/blob/main/LICENSE) |
+| tokio 1.54.1 | 异步任务、超时与有界队列 | MIT |
+| uuid 1.29.3 | 本机标识与请求编号 | Apache-2.0 或 MIT |
+| zeroize 1.9.2 | 释放时擦除密钥缓冲区 | Apache-2.0 或 MIT |
+| windows-sys 0.61.2 | Windows Credential Manager 本机凭据 | MIT 或 Apache-2.0 |
+| keyring 3.6.3、dbus-secret-service 4.2.1 | Linux Secret Service | MIT 或 Apache-2.0 |
+| cc 1.14.0 | 编译 Apple Keychain 适配器，仅构建时使用 | MIT 或 Apache-2.0 |
+
 ## chmlib 0.40a
 
 - 来源:上游 `chmlib-0.40a`(orig tarball,取自 Ubuntu archive pool,与 jedsoft.org 官方发布同源)

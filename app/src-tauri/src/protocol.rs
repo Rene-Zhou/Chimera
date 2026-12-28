@@ -255,6 +255,8 @@ struct Host {
 }
 
 pub(crate) struct Sessions {
+    // 与会话共用窗口生命周期。授权只弱引用会话，关闭时在同一临界区撤销请求。
+    pub(crate) network: crate::commands::Network,
     #[cfg(feature = "mobile-reader-runtime")]
     platform: Option<mobile::Platform>,
     // 首次写入和书库登记都在取得书库活动锁后才取此锁。撤销不用活动锁。
@@ -293,6 +295,7 @@ impl Sessions {
             },
             #[cfg(feature = "mobile-reader-runtime")]
             operations: RwLock::new(()),
+            network: Default::default(),
             registry: Arc::default(),
             content,
             dev_origin: None,
@@ -444,7 +447,7 @@ impl Sessions {
 
     // 视图只在此锁内做身份检查或非阻塞交接。后台慢操作用 while_current，
     // 撤销在其结束后取得注册表写锁，仍与每一次实际交付互斥。
-    fn while_registered<T>(
+    pub(crate) fn while_registered<T>(
         &self,
         generation: u64,
         source: Option<&Session>,
@@ -467,13 +470,24 @@ impl Sessions {
 
     /// 查询中不得夹带任一活动内容会话的原始或百分号转义凭证。
     pub fn query_has_token(&self, query: &str) -> ApiResult<bool> {
+        let keys = self.active_tokens()?;
         let decoded = percent_encoding::percent_decode_str(query).decode_utf8_lossy();
-        let registry = self.registry.read().map_err(|_| ApiError::Internal)?;
-        Ok(registry
+        Ok(keys
+            .iter()
+            .any(|key| query.contains(key) || decoded.contains(key)))
+    }
+
+    /// 只复制活动凭证，避免在会话锁内扫描大段文本。
+    pub(crate) fn active_tokens(&self) -> ApiResult<Vec<String>> {
+        Ok(self
+            .registry
+            .read()
+            .map_err(|_| ApiError::Internal)?
             .sessions
             .records
             .keys()
-            .any(|key| query.contains(key) || decoded.contains(key)))
+            .cloned()
+            .collect())
     }
 
     pub fn book(&self, id: &BookId) -> ApiResult<Option<Arc<Book>>> {
@@ -505,6 +519,9 @@ impl Sessions {
         ))]
         host.revoke(token);
         let removed = host.sessions.records.remove(token);
+        if let Some(session) = &removed {
+            self.network.cancel_book(&session.book.id);
+        }
         drop(host);
         drop(removed);
         Ok(())
@@ -515,6 +532,7 @@ impl Sessions {
         let _revoke = self.revocation().ok()?;
         let mut host = self.registry.write().ok()?;
         let previous = host.sessions.generation;
+        self.network.cancel_all();
         #[cfg(any(
             test,
             feature = "mobile-reader-test-host",
@@ -701,6 +719,8 @@ fn read_resource(
     if path == "_chimera/bridge.js" {
         return Ok(bridge(smoke));
     }
+    #[cfg(feature = "reader-network-smoke")]
+    crate::smoke::network::observe(path, request.uri().query());
     let (range, invalid) = request_range(request);
     let range = if invalid {
         Some(ByteRange::Suffix(0))
@@ -749,6 +769,11 @@ fn respond(
     build_response(content, policy, cors, head)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod offline;
+
+pub(crate) const OFFLINE_SCRIPT: &str = include_str!("../../bridge/offline.js");
+
 fn content_policy(base: &str, ancestors: &[String]) -> String {
     let policy = csp(ancestors).replacen("'self'", base, 1);
     let policy = if base.starts_with("http://") {
@@ -759,6 +784,7 @@ fn content_policy(base: &str, ancestors: &[String]) -> String {
             .filter(|directive| !directive.starts_with("frame-ancestors "))
             .collect::<Vec<_>>()
             .join("; ")
+            + "; require-trusted-types-for 'script'; trusted-types default"
     } else {
         policy
     };
@@ -784,6 +810,8 @@ fn build_response(
     }
     for (name, value) in content.headers {
         if !name.eq_ignore_ascii_case("content-security-policy")
+            && !name.eq_ignore_ascii_case("link")
+            && !name.eq_ignore_ascii_case("x-dns-prefetch-control")
             && !name.eq_ignore_ascii_case("x-content-type-options")
         {
             response = response.header(name, value);
@@ -883,6 +911,12 @@ impl WorkerQueue {
                         else {
                             break;
                         };
+                        // 未安装引擎规则时不能给 WebView 交付任何书页。
+                        #[cfg(all(any(target_os = "macos", target_os = "linux"), not(test)))]
+                        if !offline::ready() {
+                            (job.responder)(empty(StatusCode::SERVICE_UNAVAILABLE));
+                            continue;
+                        }
                         // 先释放队列锁，再读取正文。
                         let prepared =
                             sessions.prepare(&job.webview, &job.request, smoke.is_some());
@@ -951,6 +985,25 @@ mod tests {
             .uri(format!("{}{path}", session.base))
             .body(Vec::new())
             .unwrap()
+    }
+
+    #[test]
+    fn book_responses_ignore_network_hints_and_restrict_chromium_script_sinks() {
+        let base = "http://chm.localhost/book/session/";
+        let policy = content_policy(base, &[]);
+        assert!(policy.contains("worker-src 'none'"));
+        assert!(policy.contains("require-trusted-types-for 'script'; trusted-types default"));
+        assert!(!content_policy("chm://localhost/book/session/", &[]).contains("trusted-types"));
+        let mut content = bridge(false);
+        content.headers.extend([
+            ("LiNK".into(), "</test>; rel=preconnect".into()),
+            ("X-DNS-Prefetch-Control".into(), "on".into()),
+        ]);
+        let response = build_response(content, policy, false, false);
+        assert!(!response.headers().contains_key("link"));
+        let dns = response.headers().get_all("x-dns-prefetch-control");
+        assert_eq!(dns.iter().count(), 1);
+        assert_eq!(dns.iter().next().unwrap(), "off");
     }
 
     #[test]

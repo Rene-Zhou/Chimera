@@ -41,7 +41,6 @@ describe("parseSettings", () => {
       [SETTING_KEYS.language]: "fr",
       [SETTING_KEYS.panels]: { leftOpen: false, leftWidth: 9999, leftView: "search", rightOpen: true, rightWidth: "x" },
       [SETTING_KEYS.zoom]: 9999,
-      [SETTING_KEYS.v1Import]: "maybe",
       [SETTING_KEYS.sessionTabs]: {
         tabs: [
           { file: "/b/a.chm", book: "a".repeat(64), kind: "page", locator: { book: "a".repeat(64), path: "/x.htm", progress: 0.5, css: "body>p" } },
@@ -61,7 +60,6 @@ describe("parseSettings", () => {
     expect(s.language).toBe("system");
     expect(s.panels).toEqual({ leftOpen: false, leftWidth: 480, leftView: "search", rightOpen: true, rightWidth: 360 });
     expect(s.zoom).toBe(200);
-    expect(s.v1Import).toBeNull();
     expect(s.sessionTabs).toEqual({
       tabs: [
         { file: "/b/a.chm", book: "a".repeat(64), kind: "page", locator: { book: "a".repeat(64), path: "/x.htm", progress: 0.5, css: "body>p" } },
