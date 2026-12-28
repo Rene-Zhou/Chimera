@@ -22,6 +22,7 @@ use crate::protocol::{Sessions, random_token};
 use crate::{ApiError, ApiResult, SCHEMA_VERSION};
 
 const MAX_LIMIT: usize = 200;
+const AGENT_PAGE_LIMIT: usize = 8;
 const MAX_HTML_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOBS: usize = 8;
 const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -259,28 +260,39 @@ impl Status {
         let Self::Finished { result } = self else {
             return self.clone();
         };
-        let mut remaining = 8;
-        let mut groups = Vec::new();
-        for group in &result.groups {
-            if remaining == 0 {
+        // 各书分数不可比较。先按报告顺序筛出首轮能入选的书，再逐轮分配剩余名额。
+        let mut slots: Vec<_> = result
+            .groups
+            .iter()
+            .filter(|group| !group.hits.is_empty() && allowed.contains(&group.book))
+            .take(AGENT_PAGE_LIMIT)
+            .map(|group| (group, 1))
+            .collect();
+        let mut remaining = AGENT_PAGE_LIMIT - slots.len();
+        while remaining > 0 {
+            let before = remaining;
+            for (group, count) in &mut slots {
+                if *count == group.hits.len() {
+                    continue;
+                }
+                *count += 1;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+            if remaining == before {
                 break;
             }
-            if !allowed.contains(&group.book) || group.hits.is_empty() {
-                continue;
-            }
-            let hits = group
-                .hits
-                .iter()
-                .take(remaining)
-                .cloned()
-                .collect::<Vec<_>>();
-            remaining -= hits.len();
-            groups.push(BookHits {
+        }
+        let groups = slots
+            .into_iter()
+            .map(|(group, count)| BookHits {
                 book: group.book.clone(),
                 total_pages: group.total_pages,
-                hits,
-            });
-        }
+                hits: group.hits[..count].to_vec(),
+            })
+            .collect();
         Self::Finished {
             result: Arc::new(SearchReport {
                 schema_version: result.schema_version,
@@ -960,6 +972,102 @@ pub(crate) fn wire_sample(book: &BookId) -> [Status; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 用 A 层跨书样本的匹配页模拟多卷书，每卷沿用相同的页名。
+    fn agent_report(counts: &[usize]) -> Arc<SearchReport> {
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/chm-src/cross-book-b/expected.json"
+        ))
+        .unwrap();
+        let paths = expected["search"][0]["expect_paths"].as_array().unwrap();
+        let groups = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| {
+                let book = BookId::from_content(format!("volume-{i}").as_bytes());
+                let [_, Status::Finished { result }, ..] = wire_sample(&book) else {
+                    unreachable!()
+                };
+                let hits = paths
+                    .iter()
+                    .cycle()
+                    .take(count)
+                    .enumerate()
+                    .map(|(rank, path)| {
+                        let mut hit = result.groups[0].hits[0].clone();
+                        let path = format!("/{}{}", rank / paths.len(), path.as_str().unwrap());
+                        hit.summary.path.clone_from(&path);
+                        for item in &mut hit.matches {
+                            item.locator.path.clone_from(&path);
+                        }
+                        hit.summary.locator.path = path;
+                        hit
+                    })
+                    .collect();
+                BookHits {
+                    book,
+                    total_pages: count,
+                    hits,
+                }
+            })
+            .collect();
+        Arc::new(SearchReport {
+            schema_version: SCHEMA_VERSION,
+            groups,
+            unavailable_books: vec![BookId::from_content(b"missing")],
+        })
+    }
+
+    #[test]
+    fn agent_search_shares_slots_after_authorization_and_keeps_ranked_prefixes() {
+        let original = agent_report(&[8, 8, 0, 1, 8]);
+        let status = Status::Finished {
+            result: original.clone(),
+        };
+        let mut allowed = status
+            .hit_books()
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        allowed.remove(&original.groups[1].book);
+        allowed.insert(original.groups[2].book.clone());
+        let Status::Finished { result } = status.for_books(&allowed) else {
+            unreachable!()
+        };
+        assert!(result.unavailable_books.is_empty());
+        assert_eq!(result.groups.len(), 3);
+        for (group, (index, count)) in result.groups.iter().zip([(0, 4), (3, 1), (4, 3)]) {
+            let source = &original.groups[index];
+            assert_eq!(group.book, source.book);
+            assert_eq!(group.total_pages, source.total_pages);
+            assert_eq!(
+                serde_json::json!(group.hits),
+                serde_json::json!(source.hits[..count])
+            );
+        }
+        assert_eq!(original.groups[0].hits.len(), 8);
+    }
+
+    #[test]
+    fn agent_search_caps_books_in_report_order_and_handles_sparse_results() {
+        for (counts, expected) in [
+            (&[2; 9][..], &[1; 8][..]),
+            (&[8][..], &[8][..]),
+            (&[2, 1][..], &[2, 1][..]),
+            (&[0][..], &[][..]),
+        ] {
+            let status = Status::Finished {
+                result: agent_report(counts),
+            };
+            let books = status.hit_books();
+            let selected = status.for_books(&books.iter().cloned().collect());
+            assert_eq!(selected.hit_books(), &books[..expected.len()]);
+            let Status::Finished { result } = selected else {
+                unreachable!()
+            };
+            let sizes: Vec<_> = result.groups.iter().map(|group| group.hits.len()).collect();
+            assert_eq!(sizes, expected);
+        }
+    }
 
     #[cfg(debug_assertions)]
     #[test]
