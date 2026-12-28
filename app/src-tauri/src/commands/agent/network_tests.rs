@@ -1467,3 +1467,216 @@ async fn only_last_eight_grants_survive_and_all_history_sources_must_match() {
 }
 
 mod revocation;
+
+const SYNTHETIC: &str = "sk-sample-123";
+
+async fn echo_stream(
+    endpoint: Endpoint,
+    key: Option<&str>,
+    status: &str,
+    mime: &str,
+) -> (AppState, String, tokio::net::TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, provider) = setup(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        endpoint,
+        key,
+    );
+    let req = request(&state, &provider);
+    let id = req.request_id.clone();
+    let s = state.clone();
+    let pending = tokio::spawn(async move { start(&s, req).await });
+    let (mut socket, _) = listener.accept().await.unwrap();
+    received(&mut socket).await;
+    socket
+        .write_all(
+            format!("HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    pending.await.unwrap().unwrap();
+    (state, id, socket)
+}
+
+async fn receive_until(state: &AppState, id: &str, expected: &[u8]) {
+    let mut delivered = Vec::new();
+    while delivered.len() < expected.len() {
+        let chunk = tokio::time::timeout(Duration::from_secs(2), state.sessions.network.poll(id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!chunk.done);
+        let bytes = STANDARD.decode(chunk.data).unwrap();
+        assert!(bytes.len() <= 32768);
+        delivered.extend(bytes);
+    }
+    assert_eq!(delivered, expected);
+}
+
+#[tokio::test]
+async fn poll_rejects_escaped_json_echoes_before_delivery() {
+    for (status, mime, body) in [
+        (
+            "401 Denied",
+            "application/json",
+            r#"{
+            "error": {"message": "denied: sk-\u0073ample-123"}
+        }"#,
+        ),
+        (
+            "403 Denied",
+            "text/plain",
+            r#"{"error":[{"sk-sample-12\u0033":"bad"}]}"#,
+        ),
+        (
+            "200 OK",
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"中文\\u0073k-sample-123\"}}]}\n\n",
+        ),
+    ] {
+        let (state, id, mut socket) =
+            echo_stream(Endpoint::Chat, Some(SYNTHETIC), status, mime).await;
+        socket.write_all(body.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        assert!(matches!(
+            state.sessions.network.poll(&id).await,
+            Err(ApiError::StreamError)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn poll_withholds_split_answer_across_unrelated_events() {
+    for (endpoint, first, other, last) in [
+        (
+            Endpoint::Chat,
+            r#"{"choices":[{"delta":{"content":"中文sk-\u0073am"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"content":[{"type":"text","text":"ple-"}],"refusal":"123"}}]}"#,
+        ),
+        (
+            Endpoint::Responses,
+            r#"{"type":"response.output_text.delta","item_id":"a","output_index":0,"delta":"sk-sam"}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{}"}"#,
+            r#"{"type":"response.output_text.delta","item_id":"b","output_index":2,"delta":"ple-123"}"#,
+        ),
+        (
+            Endpoint::Messages,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sk-sam"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"thinking_delta","thinking":"think"}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"text_delta","text":"ple-123"}}"#,
+        ),
+    ] {
+        let (state, id, mut socket) =
+            echo_stream(endpoint, Some(SYNTHETIC), "200 OK", "text/event-stream").await;
+        let prelude = ": ready\r\n\r\n";
+        socket.write_all(prelude.as_bytes()).await.unwrap();
+        receive_until(&state, &id, prelude.as_bytes()).await;
+        let data = format!("data:{first}\r\n\r\n: ping\r\ndata: {other}\r\n\r\n");
+        socket.write_all(data.as_bytes()).await.unwrap();
+        let mut poll = std::pin::pin!(state.sessions.network.poll(&id));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut poll)
+                .await
+                .is_err()
+        );
+        socket
+            .write_all(format!("data: {last}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), poll)
+                .await
+                .unwrap(),
+            Err(ApiError::StreamError)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn poll_streams_clean_tool_and_text_events_before_eof_and_cancels_pending_prefix() {
+    let (state, id, mut socket) = echo_stream(
+        Endpoint::Chat,
+        Some(SYNTHETIC),
+        "200 OK",
+        "text/event-stream",
+    )
+    .await;
+    for events in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"开始\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"sk-sample-12\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"4\"}}]}\n\n",
+    ] {
+        socket.write_all(events.as_bytes()).await.unwrap();
+        receive_until(&state, &id, events.as_bytes()).await;
+    }
+    socket
+        .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"sk-sample-\"}}]}\n\n")
+        .await
+        .unwrap();
+    let mut poll = std::pin::pin!(state.sessions.network.poll(&id));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), &mut poll)
+            .await
+            .is_err()
+    );
+    state.sessions.network.cancel(&id).unwrap();
+    assert!(matches!(poll.await, Err(ApiError::Cancelled)));
+}
+
+#[tokio::test]
+async fn poll_keeps_tool_steps_independent_and_flushes_a_prefix_at_eof() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (state, provider) = setup(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        Endpoint::Chat,
+        Some(SYNTHETIC),
+    );
+    let grant = request(&state, &provider).grant;
+    for step in [
+        concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"sk-sample-\"}}]}\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t","type":"function","function":{"name":"search","arguments":"{\"query\":\""}}]}}]}"#,
+            "\n\n",
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"查书\"}"}}]},"finish_reason":"tool_calls"}]}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        ),
+        concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"123 中文\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n",
+        ),
+    ] {
+        let mut req = request(&state, &provider);
+        req.grant.clone_from(&grant);
+        let id = req.request_id.clone();
+        let s = state.clone();
+        let pending = tokio::spawn(async move { start(&s, req).await });
+        let (mut socket, _) = listener.accept().await.unwrap();
+        received(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        pending.await.unwrap().unwrap();
+        socket.write_all(step.as_bytes()).await.unwrap();
+        socket.shutdown().await.unwrap();
+        receive_until(&state, &id, step.as_bytes()).await;
+        assert!(state.sessions.network.poll(&id).await.unwrap().done);
+    }
+}
+
+#[tokio::test]
+async fn poll_without_a_key_forwards_partial_data_immediately() {
+    let (state, id, mut socket) =
+        echo_stream(Endpoint::Chat, None, "200 OK", "text/event-stream").await;
+    let partial = br#"data: {"choices":[{"delta":{"content":"sk-sample-123"#;
+    socket.write_all(partial).await.unwrap();
+    receive_until(&state, &id, partial).await;
+    socket.shutdown().await.unwrap();
+    assert!(state.sessions.network.poll(&id).await.unwrap().done);
+}
